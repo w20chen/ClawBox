@@ -255,7 +255,8 @@ def test_run_b_native_prediction_loads_exact_run_a_generation(db):
     assert clause.prediction.scope == "repo"
     assert clause.prediction.key_kind == "exact_clause"
     assert clause.prediction.evidence_count == 1
-    assert runtime["cpu_peak_cores"].conditional_p90 == 0
+    assert runtime["cpu_peak_cores"].scope == "public"
+    assert runtime["cpu_peak_cores"].conditional_p90 > 0
     assert runtime["latency_ms"].scope == "repo"
     assert runtime["latency_ms"].key_kind == "exact_command"
     assert runtime["latency_ms"].evidence_count == 1
@@ -325,8 +326,8 @@ def test_lattice_memory_requires_clause_window_samples():
     cgroup.pop("memory_timeline")
     without_samples = native_clause_observations(REPO, call, cgroup)
     assert not without_samples[0].memory_eligible
-    assert without_samples[0].memory_extra_peak_bytes == 0
-    assert "memory_extra_peak_bytes" in without_samples[0].imputed_targets
+    assert without_samples[0].memory_extra_peak_bytes is None
+    assert "memory_extra_peak_bytes" not in without_samples[0].imputed_targets
 
 
 def test_native_snapshot_export_selects_lattice(

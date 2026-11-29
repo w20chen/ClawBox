@@ -1438,6 +1438,19 @@ EdgeKappa seed/state manifests are no longer accepted. Changing a seed requires
 fresh session state and a new run ID; changing the Runtime predictor or seed
 requires `--role runtime`, without rebuilding Tool templates.
 
+For `host-live`, update host code and the selected host seed with fresh session
+state and a new run ID; this does not require a VM image rebuild or host apply.
+Learning preserves measured zeros and skips missing long-call targets. Only
+successful valid workloads with known duration in (0, 500] ms can impute missing
+CPU, RSS or extra-memory targets; missing duration, total memory and PMU are
+never zero-filled. The source setting is `SHORT_ZERO_MAX_MS` in ClawTune's
+`tool_resource/training_labels.py`; changing it requires regenerating the seed.
+Simple downstream literal grep/rg, no-argument cat/tee, basic wc and bounded
+head/tail permit approximate sole-producer memory attribution. Multiple producers,
+cross-call overlap and sampling gaps remain excluded. LatticeKB stays first;
+ToolKB RSS is the final proxy fallback after the existing memory levels. The host
+mapping remains an identity estimate, not an empirical calibration.
+
 For recorded Conda environment creation, `scripts/cache-recorded-conda-environments.py`
 requires `--manifest FILE`, `--output-dir DIR`, and `--registry REPOSITORY`.
 Optional `--workload FILE` writes replacements for subsequent template registration;

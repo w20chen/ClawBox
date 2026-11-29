@@ -20,11 +20,11 @@ def test_compact_targets_keep_measured_zero_imputation_and_guest_source():
     assert completed.memory_measurement == 'guest_memtotal_minus_memavailable'
     assert payload['call_provenance']['cpu_time_seconds'] == 'observed'
     assert payload['call_provenance']['memory_extra_peak_bytes'] == 'observed'
-    assert payload['call_provenance']['cpu_peak_cores'] == 'imputed_zero'
-    assert _target_values(completed)['cpu_peak_cores'] == 0
+    assert payload['call_provenance']['cpu_peak_cores'] == 'unavailable'
+    assert 'cpu_peak_cores' not in _target_values(completed)
     assert rows[0].memory_extra_peak_bytes == 0
     assert 'memory_extra_peak_bytes' not in rows[0].imputed_targets
-    assert 'cpu_peak_cores' in rows[0].imputed_targets
+    assert 'cpu_peak_cores' not in rows[0].imputed_targets
     assert 'cpu_time_seconds' not in rows[0].imputed_targets
     assert 'memory_timeline' not in str(payload)
 

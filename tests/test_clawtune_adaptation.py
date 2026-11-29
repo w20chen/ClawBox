@@ -22,8 +22,8 @@ def test_partial_and_failed_calls_keep_available_labels(status, exit_code, parti
     call = observation_to_completed_call(row, "test/repo")
     assert call.censored is partial
     assert _target_values(call)["cpu_time_seconds"] == .002
-    assert _target_values(call)["memory_extra_peak_bytes"] == 0
-    assert training_target_provenance(call)["memory_extra_peak_bytes"] == "imputed_zero"
+    assert 'memory_extra_peak_bytes' not in _target_values(call)
+    assert training_target_provenance(call)["memory_extra_peak_bytes"] == "unavailable"
     if partial:
         assert training_target_provenance(call)["workload_latency_ms"] == "timeout_lower_bound"
 

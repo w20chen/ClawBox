@@ -1016,6 +1016,18 @@ for its durable commit before proceeding, preserving learning order and generati
 visibility. Change this with updated host code and a new run ID; no host apply,
 image rebuild or retraining is needed.
 
+Host-live learning keeps measured targets, including real zeros. Missing resource
+targets may use a zero prior only for successful, valid workloads of at most
+500 ms; long, interrupted or unknown-duration executions retain missing targets.
+Missing duration, total environment memory and PMU counters/ratios are never
+filled with zero. A single pipeline producer with a supported small streaming
+helper can reuse valid window-matched environment memory as an approximate label.
+LatticeKB remains first, with the existing ToolKB fallback and a final ToolKB RSS
+proxy when no environment-memory estimate exists. See the [reference](reference.md)
+for seed selection. Updating the host-live ingestion code and host seed needs
+fresh session state and a new run ID, not VM image rebuilding. Keep existing
+experiment artifacts unchanged.
+
 The SSH audit includes connect, send, response-header and response-body timings;
 host HTTP handler time excludes earlier intake waits.
 The collected Runtime `sidecar-client-timing.jsonl` (or full `sidecar.log` when

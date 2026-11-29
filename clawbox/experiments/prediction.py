@@ -592,6 +592,8 @@ class ColdStartPredictionProvider(RuntimePredictionProvider):
                 ("lattice", "lattice_rss_proxy", "sampled_peak_rss_bytes"),
                 ("tool", "tool_environment_extra", "memory_extra_peak_bytes"),
                 ("tool_class", "tool_class_environment_extra", "memory_extra_peak_bytes"),
+                ("tool", "tool_rss_proxy", "sampled_peak_rss_bytes"),
+                ("tool_class", "tool_class_rss_proxy", "sampled_peak_rss_bytes"),
             )
         ]
 

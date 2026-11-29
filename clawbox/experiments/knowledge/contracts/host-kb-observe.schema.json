@@ -219,6 +219,9 @@
                 "number",
                 "null"
               ]
+            },
+            "resource_imputation_allowed": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -362,6 +365,9 @@
               "type": "string"
             },
             "maxItems": 4096
+          },
+          "resource_imputation_allowed": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -383,7 +389,8 @@
           "observed_partial",
           "approximate_observation",
           "imputed_zero",
-          "timeout_lower_bound"
+          "timeout_lower_bound",
+          "unavailable"
         ]
       }
     },

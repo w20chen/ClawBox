@@ -1,6 +1,7 @@
 """Project finalized Tool evidence using the pinned ClawTune ingestion rules."""
 from dataclasses import asdict, replace
-from tool_resource.sdk import _observations_from_call, _impute_execution_metrics, clause_cpu_time_ns
+from tool_resource.sdk import _observations_from_call, clause_cpu_time_ns
+from tool_resource.training_labels import impute_clause_resources
 from tool_resource.runtime_kb import CompletedCall, training_target_provenance
 from clawtune_sidecar.predictors.tool_resource import _retained_workload_duration_seconds, _quality_gated_pmu_metrics
 from clawtune_sidecar.monitoring.environment_memory import clause_memory_labels
@@ -10,8 +11,11 @@ from .protocol import PROTOCOL, command_digest, validate_message
 def compact_observation(*, call, artifact, stats, repository, session_id, execution_id,
                         receipt, command, exit_code, timed_out=False, cancelled=False, tool_name='exec'):
     raw = call.get('clauses') or []
-    rows = [_impute_execution_metrics(row) for row in
-            _observations_from_call(repository, call, require_timestamps=False)]
+    rows = _observations_from_call(repository, call, require_timestamps=False)
+    imputation_allowed = (exit_code == 0 and not timed_out and not cancelled
+                          and artifact.get('collection_validity') == 'valid'
+                          and stats.get('memory_unavailable_reason') in
+                          (None, 'no_in_execution_memory_sample'))
     environment = stats if stats.get('memory_eligible') else {}
     labels = clause_memory_labels(environment, raw)
     combined = []
@@ -21,12 +25,10 @@ def compact_observation(*, call, artifact, stats, repository, session_id, execut
         for name in ('memory_total_peak_bytes', 'memory_extra_peak_bytes'):
             if name not in memory and isinstance(source.get(name), (int, float)) and source[name] >= 0:
                 memory[name] = source[name]
-        missing = tuple(name for name in ('memory_total_peak_bytes', 'memory_extra_peak_bytes') if memory.get(name) is None)
-        memory.update({name: 0 for name in missing})
         memory.setdefault('memory_measurement', stats.get('memory_measurement') or 'guest_memtotal_minus_memavailable')
-        combined.append(replace(row, **memory, censored=row.censored or timed_out or cancelled,
+        combined.append(impute_clause_resources(replace(row, **memory, censored=row.censored or timed_out or cancelled,
             confirmed_timeout=row.confirmed_timeout or timed_out,
-            imputed_targets=tuple(sorted(set(row.imputed_targets) | set(missing)))))
+            resource_imputation_allowed=imputation_allowed)))
     profile = call.get('call_resource') or {}
     availability = profile.get('availability') or {}
     counters = [clause_cpu_time_ns(row) for row in raw]
@@ -41,6 +43,7 @@ def compact_observation(*, call, artifact, stats, repository, session_id, execut
         confirmed_timeout=timed_out or call.get('confirmed_timeout') is True,
         timeout_duration_lower_bound_ms=(stats.get('duration_ms') if timed_out else call.get('timeout_duration_lower_bound_ms')),
         outcome='ok' if exit_code == 0 else 'error', workload_duration_required=True,
+        resource_imputation_allowed=imputation_allowed,
         workload_duration_seconds=_retained_workload_duration_seconds({'calls': [call]}),
         cpu_time_seconds=cpu, cpu_time_eligible=cpu is not None and cpu_eligible,
         cpu_avg_cores=cpu / duration if cpu is not None and duration > 0 else None,
