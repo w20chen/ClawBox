@@ -63,3 +63,42 @@ def test_non_tool_prediction_is_not_counted_as_host_request(capsys):
     launcher._time_host_predictions(predictor)
     assert predictor.predict(SimpleNamespace(tool_name="read")) is expected
     assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_asgi_timing_preserves_messages_and_failure(failure, capsys):
+    import asyncio
+    launcher = load_launcher()
+    sent = []
+    marker = RuntimeError("private detail")
+    prediction = SimpleNamespace(predict=lambda: "unchanged")
+    launcher._time_stage(prediction, "predict", "prediction")
+
+    async def app(scope, receive, send):
+        assert await receive() == {"type": "http.request", "body": b"private"}
+        assert await asyncio.to_thread(prediction.predict) == "unchanged"
+        if failure:
+            raise marker
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"unchanged"})
+
+    async def run():
+        async def receive():
+            return {"type": "http.request", "body": b"private"}
+        async def send(message):
+            sent.append(message)
+        await launcher._TimedSidecar(app)({"type": "http", "path": "/v1/decisions/tool"}, receive, send)
+
+    if failure:
+        with pytest.raises(RuntimeError) as raised:
+            asyncio.run(run())
+        assert raised.value is marker
+    else:
+        asyncio.run(run())
+        assert sent[-1] == {"type": "http.response.body", "body": b"unchanged"}
+    output = capsys.readouterr().out
+    assert "private" not in output
+    row = json.loads(output)
+    assert row["stages"][0]["stage"] == "prediction"
+    assert row["stages"][0]["thread_cpu_seconds"] >= 0
+    assert launcher._request_stages.get() is None

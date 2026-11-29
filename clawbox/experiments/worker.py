@@ -471,11 +471,11 @@ def creation_slot(gate, events, session_id, *, phase='sandbox_create'):
 def read_priority_memory_charge(path: Path, local_numa_node: int | None) -> tuple[int, int]:
     """Read one session's charge without failing if cleanup wins the race."""
     try:
-        total = int((path / "memory.current").read_text())
         if local_numa_node is None:
+            total = int((path / "memory.current").read_text())
             return total, total
-        from .numa_borrow import read_numa_lru_bytes
-        nodes, unknown = read_numa_lru_bytes(path)
+        from .numa_borrow import read_numa_lru_observation
+        nodes, unknown, total = read_numa_lru_observation(path)
         return total, nodes.get(local_numa_node, 0) + unknown
     except FileNotFoundError:
         # Cube may remove an emptied session cgroup immediately after its VMs
@@ -2384,6 +2384,7 @@ class ExperimentWorker:
                 run_id=self.run_id, attempt_id=self.attempt_id, arm_id=arm.arm_id,
                 clawtune_revision=source_revision(tune_root),
                 processes=arm.execution.kb_processes, queue_capacity=arm.execution.kb_queue_capacity,
+                update_threads=arm.execution.kb_update_threads,
                 cyclic_gc_enabled=arm.execution.worker_cyclic_gc_enabled,
                 thread_switch_interval_seconds=arm.execution.worker_thread_switch_interval_seconds,
                 metadata=AdmissionMetadata(str(arm.resources.prediction_artifact),
@@ -2754,13 +2755,6 @@ class ExperimentWorker:
                         ),
                         "observation_age_seconds": max(0., time.monotonic()-observation['observation_start_monotonic_s']),
                     })
-                if self.serving_sim is not None:
-                    self.serving_sim.publish_cpu_feedback(
-                        run_id=self.run_id, attempt_id=self.attempt_id,
-                        arm_id=arm.arm_id,
-                        sample_monotonic_s=sample_monotonic_s,
-                        cpu=cpu, activity=activity, admission=queues,
-                    )
 
             def queue_memory_sample(used: int, _available: int) -> None:
                 # This hook stays on the evidence sampler thread, so keep it to

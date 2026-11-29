@@ -41,6 +41,11 @@ Session observers activate on the first execution hook, so unused plugin
 registrations do not create additional preview requests or heartbeat snapshots.
 This plugin change requires a Runtime image rebuild and a new run ID; it does
 not change the prediction model or require retraining.
+The ClawTune model proxy caches its HTTPX TLS context for the process lifetime;
+certificate verification remains enabled and clients/cookies remain request-local.
+CA file or `SSL_CERT_FILE` / `SSL_CERT_DIR` changes require a sidecar restart.
+Deploy with an updated ClawTune source, Runtime image refresh, qualification and
+a new run ID; no Tool image rebuild, host apply or retraining is needed.
 Host-KB messages retain full schema, body-size and command-digest validation.
 The compiled validator is cached per schema and resolves only bundled schemas;
 `jsonschema-rs==0.63.2` is installed by the project and image build. Upgrades to
@@ -940,6 +945,7 @@ Fields below are under baseline `execution` except the rows explicitly prefixed
 | `kb_scope_policy` | `pair` | Host-live knowledge isolation; currently only independent pairs are supported. |
 | `kb_processes` | 4 | Host-live compute processes, 1–64. Each pair has one fixed owner; all three KBs and the existing admission fallback policy remain active. Uses host control CPU resources. Requires a new run ID; no host apply, image rebuild or retraining. |
 | `kb_queue_capacity` | 1024 | Maximum outstanding requests per KB process, positive integer. Includes queued and executing requests; exhaustion fails explicitly. Increase for a new run if the recorded owner queue fills. |
+| `kb_update_threads` | 2 | Observation workers per host-live KB process, integer 0–8. Keeps unrelated pairs' predictions responsive during overlay computation and journal writes; each pair still waits for its own durable update before its next request. `0` uses the synchronous computation lane. Uses host control CPUs; requires updated host code and a new run ID, without host apply, image rebuild or retraining. |
 | `kb_http_timeout_seconds` | 30 | Positive finite seconds for prediction and the total observation delivery deadline. |
 | `kb_observation_retries` | 2 | 0–5 additional observation delivery attempts within that deadline. Commands are never retried. |
 | `clawtune_signals.endpoint` | `null` | HTTP(S) receiver URL reachable from Runtime VMs; unset disables external publication. URLs cannot contain credentials or fragments. The destination is added to Runtime outbound rules. Requires the updated Runtime plugin/sidecar. |
@@ -976,14 +982,14 @@ Fields below are under baseline `execution` except the rows explicitly prefixed
 | `control_timing_details` | `false` | Enable nested control spans, GC tracing, raw lifecycle dumps, duplicate payloads, and Runtime working-KB exports. Compact `policy_http_timing` events and ToolBridge `progress_timings` remain enabled independently: durations/offsets are in seconds, wall-clock stamps in Unix nanoseconds. Host timing covers body reception, callback queue/body and response readiness; guest timing covers each connection/write/first-byte/total attempt. Guest timings require an updated Tool image and new run ID; host timings require updated worker code and a new run ID. No host apply or retraining. |
 | `guest_collector_drain_ms` | 1 | Nonnegative integer milliseconds to wait after a Tool command exits before requesting collector finalization. Positive values, including `1`, work with existing ToolBridge binaries supporting `CLAWBOX_GUEST_COLLECTOR_DRAIN_MS`, without rebuilding templates. `0` requires `collector_drain_zero: true` in ToolBridge's `--self-test`; rebuild the selected Tool image if that capability is absent, or use `1`. Any wait inside the installed collector remains. Applied at creation and restart. Use a new run ID and qualify the selected value. No host apply or retraining is required. Tool concurrency and telemetry validation are unchanged. |
 | `runtime_trace_content_retention` | `failures` | `failures` keeps structured trace identities and measurements, failed/timeout Tool output, and content needed for replay completeness, but omits raw hook payloads, LLM messages/model bodies, and successful Tool output. `all` restores those bodies with the 64 MiB full-audit limits. Use a new run ID; no host apply, image rebuild, or retraining is required unless the packaged ClawTune source itself changed. |
-| `runtime_log_retention` | `failures` | On successful sessions, keep only whitelisted `host_kb_client_prediction` records in `sidecar-client-timing.jsonl`; omit full Agent stderr, sidecar, policy-SSH, gateway, and model-relay logs. Agent failure, replay invalidity, or any failed Tool call retains full Runtime logs. `all` retains them for every session. |
+| `runtime_log_retention` | `failures` | On successful sessions, keep whitelisted `host_kb_client_prediction` and `sidecar_http_timing` records in `sidecar-client-timing.jsonl`; omit full Agent stderr, sidecar, policy-SSH, gateway, and model-relay logs. Agent failure, replay invalidity, or any failed Tool call retains full Runtime logs. `all` retains them for every session. |
 | `runtime_trace_flush_span_start` | `false` | Boolean. The OpenClaw plugin appends the same trace records and drains its write queue at agent/session end. `true` additionally calls `fsync` on trace metadata and every span start for host-crash durability; this can build an I/O backlog that delays final response. Independent of trace content/log retention. Requires a new run ID, without host apply, image rebuild, or retraining. |
 | `runtime_fast_module_resolution` | `true` | Boolean. Cache module-format resolution for regular direct `dist/*.js` chunks of the immutable installed OpenClaw module package; other imports and package layouts retain Node resolution. Requires `module.registerHooks` (supported Runtime: Node 22.23.2). `false` disables the shortcut for comparison. Requires a new run ID, without host apply, image rebuild, or retraining. |
 | `runtime_node_compile_cache` | `false` | Boolean. Whether the Runtime agent uses Node's on-disk module compile cache. Disabled by default because each fresh session VM launches one agent and cannot reuse the cache it generates. Set `true` for cache comparisons or a Runtime template with a prepared compatible cache; the prepared cache requires an image/template refresh. Changing only this field requires a new run ID, without host apply, image rebuild, or retraining. |
 | `retain_standalone_pmu_artifacts` | `false` | Do not write duplicate `pmu-profile-*.json` files. PMU profiles remain embedded in required cgroup-resource evidence. Set `true` only for compatibility or a directed PMU audit. |
 | `retain_tool_resource_timelines` | `false` | Omit per-poll Tool resource timelines after online observation/label construction. CPU and memory peaks, baseline/delta, PMU, sample count/quality, coverage, and execution identity remain. Set `true` only when raw points must be audited or labels must later be reconstructed from archived artifacts. |
 | `prediction_record_detail` | `compact` | `compact` retains prediction point values, source/fallback, reservation, actual/error/coverage, telemetry validity, identities, and hashes of the omitted full model structures. `all` retains repeated backend models and Runtime metadata. |
-| `memory_log_interval_seconds` | 10 | Interval for writing host resource/queue trend snapshots to the event stream. It does not change the 0.2-second internal sampler, peak calculation, admission/watermark control, or serving-simulator CPU feedback. |
+| `memory_log_interval_seconds` | 10 | Interval for writing host resource/queue trend snapshots to the event stream. It does not change the 0.2-second internal sampler, peak calculation, or admission/watermark control. |
 | `model_request_content_retention` | `failures` | `failures` keeps compact successful Model Gateway records and exact request/response content only for incomplete, errored, non-200, or undelivered requests. `all` retains exact content for every request for a full-audit run. The setting changes result retention only; use a new run ID. It requires no host apply, image rebuild, or retraining. |
 | `snapshot_page_profile` | `null` | Linux-only, root-only page-idle profiling for explicitly listed `case_ids`; keep disabled in throughput runs. `roles` selects Runtime and/or Tool, `interval_seconds` is the sampling-window width, and `max_windows_per_generation` is at most 65535. The metric is windows in which a present 4 KiB GPA page was referenced, not memory-instruction count. Exact per-page counts are compressed under `page-access/`; aggregate window records remain small. Requires `CONFIG_IDLE_PAGE_TRACKING=y`, readable `/proc/<pid>/pagemap`, incremental-COW lazy restore, and a new run ID; no image rebuild or retraining. |
 | `snapshot_page_profile.force_model_wait_checkpoints` | `false` | Profiling-only control that checkpoints the selected single-session case at real simulator-backed model waits through the ordinary pair lifecycle. `checkpoint_tiers` supplies the finite per-generation `warm`/`cold` sequence; after it is exhausted, only normal policy checkpoints remain. This changes snapshot timing and is not throughput evidence. |
@@ -1007,10 +1013,13 @@ value changes require a new run ID, with no host apply, image rebuild, or
 retraining. Host-live requires OpenClaw and an explicit validated seed directory
 in `evidence.prediction_artifact`. The host endpoint uses the existing configured
 policy listener and pair credentials; no guest scope-selection option exists.
-With `host-live`, default logging filters `host_kb_client_prediction` records
+With `host-live`, default logging filters `host_kb_client_prediction` and `sidecar_http_timing` records
 into `openclaw/SESSION/sidecar-client-timing.jsonl`; full `sidecar.log` is kept
 only for failed sessions or `runtime_log_retention: all`. Durations use seconds
-and include the client request/response path; see [results](results.md) for scope.
+and include the client request/response path. Sidecar HTTP records include
+request/response boundaries and nested prediction, trace, and monitor stages;
+`thread_cpu_seconds` excludes off-CPU time for each stage. Do not add nested
+timings to total latency. See [results](results.md) for scope.
 This launcher instrumentation needs a new run to collect data, with no host
 apply, image rebuild, or retraining.
 
@@ -1110,6 +1119,7 @@ uses ordinary corpus smokes without its formal fixed slots.
 | `serving_sim_diagnostic_interval_seconds` | 1.0 seconds | Positive finite interval for client process/FD/event-loop samples, and managed server samples. Request diagnostics retain stages and exception chains without extra prompt/response copies. |
 | `serving_sim_diagnostic_detail` | `full` | `compact` omits verbose native signal payloads and repeated full pool snapshots/cost provenance. With GPU-aware reclaim, it retains phase changes, reclaim-threshold crossings, actions and at most one repeated queued summary per second across the coordinator; suppressed counts are retained in aggregate result metrics. Native and forecast phases are tracked independently, so alternating message types alone do not count as transitions. `gpu_signal_metrics.pressure_rechecks` and `progress_notifications` count pressure callbacks requested and shared-condition notifications. Every signal still updates the live estimate and policy state. Request stages, errors and lifecycle events remain recorded. Diagnostics are buffered, flushed at process samples/errors and closed normally. Use a new run ID when changing this field. |
 | `serving_sim_keepalive_expiry_seconds` | 2.0 seconds | Idle HTTP connection reuse lifetime; nonnegative and finite, 0 disables idle reuse. Keep below the server's idle timeout (Uvicorn default: 5 seconds) to avoid racing server-side close. Active model/signal streams are unaffected; failed model requests are not automatically resubmitted. |
+| `serving_sim_model_io_process` | `true` | Run model HTTP connection/read/response assembly in one dedicated process to avoid contention with worker threads. Policy signal callbacks remain in the owning worker; GPU configuration, inputs, response validation and cancellation are preserved. Request diagnostics move to `serving-sim/<arm>/model-io/`; the parent's diagnostics still measure its signal loop. A child failure fails pending requests without retry. Set false for an in-process comparison. Requires current host source and a new run ID; no image rebuild, host apply or retraining. |
 | `serving_sim_launch` | Required for `serving_sim` | Managed local simulator configuration below. Qualification and each formal arm launch a fresh service; success, failure and timeout all finalize it. The experiment workflow does not support omitting launch settings for an externally managed service. All `serving_sim_*` keys require the simulator backend. |
 | `runtime_startup_timeout_seconds` | 60 | Integer 1–3600; Runtime setup and sidecar readiness deadline |
 | `runtime_completion_watch_seconds` | 10 | Integer 1–60 seconds. With Runtime completion notifications, the interval between exit-file checks when no usable wakeup arrives. With notifications disabled, bounds each directory-watch attempt. A delivered wakeup is checked immediately. Requires a new run ID; no host apply, image rebuild or retraining. |
@@ -1175,13 +1185,7 @@ repeat it when changing the simulator listener range.
 | `forecast_interval_seconds` | 0.5 seconds | Minimum interval between same-phase response forecasts; positive and smaller than validity. Manual `serve`: `--forecast-interval-seconds`. |
 | `forecast_window_seconds` | 5.0 seconds | Positive rolling token-speed window and maximum age for reusing an engine rate in queue ETA. Manual `serve`: `--forecast-window-seconds`. |
 | `forecast_validity_seconds` | 2.0 seconds | Positive forecast lifetime; expires independently of its predicted completion deadline. Manual `serve`: `--forecast-validity-seconds`. |
-| `cpu_refill_mode` | `off`; `decode-first` opt-in | CPU-aware GPU scheduling switch. Off mode preserves the native scheduler path. Decode-first uses only vLLM's native prefill-throttle argument when low CPU and mixed decode/prefill work coincide. |
-| `cpu_refill_feedback_interval_seconds` | `1.0` seconds | Minimum interval between latest-only aggregate CPU/Tool snapshots sent to every cluster. Delivery is nonblocking; background delivery errors fail the arm. |
-| `cpu_refill_activation_floor_utilization` | `0.0` fraction | Lower bound of the activation band. Below it, native scheduling is retained so decode-first cannot starve cold-start prefills before a CPU/Tool pipeline exists. It must be below the enter threshold. |
-| `cpu_refill_enter_utilization`, `cpu_refill_exit_utilization` | `0.90`, `0.95` fractions | Actual experiment-cgroup CPU hysteresis. Enter must be below exit. Ready and resource-blocked Tool counts are retained as evidence; they do not replace the measured CPU trigger. |
-| `cpu_refill_enter_samples`, `cpu_refill_stale_seconds` | `2` samples, `3.0` seconds | Consecutive low samples needed to enter and maximum sample age. Staleness must exceed the feedback interval and restores native scheduling. |
-| `cpu_refill_throttle_steps`, `cpu_refill_release_steps` | `3`, `1` scheduling steps | Per-engine bounded cadence while active with mixed candidates. Release steps use the ordinary native scheduler to guarantee prefill progress. Both values are positive integers. |
-| `cluster_count` | `1` in the schema; `16` in the default Full1280 baseline | Number of independent simulator clusters. Full1280 uses `topology: 8A`, giving 128 A-role engines, with `tpot_ms: null` and `decode_time_scale: null`. Managed clusters use consecutive ports beginning at `base_url`; the entire range must fit below 65536 and be unused. Use multiple `8A` clusters to add capacity, not one enlarged topology. Changes require qualification and a new run ID; no VM image rebuild or retraining. |
+| `cluster_count` | `1` in the schema; `4` in the default Full1280 baseline | Number of independent simulator clusters. Full1280 uses `topology: 8A`, giving 32 A-role engines, with `tpot_ms: null` and `decode_time_scale: null`. Managed clusters use consecutive ports beginning at `base_url`; the entire range must fit below 65536 and be unused. Use multiple `8A` clusters to add capacity, not one enlarged topology. Changes require qualification and a new run ID; no VM image rebuild or retraining. |
 | `routing` | `sticky_balanced_by_case` | The only supported pool route. Sorted cases assign each unique trace round-robin once; all sessions and Tool audits for that trace remain on the same cluster. |
 | `persistence` | `final` | `native` or `final`; current sim-release uses the same native incremental-input flushing and shutdown-only final summaries for both. ClawBox verifies successful native close. |
 | `nofile` | 65536 descriptors | Minimum process soft limit. A lower hard limit fails with a remedy; configure the host/service limit before retrying. |
@@ -1202,9 +1206,8 @@ report is distinct from timing validity: inspect native `validity.json` and
 `correctness.gpu_validity` before making performance claims.
 These reports retain native `non_physical` settings and per-cluster lag; no
 fixed-threshold warning verdict is synthesized. `/v1/clawbox/simulator/info`
-also reports `decode_time`, `non_physical`, and the effective `cpu_refill`
-configuration/counters; the first two are empty when speed overrides are
-absent. Managed startup verifies the requested decode and policy settings. Speed
+also reports `decode_time` and `non_physical`; both are empty when speed
+overrides are absent. Managed startup verifies the requested decode settings. Speed
 overrides do not change `k=1`, recorded output token counts or arrivals.
 
 Changes require a new run ID and matching qualification, but no guest image
@@ -1238,7 +1241,23 @@ CPU sessions retain only actual requests, replies and live process identities.
 Native GPU scheduling is unchanged. The shared signal feed additionally contains
 `response_forecast`; original native events keep their meanings.
 
+`inference.configuration.policy_ssh_preload` is a boolean, default `true`.
+It requires Linux Runtime VMs with Python `fork` and Unix descriptor passing.
+Imports are retained in a private per-Runtime listener; each command still runs
+in a fresh process with the caller's stdio, cwd, environment and cancellation.
+`false` selects ordinary Python startup for comparisons. Changes require updated
+host source and a new qualified run ID, not host apply, images or retraining.
+
+`inference.configuration.clawtune_console_mode` accepts `quiet` (default) or
+`verbose`. It controls only plugin per-turn console summaries. It does not
+disable structured traces or warning/error logs. A change requires a new run ID;
+host apply, image rebuild and retraining are unnecessary.
+
 The adapter targets sim-release `ab16142d9835052d5966f3c19679ce6d22789004`.
+Launch verifies the full Git commit and rejects tracked source changes. There
+is no CPU-refill configuration or CPU-to-GPU feedback route in this integration.
+The launch receipt records `simulator_revision`; retain prior baseline revisions
+and use a new run ID and qualification after changing `sim_root`.
 Its standard topology enables shared-prefix checkpoints; retain the revision
 and topology digest when comparing runs. The updated Mooncake shim requires
 setup/build in the new checkout. Original `history_tokens` values are preserved
@@ -1361,7 +1380,7 @@ The sampler targets this start-to-start interval and skips missed ticks instead
 of issuing catch-up bursts. Core memory readings remain on the sampler thread;
 rich queue, filesystem, CPU and policy reporting runs in a bounded latest-only
 worker so it cannot delay the next reading. Only one trend record per log
-interval is persisted; peak accounting and serving-simulator feedback continue
+interval is persisted; peak accounting and admission decisions continue
 at the sampler interval. C2 maintenance runs in its own
 serial loop at the same interval; B uses its independent
 `tool_call_cpu_poll_interval_seconds` (default 0.25 seconds). Resource records include observation times,

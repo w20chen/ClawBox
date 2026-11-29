@@ -1009,6 +1009,57 @@ and `auto` selects asyncio on other platforms. The resolved loop is recorded
 in host-knowledge evidence. This needs a new run ID, without host apply, VM
 image rebuild, or retraining.
 
+`execution.kb_update_threads` defaults to 2 observation workers per host-live KB
+process (integer 0–8; 0 disables these workers). Unrelated pairs can predict while
+an overlay update computes or writes its journal. The updating pair still waits
+for its durable commit before proceeding, preserving learning order and generation
+visibility. Change this with updated host code and a new run ID; no host apply,
+image rebuild or retraining is needed.
+
+The SSH audit includes connect, send, response-header and response-body timings;
+host HTTP handler time excludes earlier intake waits.
+The collected Runtime `sidecar-client-timing.jsonl` (or full `sidecar.log` when
+retained) includes `sidecar_http_timing` records with
+request/response boundaries and prediction, trace and monitor stage timings.
+Stage wall time includes scheduling and I/O waits; `thread_cpu_seconds` measures
+only that stage's thread CPU. These nested timings must not be added to the
+end-to-end partitions. Updated source and a new run ID deploy these records;
+no VM image rebuild is needed.
+Plugin trace wall timestamps use `Date.now()` in nanosecond units with
+millisecond precision; durations use the monotonic clock. Deploying plugin
+code changes requires a Runtime image refresh and a new run ID. Existing
+templates and archived traces keep their recorded clock implementation.
+
+The updated ClawTune model proxy loads its TLS trust context once per process,
+while keeping request-local clients and stream cleanup. Deploy this change by
+refreshing only the Runtime image from the updated ClawTune source, then qualify
+with a new run ID. Restart the sidecar after changing CA certificates or its
+`SSL_CERT_FILE` / `SSL_CERT_DIR` environment; no Tool rebuild or retraining is needed.
+
+For managed GPU simulation,
+`inference.configuration.serving_sim_model_io_process: true` (default) isolates model
+HTTP I/O from the worker's Python threads. Set it to `false` for an explicit
+in-process comparison. GPU timing and
+policy signal callbacks remain unchanged. Model request diagnostics are stored
+under `serving-sim/<arm>/model-io/`; parent diagnostics describe the signal loop.
+Use updated host source and a new run ID; no VM rebuild, host apply or retraining
+is required. An I/O process failure fails requests without reexecuting them.
+
+`inference.configuration.policy_ssh_preload: true` (default) imports the SSH
+policy wrapper once per Runtime VM. Every invocation forks a fresh process and
+retains its own arguments, environment, stdio, admission and completion handling.
+Set it to `false` to measure the ordinary Python launcher. A failed handoff fails
+the call without reexecuting it. The listener belongs to the Runtime and is
+removed with that VM; use updated host source and a new run ID, without rebuilding
+images or retraining. KB updates also reuse identical immutable coverage tries
+across resource targets; measured statistics and prediction ordering are unchanged.
+
+`inference.configuration.clawtune_console_mode: quiet` (default) disables the
+plugin's human-readable per-turn summaries during experiments. Structured traces,
+predictions, measurements, warnings and errors remain available. Use `verbose`
+when interactive turn summaries are useful. This needs updated host source and a
+new run ID, without images or retraining.
+
 For snapshot-enabled Runtime VMs, keep
 `inference.configuration.runtime_completion_notifications: true` (default).
 The Runtime sends a completion wakeup through the same authenticated policy
@@ -1518,6 +1569,12 @@ For sim-release `ab16142d9835052d5966f3c19679ce6d22789004`, upgrade using a new
 GPU checkout and a separate simulator environment; retain the previous checkout,
 environment and run outputs. Clone on Linux to preserve native build scripts:
 
+This exact commit is required: startup rejects another revision or tracked
+source edits. The integration does not send CPU feedback to the GPU scheduler;
+model requests, GPU progress signals, response forecasts and ClawTune continue
+to operate. Changing the GitHub branch does not update existing host checkouts;
+set `sim_root` in a new baseline revision and qualify it.
+
 ```bash
 git clone --branch sim-release https://github.com/HCAHOI/agent-sched-bench-gpu.git /absolute/agent-sched-bench-gpu
 git -C /absolute/agent-sched-bench-gpu checkout --detach ab16142d9835052d5966f3c19679ce6d22789004
@@ -1575,15 +1632,6 @@ inference:
       topology: 8A
       decode_time_scale: null
       tpot_ms: null
-      cpu_refill_mode: off
-      cpu_refill_feedback_interval_seconds: 1.0
-      cpu_refill_activation_floor_utilization: 0.0
-      cpu_refill_enter_utilization: 0.90
-      cpu_refill_exit_utilization: 0.95
-      cpu_refill_enter_samples: 2
-      cpu_refill_stale_seconds: 3.0
-      cpu_refill_throttle_steps: 3
-      cpu_refill_release_steps: 1
       cluster_count: 1
       routing: sticky_balanced_by_case
       persistence: final
@@ -1603,28 +1651,6 @@ duration. Both are non-physical settings, recorded in service metadata and nativ
 accepts the matching `--decode-time-scale` or `--tpot-ms` option. A speed change
 requires a new run ID and qualification, but no host apply, VM image rebuild or
 retraining. Keep the same explicit speed setting across compared arms.
-
-`cpu_refill_mode: decode-first` enables the experimental CPU-aware GPU policy;
-the default `off` path uses the native simulator scheduler unchanged. Once per
-configured feedback interval, ClawBox sends every cluster the same actual VM
-cgroup CPU sample and Tool activity/admission snapshot. Two consecutive samples
-between the configured activation floor (zero by default) and 90% CPU enter
-refill mode. CPU below the activation floor, at or above 95%, or feedback older
-than three seconds restores native scheduling. A nonzero floor keeps cold-start
-prefills native until the CPU/Tool pipeline has formed. Ready and resource-blocked Tool
-counts remain recorded evidence but do not globally veto measured CPU headroom.
-For an engine with both decode and prefill candidates, refill mode calls vLLM's
-native prefill-throttle option for three scheduling steps, then allows one native
-release step so prefills continue to progress. Pure-decode and prefill-only steps
-remain native.
-
-The feedback endpoint shares the simulator listener and API-key authentication.
-Effective settings, feedback transitions, active time, throttle/release counts,
-affected engines and batch composition are retained in the service receipt and
-native `validity.json`. Compare `off` and `decode-first` with identical settings;
-do not tune thresholds separately by arm. A policy or threshold change requires
-a new run ID and a bounded simulator smoke, but no host apply, guest image rebuild
-or ClawTune retraining. Manual `serve` exposes matching `--cpu-refill-*` options.
 
 Current sim-release records lag measurements without the former fixed-threshold
 warning verdict. Inspect `lag` in each cluster's `validity.json` and the retained
@@ -1646,7 +1672,7 @@ consumed GPU service cannot resume. After reboot, restore and verify the saved
 host configuration before starting the new run. External services remain
 manually managed when `serving_sim_launch` is absent.
 
-The default Full1280 baseline uses 16 independent `8A` clusters, exposing 128
+The default Full1280 baseline uses four independent `8A` clusters, exposing 32
 A-role engines with native calibrated token timing. Capacity is still finite;
 check observed queueing before describing the LLM tier as unconstrained. This
 explicit baseline setting does not change the generic single-cluster schema
@@ -1659,7 +1685,7 @@ default or existing frozen experiments:
       cpu_affinity: [240, 241, 242, 243, 244, 245, 246, 247]
       cores: 8
       topology: 8A
-      cluster_count: 16
+      cluster_count: 4
       decode_time_scale: null
       tpot_ms: null
       routing: sticky_balanced_by_case
@@ -1667,30 +1693,32 @@ default or existing frozen experiments:
 ```
 
 On kunpeng, the saved default baseline and matching workload are
-`/home/weitianc/.config/clawbox/standards/full1280-128engine-20261129/baseline.yaml`
+`/home/weitianc/.config/clawbox/standards/full1280-32engine-ab16142d-20261129/baseline.yaml`
 and `workload.yaml` in the same directory. Use these as `--baseline` and
 `--workload` in the preparation workflow above, retain the creation standard,
 and use a new run ID. `launch` qualifies the changed inputs before running;
-configuration validation alone does not qualify the 128-engine baseline.
+configuration validation alone does not qualify the 32-engine baseline.
 Leave both decode override fields null to use the simulator's native model;
 there is no fixed milliseconds-per-token value under varying load.
 
-`base_url` is the first of 16 consecutive local ports. `cores` is the total real
+`base_url` is the first of four consecutive local ports (18096--18099 here).
+`cores` is the maximum real
 CPU budget for the pool: cluster 0 uses the first CPU, cluster 1 the second, and
 clusters wrap round-robin when `cluster_count` exceeds `cores`. The topology is
-still per cluster; do not replace the pool with one `16x8A` topology. Cases are
+still per cluster; do not replace the pool with one `4x8A` topology. Cases are
 sorted deterministically, each unique trace is assigned to one cluster, and all
 rollouts of that trace remain there. An explicitly grouped 80-base × 16-rollout
-workload gives five base traces per cluster. `concurrency: 1280` alone does not
+workload gives 20 base traces per cluster. `concurrency: 1280` alone does not
 select that grouping: round-robin assignment repeats the configured corpus.
 All signal streams are
 consumed and logged with `cluster_id`; one failed stream or incomplete native
 close invalidates the arm.
 
-Before using 16 clusters, reserve the CPU set outside VM compute CPUs, verify all
-16 ports are unused, and leave memory for independent simulator processes. A
-practical starting reserve is 32--48 GiB (warmed processes account for roughly
-20 GiB before workload growth). Changing `cluster_count`, routing, ports, or CPU
+Before using four clusters, reserve the CPU set outside VM compute CPUs, verify all
+four ports are unused, and leave memory for independent simulator processes.
+Each cluster uses one configured CPU, so this four-cluster pool uses CPUs
+240--243 from the example's eight-CPU budget. Check actual available memory
+and simulator process growth during qualification. Changing `cluster_count`, routing, ports, or CPU
 placement requires qualification and a new run ID. It does not require host
 apply, VM image rebuild or retraining unless the reserved host CPU/service limits
 themselves change. Multi-cluster cold startup may need a larger
@@ -1702,8 +1730,8 @@ before starting the pool, especially on hosts whose ephemeral range begins below
 the simulator port. From the checkout on the Linux host:
 
 ```bash
-python3 scripts/configure-simulator-ports.py --base-port 18096 --cluster-count 16
-sudo python3 scripts/configure-simulator-ports.py --base-port 18096 --cluster-count 16 --apply
+python3 scripts/configure-simulator-ports.py --base-port 18096 --cluster-count 4
+sudo python3 scripts/configure-simulator-ports.py --base-port 18096 --cluster-count 4 --apply
 ```
 
 The first command previews the merged range. Apply preserves existing reserved

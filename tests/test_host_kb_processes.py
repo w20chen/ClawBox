@@ -42,9 +42,10 @@ def manager_at(tmp_path, **kwargs):
         metadata=metadata, processes=2, **kwargs)
 
 
-def test_process_ownership_commit_retry_recovery_and_equivalence(tmp_path):
+@pytest.mark.parametrize('update_threads', [0, 2])
+def test_process_ownership_commit_retry_recovery_and_equivalence(tmp_path, update_threads):
     reference = setup_manager(tmp_path)()
-    manager = manager_at(tmp_path)
+    manager = manager_at(tmp_path, update_threads=update_threads)
     pids = [owner.process.pid for owner in manager.owners]
     try:
         for session in ('a', 'b'):
@@ -85,7 +86,7 @@ def test_process_ownership_commit_retry_recovery_and_equivalence(tmp_path):
     finally:
         manager.close()
     assert all(not owner.process.is_alive() for owner in manager.owners)
-    restarted = manager_at(tmp_path)
+    restarted = manager_at(tmp_path, update_threads=update_threads)
     try:
         restarted.reserve('a', 'repo')
         assert restarted.observe('a', observation)['status'] == 'duplicate'
@@ -166,4 +167,96 @@ def test_journal_wait_blocks_own_pair_but_not_another_pair(tmp_path):
         assert rows[-1]['started_monotonic'] < held_at
     finally:
         marker.with_suffix('.release').touch()
+        manager.close()
+
+
+@dataclass
+class HeldObservationMetadata:
+    marker: str
+    fail_commit: bool
+
+    def __call__(self, repo, models, command, digest):
+        from clawbox.experiments.knowledge.host import PrivateKnowledge
+        from clawbox.experiments.host_kb import HostKnowledgeManager
+        if not getattr(PrivateKnowledge.successor, 'test_held', False):
+            marker = Path(self.marker)
+            successor = PrivateKnowledge.successor
+            append = HostKnowledgeManager._append
+            fail_commit = self.fail_commit
+
+            def hold(stage, *, compute=False):
+                marker.with_suffix('.'+stage).touch()
+                deadline = time.monotonic()+10
+                while not marker.with_suffix('.'+stage+'_release').exists():
+                    if time.monotonic()>deadline:
+                        raise TimeoutError('observation test was not released')
+                    if not compute:
+                        time.sleep(.005)
+                    # The compute case deliberately keeps Python busy. Other
+                    # predictions must progress despite the shared GIL.
+
+            def prepare(view, call, clauses):
+                hold('compute', compute=True)
+                return successor(view, call, clauses)
+
+            def commit(manager, scope, row):
+                if row['kind']=='observe':
+                    hold('journal')
+                    failed = marker.with_suffix('.failed')
+                    if fail_commit and not failed.exists():
+                        failed.touch()
+                        raise OSError('injected durable append failure')
+                return append(manager, scope, row)
+
+            prepare.test_held = True
+            PrivateKnowledge.successor = prepare
+            HostKnowledgeManager._append = commit
+        return metadata(repo, models, command, digest)
+
+
+@pytest.mark.parametrize('fail_commit', [False, True])
+def test_observation_lane_preserves_pair_order_and_durable_publication(tmp_path, fail_commit):
+    setup_manager(tmp_path)
+    marker=tmp_path/'observation'
+    manager=ProcessKnowledgeManager(seed_path=tmp_path/'seed',root=tmp_path/'process-kb',
+        run_id='run',attempt_id='attempt',arm_id='arm',clawtune_revision='test',
+        metadata=HeldObservationMetadata(str(marker),fail_commit),processes=1,update_threads=2)
+    def wait_for(stage):
+        deadline=time.monotonic()+5
+        while not marker.with_suffix('.'+stage).exists() and time.monotonic()<deadline:
+            time.sleep(.005)
+        assert marker.with_suffix('.'+stage).exists()
+    try:
+        for sid in ('a','b'):manager.reserve(sid,'repo')
+        request=prediction_payload();receipt=manager.predict('a',request)['prediction_receipt']
+        manager.claim('a',dict(execution_id='exec',prediction_receipt=receipt,
+            command=request['command'],command_sha256=request['command_sha256']))
+        call=CompletedCall('repo','exec','sleep 1',1.,4.)
+        payload={k:v for k,v in request.items() if k not in
+            ('event_id','tool_call_id','logical_owner','command_context','raw_params')}
+        payload.update(execution_id='exec',prediction_receipt=receipt,call=asdict(call),clauses=[],
+            call_provenance=training_target_provenance(call),
+            quality=dict(collection_validity='valid',cleanup='ok',loss_total=0,reason=None))
+        observation=manager.submit('observe','a',payload)
+        wait_for('compute')
+        same=manager.submit('predict','a',{**request,'tool_call_id':'after'})
+        assert manager.submit('predict','b',prediction_payload('b')).result(timeout=2)['scope_generation']==0
+        assert not same.done() and not observation.done()
+        marker.with_suffix('.compute_release').touch()
+        wait_for('journal')
+        assert manager.submit('predict','b',{**prediction_payload('b'),'tool_call_id':'later'}).result(timeout=2)['scope_generation']==0
+        assert not same.done() and not observation.done()
+        marker.with_suffix('.journal_release').touch()
+        if fail_commit:
+            with pytest.raises(RuntimeError,match='OSError: injected durable append failure'):
+                observation.result(timeout=3)
+            assert same.result(timeout=3)['scope_generation']==0
+            assert manager.observe('a',payload)['scope_generation']==1
+        else:
+            assert observation.result(timeout=3)['scope_generation']==1
+            assert same.result(timeout=3)['scope_generation']==1
+        assert manager.scope_summary('a')['generation']==1
+        assert manager.scope_summary('b')['generation']==0
+    finally:
+        for stage in ('compute','journal'):marker.with_suffix('.'+stage+'_release').touch()
         manager.close()

@@ -60,12 +60,19 @@ def control(monkeypatch):
 
 def test_admission_and_completion_reuse_authenticated_socket(control):
     seen, _ = control
+    timings = []
     for path in ('/v1/tool/admit', '/v1/tool/complete'):
         assert shim._post(path, {'execution_id': 'same-operation'}, attempts=3) == {}
+        timings.append(shim._LAST_POST_TIMING['attempts'][0])
     assert len(seen) == 2
     assert seen[0][0] == seen[1][0]
     assert [r[1] for r in seen] == ['/control/v1/tool/admit', '/control/v1/tool/complete']
     assert all(r[2] == {'execution_id': 'same-operation'} and r[3] == 'Bearer test-only-token' for r in seen)
+    assert [t['reused_connection'] for t in timings] == [False, True]
+    for timing, request in zip(timings, seen):
+        assert timing['local_address'] == request[0]
+        assert timing['started_unix_s'] <= timing['connected_unix_s'] <= timing['request_sent_unix_s'] <= timing['headers_received_unix_s'] <= timing['ended_unix_s']
+        assert 0 <= timing['connect_seconds'] <= timing['seconds']
 
 
 def test_dropped_response_retries_same_identity_on_new_socket(control):

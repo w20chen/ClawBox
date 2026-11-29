@@ -3,11 +3,85 @@
 from __future__ import annotations
 
 import argparse
+from contextvars import ContextVar
+from functools import wraps
 import json
 import os
 from pathlib import Path
 import time
 from typing import Any
+
+
+_request_stages: ContextVar[list | None] = ContextVar("sidecar_request_stages", default=None)
+
+
+def _time_stage(owner: Any, name: str, label: str) -> None:
+    operation = getattr(owner, name)
+
+    @wraps(operation)
+    def measured(*args: Any, **kwargs: Any) -> Any:
+        stages = _request_stages.get()
+        if stages is None:
+            return operation(*args, **kwargs)
+        wall = time.time_ns()
+        started, cpu = time.monotonic(), time.thread_time()
+        try:
+            return operation(*args, **kwargs)
+        finally:
+            stages.append({"stage": label, "started_wall_time_ns": wall,
+                "seconds": time.monotonic() - started,
+                "thread_cpu_seconds": time.thread_time() - cpu})
+
+    setattr(owner, name, measured)
+
+
+class _TimedSidecar:
+    """Record boundaries without buffering requests or altering ASGI messages."""
+
+    def __init__(self, app: Any):
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http" or scope.get("path") not in {
+            "/v1/decisions/tool", "/v1/signals", "/v1/predictions/tool",
+            "/v1/clawbox/session-register",
+            "/v1/chat/completions",
+        }:
+            await self.app(scope, receive, send)
+            return
+        stages: list = []
+        token = _request_stages.set(stages)
+        started = time.monotonic()
+        record = {"event": "sidecar_http_timing", "path": scope["path"],
+                  "request_wall_time_ns": time.time_ns()}
+
+        async def measured_send(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                record["status"] = message["status"]
+                record["response_start_seconds"] = time.monotonic() - started
+            await send(message)
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                record["response_end_seconds"] = time.monotonic() - started
+
+        try:
+            await self.app(scope, receive, measured_send)
+        finally:
+            record["seconds"] = time.monotonic() - started
+            record["stages"] = stages
+            _request_stages.reset(token)
+            print(json.dumps(record, separators=(",", ":")), flush=True)
+
+
+def _time_sidecar(app: Any, state: Any) -> _TimedSidecar:
+    for owner, name, label in (
+        (state.predictor, "predict", "prediction"),
+        (state.predictor, "predict_session_load", "preview"),
+        (state.tool_monitor, "begin", "monitor_begin"),
+        (state.trace_writer, "record_tool_started", "trace_start"),
+        (state.trace_writer, "record_tool_prediction", "trace_prediction"),
+    ):
+        _time_stage(owner, name, label)
+    return _TimedSidecar(app)
 
 
 def _publish(path: Path, payload: dict[str, Any]) -> None:
@@ -33,6 +107,7 @@ def _time_host_predictions(predictor: Any) -> None:
         started = time.monotonic()
         record = {
             "event": "host_kb_client_prediction",
+            "started_wall_time_ns": time.time_ns(),
             "event_id": request.event_id,
             "tool_call_id": request.tool_call_id,
             "status": "ok",
@@ -115,6 +190,7 @@ def main() -> None:
         if os.environ.get('CLAWTUNE_HOST_KB_ENDPOINT'):
             from clawbox.experiments.knowledge.session_forecast import install_host_session_forecasts
             install_host_session_forecasts(app, state)
+            app = _time_sidecar(app, state)
         timing.update({
             "app_construction_seconds": time.monotonic() - app_started,
             "status": "starting_server",

@@ -100,6 +100,10 @@ def test_post_accepts_sanitizer_safe_policy_auth(
         def __init__(self, host, port, timeout):
             self.timeout = timeout
 
+        def connect(self):
+            from types import SimpleNamespace
+            self.sock = SimpleNamespace(getsockname=lambda: ('127.0.0.1', 12345))
+
         def request(self, method, path, body, headers):
             requests.append((method, path, json.loads(body), headers))
 
@@ -209,6 +213,9 @@ def test_admission_timeout_does_not_change_callback_timeout(monkeypatch):
 
         def settimeout(self, timeout):
             timeouts.append(timeout)
+
+        def getsockname(self):
+            return ('127.0.0.1', 12345)
 
         def request(self, *args, **kwargs):
             assert self.timeout == timeouts[-1]

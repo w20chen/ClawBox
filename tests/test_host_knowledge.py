@@ -139,6 +139,31 @@ def test_append_record_index_matches_full_index_and_keeps_old_generation():
     assert original.supersets(()) == {0}
 
 
+def test_shared_coverage_trie_retains_ranks_and_private_metadata():
+    from clawbox.experiments.knowledge.incremental import _fork_coverage_index
+    from tool_time._lattice_vendor.features import CoverageIndex
+
+    base = CoverageIndex([frozenset({'seed'})])
+    new = tuple(frozenset({f'feature{i}'}) for i in range(64))
+    first = dict.fromkeys(new, 1)
+    ranks = {fs: i + 1 for i, fs in enumerate(new)}
+    cache = {}
+    one = _fork_coverage_index(base, new, first, ranks, cache)
+    two = _fork_coverage_index(base, new, first.copy(), ranks.copy(), cache)
+    assert one._trie is two._trie
+    assert one is not two and one._order[0] is not two._order[0]
+    reversed_ranks = {fs: 64 - i for i, fs in enumerate(new)}
+    different = _fork_coverage_index(base, new, first, reversed_ranks, cache)
+    assert different._trie is not one._trie
+    query = frozenset().union(*new)
+    assert list(one.subsets(query)) == list(new)
+    assert list(different.subsets(query)) == list(reversed(new))
+    successor = two.fork_added([query], {**first, query: 2}, {**ranks, query: 65})
+    assert query in list(successor.subsets(query))
+    assert query not in list(one.subsets(query))
+    assert list(base.subsets(query)) == []
+
+
 def test_resource_geometry_reuse_preserves_targets_and_published_views(tmp_path, monkeypatch):
     from clawbox.experiments.knowledge.incremental import _View
 

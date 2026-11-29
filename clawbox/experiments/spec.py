@@ -164,26 +164,6 @@ class ServingSimLaunchSpec(StrictFrozenModel):
     tokenizer_dir: str | None = None
     cache_dir: str | None = None
     hf_hub_cache: str | None = None
-    cpu_refill_mode: Literal['off', 'decode-first'] = 'off'
-    cpu_refill_feedback_interval_seconds: float = Field(
-        default=1., gt=0, allow_inf_nan=False, strict=True,
-    )
-    cpu_refill_activation_floor_utilization: float = Field(
-        default=0., ge=0, lt=1, allow_inf_nan=False, strict=True,
-    )
-    cpu_refill_enter_utilization: float = Field(
-        default=.90, gt=0, le=1, allow_inf_nan=False, strict=True,
-    )
-    cpu_refill_exit_utilization: float = Field(
-        default=.95, gt=0, le=1, allow_inf_nan=False, strict=True,
-    )
-    cpu_refill_enter_samples: int = Field(default=2, ge=1, strict=True)
-    cpu_refill_stale_seconds: float = Field(
-        default=3., gt=0, allow_inf_nan=False, strict=True,
-    )
-    cpu_refill_throttle_steps: int = Field(default=3, ge=1, strict=True)
-    cpu_refill_release_steps: int = Field(default=1, ge=1, strict=True)
-
     @model_validator(mode='after')
     def launch_contract(self):
         if self.forecast_interval_seconds >= self.forecast_validity_seconds:
@@ -197,31 +177,7 @@ class ServingSimLaunchSpec(StrictFrozenModel):
         if (len(set(self.cpu_affinity)) != len(self.cpu_affinity)
                 or min(self.cpu_affinity) < 0 or len(self.cpu_affinity) != self.cores):
             raise ValueError('serving_sim_launch requires exactly cores distinct nonnegative CPU IDs')
-        if not (self.cpu_refill_activation_floor_utilization
-                < self.cpu_refill_enter_utilization
-                < self.cpu_refill_exit_utilization):
-            raise ValueError(
-                'cpu_refill requires activation floor below enter utilization '
-                'below exit utilization'
-            )
-        if self.cpu_refill_stale_seconds <= self.cpu_refill_feedback_interval_seconds:
-            raise ValueError(
-                'cpu_refill requires stale seconds above the feedback interval'
-            )
         return self
-
-    def cpu_refill_configuration(self) -> dict[str, Any]:
-        return {
-            'mode': self.cpu_refill_mode,
-            'feedback_interval_seconds': self.cpu_refill_feedback_interval_seconds,
-            'activation_floor_utilization': self.cpu_refill_activation_floor_utilization,
-            'enter_utilization': self.cpu_refill_enter_utilization,
-            'exit_utilization': self.cpu_refill_exit_utilization,
-            'enter_samples': self.cpu_refill_enter_samples,
-            'stale_seconds': self.cpu_refill_stale_seconds,
-            'throttle_steps': self.cpu_refill_throttle_steps,
-            'release_steps': self.cpu_refill_release_steps,
-        }
 
 
 def _launch_configuration_type():
@@ -267,6 +223,12 @@ class InferenceConfiguration(TypedDict, total=False):
                                                          json_schema_extra={'default': 60})]
     runtime_completion_watch_seconds: Annotated[int, Field(ge=1, le=60, strict=True,
                                                           json_schema_extra={'default': 10})]
+    policy_ssh_preload: Annotated[bool, Field(strict=True,
+        json_schema_extra={'default': True},
+        description='Preload stdlib SSH policy imports once per Runtime; each call uses a fresh forked process')]
+    clawtune_console_mode: Annotated[Literal['quiet', 'verbose'], Field(
+        json_schema_extra={'default': 'quiet'},
+        description='Human-readable per-turn console summaries; structured traces are independent')]
     runtime_completion_notifications: Annotated[bool, Field(strict=True,
                                                            json_schema_extra={'default': True})]
     openclaw_exec_yield_ms: Annotated[int, Field(ge=10, le=120000, strict=True)]
@@ -277,6 +239,8 @@ class InferenceConfiguration(TypedDict, total=False):
         allow_inf_nan=False, json_schema_extra={'default': 1.0})]
     serving_sim_diagnostic_detail: Annotated[Literal['compact', 'full'], Field(
         json_schema_extra={'default': 'full'})]
+    serving_sim_model_io_process: Annotated[bool, Field(strict=True,
+        json_schema_extra={'default': True})]
     serving_sim_keepalive_expiry_seconds: Annotated[float, Field(ge=0, strict=True,
         allow_inf_nan=False, json_schema_extra={'default': 2.0})]
     serving_sim_launch: ServingSimLaunchConfiguration
@@ -687,6 +651,8 @@ class ExecutionSpec(StrictFrozenModel):
     kb_http_timeout_seconds: float = Field(default=30., gt=0, allow_inf_nan=False)
     kb_observation_retries: int = Field(default=2, ge=0, le=5)
     kb_processes: int = Field(default=4, ge=1, le=64)
+    kb_update_threads: int = Field(default=2, ge=0, le=8, strict=True,
+        description='Observation threads per KB owner; 0 runs updates on the request thread')
     kb_queue_capacity: int = Field(default=1024, ge=1)
     guest_collector_drain_ms: int = Field(default=1, ge=0, strict=True)
     control_timing_details: bool = False

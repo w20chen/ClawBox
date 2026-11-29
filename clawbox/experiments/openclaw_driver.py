@@ -705,6 +705,15 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
     compiler_source = Path(__file__).resolve().parents[2] / 'scripts/compile-policy-ssh.py'
     compiler_b64 = base64.b64encode(compiler_source.read_bytes()).decode()
     compiler_file = launcher_dir + '/compile-policy-ssh.py'
+    preload_enabled = configuration.get('policy_ssh_preload', True)
+    if not isinstance(preload_enabled, bool):
+        raise ValueError('policy_ssh_preload must be a boolean')
+    console_mode = configuration.get('clawtune_console_mode', 'quiet')
+    if console_mode not in ('quiet', 'verbose'):
+        raise ValueError('clawtune_console_mode must be quiet or verbose')
+    preload_file = launcher_dir + '/policy-preload.py'
+    preload_source = Path(__file__).resolve().parents[2] / 'scripts/clawbox-policy-preload.py'
+    preload_b64 = base64.b64encode(preload_source.read_bytes()).decode() if preload_enabled else ''
     completion_setup = ''
     if notify_completion:
         notify_source = Path(__file__).resolve().parents[2] / 'scripts/clawbox-runtime-complete.py'
@@ -744,8 +753,11 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
         + f"printf %s {shlex.quote(known_b64)} | base64 -d > {shlex.quote(known_hosts_file)}; "
         + f"printf %s {shlex.quote(launcher_b64)} | base64 -d > {shlex.quote(ssh_launcher + '.py')}; "
         + f"printf %s {shlex.quote(compiler_b64)} | base64 -d > {shlex.quote(compiler_file)}; "
+        + (f"printf %s {shlex.quote(preload_b64)} | base64 -d > {shlex.quote(preload_file)}; "
+           if preload_enabled else '')
         + f"python3 -S {shlex.quote(compiler_file)} {shlex.quote(ssh_launcher + '.py')} "
-          f"{shlex.quote(ssh_launcher)} || exit $?; "
+          f"{shlex.quote(ssh_launcher)} "
+        + (shlex.quote(preload_file) if preload_enabled else '') + " || exit $?; "
         + completion_setup
         # OpenClaw uses two SSH paths: backend preparation resolves
         # /usr/local/bin/ssh, while Agent exec calls resolve /usr/bin/ssh.
@@ -932,6 +944,7 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
             "load": {"paths": [clawtune_plugin]},
             "entries": {"vllm": {"enabled": True}, "clawtune": {"enabled": True, "config": {
             "endpoint": "http://127.0.0.1:8765", "mode": "observe", "failOpen": False,
+            "consoleMode": console_mode,
             "requireHostPrediction": bool(configuration.get('host_live')),
             **({"decisionTimeoutMs": int(float(configuration.get("kb_http_timeout_seconds", 30)) * 1000 + 1000)} if configuration.get("host_live") else {}),
             "executionBackend": "hook-only", "sandboxExecEnvelope": True,
@@ -1349,6 +1362,8 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
                                 "remote_prediction", "error_type", "seconds",
                                 "payload_seconds", "http_seconds", "decode_seconds",
                                 "schema_seconds", "model_validation_seconds",
+                                "started_wall_time_ns", "path", "request_wall_time_ns",
+                                "response_start_seconds", "response_end_seconds",
                             )
                             compact_records = []
                             for line in content.decode("utf-8", errors="replace").splitlines():
@@ -1357,11 +1372,21 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
                                 except json.JSONDecodeError:
                                     continue
                                 if (not isinstance(record, dict)
-                                        or record.get("event") != "host_kb_client_prediction"):
+                                        or record.get("event") not in {
+                                            "host_kb_client_prediction", "sidecar_http_timing"}):
                                     continue
-                                compact_records.append({
+                                compact = {
                                     key: record[key] for key in fields if key in record
-                                })
+                                }
+                                if record.get("event") == "sidecar_http_timing":
+                                    compact["stages"] = [
+                                        {key: stage[key] for key in (
+                                            "stage", "started_wall_time_ns", "seconds",
+                                            "thread_cpu_seconds") if key in stage}
+                                        for stage in record.get("stages", [])
+                                        if isinstance(stage, dict)
+                                    ]
+                                compact_records.append(compact)
                             if compact_records:
                                 (host_home / local_name).write_text(
                                     "".join(
@@ -1415,6 +1440,8 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
             "native_ssh_latencies": native_ssh_latencies,
             "agent_pid_file": agent_pid_file,
             "checkpoint_model_relay": checkpoint_relay,
+            "policy_ssh_preload": preload_enabled,
+            "clawtune_console_mode": console_mode,
             "diagnostic_artifacts": diagnostic_artifacts,
             "runtime_trace_content_retention": trace_content_retention,
             "runtime_log_retention": runtime_log_retention,

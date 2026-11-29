@@ -123,11 +123,6 @@ class ServingSimProcess:
                 command += ['--' + name.replace('_', '-'), str(value)]
         for name in (
             'forecast_interval_seconds', 'forecast_window_seconds', 'forecast_validity_seconds',
-            'cpu_refill_mode', 'cpu_refill_feedback_interval_seconds',
-            'cpu_refill_activation_floor_utilization',
-            'cpu_refill_enter_utilization', 'cpu_refill_exit_utilization',
-            'cpu_refill_enter_samples', 'cpu_refill_stale_seconds',
-            'cpu_refill_throttle_steps', 'cpu_refill_release_steps',
         ):
             command += ['--' + name.replace('_', '-'), str(getattr(self.spec, name))]
         return command
@@ -143,6 +138,8 @@ class ServingSimProcess:
         return []
 
     def start(self):
+        from clawbox.integrations.serving_sim_source import verify_simulator_source
+        self.receipt['simulator_revision'] = verify_simulator_source(Path(self.spec.sim_root))
         self.root.mkdir(parents=True, exist_ok=False)
         try:
             if sys.platform != 'linux':
@@ -240,12 +237,6 @@ class ServingSimProcess:
                             if info.get('decode_time') != expected_decode:
                                 raise RuntimeError(f'simulator cluster {index} decode timing differs '
                                                    'from requested configuration')
-                            actual_policy = (info.get('cpu_refill') or {}).get('config')
-                            if actual_policy != self.spec.cpu_refill_configuration():
-                                raise RuntimeError(
-                                    f'simulator cluster {index} cpu_refill policy differs '
-                                    'from requested configuration'
-                                )
                             if (info.get('clock', {}).get('k') != 1
                                     or info.get('cpu_affinity') != sorted(layout['cpu_affinity'])):
                                 raise RuntimeError(

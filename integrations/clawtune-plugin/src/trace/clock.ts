@@ -5,8 +5,8 @@
  * monotonic time (for duration calculations), both in nanoseconds.
  *
  * On Node.js, process.hrtime.bigint() provides nanosecond-resolution
- * monotonic time.  Wall-clock time is derived from Date.now() and
- * process.hrtime() to provide the best available nanosecond estimate.
+ * monotonic time. Wall-clock time uses Date.now(), expressed in nanoseconds
+ * with millisecond precision. The clocks have unrelated origins.
  */
 
 import { hrtime } from "node:process";
@@ -19,27 +19,20 @@ export function monotonicNowNs(): bigint {
 /**
  * Wall-clock time in nanoseconds since Unix epoch.
  *
- * We compute this as:  Date.now() * 1_000_000  +  sub-ms offset from hrtime.
- * This gives ~microsecond real precision on most platforms but the field
- * unit is always nanoseconds (higher digits may be zero-padded).
+ * Do not add hrtime's fractional second: it has no relationship to the
+ * wall clock and would shift each event by a different amount up to one second.
  */
 export function wallClockNowNs(): bigint {
-  const ms = BigInt(Date.now()) * 1_000_000n;
-  // Get sub-millisecond component from hrtime (only valid for short deltas
-  // from an arbitrary point, but combined with Date.now we get a reasonable
-  // wall-clock estimate).
-  const hr = hrtime();
-  const subMs = BigInt(Math.floor(hr[1] / 1000)) * 1000n; // nanoseconds < 1ms
-  return ms + subMs;
+  return BigInt(Date.now()) * 1_000_000n;
 }
 
 /**
  * Description of the clock source for trace metadata.
  */
 export const CLOCK_SOURCE_DESCRIPTION =
-  "Date.now() + process.hrtime() for wall clock; process.hrtime.bigint() for monotonic";
+  "Date.now() for wall clock; process.hrtime.bigint() for monotonic";
 
-export const CLOCK_PRECISION = "nanosecond (best-effort)";
+export const CLOCK_PRECISION = "wall: millisecond; monotonic: nanosecond resolution";
 
 /**
  * Compute duration in nanoseconds from two monotonic timestamps.

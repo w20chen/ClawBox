@@ -158,7 +158,8 @@ class PolicyHTTPServer:
         if method != 'POST' or path not in routes:
             await self._json(send, 404, {'error': 'unknown control route'})
             return
-        record = dict(path=path, request_start=time.monotonic(), request_wall_time_ns=str(time.time_ns()))
+        record = dict(path=path, request_start=time.monotonic(), request_wall_time_ns=str(time.time_ns()),
+                      client_address=scope.get('client'))
         state, body, watcher = None, None, None
         disconnected = asyncio.Event()
         admitted, duplicate = False, False
@@ -281,7 +282,7 @@ class PolicyHTTPServer:
                 fields = ('path', 'request_start', 'request_wall_time_ns', 'response_end',
                           'latency_seconds', 'body_received_seconds', 'response_ready_seconds',
                           'callback_queue_seconds', 'callback_seconds', 'knowledge_seconds', 'status', 'error_type',
-                          'duplicate', 'execution_id', 'phase')
+                          'duplicate', 'execution_id', 'phase', 'client_address')
                 state.request_timing({'event': 'policy_http_timing', 'session_id': state.session_id,
                                       **{key: record[key] for key in fields if key in record}})
 

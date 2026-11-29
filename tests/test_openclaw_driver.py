@@ -355,6 +355,9 @@ def test_openclaw_runner_uses_native_ssh_for_all_workspace_tools(
                          b'"tool_call_id":"t-1","status":"ok","seconds":0.25,'
                          b'"http_seconds":0.2,"schema_seconds":0.001,'
                          b'"large_detail":"omitted"}\n'
+                         b'{"event":"sidecar_http_timing","path":"/v1/decisions/tool",'
+                         b'"seconds":0.3,"stages":[{"stage":"prediction",'
+                         b'"seconds":0.25,"thread_cpu_seconds":0.01,"secret":"omitted"}]}\n'
                          b'{"event":"unrelated","payload":"omitted"}\n'),
                     ):
                         member = tarfile.TarInfo(name)
@@ -370,6 +373,7 @@ def test_openclaw_runner_uses_native_ssh_for_all_workspace_tools(
         configuration={"base_url": "http://model.test/v1", "model": "test-model",
                        "openclaw_exec_yield_ms": 120000, "repository": "repo-a",
                        "runtime_trace_flush_span_start": diagnostic_artifacts,
+                       **({'clawtune_console_mode': 'verbose'} if diagnostic_artifacts else {}),
                        "runtime_node_compile_cache": diagnostic_artifacts,
                        "runtime_fast_module_resolution": not diagnostic_artifacts},
         ssh=NativeSSHConfig(
@@ -414,6 +418,7 @@ def test_openclaw_runner_uses_native_ssh_for_all_workspace_tools(
         "/opt/clawtune/packages/clawtune-plugin"
     ]
     clawtune = config["plugins"]["entries"]["clawtune"]["config"]
+    assert clawtune['consoleMode'] == ('verbose' if diagnostic_artifacts else 'quiet')
     assert clawtune['trace']['flush_span_start'] is diagnostic_artifacts
     assert clawtune["failOpen"] is False
     assert clawtune["trace"]["redact_sensitive_data"] is False
@@ -538,6 +543,8 @@ def test_openclaw_runner_uses_native_ssh_for_all_workspace_tools(
         '{"event":"host_kb_client_prediction","event_id":"e-1",'
         '"tool_call_id":"t-1","status":"ok","seconds":0.25,'
         '"http_seconds":0.2,"schema_seconds":0.001}\n'
+        '{"event":"sidecar_http_timing","seconds":0.3,"path":"/v1/decisions/tool",'
+        '"stages":[{"stage":"prediction","seconds":0.25,"thread_cpu_seconds":0.01}]}\n'
     )
     assert "CLAWTUNE_TRACE_INCLUDE_RESOURCE_TIMELINE=false" in "\n".join(commands)
     assert result["retained_full_runtime_logs"] is False

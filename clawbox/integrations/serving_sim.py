@@ -85,19 +85,9 @@ def main(argv=None):
                        help='positive finite decode-time multiplier; non-physical, default: calibrated timing')
     speed.add_argument('--tpot-ms', type=float,
                        help='positive finite target milliseconds per output token; non-physical, excludes decode-time-scale')
-    parser.add_argument('--cpu-refill-mode', choices=['off', 'decode-first'], default='off',
-                        help='CPU-aware decode-first policy; default: off')
     parser.add_argument('--forecast-interval-seconds', type=float, default=.5)
     parser.add_argument('--forecast-window-seconds', type=float, default=5.)
     parser.add_argument('--forecast-validity-seconds', type=float, default=2.)
-    parser.add_argument('--cpu-refill-feedback-interval-seconds', type=float, default=1.)
-    parser.add_argument('--cpu-refill-activation-floor-utilization', type=float, default=0.)
-    parser.add_argument('--cpu-refill-enter-utilization', type=float, default=.90)
-    parser.add_argument('--cpu-refill-exit-utilization', type=float, default=.95)
-    parser.add_argument('--cpu-refill-enter-samples', type=int, default=2)
-    parser.add_argument('--cpu-refill-stale-seconds', type=float, default=3.)
-    parser.add_argument('--cpu-refill-throttle-steps', type=int, default=3)
-    parser.add_argument('--cpu-refill-release-steps', type=int, default=1)
     parser.add_argument('--trace-catalog', type=Path)
     parser.add_argument('--out', type=Path)
     parser.add_argument('--persistence', choices=['native', 'final'], default='native',
@@ -120,20 +110,6 @@ def main(argv=None):
                     raise ValueError(f'--{name.replace("_", "-")} applies to serve only')
                 if not math.isfinite(value) or value <= 0:
                     raise ValueError(f'{name} must be positive and finite')
-        if (not all(math.isfinite(value) for value in (
-                args.cpu_refill_feedback_interval_seconds,
-                args.cpu_refill_activation_floor_utilization,
-                args.cpu_refill_enter_utilization,
-                args.cpu_refill_exit_utilization,
-                args.cpu_refill_stale_seconds,
-            )) or not 0 <= args.cpu_refill_activation_floor_utilization
-                < args.cpu_refill_enter_utilization
-                < args.cpu_refill_exit_utilization <= 1
-                or not 0 < args.cpu_refill_feedback_interval_seconds
-                < args.cpu_refill_stale_seconds
-                or min(args.cpu_refill_enter_samples, args.cpu_refill_throttle_steps,
-                       args.cpu_refill_release_steps) < 1):
-            raise ValueError('invalid cpu_refill hysteresis, interval or cadence')
         require_host()
         if (not all(math.isfinite(v) and v > 0 for v in (args.forecast_interval_seconds,
                 args.forecast_window_seconds, args.forecast_validity_seconds))
@@ -150,6 +126,8 @@ def main(argv=None):
         args.venv = args.venv.expanduser().resolve()
         if not (args.sim_root/'serving_sim/setup.py').is_file():
             raise ValueError('--sim-root must point to the GPU simulator checkout')
+        from .serving_sim_source import verify_simulator_source
+        verify_simulator_source(args.sim_root)
         sys.path.insert(0, str(args.sim_root))
         os.environ['PYTHONPATH'] = os.pathsep.join([str(Path(__file__).resolve().parents[2]),
                                                    str(args.sim_root), os.environ.get('PYTHONPATH', '')])
@@ -203,15 +181,6 @@ def main(argv=None):
                              forecast_validity_seconds=args.forecast_validity_seconds,
                              v0=args.v0, k=args.k, tokenizer_dir=args.tokenizer_dir,
                              decode_time_scale=args.decode_time_scale, tpot_ms=args.tpot_ms,
-                              cpu_refill_mode=args.cpu_refill_mode,
-                              cpu_refill_feedback_interval_seconds=args.cpu_refill_feedback_interval_seconds,
-                              cpu_refill_activation_floor_utilization=args.cpu_refill_activation_floor_utilization,
-                              cpu_refill_enter_utilization=args.cpu_refill_enter_utilization,
-                              cpu_refill_exit_utilization=args.cpu_refill_exit_utilization,
-                              cpu_refill_enter_samples=args.cpu_refill_enter_samples,
-                              cpu_refill_stale_seconds=args.cpu_refill_stale_seconds,
-                              cpu_refill_throttle_steps=args.cpu_refill_throttle_steps,
-                              cpu_refill_release_steps=args.cpu_refill_release_steps,
                              api_keys=[key] if key else None)
             uvicorn.run(app, host=args.host, port=args.port,
                         ssl_keyfile=args.ssl_keyfile, ssl_certfile=args.ssl_certfile)

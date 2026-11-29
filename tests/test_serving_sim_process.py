@@ -22,12 +22,7 @@ def configuration():
     ('forecast_interval_seconds', 0), ('forecast_interval_seconds', 2.),
     ('forecast_window_seconds', float('inf')), ('forecast_validity_seconds', .5),
     ('tpot_ms', 0), ('tpot_ms', float('inf')), ('tpot_ms', True),
-    ('decode_time_scale', -1), ('decode_time_scale', float('nan')),
-    ('cpu_refill_activation_floor_utilization', -.01),
-    ('cpu_refill_activation_floor_utilization', .90),
-    ('cpu_refill_enter_utilization', .96),
-    ('cpu_refill_feedback_interval_seconds', 3.),
-    ('cpu_refill_enter_samples', 0), ('cpu_refill_throttle_steps', 0)])
+    ('decode_time_scale', -1), ('decode_time_scale', float('nan'))])
 def test_launch_rejects_invalid_environment_contract(field, value):
     config = configuration()
     config['serving_sim_launch'][field] = value
@@ -114,25 +109,13 @@ def test_forecast_parameters_reach_managed_service(tmp_path):
         assert float(command[command.index('--' + name.replace('_', '-')) + 1]) == value
 
 
-def test_cpu_refill_configuration_is_default_off_and_forwarded_to_every_cluster(tmp_path):
+def test_removed_refill_fields_rejected_and_no_flags_forwarded(tmp_path):
     config = configuration()
-    config['serving_sim_launch'].update(
-        cluster_count=2, cpu_refill_mode='decode-first',
-        cpu_refill_activation_floor_utilization=.40,
-        cpu_refill_enter_utilization=.85, cpu_refill_exit_utilization=.93,
-        cpu_refill_enter_samples=3, cpu_refill_stale_seconds=4.,
-        cpu_refill_throttle_steps=4, cpu_refill_release_steps=2,
-    )
     service = ServingSimProcess(config, tmp_path)
-    expected = service.spec.cpu_refill_configuration()
-    assert expected['mode'] == 'decode-first'
-    for layout in service.layouts:
-        command = service._command(layout)
-        for field, value in expected.items():
-            flag = '--cpu-refill-' + field.replace('_', '-')
-            assert command[command.index(flag) + 1] == str(value)
-    assert ServingSimLaunchSpec.model_validate(configuration()['serving_sim_launch']) \
-        .cpu_refill_configuration()['mode'] == 'off'
+    assert not any('cpu-refill' in arg for arg in service._command(service.layouts[0]))
+    config['serving_sim_launch']['cpu_refill_mode'] = 'off'
+    with pytest.raises(ValueError):
+        InferenceSpec(backend='serving_sim', configuration=config)
 
 
 @pytest.mark.parametrize('flags', [['--tpot-ms', 'nan'], ['--decode-time-scale', '0']])

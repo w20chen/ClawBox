@@ -46,6 +46,9 @@ def _owner(connection, options, scheduling):
         options = {**options, 'prepared_seed': SEED}
     manager = HostKnowledgeManager(**options)
     writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix='kb-journal')
+    updates = (ThreadPoolExecutor(max_workers=scheduling['update_threads'],
+                                  thread_name_prefix='kb-observation')
+               if scheduling['update_threads'] else None)
     metric_root = manager.root / 'operations'
     metric_root.mkdir(exist_ok=True)
     metric_stream = (metric_root / f'owner-{os.getpid()}-{time.time_ns()}.jsonl').open('x')
@@ -94,20 +97,36 @@ def _owner(connection, options, scheduling):
             future.add_done_callback(lambda f: inbox.put(
                 ('commit', (job, transaction, started, cpu_used, submitted, f))))
 
+    def observe(job, submitted):
+        manager.metrics.append(dict(operation='observation_lane_wait', session_id=job[2][0],
+                                    seconds=time.monotonic()-submitted, status='ok'))
+        # Keep the entire transaction on this thread: its scope RLock spans
+        # prepare, durable append and publication. Only the owner replies and
+        # releases the pair's busy flag, so same-pair requests cannot pass it.
+        return manager.observe(*job[2])
+
     stopping = None
     try:
         while True:
             if len(manager.metrics) - metric_cursor >= 128:
+                end = len(manager.metrics)
                 metric_stream.writelines(json.dumps(row, separators=(',', ':'))+'\n'
-                                         for row in manager.metrics[metric_cursor:])
+                                         for row in manager.metrics[metric_cursor:end])
                 metric_stream.flush()
-                metric_cursor = len(manager.metrics)
+                metric_cursor = end
             if stopping is not None and not busy and not any(pending.values()):
                 reply(stopping, True)
                 break
             kind, item = inbox.get()
             if kind == 'disconnect':
                 break
+            if kind == 'observation':
+                job, future = item
+                if future.exception() is not None:
+                    reply(job, error=future.exception())
+                else:
+                    reply(job, future.result())
+                continue
             if kind == 'commit':
                 job, transaction, started, cpu_used, submitted, future = item
                 manager.metrics.append(dict(operation='journal_wait', session_id=job[2][0],
@@ -140,13 +159,19 @@ def _owner(connection, options, scheduling):
                     reply(job, list(manager.metrics))
                 else:
                     method = getattr(manager, operation)
-                    if hasattr(method, 'prepare'):
+                    if operation == 'observe' and updates is not None:
+                        future = updates.submit(observe, job, time.monotonic())
+                        future.add_done_callback(lambda f, job=job:
+                                                 inbox.put(('observation', (job, f))))
+                    elif hasattr(method, 'prepare'):
                         advance(job, method.prepare(manager, *args), time.monotonic(), 0.)
                     else:
                         reply(job, method(*args))
             except Exception as exc:
                 reply(job, error=exc)
     finally:
+        if updates is not None:
+            updates.shutdown(wait=True)
         writer.shutdown(wait=True)
         metric_stream.writelines(json.dumps(row, separators=(',', ':'))+'\n'
                                  for row in manager.metrics[metric_cursor:])
@@ -262,7 +287,9 @@ class _Owner:
 class ProcessKnowledgeManager:
     """The existing manager interface; only compact requests cross processes."""
     def __init__(self, *, processes=4, queue_capacity=1024, cyclic_gc_enabled=False,
-                 thread_switch_interval_seconds=.001, **options):
+                 thread_switch_interval_seconds=.001, update_threads=2, **options):
+        if isinstance(update_threads, bool) or not isinstance(update_threads, int) or not 0 <= update_threads <= 8:
+            raise ValueError('KB update_threads must be an integer from 0 through 8')
         if os.name != 'nt':
             os.environ['CLAWBOX_KB_PRELOAD_SEED'] = str(Path(options['seed_path']).resolve())
             multiprocessing.set_forkserver_preload(['clawbox.experiments.knowledge.preload'])
@@ -275,6 +302,7 @@ class ProcessKnowledgeManager:
             for _ in range(processes):
                 self.owners.append(_Owner(context, options, queue_capacity, dict(
                     cyclic_gc_enabled=cyclic_gc_enabled,
+                    update_threads=update_threads,
                     thread_switch_interval_seconds=thread_switch_interval_seconds)))
         except BaseException:
             self.close()

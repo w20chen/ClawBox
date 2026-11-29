@@ -86,6 +86,19 @@ def test_priority_memory_charge_treats_a_cleaned_cgroup_as_zero(tmp_path: Path) 
         read_priority_memory_charge(live, None)
 
 
+def test_priority_memory_uses_same_total_for_numa_unknown(tmp_path, monkeypatch):
+    (tmp_path/'memory.numa_stat').write_text('active_anon N0=60 N1=20\n')
+    (tmp_path/'memory.current').write_text('100')
+    original = Path.read_text
+    reads = []
+    def read(path, *args, **kwargs):
+        reads.append(path.name)
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'read_text', read)
+    assert read_priority_memory_charge(tmp_path, 0) == (100, 80)
+    assert reads.count('memory.current') == 1
+
+
 def test_policy_event_workers_honors_snapshot_transfer_concurrency() -> None:
     arm = SimpleNamespace(
         resources=SimpleNamespace(

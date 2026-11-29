@@ -33,6 +33,7 @@ DEFERRED_TIMEOUT_PREFIX = "CLAWBOX_DEFERRED_TOOL_TIMEOUT_SECONDS="
 _HOST_KEY_ALIAS = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 _CONTROL_CONNECTION = None
 _CONTROL_ORIGIN = None
+_LAST_POST_TIMING = None
 
 
 def _audit(stage: str, **fields: object) -> None:
@@ -242,7 +243,8 @@ def _close_control_connection() -> None:
 
 
 def _post(path: str, body: dict[str, object], *, attempts: int) -> dict[str, object]:
-    global _CONTROL_CONNECTION, _CONTROL_ORIGIN
+    global _CONTROL_CONNECTION, _CONTROL_ORIGIN, _LAST_POST_TIMING
+    _LAST_POST_TIMING = dict(path=path, started_unix_s=time.time(), attempts=[])
     base = os.environ["CLAWBOX_POLICY_CONTROL_URL"].rstrip("/")
     endpoint = urlsplit(base)
     if (endpoint.scheme not in {"http", "https"} or not endpoint.hostname
@@ -261,6 +263,9 @@ def _post(path: str, body: dict[str, object], *, attempts: int) -> dict[str, obj
         # callback timeout. The driver derives this limit from the arm deadline.
         timeout = float(os.environ.get("CLAWBOX_POLICY_ADMISSION_TIMEOUT_SECONDS", timeout))
     for attempt in range(attempts):
+        timing = dict(started_unix_s=time.time())
+        _LAST_POST_TIMING['attempts'].append(timing)
+        started, cpu_started = time.monotonic(), time.thread_time()
         try:
             if (_CONTROL_CONNECTION is not None and _CONTROL_CONNECTION.sock is not None
                     and select.select([_CONTROL_CONNECTION.sock], [], [], 0)[0]):
@@ -280,10 +285,25 @@ def _post(path: str, body: dict[str, object], *, attempts: int) -> dict[str, obj
             connection.timeout = timeout
             if connection.sock is not None:
                 connection.sock.settimeout(timeout)
+            timing['reused_connection'] = connection.sock is not None
+            connect_started = time.monotonic()
+            if connection.sock is None:
+                connection.connect()
+            timing['connect_seconds'] = time.monotonic() - connect_started
+            timing['connected_unix_s'] = time.time()
+            timing['local_address'] = connection.sock.getsockname()
+            send_started = time.monotonic()
             connection.request("POST", endpoint.path + path, body=encoded,
                 headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+            timing['send_seconds'] = time.monotonic() - send_started
+            timing['request_sent_unix_s'] = time.time()
+            headers_started = time.monotonic()
             response = connection.getresponse()
+            timing['headers_seconds'] = time.monotonic() - headers_started
+            timing['headers_received_unix_s'] = time.time()
+            read_started = time.monotonic()
             payload = response.read()  # Drain before reusing HTTP/1.1.
+            timing['body_seconds'] = time.monotonic() - read_started
             if not 200 <= response.status < 300:
                 status = response.status
                 _close_control_connection()
@@ -292,10 +312,15 @@ def _post(path: str, body: dict[str, object], *, attempts: int) -> dict[str, obj
                 raise RuntimeError(f"policy control HTTP {status}")
             return json.loads(payload)
         except (OSError, http.client.HTTPException) as exc:
+            timing['error_type'] = type(exc).__name__
             _close_control_connection()
             last_error = exc
             if attempt + 1 < attempts:
                 time.sleep(0.1 * (2 ** attempt))
+        finally:
+            timing['ended_unix_s'] = time.time()
+            timing['seconds'] = time.monotonic() - started
+            timing['thread_cpu_seconds'] = time.thread_time() - cpu_started
     raise RuntimeError(f"policy control unavailable: {last_error}")
 
 
@@ -603,7 +628,8 @@ def _main() -> int:
             )
         route = _admission_route(admission)
         _audit("admitted", execution_id=execution_id,
-               endpoint_epoch=route["epoch"], endpoint_port=route["port"])
+               endpoint_epoch=route["epoch"], endpoint_port=route["port"],
+               control_http=_LAST_POST_TIMING)
     except Exception as exc:
         _audit("admission_failed", execution_id=execution_id,
                error_type=type(exc).__name__, error=str(exc))
@@ -665,6 +691,7 @@ def _main() -> int:
         _post("/v1/tool/complete", completion, attempts=3)
         _audit("completed", execution_id=execution_id, exit_code=return_code,
                ssh_reaped_at=ssh_reaped_at,
+               control_http=_LAST_POST_TIMING,
                completion_post_seconds=time.monotonic() - completion_post_started)
     except Exception as exc:
         # The command has already run. Never retry it to repair a missing
