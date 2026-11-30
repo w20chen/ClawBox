@@ -560,10 +560,19 @@ def test_receipt_reuses_capability_across_scheduling_and_same_image_template_cha
         validate_receipt(spec, path)
 
 
+@pytest.mark.parametrize('page_backend', [None, 'page_cache', 'warm_blocks'])
 def test_receipt_reuse_rehashes_inputs_without_repeating_semantic_validation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, page_backend,
 ) -> None:
     spec = worker_fixture(EXAMPLE)
+    if page_backend is not None:
+        from clawbox.experiments.spec import SnapshotPageManagementSpec
+        shim = tmp_path / 'shim'
+        shim.write_bytes(b'CLAWBOX_WARM_BLOCKS_V1')
+        pages = SnapshotPageManagementSpec(prefetch_budget_mib=128,
+            backend=page_backend, warm_cache_vmm_binary=str(shim))
+        spec = spec.model_copy(update={'execution': spec.execution.model_copy(
+            update={'snapshot_page_management': pages})})
     semantic_manifest = qualification_input_manifest(spec)
     assert current_qualification_input_manifest(spec) == semantic_manifest
     path = tmp_path / "qualification.json"

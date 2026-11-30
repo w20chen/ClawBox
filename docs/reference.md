@@ -447,9 +447,32 @@ LOCAL use, nominal claims, new reservation, and headroom fit below LOW. It skips
 pressure routing but retains admission accounting unless the small-call bypass
 also applies.
 
+`execution.idle_page_reclaim` is an optional experimental private-RAM reclaim
+step (`null` disables it). Its fields are `max_mib: 256` (positive MiB written
+per VM), `min_run_kib: 4` (positive 4 KiB-aligned contiguous range), and
+`min_reclaimed_mib: 32` (minimum observed net bytes released by the pair).
+It requires idle reclaim with `agent_and_tool`, incremental-cow, local COLD
+storage and physical memory accounting. `max_mib` must fit the existing
+`checkpoint_restore_headroom_mib`; one page writeback runs across all domains
+at a time. Shared Runtime activity still prevents Runtime reclaim.
+Selection favors the largest contiguous private ranges and packs their backing
+data densely. The available VMA mapping budget bounds the number of ranges;
+an exhausted budget yields no page reclaim and falls through to checkpoint.
+Each idle wait gets at most one attempt; insufficient relief falls through to
+whole-VM checkpoint, and continued pressure can checkpoint an already-reclaimed
+pair. Native failures propagate. No page-heat prediction or read-ahead is implied.
+Rebuild/install the `private-page-reclaim.patch` Shim on an idle host, run
+`clawbox experiment qualify`, and use a new run ID. No guest image rebuild or
+retraining is needed. Qualification checks random/zero RAM, retained VM identity,
+measured relief and subsequent incremental checkpoint/restore.
+
 `mechanisms.shared_memory.shared_memory_resident_headroom_mib` enables
 aggregate-resident WARM accounting. `null` keeps the default conservative rule
-that charges every borrowed VM's configured capacity. A positive MiB value
+that charges every borrowed VM's configured capacity, with observed aggregate
+shared residency as a lower bound. A completed checkpoint destroys the live VM;
+its borrow reservation is retired without migrating its reusable cgroup.
+Residual shared file cache remains charged by aggregate observation until
+reclaimed. Restore verifies the new VM's LOCAL placement. A positive MiB value
 charges sampled shared-NUMA live residency plus that fixed growth reserve;
 in-progress rebinds still charge their full configured capacity. The field
 requires shared-memory borrowing and must be smaller than
@@ -503,6 +526,7 @@ These fields are under `mechanisms.runtime.pressure_control`:
 
 | Field | Default | Unit / meaning |
 | --- | --- | --- |
+| `idle_cpu_weight` | `null` | Optional cgroup CPU weight, integer 1–99. During an actual LLM wait or host dependency-install gate wait, lower both VM groups only if no Tool is executing and every pending Tool request is deferred in that gate. Restore original weights synchronously on response generation, nondeferred Tool demand, lifecycle transition, or cleanup. Requires managed cgroup routing, `agent.subagents: false`, and `cpu_qos_policy: off`. This is proportional CPU scheduling, not a CPU quota or VM freeze. New run ID and qualification; no host apply, image rebuild, or retraining. |
 | `release_history_samples` | 3 | Samples, range 3–8 |
 | `release_forecast_ttl_factor` | 3 | Dimensionless validity multiplier, greater than 1 |
 | `psi_ratio` | 0.10 | Pressure threshold, fraction in `(0,1]` |
@@ -996,7 +1020,11 @@ Fields below are under baseline `execution` except the rows explicitly prefixed
 | `snapshot_checkpoint_gate` | `null` | Evaluation-only matched-mechanism gate. `case_ids` selects workload cases and `checkpoint_tiers` supplies one finite WARM/COLD destination per generation. At each selected case's real model-wait boundary, both Runtime and Tool are checkpointed through the ordinary pair lifecycle. Use the identical value in control and preparation arms so checkpoint/restore populations match; this intentionally changes workload timing and proves only the isolated source of benefit, not production-policy throughput. Requires `serving_sim`, `agent_and_tool` snapshot pause, incremental-CoW, and a new run ID. |
 | `snapshot_page_management` | `null` | Optional COLD snapshot preparation. `mode: gpu_event` preserves event-only submission using `trigger_event` (`queued`, `prefill_start`, default `prefill_start`). `mode: state_driven` latches accepted role boundaries and rechecks after checkpoint commit; each role/request/generation submits at most once. Requires serving_sim, snapshot pause and tiered/COLD incremental-COW storage. Wait/GPU reclaim, either scope, and compressed/uncompressed storage are supported. A new run ID is required; no image rebuild or host apply. |
 | `snapshot_page_management.runtime_trigger_event`, `.tool_trigger_event` | `prefill_start`, `first_token` | Used only in `state_driven` mode. Both accept `queued`, `prefill_start`, `first_token`; Tool also accepts `disabled`. These are actual phase boundaries, not response ETAs. A boundary remains latched while its model wait is active. Model completion, selected full-VM prewarm and session cleanup cancel preparation; Tool admission also cancels Tool preparation. |
-| `snapshot_page_management.candidate_source` | `shared_lineage` | Ranks authoritative incremental-lineage ranges by shared waiters per byte. Overwritten ancestor pages are excluded. |
+| `snapshot_page_management.candidate_source` | `shared_lineage` | `shared_lineage` uses authoritative ranges (page-cache backend batches shared waiters per byte). `restore_resident` learns a post-restore present-PTE footprint for each VM lifecycle, reuses it across that VM's generations, and selects authoritative guest blocks from the current generation. Unobserved VMs bootstrap from lineage; unrelated VMs never inherit a GPA footprint merely because they share a template. Presence is a footprint estimate, not access frequency; overwritten ancestor pages are excluded. |
+| `snapshot_page_management.backend` | `page_cache` | `page_cache` performs bounded reads into Linux page cache. `warm_blocks` creates immutable tmpfs block copies and maps them privately during native restore. COLD lineage stays authoritative, including for subsequent dirty checkpoints. Requires explicit COLD checkpoint destination (`checkpoint.storage: disk`), `restore.promotion: off`, a configured 4 KiB-page Linux WARM NUMA tmpfs with `noswap`, and the patched native Shim. Rebuild/install the Shim once; no guest image rebuild or retraining. New run ID required. |
+| `snapshot_page_management.warm_cache_mib`, `.warm_cache_vmm_binary` | 1024 MiB, `null` | `warm_blocks` requires the explicit installed Shim path with capability `CLAWBOX_WARM_BLOCKS_V1`. Cache capacity is reserved from the existing shared pool, including preexisting occupancy; it reduces borrowing headroom. Actual copied bytes are bounded by this capacity. Copies are shared by immutable source identity/offset and use LRU when unpinned. Prepared/running VM copies remain pinned until checkpoint destroys the mappings or VM cleanup succeeds. A full pinned cache skips preparation; it does not discard authoritative state. |
+| `snapshot_page_management.observe_after_seconds` | 1 second | With `restore_resident`, schedule one pagemap observation after native restore. Records actual delay, present pages, pagemap bytes and thread CPU time. Copy-mode restore has no file-backed footprint and is explicitly reported as skipped. This is not continuous page-idle profiling. |
+| `snapshot_page_management.prefetch_merge_kib` | `null` (disabled) | For `page_cache` + `restore_resident`, intersect the observed GPA footprint with current authoritative ownership before generating candidates, then merge selected contiguous ranges into reads up to this KiB limit. Without a VM footprint, skip speculative reads (`working_set_unobserved`) and learn after demand restore. Observed VMs do not fill spare budget with unobserved addresses. Adds no unselected pages. Must be a multiple of 4, at least `candidate_chunk_kib`, at most 4096 KiB and within `max_inflight_mib`. Never crosses backing ownership, file-offset or GPA gaps. `max_ranges_per_vm` still limits the selected candidates before merging; `prepared_io_range_count` reports completed preparation ranges after merging, not physical SSD requests. Needs a new run ID and qualification; no host apply, image rebuild or retraining. |
 | `snapshot_page_management.expansion_budget_mib` | 1024 | Arm-wide allowance for newly prepared expanded files, using compressed-manifest `decompression_allocated_bytes`, held until demand/cancellation or model-wait end. Insufficient allowance skips preparation without waiting under the snapshot lock. This is separate from bounded prefetch reads and is not a hard Linux page-cache residency limit. Whole-layer decompression remains non-preemptible; no page-selective decompression is implemented. |
 | `snapshot_page_management.prefetch_budget_mib` | required | Arm-wide concurrent preparation budget and upper bound for `max_inflight_mib`. `per_vm_prefetch_mib` defaults to 32 MiB; `max_inflight_mib` to 128 MiB; `io_workers` to 2; `candidate_chunk_kib` to 128 KiB; `batch_window_milliseconds` to 25 ms; `prefetch_bandwidth_mib_s` to 256 MiB/s; `max_ranges_per_vm` to 512; and `signal_max_age_seconds` to 5 seconds. The worker emits one aggregate record per VM/request with batch waiters, authoritative/stale-version bytes, selected/covered bytes, leader-only physical read bytes, expansion time, cancellation, and errors. |
 
@@ -1342,6 +1370,102 @@ bridge using ordinary memory admission. Resident VMs are skipped. Pending work
 revalidates ETA before starting; already committed restore is protected from
 immediate re-eviction. Blocked Tool admission retries on later fresh forecasts.
 Actual response readiness remains authoritative; commands keep normal admission.
+
+`mechanisms.idle_reclaim.cost_aware` defaults to `false`. With `true`, GPU reclaim
+requires `mechanisms.restore.timing` and selects the largest usable interval:
+fresh response remaining time minus estimated checkpoint, restore/readiness,
+safety margin and minimum released interval. Admission queue estimates advance
+restore preparation but do not increase this reclaim threshold: congestion must
+not suppress the idle reclaim needed to relieve memory pressure. It excludes intervals below
+zero and retains the ordinary active-Tool/shared-Runtime safety rules. Memory
+pressure still triggers reclaim; this option does not checkpoint every wait.
+
+`mechanisms.idle_reclaim.order` defaults to `lru`. With `next_use` and
+`idle_reclaim.policy: wait`, choose the safe idle candidate with the longest fresh
+predicted response interval, breaking ties by LRU. If no candidate has a usable
+forecast, use ordinary LRU. This changes ranking only: no new hard cost gate, no
+additional forecast-triggered reclamation scans, and no relaxation of active-Tool,
+response-ready or in-progress protections. It requires GPU response forecasts;
+use a new run ID after changing the baseline. No host apply, template rebuild or
+retraining is required. Predicting a later response does not guarantee later Tool
+use or equal reclaimed physical bytes; validate both throughput and memory pressure.
+`sandbox_paused.victim_selection` records the chosen request IDs, claim time and
+remaining-time estimate for this order; a null estimate records the LRU fallback.
+
+`mechanisms.restore.timing` defaults to `null`, preserving fixed ETA lead behavior.
+Set it to the following object to learn per-arm rolling costs. It requires snapshot
+pause and cost-aware GPU reclaim, amortized Runtime checkpointing or `restore.prewarm: eta`:
+
+`mechanisms.idle_reclaim.runtime_checkpoint` defaults to `always`. With
+`response_pending`, after Tool checkpoint completes, retain Runtime if a model
+response is already ready. With `amortized`, also retain Runtime when a fresh
+remaining-time forecast is no greater than its measured checkpoint + restore/readiness
++ safety margin + minimum released seconds. Unknown or expired forecasts allow
+ordinary reclamation. The latter mode requires `restore.timing` and GPU forecasts;
+both modes require `scope: agent_and_tool` and `placement.resume_policy: home`.
+Tool reclamation and all memory admission limits remain in force. Response delivery
+waits for the existing checkpoint fence, including when Runtime is retained.
+Explicit qualification/page-profile checkpoints retain their prescribed pair scope.
+`runtime_checkpoint_decision` events record each second-stage decision and its reason.
+Change the baseline and use a new run ID; no host apply, template rebuild or retraining
+is needed. This controls whether to start Runtime checkpoint, not cancellation of
+one already in progress.
+
+| Field inside `timing` | Default | Meaning |
+| --- | --- | --- |
+| `initial_checkpoint_seconds` | required, positive seconds | Per-VM bootstrap checkpoint budget; not a measured value. |
+| `initial_restore_seconds` | required, positive seconds | Per-VM bootstrap restore budget; include expected readiness work until samples are available. |
+| `initial_queue_seconds` | 0 seconds | Per-VM bootstrap admission wait; nonnegative. |
+| `admission_mode` | `idle_only` | `idle_only` defers preparation while the compute domain has admission waiters. `queued` allows due forecasts to enter the ordinary restore queue before model demand; memory is charged only at admission, while prewarm concurrency and speculative memory budgets cover the queued preparation. Existing admission order, pressure relief and memory checks still apply. Earlier speculation can delay later demand; this is an experimental scheduling choice, not a demonstrated throughput benefit. A response reuses committed work; session/arm shutdown cancels a pending memory admission. Requires a new run ID and qualification; no host apply, image rebuild or retraining. |
+| `safety_margin_seconds` | 0.5 seconds | Nonnegative pair-level prediction margin. |
+| `minimum_released_seconds` | 1 second | Minimum estimated interval after subtracting checkpoint, restore/readiness and margin. Admission queue time affects the restore lead separately. |
+| `sample_window`, `quantile` | 32, 0.9 | Latest 1–1024 successful observations per cost bucket; nearest-rank quantile in `(0,1]`. |
+| `max_concurrent_prewarms` | 2 | Per-arm concurrent speculative pair preparations, 1–64. |
+| `prewarm_memory_budget_mib` | required, positive MiB | Per-arm sum of configured capacities of speculatively restored VMs. Held until response demand or session cleanup, including after preparation completes. This is an additional bound, not a replacement for physical memory admission. |
+| `poll_interval_seconds` | 0.1 seconds | Recheck pending work every 0.01–5 seconds, including between fresh forecasts. |
+
+Buckets distinguish role, template, configured capacity, compression and snapshot
+tier. Successful checkpoint paths (including pause fencing), restore service, restore admission wait and
+Runtime relay/Tool bridge readiness are sampled separately. No old-run costs are
+silently imported. Current restore preparation is the sum of missing roles'
+restore, readiness and queue estimates plus margin. The queue dispatches due
+pairs by smallest remaining-time-minus-preparation-budget, revalidates ETA before
+claim, and with `admission_mode: idle_only` defers when actual admission requests
+are waiting. `queued` instead starts the ordinary admission wait, allowing it to
+overlap inference. Native restores are not preempted. Resource contention after dispatch may still delay completion;
+sampled queue cost is a historical estimate, not a reservation of future bandwidth.
+Speculative scheduling does not change native GPU timing or authorize Tool work.
+With adaptive timing, forecasts for entirely resident pairs do not start empty
+preparation jobs or mark the request prepared. Residency is checked again before
+claiming; checkpoint-in-progress pairs wait for checkpoint completion. A later
+eviction can still trigger preparation. Fixed-lead behavior is unchanged.
+Forecast changes trigger reclamation checks only with `idle_reclaim.policy: gpu`;
+using ETA with `wait` preserves the ordinary pressure-reclamation trigger path.
+
+`gpu_policy_observation.decision.snapshot_budget` exposes estimates and sample
+counts (zero means the explicit bootstrap budget). `snapshot_preparation_dispatch`
+records remaining time, slack, memory reservation and budget. `snapshot_response_timing`
+records preparation overlap, early readiness, latest forecast error and response
+callback-to-Runtime-ready latency. These are wall-clock observations; overlap is
+not by itself causal latency savings. Inspect `tool_restore_ready`, first Tool
+execution, full memory accounting and matched controls as well. Current forecasts
+still use recorded current-call output lengths; timing adaptation does not remove
+that oracle. The cost model does not learn future Tool content or page working sets.
+
+`snapshot_preparation_failed` records the operation/dispatch phase, session and
+request when available, and the original error chain. It does not suppress the
+policy failure. The maintained Shim gives the non-idempotent guest container RPC
+60 seconds on task-snapshot restore only (pause/runtime snapshot annotations);
+ordinary creation remains at 10 seconds. There is no additional sleep or RPC
+retry. The enclosing `execution.cube_request_timeout_seconds` (default 130 seconds)
+must allow this restore deadline. Updating this native fix requires Shim rebuild
+and installation on an idle host, then qualification and a new run ID; it requires
+no guest-image rebuild or retraining.
+
+Changing these fields requires a new run ID and qualification, but no host apply,
+guest-image rebuild or ClawTune retraining. Storage and simulator settings remain
+independent. `prewarm_lead_seconds` is ignored while `timing` is enabled; promotion
+and page preparation retain their separate settings.
 
 The GPU-side adapter emits `response_forecast` for the current request, without
 changing native scheduling, simulated clock, arrivals or generation timing:

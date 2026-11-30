@@ -544,11 +544,11 @@ def test_cancel_between_gateway_production_and_client_registration_never_submits
 
 
 def worker_prewarm_environment(*, reclaim="gpu_aware_pressure", runtime_snapshot=True,
-                               prewarm="eta"):
+                               prewarm="eta", timing=None):
     """Run the actual nested worker callbacks with a stub native VM boundary."""
     policy = PolicySpec(name="gpu", admission="predicted", reclamation="snapshot_pause",
                         eviction=reclaim, restore="reactive", runtime_snapshot=runtime_snapshot,
-                        gpu_prewarm=prewarm)
+                        gpu_prewarm=prewarm, snapshot_timing=timing)
     coordinator = PolicyCoordinator(policy, budget_mib=32, emergency_free_mib=0,
                                     operation_headroom_mib=0)
     runtime, tool = SimpleNamespace(resident=False), SimpleNamespace(resident=False)
@@ -556,7 +556,7 @@ def worker_prewarm_environment(*, reclaim="gpu_aware_pressure", runtime_snapshot
     coordinator.register_runtime("session", runtime)
     coordinator.begin_model_wait("session", "request")
     events, restored, tool_ready = [], [], []
-    executor = PolicyEventExecutor(workers=1)
+    executor = PolicyEventExecutor(workers=1, preparation_spec=timing, preparation_emit=events.append)
     wait_lock = Lock()
 
     def restore(_arm, _sid, vm, _coordinator, _events, *, role):
@@ -571,6 +571,7 @@ def worker_prewarm_environment(*, reclaim="gpu_aware_pressure", runtime_snapshot
             policy=policy,
             resources=SimpleNamespace(lifecycle_reservation_mib=lambda memory_mib: memory_mib),
             sandbox=SimpleNamespace(memory_mib=4),
+            runtime=SimpleNamespace(memory_mib=4),
         ),
         coordinator=coordinator, session_id="session", runtime_snapshot_enabled=runtime_snapshot,
         runtime_lifecycle=runtime, lifecycle=tool, session_binding=None,
@@ -586,7 +587,7 @@ def worker_prewarm_environment(*, reclaim="gpu_aware_pressure", runtime_snapshot
         events=SimpleNamespace(write=events.append), policy_events=executor,
         page_prefetch=None,
         snapshot_preparation=None, page_profile_selected=False,
-        arm_cancel=None,
+        arm_cancel=None, prewarm_stopping=__import__('threading').Event(),
         pause_for_model_wait=lambda _event: None)
     source = Path(__file__).resolve().parents[1] / "clawbox/experiments/worker.py"
     tree = ast.parse(source.read_text(encoding="utf-8"))

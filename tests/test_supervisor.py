@@ -92,6 +92,7 @@ def test_cleanup_run_uses_single_cold_root_for_legacy_arm_id(
     class _Arm:
         arm_id = "current-arm"
         resources = type("Resources", (), {"cold_snapshot_root": str(cold)})()
+        execution = type("Execution", (), {"snapshot_page_management": None})()
 
     class _Spec:
         resources = type("Resources", (), {"snapshot_scheduling_storage": None})()
@@ -117,6 +118,38 @@ def test_cleanup_run_uses_single_cold_root_for_legacy_arm_id(
     assert state["arms"]["legacy-arm"]["cold_snapshot_cleanup"] == {
         "journal_sandboxes": 1, "removed_directories": 1,
     }
+
+
+@pytest.mark.parametrize('worker_alive', [False, True])
+def test_cleanup_run_cleans_cache_only_after_worker_stops(tmp_path, monkeypatch, worker_alive):
+    from types import SimpleNamespace
+    from clawbox.experiments import supervisor, snapshot_cache
+    artifact = tmp_path / 'artifacts'
+    artifact.mkdir()
+    atomic_json(tmp_path / 'run-state.json', {
+        'schema_version': 1, 'run_id': 'run', 'state': 'failed', 'arms': {'arm': {
+            'task_uid': 'task', 'artifact_root': str(artifact), 'worker': {'pid': 123},
+        }},
+    })
+    spec = SimpleNamespace(resources=SimpleNamespace(snapshot_scheduling_storage=None))
+    arm = SimpleNamespace(arm_id='arm',
+        resources=SimpleNamespace(cold_snapshot_root=None, warm_snapshot_root=str(tmp_path)),
+        execution=SimpleNamespace(snapshot_page_management=SimpleNamespace(backend='warm_blocks')))
+    monkeypatch.setattr(supervisor, 'load_experiment', lambda _: spec)
+    monkeypatch.setattr(supervisor, 'expand_matrix', lambda _: [arm])
+    monkeypatch.setattr(supervisor.subprocess, 'Popen', lambda *a, **k: SimpleNamespace(wait=lambda timeout: 0))
+    monkeypatch.setattr(supervisor, 'process_is_alive', lambda _: worker_alive)
+    calls = []
+    monkeypatch.setattr(snapshot_cache, 'cleanup_owned_cache', lambda *a: calls.append(a) or {'removed_blocks': 1})
+    if worker_alive:
+        with pytest.raises(RuntimeError, match='worker still active'):
+            supervisor.cleanup_run(tmp_path)
+        assert not calls
+    else:
+        supervisor.cleanup_run(tmp_path)
+        assert calls == [(tmp_path, 'run', 'arm')]
+    state = json.loads((tmp_path / 'run-state.json').read_text())
+    assert state['arms']['arm']['cleanup_verified'] == (not worker_alive)
 
 
 @pytest.mark.parametrize('worker', [_ResultWorkerSupervisor, _BrokenWorkerSupervisor, _HangingWorkerSupervisor])

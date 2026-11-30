@@ -35,6 +35,17 @@ def compile_pair(baseline, workload):
                                  WorkloadConfig.model_validate(workload))
 
 
+def test_idle_cpu_weight_enables_control_and_rejects_qos_overlap():
+    baseline, workload = documents()
+    baseline.setdefault('mechanisms', {}).setdefault('runtime', {}).setdefault('pressure_control', {})['idle_cpu_weight'] = 1
+    spec = compile_pair(baseline, workload)
+    assert spec.resources.pressure_control.idle_cpu_weight == 1
+    assert all(p.runtime_control.adaptive for p in spec.policies)
+    baseline['mechanisms'].setdefault('placement', {})['cpu_qos_policy'] = 'idle'
+    with pytest.raises(ValueError, match='idle_cpu_weight'):
+        compile_pair(baseline, workload)
+
+
 def test_two_files_are_cwd_independent_and_freeze_roundtrip(tmp_path, monkeypatch):
     spec = load_configuration(ROOT / 'examples/baselines/neutral.yaml', ROOT / 'examples/workloads/smoke.yaml')
     monkeypatch.chdir(tmp_path)

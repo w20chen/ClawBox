@@ -153,6 +153,15 @@ def _lineage_layout(
         tier = (declared_tier if isinstance(declared_tier, str)
                 else _path_tier(path, warm_root=warm_root, cold_root=cold_root))
         result[(stat.st_dev, stat.st_ino)] = (index, str(raw_layer["name"]), tier, ranges)
+    cache_manifest = Path(str(snapshot) + ".warm-cache.json")
+    if cache_manifest.exists():
+        for entry in json.loads(cache_manifest.read_text(encoding="utf-8"))["entries"]:
+            path = Path(entry["cache_path"])
+            stat = path.stat()
+            key = (stat.st_dev, stat.st_ino)
+            if key not in result:
+                result[key] = (-1, path.name, "warm", [])
+            result[key][3].append(_LineageRange(0, entry["length"], entry["gpa"]))
     if not result:
         raise RuntimeError(f"snapshot page profiling found no lineage layers in {sidecar}")
     return result
@@ -165,9 +174,11 @@ def _intersections(
     layer_name: str,
     layer_tier: str | None,
     ranges: list[_LineageRange],
+    starts: list[int] | None = None,
 ) -> Iterable[_VirtualRange]:
     file_end = entry.offset + entry.end - entry.start
-    starts = [item.file_offset for item in ranges]
+    if starts is None:
+        starts = [item.file_offset for item in ranges]
     cursor = max(0, bisect_right(starts, entry.offset) - 1)
     while cursor < len(ranges):
         item = ranges[cursor]
@@ -195,6 +206,7 @@ def discover_virtual_ranges(
     warm_root: Path | None = None, cold_root: Path | None = None,
 ) -> tuple[list[_VirtualRange], list[int]]:
     layout = _lineage_layout(snapshot, warm_root=warm_root, cold_root=cold_root)
+    starts_by_inode = {key: [item.file_offset for item in value[3]] for key, value in layout.items()}
     try:
         pids = sorted({int(value) for value in (cgroup / "cgroup.procs").read_text().split()})
     except FileNotFoundError as exc:
@@ -214,6 +226,7 @@ def discover_virtual_ranges(
             selected = list(_intersections(
                 entry, pid=pid, layer_index=layer_index,
                 layer_name=layer_name, layer_tier=tier, ranges=ranges,
+                starts=starts_by_inode[(entry.device, entry.inode)],
             ))
             if selected:
                 matched = True

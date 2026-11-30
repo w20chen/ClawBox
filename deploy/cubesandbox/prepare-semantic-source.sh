@@ -47,6 +47,9 @@ LIFECYCLE_IDENTITY_PATCH_FILE=$SCRIPT_DIR/lifecycle-identity-query.patch
 BIDIRECTIONAL_RELOCATION_PATCH_FILE=$SCRIPT_DIR/bidirectional-snapshot-relocation.patch
 PAUSED_DISPATCH_PATCH_FILE=$SCRIPT_DIR/paused-snapshot-dispatch.patch
 COMPRESSED_RELOCATION_PATCH_FILE=$SCRIPT_DIR/compressed-cold-relocation.patch
+WARM_BLOCKS_PATCH_FILE=$SCRIPT_DIR/warm-block-cache.patch
+RESTORE_RPC_PATCH_FILE=$SCRIPT_DIR/snapshot-restore-rpc-deadline.patch
+PRIVATE_PAGES_PATCH_FILE=$SCRIPT_DIR/private-page-reclaim.patch
 SOURCE_DIR=${CUBE_SOURCE_DIR:-$SCRIPT_DIR/../../.cubesandbox}
 PATCHSET_STAMP=$SOURCE_DIR/.clawbox-patchset.sha256
 PATCHSET_PENDING=$SOURCE_DIR/.clawbox-patchset.pending
@@ -86,6 +89,9 @@ PATCH_FILES=(
   "$BIDIRECTIONAL_RELOCATION_PATCH_FILE"
   "$PAUSED_DISPATCH_PATCH_FILE"
   "$COMPRESSED_RELOCATION_PATCH_FILE"
+  "$WARM_BLOCKS_PATCH_FILE"
+  "$RESTORE_RPC_PATCH_FILE"
+  "$PRIVATE_PAGES_PATCH_FILE"
 )
 for patch_file in "${PATCH_FILES[@]}"; do
   [[ -f "$patch_file" ]] || { echo "missing CubeSandbox patch: $patch_file" >&2; exit 1; }
@@ -119,6 +125,9 @@ if [[ -d "$SOURCE_DIR/.git" ]]; then
     # The final compression patch overlaps cross-tier/bidirectional relocation.
     # The matching complete stamp plus final reverse check owns that sequence.
     git -C "$SOURCE_DIR" apply --reverse --check "$COMPRESSED_RELOCATION_PATCH_FILE"
+    git -C "$SOURCE_DIR" apply --reverse --check "$WARM_BLOCKS_PATCH_FILE"
+    git -C "$SOURCE_DIR" apply --reverse --check "$RESTORE_RPC_PATCH_FILE"
+    git -C "$SOURCE_DIR" apply --reverse --check "$PRIVATE_PAGES_PATCH_FILE"
     git -C "$SOURCE_DIR" apply --reverse --check "$LIFECYCLE_IDENTITY_PATCH_FILE"
     git -C "$SOURCE_DIR" apply --reverse --check "$PAUSED_DISPATCH_PATCH_FILE"
     git -C "$SOURCE_DIR" diff --check
@@ -138,6 +147,18 @@ if [[ -d "$SOURCE_DIR/.git" ]]; then
     if ! git -C "$SOURCE_DIR" apply --reverse --check "$COMPRESSED_RELOCATION_PATCH_FILE" >/dev/null 2>&1; then
       git -C "$SOURCE_DIR" apply --check "$COMPRESSED_RELOCATION_PATCH_FILE"
       git -C "$SOURCE_DIR" apply "$COMPRESSED_RELOCATION_PATCH_FILE"
+    fi
+    if ! git -C "$SOURCE_DIR" apply --reverse --check "$WARM_BLOCKS_PATCH_FILE" >/dev/null 2>&1; then
+      git -C "$SOURCE_DIR" apply --check "$WARM_BLOCKS_PATCH_FILE"
+      git -C "$SOURCE_DIR" apply "$WARM_BLOCKS_PATCH_FILE"
+    fi
+    if ! git -C "$SOURCE_DIR" apply --reverse --check "$RESTORE_RPC_PATCH_FILE" >/dev/null 2>&1; then
+      git -C "$SOURCE_DIR" apply --check "$RESTORE_RPC_PATCH_FILE"
+      git -C "$SOURCE_DIR" apply "$RESTORE_RPC_PATCH_FILE"
+    fi
+    if ! git -C "$SOURCE_DIR" apply --reverse --check "$PRIVATE_PAGES_PATCH_FILE" >/dev/null 2>&1; then
+      git -C "$SOURCE_DIR" apply --check "$PRIVATE_PAGES_PATCH_FILE"
+      git -C "$SOURCE_DIR" apply "$PRIVATE_PAGES_PATCH_FILE"
     fi
     git -C "$SOURCE_DIR" diff --check
     printf '%s\n' "$PATCHSET_ID" > "$PATCHSET_STAMP"
@@ -240,6 +261,18 @@ apply_cross_tier_patch() {
   if ! git -C "$SOURCE_DIR" apply --reverse --check "$COMPRESSED_RELOCATION_PATCH_FILE" >/dev/null 2>&1; then
     git -C "$SOURCE_DIR" apply --check "$COMPRESSED_RELOCATION_PATCH_FILE"
     git -C "$SOURCE_DIR" apply "$COMPRESSED_RELOCATION_PATCH_FILE"
+  fi
+  if ! git -C "$SOURCE_DIR" apply --reverse --check "$WARM_BLOCKS_PATCH_FILE" >/dev/null 2>&1; then
+    git -C "$SOURCE_DIR" apply --check "$WARM_BLOCKS_PATCH_FILE"
+    git -C "$SOURCE_DIR" apply "$WARM_BLOCKS_PATCH_FILE"
+  fi
+  if ! git -C "$SOURCE_DIR" apply --reverse --check "$RESTORE_RPC_PATCH_FILE" >/dev/null 2>&1; then
+    git -C "$SOURCE_DIR" apply --check "$RESTORE_RPC_PATCH_FILE"
+    git -C "$SOURCE_DIR" apply "$RESTORE_RPC_PATCH_FILE"
+  fi
+  if ! git -C "$SOURCE_DIR" apply --reverse --check "$PRIVATE_PAGES_PATCH_FILE" >/dev/null 2>&1; then
+    git -C "$SOURCE_DIR" apply --check "$PRIVATE_PAGES_PATCH_FILE"
+    git -C "$SOURCE_DIR" apply "$PRIVATE_PAGES_PATCH_FILE"
   fi
 }
 

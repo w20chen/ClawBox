@@ -1,0 +1,452 @@
+--- a/CubeShim/shim/src/hypervisor/cube_hypervisor.rs
++++ b/CubeShim/shim/src/hypervisor/cube_hypervisor.rs
+@@ -157,6 +157,14 @@
+             .map_err(|e| self.status_err(format!("Pause vm failed:{}", e)))?
+             .map_err(|e| self.status_err(format!("Pause vm failed:{}", e)))?;
+ 
++        Ok(())
++    }
++
++    pub async fn rebase_idle_ram(&self, config: cube_hypervisor::page_rebase::Config) -> CResult<()> {
++        let ch = self.ch.as_ref().unwrap().lock().await;
++        ch.send_request(ApiRequest::VmRebaseIdleRam(Arc::new(config)))
++            .map_err(|e| self.status_err(format!("Rebase idle RAM: {}", e)))?
++            .map_err(|e| self.status_err(format!("Rebase idle RAM: {}", e)))?;
+         Ok(())
+     }
+ 
+--- a/CubeShim/shim/src/main.rs
++++ b/CubeShim/shim/src/main.rs
+@@ -14,6 +14,13 @@
+ //const SHIM_VERSION: &str = env!("GIT_COMMIT_INFO");
+ //const CH_VERSION: &str = env!("CH_GIT_COMMIT_INFO");
+ fn main() {
++    if std::env::args().nth(1).as_deref() == Some("--clawbox-page-rebase") {
++        if let Err(error) = handle_page_rebase() {
++            eprintln!("Page rebase failed: {}", error);
++            std::process::exit(1);
++        }
++        return;
++    }
+     if std::env::args().nth(1).as_deref() == Some("--clawbox-numa-control") {
+         if let Err(error) = handle_numa_control() {
+             eprintln!("NUMA control failed: {}", error);
+@@ -169,3 +176,24 @@
+         Ok(())
+     })
+ }
++
++// Internal experiment primitive. The experiment owner supplies a new backing
++// path, verifies actual memory release, and owns cleanup after VM destruction.
++fn handle_page_rebase() -> Result<(), Box<dyn std::error::Error>> {
++    use containerd_shim_protos::{api::UpdateTaskRequest, shim_async::{Client, TaskClient}, ttrpc};
++    let args: Vec<String> = std::env::args().skip(2).collect();
++    if args.len() != 3 {
++        return Err("usage: --clawbox-page-rebase SOCKET SANDBOX_ID CONFIG_JSON".into());
++    }
++    let config: cube_hypervisor::page_rebase::Config = serde_json::from_str(&args[2])?;
++    cube_hypervisor::page_rebase::validate(&config)?;
++    Builder::new_current_thread().enable_all().build()?.block_on(async {
++        let client = TaskClient::new(Client::connect(&args[0])?);
++        let mut request = UpdateTaskRequest::new();
++        request.id = args[1].clone();
++        request.annotations.insert("cube.shimapi.update.action".into(), "ClawboxRebaseIdleRam".into());
++        request.annotations.insert("cube.shimapi.update.page_rebase.config".into(), args[2].clone());
++        client.update(ttrpc::context::with_timeout(120_000_000_000), &request).await?;
++        Ok(())
++    })
++}
+--- a/CubeShim/shim/src/sandbox/sb.rs
++++ b/CubeShim/shim/src/sandbox/sb.rs
+@@ -1473,6 +1473,14 @@
+             .await?;
+         ch.resume_vm().await
+     }
++    pub async fn rebase_idle_ram(&self, config: cube_hypervisor::page_rebase::Config) -> CResult<()> {
++        cube_hypervisor::page_rebase::validate(&config).map_err(|e| e.to_string())?;
++        let ch = self.ch.as_ref().ok_or("VM hypervisor is absent")?.lock().await;
++        ch.pause_vm().await?;
++        ch.rebase_idle_ram(config).await?;
++        ch.resume_vm().await
++    }
++
+     pub async fn prepare_numa_migration(&self) -> CResult<()> {
+         let ch = self.ch.as_ref().ok_or("VM hypervisor is absent")?.lock().await;
+         ch.pause_vm().await?;
+--- a/CubeShim/shim/src/service/update_ext.rs
++++ b/CubeShim/shim/src/service/update_ext.rs
+@@ -249,6 +249,13 @@
+     };
+ 
+     match action {
++        "ClawboxRebaseIdleRam" => {
++            let raw = annos.get("cube.shimapi.update.page_rebase.config")
++                .ok_or("missing page rebase configuration")?;
++            let config = serde_json::from_str(raw).map_err(|e| format!("invalid page rebase config: {e}"))?;
++            sb.rebase_idle_ram(config).await?;
++            Ok(UpdateOutcome::default())
++        }
+         "ClawboxPrepareNuma" => {
+             sb.prepare_numa_migration().await?;
+             Ok(UpdateOutcome::default())
+--- a/hypervisor/src/lib.rs
++++ b/hypervisor/src/lib.rs
+@@ -4,6 +4,7 @@
+ pub use event_notifier::NotifyEvent;
+ pub use vmm::api::*;
+ pub use vmm::config;
++pub use vmm::page_rebase;
+ pub use vmm::seccomp_filters::*;
+ pub use vmm::vm_config;
+ pub use vmm::{SnapshotConfig, SnapshotType};
+--- a/hypervisor/vmm/src/api/mod.rs
++++ b/hypervisor/vmm/src/api/mod.rs
+@@ -312,6 +312,7 @@
+ 
+     /// Clear stage-2 RAM mappings while paused, preserving checkpoint dirty bits.
+     VmResetRamMappings,
++    VmRebaseIdleRam(Arc<crate::page_rebase::Config>),
+     VmRestoreRamMappings,
+ 
+     /// Pause a VM to snapshot
+--- a/hypervisor/vmm/src/lib.rs
++++ b/hypervisor/vmm/src/lib.rs
+@@ -85,6 +85,7 @@
+ pub mod memory_manager;
+ pub mod migration;
+ pub mod pagemap_anon;
++pub mod page_rebase;
+ mod numa_clean_file;
+ mod pci_segment;
+ pub mod seccomp_filters;
+@@ -689,6 +690,10 @@
+         } else {
+             Err(VmError::VmNotRunning)
+         }
++    }
++
++    fn vm_rebase_idle_ram(&mut self, config: &crate::page_rebase::Config) -> result::Result<(), VmError> {
++        self.vm.as_mut().ok_or(VmError::VmNotRunning)?.rebase_idle_ram(config)
+     }
+ 
+     fn vm_reset_ram_mappings(&mut self) -> result::Result<(), VmError> {
+@@ -2064,6 +2069,12 @@
+                                         .map_err(ApiError::VmPause)
+                                         .map(|_| ApiResponsePayload::Empty);
+ 
++                                    res_sender.send(response).map_err(Error::ApiResponseSend)?;
++                                }
++                                ApiRequest::VmRebaseIdleRam(config) => {
++                                    let response = self.vm_rebase_idle_ram(&config)
++                                        .map_err(ApiError::VmPause)
++                                        .map(|_| ApiResponsePayload::Empty);
+                                     res_sender.send(response).map_err(Error::ApiResponseSend)?;
+                                 }
+                                 ApiRequest::VmResetRamMappings => {
+--- a/hypervisor/vmm/src/memory_manager.rs
++++ b/hypervisor/vmm/src/memory_manager.rs
+@@ -2208,6 +2208,33 @@
+     /// Drop KVM's populated stage-2 mappings once before host NUMA migration.
+     /// Preserve RAM, slot identities, and dirty bits consumed by incremental snapshots.
+     /// The caller must pause both vCPUs and devices throughout this operation.
++    /// Called only with VM/devices paused and RAM slots already detached.
++    pub fn rebase_idle_ram(&mut self, config: &crate::page_rebase::Config) -> Result<(), Error> {
++        let failure = |error: io::Error| Error::Dirtylog(MigratableError::MigrateSend(error.into()));
++        if !self.dirty_log || self.shared || self.hugepages {
++            return Err(failure(io::Error::new(io::ErrorKind::InvalidInput,
++                "page rebase requires dirty-tracked private non-hugepage RAM")));
++        }
++        let memory = self.guest_memory.memory();
++        let regions: Vec<_> = memory.iter()
++            .map(|r| (r.as_ptr() as u64, r.len())).collect();
++        let plan = crate::page_rebase::plan(&regions, config).map_err(failure)?;
++        for range in &plan.ranges {
++            // A rebased private page becomes a clean file page. Preserve it in
++            // the VMM dirty bitmap BEFORE any remap, so the next kvm-cow
++            // checkpoint still includes it even if the guest never writes again.
++            for region in memory.iter() {
++                let base = region.as_ptr() as u64;
++                if range.address >= base && range.address + range.length <= base + region.len() {
++                    region.bitmap().mark_dirty((range.address - base) as usize, range.length as usize);
++                    break;
++                }
++            }
++        }
++        unsafe { crate::page_rebase::apply(&plan, config) }.map_err(failure)?;
++        Ok(())
++    }
++
+     pub fn reset_ram_mappings(&mut self) -> Result<(), Error> {
+         // Read-only device images (notably cube-agent.ext4) are shared by
+         // hundreds of VMs. Whole-process NUMA migration would move their page
+--- /dev/null
++++ b/hypervisor/vmm/src/page_rebase.rs
+@@ -0,0 +1,246 @@
++// SPDX-License-Identifier: Apache-2.0
++//! Rebase selected private guest RAM onto an owned immutable file.
++//! The VM and devices MUST be paused, and KVM RAM slots detached, throughout.
++//! This is volatile VM residency management, not a restorable VM checkpoint.
++use serde::{Deserialize, Serialize};
++use std::fs::{File, OpenOptions};
++use std::io::{self, Write};
++use std::os::fd::AsRawFd;
++use std::os::unix::fs::{FileExt, OpenOptionsExt};
++use std::path::PathBuf;
++use std::time::Instant;
++
++#[derive(Clone, Debug, Deserialize, Serialize)]
++#[serde(deny_unknown_fields)]
++pub struct Config {
++    pub data_path: PathBuf,
++    pub max_bytes: u64,
++    pub min_run_bytes: u64,
++}
++
++#[derive(Clone, Debug)]
++pub struct Range {
++    pub address: u64,
++    pub offset: u64,
++    pub length: u64,
++}
++
++#[derive(Debug)]
++pub struct Plan {
++    pub ranges: Vec<Range>,
++    pub logical_bytes: u64,
++    pub private_candidate_bytes: u64,
++}
++
++#[derive(Debug, Serialize)]
++pub struct Stats {
++    pub schema_version: u32,
++    pub selection: &'static str,
++    pub private_candidate_bytes: u64,
++    pub rebased_bytes: u64,
++    pub ranges: usize,
++    pub write_sync_seconds: f64,
++    pub remap_drop_seconds: f64,
++    pub retained_vm: bool,
++}
++
++fn invalid(message: &str) -> io::Error {
++    io::Error::new(io::ErrorKind::InvalidInput, message)
++}
++
++pub fn validate(config: &Config) -> io::Result<()> {
++    let page = crate::pagemap_anon::host_page_size();
++    if !config.data_path.is_absolute() || config.data_path.exists()
++        || config.data_path.with_extension("rebase.json").exists()
++        || config.max_bytes == 0 || config.max_bytes % page != 0
++        || config.min_run_bytes == 0 || config.min_run_bytes % page != 0
++        || config.min_run_bytes > config.max_bytes {
++        return Err(invalid("page rebase requires a new absolute data path and positive page-aligned byte limits"));
++    }
++    Ok(())
++}
++
++/// Select present private pages only. Idle is a VM-level eligibility condition;
++/// this first implementation makes no claim to infer individual page heat.
++pub fn plan(regions: &[(u64, u64)], config: &Config) -> io::Result<Plan> {
++    validate(config)?;
++    let page = crate::pagemap_anon::host_page_size();
++    let pagemap = File::open("/proc/self/pagemap")?;
++    let mut output = Plan { ranges: vec![], logical_bytes: 0, private_candidate_bytes: 0 };
++    for &(address, length) in regions {
++        if address % page != 0 || length == 0 || length % page != 0
++            || address.checked_add(length).is_none() {
++            return Err(invalid("invalid guest RAM range for page rebase"));
++        }
++        let mut entries = vec![0u8; (length / page * 8) as usize];
++        pagemap.read_exact_at(&mut entries, address / page * 8)?;
++        let mut run = None;
++        for index in 0..=entries.len() / 8 {
++            let private = if index < entries.len() / 8 {
++                let bits = u64::from_ne_bytes(entries[index*8..index*8+8].try_into().unwrap());
++                // Present, not swapped, not a file page. Shared RAM is rejected
++                // by MemoryManager; guest devices are not in the region list.
++                bits & ((1u64 << 63) | (1u64 << 62) | (1u64 << 61)) == (1u64 << 63)
++            } else { false };
++            if private {
++                run.get_or_insert(index);
++                output.private_candidate_bytes += page;
++            } else if let Some(first) = run.take() {
++                let bytes = (index - first) as u64 * page;
++                if bytes >= config.min_run_bytes {
++                    output.ranges.push(Range { address: address + first as u64 * page,
++                        offset: 0, length: bytes });
++                }
++            }
++        }
++        output.logical_bytes = output.logical_bytes.checked_add(length)
++            .filter(|v| *v <= i64::MAX as u64).ok_or_else(|| invalid("RAM size overflow"))?;
++    }
++    // MAP_FIXED can split one existing VMA into three. Do not reach a partial
++    // remap before discovering a predictable vm.max_map_count failure.
++    let maps = std::fs::read_to_string("/proc/self/maps")?.lines().count() as u64;
++    let limit: u64 = std::fs::read_to_string("/proc/sys/vm/max_map_count")?.trim()
++        .parse().map_err(|_| invalid("invalid vm.max_map_count"))?;
++    let range_budget = (limit.saturating_sub(maps + 4097) / 2) as usize;
++    output.ranges = select_ranges(output.ranges, config, range_budget);
++    output.logical_bytes = output.ranges.iter().map(|r| r.length).sum();
++    Ok(output)
++}
++
++// Maximize reclaim per mapping segment. No mapping budget is a normal empty
++// selection, not a partially applied mutation or an error requiring VM loss.
++// Pack selected data densely so writeback and read-around do not traverse holes.
++fn select_ranges(mut candidates: Vec<Range>, config: &Config, range_budget: usize) -> Vec<Range> {
++    candidates.sort_by(|a, b| b.length.cmp(&a.length).then(a.address.cmp(&b.address)));
++    let mut selected = 0;
++    let mut ranges = Vec::new();
++    for mut range in candidates.into_iter().take(range_budget) {
++        let bytes = range.length.min(config.max_bytes - selected);
++        if bytes < config.min_run_bytes { break; }
++        range.offset = selected;
++        range.length = bytes;
++        selected += bytes;
++        ranges.push(range);
++    }
++    ranges
++}
++
++/// # Safety
++/// Every selected address must still be writable guest RAM of this process,
++/// with all guest/device access stopped and KVM mappings detached. The caller
++/// must mark these ranges dirty BEFORE this call, including failure paths.
++pub unsafe fn apply(plan: &Plan, config: &Config) -> io::Result<Stats> {
++    validate(config)?;
++    let file = OpenOptions::new().read(true).write(true).create_new(true)
++        .mode(0o600).open(&config.data_path)?;
++    let mut filesystem: libc::statfs = unsafe { std::mem::zeroed() };
++    if unsafe { libc::fstatfs(file.as_raw_fd(), &mut filesystem) } != 0 {
++        return Err(io::Error::last_os_error());
++    }
++    if filesystem.f_type == libc::TMPFS_MAGIC {
++        return Err(invalid("private page rebase needs disk backing, not tmpfs"));
++    }
++    file.set_len(plan.logical_bytes)?;
++    let began = Instant::now();
++    let mut bytes = 0;
++    for range in &plan.ranges {
++        let source = unsafe { std::slice::from_raw_parts(range.address as *const u8, range.length as usize) };
++        file.write_all_at(source, range.offset)?;
++        bytes += range.length;
++    }
++    // Do not discard the only private copy before its backing is complete.
++    file.sync_all()?;
++    let write_sync_seconds = began.elapsed().as_secs_f64();
++    let began = Instant::now();
++    for range in &plan.ranges {
++        let address = range.address as *mut libc::c_void;
++        let mapped = unsafe { libc::mmap(address, range.length as usize,
++            libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_FIXED,
++            file.as_raw_fd(), range.offset as libc::off_t) };
++        if mapped == libc::MAP_FAILED { return Err(io::Error::last_os_error()); }
++        if mapped != address { return Err(invalid("page rebase changed the guest host address")); }
++    }
++    let code = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
++    if code != 0 { return Err(io::Error::from_raw_os_error(code)); }
++    let stats = Stats { schema_version: 1, selection: "largest_private_runs_compact_vma_bounded",
++        private_candidate_bytes: plan.private_candidate_bytes, rebased_bytes: bytes,
++        ranges: plan.ranges.len(), write_sync_seconds,
++        remap_drop_seconds: began.elapsed().as_secs_f64(), retained_vm: true };
++    // The report records remapped bytes, not a claim about net cgroup reclaim.
++    let mut report = OpenOptions::new().write(true).create_new(true).mode(0o600)
++        .open(config.data_path.with_extension("rebase.json"))?;
++    serde_json::to_writer(&mut report, &stats)?;
++    report.write_all(b"\n")?;
++    Ok(stats)
++}
++
++#[cfg(test)]
++mod page_rebase_tests {
++    use super::*;
++    use std::sync::atomic::{AtomicUsize, Ordering};
++    static COUNTER: AtomicUsize = AtomicUsize::new(0);
++    #[test]
++    fn compact_selection_respects_bytes_and_mapping_budget() {
++        let page = crate::pagemap_anon::host_page_size();
++        let config = Config { data_path: PathBuf::from("/unused"), max_bytes: 10*page, min_run_bytes: page };
++        let candidates = vec![Range {address: page, offset: 0, length: page},
++            Range {address: 4*page, offset: 0, length: 8*page},
++            Range {address: 16*page, offset: 0, length: 4*page}];
++        assert!(select_ranges(candidates.clone(), &config, 0).is_empty());
++        let one = select_ranges(candidates.clone(), &config, 1);
++        assert_eq!((one[0].address, one[0].length, one[0].offset), (4*page, 8*page, 0));
++        let two = select_ranges(candidates, &config, 2);
++        assert_eq!(two.len(), 2);
++        assert_eq!((two[1].address, two[1].length, two[1].offset), (16*page, 2*page, 8*page));
++    }
++    struct Fixture { directory: PathBuf, address: *mut libc::c_void, length: usize }
++    impl Drop for Fixture {
++        fn drop(&mut self) {
++            unsafe { libc::munmap(self.address, self.length); }
++            std::fs::remove_dir_all(&self.directory).unwrap();
++        }
++    }
++    fn fixture() -> Fixture {
++        let directory = std::env::temp_dir().join(format!("clawbox-page-rebase-{}-{}",
++            std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
++        std::fs::create_dir(&directory).unwrap();
++        let length = crate::pagemap_anon::host_page_size() as usize * 16;
++        let base = directory.join("base");
++        std::fs::write(&base, vec![19u8; length]).unwrap();
++        let file = File::open(base).unwrap();
++        let address = unsafe { libc::mmap(std::ptr::null_mut(), length,
++            libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE, file.as_raw_fd(), 0) };
++        assert_ne!(address, libc::MAP_FAILED);
++        Fixture { directory, address, length }
++    }
++    #[test]
++    fn preserves_clean_and_unselected_pages_across_rebase_and_new_writes() {
++        let f = fixture(); let page = crate::pagemap_anon::host_page_size();
++        let mut expected = vec![19u8; f.length];
++        for cycle in 0..3 {
++            unsafe {
++                let memory = std::slice::from_raw_parts_mut(f.address as *mut u8, f.length);
++                assert_eq!(memory, expected);
++                memory[page as usize..5*page as usize].fill(40+cycle);
++                expected[page as usize..5*page as usize].fill(40+cycle);
++            }
++            let config = Config { data_path: f.directory.join(format!("delta-{cycle}.mem")),
++                max_bytes: 2*page, min_run_bytes: page };
++            let p = plan(&[(f.address as u64, f.length as u64)], &config).unwrap();
++            assert_eq!(p.private_candidate_bytes, 4*page);
++            assert_eq!(p.ranges.iter().map(|r| r.length).sum::<u64>(), 2*page);
++            assert_eq!(p.ranges[0].address, f.address as u64 + page);
++            let stats = unsafe { apply(&p, &config).unwrap() };
++            assert_eq!(stats.rebased_bytes, 2*page);
++            assert_eq!(unsafe { std::slice::from_raw_parts(f.address as *const u8, f.length) }, expected);
++            assert_eq!(std::fs::read(f.directory.join("base")).unwrap(), vec![19u8; f.length]);
++        }
++    }
++    #[test]
++    fn existing_backing_is_rejected_before_mapping_changes() {
++        let f = fixture(); let page = crate::pagemap_anon::host_page_size();
++        let config = Config { data_path: f.directory.join("base"), max_bytes: page, min_run_bytes: page };
++        assert!(plan(&[(f.address as u64, f.length as u64)], &config).is_err());
++        assert_eq!(unsafe { std::slice::from_raw_parts(f.address as *const u8, f.length) }, vec![19u8; f.length]);
++    }
++}
+--- a/hypervisor/vmm/src/vm.rs
++++ b/hypervisor/vmm/src/vm.rs
+@@ -503,6 +503,19 @@
+ }
+ 
+ impl Vm {
++    /// Keep vCPUs/devices paused on any failure. A partial rebase must never be
++    /// reported as a successfully resumed VM.
++    pub fn rebase_idle_ram(&mut self, config: &crate::page_rebase::Config) -> std::result::Result<(), Error> {
++        let state = *self.state.read().unwrap();
++        if state != VmState::Paused {
++            return Err(Error::InvalidStateTransition(state, VmState::Paused));
++        }
++        let mut memory = self.memory_manager.lock().unwrap();
++        memory.reset_ram_mappings().map_err(Error::MemoryManager)?;
++        memory.rebase_idle_ram(config).map_err(Error::MemoryManager)?;
++        memory.restore_ram_mappings().map_err(Error::MemoryManager)
++    }
++
+     pub fn restore_ram_mappings(&mut self) -> std::result::Result<(), Error> {
+         let state = *self.state.read().unwrap();
+         if state != VmState::Paused {

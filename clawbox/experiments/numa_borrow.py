@@ -588,6 +588,23 @@ class SandboxNumaBorrower:
                     self._borrowed.pop(sandbox_id)
             return record
 
+    def checkpoint_destroyed(self, sandbox_id: str) -> None:
+        """Called only after native checkpoint has destroyed the live VM.
+
+        Do not inspect or write its old pooled leaf: it may already be reused.
+        The parent sample keeps residual shared cache charged after retirement.
+        Restore supplies a newly verified leaf and pins the new VM locally.
+        """
+        with self._vm_lock(sandbox_id):
+            if sandbox_id in self._borrowed:
+                self.shared_pool.settle_checkpoint_borrow(
+                    sandbox_id, self._shared_usage(self.cgroup_root),
+                )
+                with self._lock:
+                    self._borrowed.pop(sandbox_id)
+            self._verified_leaves.pop(sandbox_id, None)
+            self._leaf_cache.pop(sandbox_id, None)
+
     def release_destroyed(self, sandbox_id: str) -> None:
         """Release accounting only after CubeSandbox proved the VM absent."""
         deadline = time.monotonic() + self.cleanup_timeout_seconds

@@ -1,0 +1,115 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+import time
+
+import pytest
+
+from clawbox.experiments.policy import PolicyCoordinator
+from clawbox.experiments.spec import PolicySpec, SnapshotTimingSpec
+from test_gpu_policy import signal
+
+
+class VM:
+    resident = True
+    configured_memory_bytes = 1024 * 1024
+    def __init__(self, action=lambda: None):
+        self.action = action
+        self.pauses = 0
+    def checkpoint_and_evict(self, **kwargs):
+        self.action()
+        self.pauses += 1
+        self.resident = False
+        return .1
+
+
+def setup(mode, tool=None):
+    p = PolicySpec(name='revalidate', admission='predicted', reclamation='snapshot_pause',
+        eviction='wait_aware_pressure', restore='reactive', runtime_checkpoint=mode,
+        snapshot_timing=(SnapshotTimingSpec(initial_checkpoint_seconds=1,
+            initial_restore_seconds=1, prewarm_memory_budget_mib=4096)
+            if mode == 'amortized' else None))
+    c = PolicyCoordinator(p, budget_mib=8192, emergency_free_mib=0, operation_headroom_mib=0)
+    c.register('session', tool or VM())
+    c.register_runtime('session', VM())
+    c.begin_model_wait('session', 'request')
+    return c
+
+
+@pytest.mark.parametrize('mode,expected', [('always', 1), ('response_pending', 0), ('amortized', 0)])
+def test_response_during_tool_checkpoint_preserves_fence_and_skips_only_runtime(mode, expected):
+    entered, finish_tool, delivered = Event(), Event(), Event()
+    def tool_checkpoint():
+        entered.set()
+        assert finish_tool.wait(3)
+    c = setup(mode, VM(tool_checkpoint))
+    runtime_fences = []
+    state = c._sessions['session']
+    state.runtime_before_pause = lambda: runtime_fences.append(True)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        paused = pool.submit(c.evict_one_for_watermark)
+        assert entered.wait(1)
+        def respond():
+            c.complete_model_wait('session', 'request')
+            delivered.set()
+        response = pool.submit(respond)
+        deadline = time.monotonic()+1
+        while not state.response_ready and time.monotonic()<deadline:
+            time.sleep(.001)
+        assert state.response_ready
+        assert not delivered.is_set()
+        finish_tool.set()
+        assert paused.result(timeout=2)
+        response.result(timeout=2)
+    assert state.lifecycle.pauses == 1
+    assert state.runtime_lifecycle.pauses == expected
+    assert len(runtime_fences) == expected
+    assert c.pause_count == 1+expected
+    assert not state.eviction_in_progress
+
+
+@pytest.mark.parametrize('remaining,expected,reason', [
+    (1, 0, 'insufficient_residency_window'),
+    (20, 1, 'response_pending'),
+    (None, 1, 'forecast_unavailable'),
+])
+def test_runtime_gate_keeps_tool_reclaim_and_ignores_admission_queue(remaining, expected, reason):
+    c = setup('amortized')
+    signal(c, remaining_s=remaining)
+    key = c.snapshot_cost_key('session', 'runtime')
+    c.snapshot_costs.observe(key, 'queue', 1000)
+    assert c.evict_one_for_watermark()
+    state = c._sessions['session']
+    assert state.lifecycle.pauses == 1
+    assert state.runtime_lifecycle.pauses == expected
+    assert state.runtime_checkpoint_decision['reason'] == reason
+    assert state.runtime_checkpoint_decision['threshold_seconds'] == 3.5
+
+
+def test_expired_forecast_does_not_prevent_runtime_reclaim():
+    c = setup('amortized')
+    signal(c, remaining_s=1)
+    c._sessions['session'].model_waits['request'].gpu_response_observed_monotonic_s -= 10
+    assert c.evict_one_for_watermark()
+    assert c._sessions['session'].runtime_lifecycle.pauses == 1
+
+
+def test_profiling_preserves_explicit_pair_checkpoint():
+    c = setup('amortized')
+    signal(c, remaining_s=1)
+    assert c.evict_one_for_watermark(profile_session_id='session')
+    assert c._sessions['session'].runtime_lifecycle.pauses == 1
+
+
+def test_public_field_compiles_and_invalid_mode_fails():
+    from test_unified_configuration import documents, compile_pair
+    from experiment_fixtures import simulator_configuration
+    baseline, workload = documents()
+    baseline['inference'] = {'backend':'serving_sim', 'configuration':simulator_configuration()}
+    baseline['mechanisms']['idle_reclaim'] = {'policy':'wait', 'scope':'agent_and_tool', 'runtime_checkpoint':'amortized'}
+    baseline['mechanisms']['restore'] = {'timing':setup('amortized').policy.snapshot_timing.model_dump()}
+    spec = compile_pair(baseline, workload)
+    assert spec.policies[0].runtime_checkpoint == 'amortized'
+    assert spec.policies[0].consumes_gpu_signals
+    baseline['mechanisms']['restore']['timing'] = None
+    with pytest.raises(ValueError, match='requires restore.timing'):
+        compile_pair(baseline, workload)

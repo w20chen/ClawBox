@@ -1,0 +1,201 @@
+--- a/hypervisor/vmm/src/memory_manager.rs
++++ b/hypervisor/vmm/src/memory_manager.rs
+@@ -1665,6 +1665,37 @@
+                     "memory.restore_lineage_maps", &target, 0.0, None,
+                     Some(maps_after as u64),
+                 );
++                let cache_started = Instant::now();
++                let blocks = crate::warm_blocks::load(&memory_file_target.path, &lineage, host_page_size())
++                    .map_err(Error::SnapshotOpen)?;
++                let mut cache_bytes = 0_u64;
++                for (entry, file) in &blocks {
++                    let memory = manager.guest_memory.memory();
++                    let region = memory.find_region(GuestAddress(entry.gpa))
++                        .ok_or_else(|| Error::SnapshotOpen(io::Error::new(io::ErrorKind::InvalidData, "cache GPA outside RAM")))?;
++                    if entry.gpa + entry.length > region.start_addr().raw_value() + region.len() {
++                        return Err(Error::SnapshotOpen(io::Error::new(io::ErrorKind::InvalidData, "cache range crosses RAM region")));
++                    }
++                    let address = unsafe { region.as_ptr().add((entry.gpa - region.start_addr().raw_value()) as usize) };
++                    if fallback {
++                        file.read_exact_at(unsafe { std::slice::from_raw_parts_mut(address, entry.length as usize) }, 0)
++                            .map_err(Error::SnapshotOpen)?;
++                    } else {
++                        let mapped = unsafe { libc::mmap(address as _, entry.length as usize,
++                            libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_FIXED,
++                            file.as_raw_fd(), 0) };
++                        if mapped == libc::MAP_FAILED { return Err(Error::SnapshotOpen(io::Error::last_os_error())); }
++                    }
++                    cache_bytes += entry.length;
++                }
++                if !blocks.is_empty() {
++                    crate::checkpoint_metrics::record_details(
++                        "memory.restore_warm_blocks", &target, cache_started.elapsed().as_secs_f64(),
++                        Some(cache_bytes), Some(blocks.len() as u64),
++                        serde_json::json!({"mode": if fallback { "copy" } else { "mmap" },
++                            "authoritative_parent": "ssd_lineage"}),
++                    );
++                }
+                 manager.snapshot_parent = Some((memory_file_target.path.clone(), lineage));
+             }
+             crate::checkpoint_metrics::record(
+--- /dev/null
++++ b/hypervisor/vmm/src/warm_blocks.rs
+@@ -0,0 +1,147 @@
++//! Expendable WARM overlays. The snapshot parent remains the authoritative lineage.
++use std::fs::{File, OpenOptions};
++use std::io;
++use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
++use std::path::{Path, PathBuf};
++use serde::Deserialize;
++use crate::snapshot_lineage::Lineage;
++
++#[derive(Debug, Deserialize, PartialEq)]
++pub struct Identity {
++    dev: u64, ino: u64, size: u64, mtime_sec: i64, mtime_nsec: i64,
++}
++impl Identity {
++    fn matches(&self, file: &File) -> io::Result<bool> {
++        let m = file.metadata()?;
++        Ok(self.dev == m.dev() && self.ino == m.ino() && self.size == m.size()
++            && self.mtime_sec == m.mtime() && self.mtime_nsec == m.mtime_nsec())
++    }
++}
++
++#[derive(Debug, Deserialize)]
++pub struct Entry {
++    pub gpa: u64,
++    pub length: u64,
++    source_path: PathBuf,
++    source_offset: u64,
++    source_identity: Identity,
++    cache_path: PathBuf,
++    cache_identity: Identity,
++}
++
++#[derive(Deserialize)]
++struct Manifest { schema_version: u32, entries: Vec<Entry> }
++
++fn invalid(message: &str) -> io::Error {
++    io::Error::new(io::ErrorKind::InvalidData, format!("CLAWBOX_WARM_BLOCKS_V1: {}", message))
++}
++
++fn open(path: &Path) -> io::Result<File> {
++    OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)
++}
++
++pub fn load(snapshot: &Path, lineage: &Lineage, page: u64) -> io::Result<Vec<(Entry, File)>> {
++    let path = PathBuf::from(format!("{}.warm-cache.json", snapshot.display()));
++    let file = match open(&path) {
++        Ok(file) => file,
++        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
++        Err(e) => return Err(e),
++    };
++    let manifest: Manifest = serde_json::from_reader(file).map_err(|_| invalid("invalid manifest"))?;
++    if manifest.schema_version != 1 { return Err(invalid("unsupported schema")); }
++    let mut blocks = Vec::new();
++    let mut covered = Vec::new();
++    for entry in manifest.entries {
++        let end = entry.gpa.checked_add(entry.length).ok_or_else(|| invalid("range overflow"))?;
++        if entry.length == 0 || entry.gpa % page != 0 || entry.length % page != 0
++            || entry.source_offset % page != 0 || entry.cache_identity.size != entry.length {
++            return Err(invalid("unaligned or invalid cache range"));
++        }
++        if covered.iter().any(|&(start, stop)| entry.gpa < stop && end > start) {
++            return Err(invalid("overlapping cache ranges"));
++        }
++        // Newest overlapping owner must contain the entire block, with the
++        // same file offset. In particular, stale pre-write/zero-page copies
++        // cannot substitute for the current generation.
++        let owner = lineage.layers.iter().rev().find_map(|layer| {
++            layer.ranges.iter().find(|r| r.gpa < end && r.gpa + r.length > entry.gpa)
++                .map(|r| (layer, r))
++        }).ok_or_else(|| invalid("cache range outside lineage"))?;
++        let (layer, range) = owner;
++        if entry.gpa < range.gpa || end > range.gpa + range.length
++            || range.offset + entry.gpa - range.gpa != entry.source_offset {
++            return Err(invalid("cache range crosses authoritative ownership"));
++        }
++        let source = open(&layer.file_path(snapshot))?;
++        let declared = open(&entry.source_path)?;
++        if !entry.source_identity.matches(&source)? || !entry.source_identity.matches(&declared)? {
++            return Err(invalid("stale source identity"));
++        }
++        let cache = open(&entry.cache_path)?;
++        if !entry.cache_identity.matches(&cache)? || !crate::snapshot_lineage::volatile(&cache)? {
++            return Err(invalid("cache identity mismatch or cache is not tmpfs"));
++        }
++        covered.push((entry.gpa, end));
++        blocks.push((entry, cache));
++    }
++    Ok(blocks)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::os::unix::io::AsRawFd;
++
++    fn id(path: &Path) -> serde_json::Value {
++        let m = std::fs::metadata(path).unwrap();
++        serde_json::json!({"dev":m.dev(),"ino":m.ino(),"size":m.size(),
++            "mtime_sec":m.mtime(),"mtime_nsec":m.mtime_nsec()})
++    }
++
++    #[test]
++    fn warm_blocks_private_mapping_identity_and_zero_successor() {
++        let root = PathBuf::from(format!("/tmp/clawbox-block-test-{}", std::process::id()));
++        std::fs::create_dir(&root).unwrap();
++        let cache = PathBuf::from(format!("/dev/shm/clawbox-block-test-{}", std::process::id()));
++        let source = root.join("base");
++        let zero = root.join("zero");
++        let snapshot = root.join("snapshot");
++        let manifest = root.join("snapshot.warm-cache.json");
++        std::fs::write(&source, vec![65u8;8192]).unwrap();
++        std::fs::write(&zero, vec![0u8;8192]).unwrap();
++        std::fs::write(&cache, vec![65u8;4096]).unwrap();
++        let layout = vec![crate::snapshot_lineage::Range {gpa:1<<30,offset:0,length:8192}];
++        let mut lineage = Lineage::external_base(source.clone(),layout);
++        let doc = serde_json::json!({"schema_version":1,"entries":[{
++            "gpa":1<<30,"length":4096,"source_path":source,"source_offset":0,
++            "source_identity":id(&source),"cache_path":cache,"cache_identity":id(&cache)}]});
++        std::fs::write(&manifest,serde_json::to_vec(&doc).unwrap()).unwrap();
++        let blocks=load(&snapshot,&lineage,4096).unwrap();
++        assert_eq!(blocks.len(),1);
++        unsafe {
++            let ptr=libc::mmap(std::ptr::null_mut(),4096,libc::PROT_READ|libc::PROT_WRITE,
++                libc::MAP_PRIVATE,blocks[0].1.as_raw_fd(),0);
++            assert_ne!(ptr,libc::MAP_FAILED);
++            assert_eq!(*(ptr as *mut u8),65);
++            *(ptr as *mut u8)=0;
++            assert_eq!(std::fs::read(&cache).unwrap()[0],65);
++            libc::munmap(ptr,4096);
++        }
++        let mut successor=lineage.layers[0].clone();
++        successor.external_path=Some(zero.clone());
++        successor.ranges[0].length=4096;
++        lineage.layers.push(successor);
++        assert!(load(&snapshot,&lineage,4096).unwrap_err().to_string().contains("stale source"));
++        lineage.layers.pop();
++        // Use a size change: two writes in one filesystem timestamp tick
++        // need not change mtime. This identity check assumes immutable files.
++        std::fs::write(&cache,vec![66u8;8192]).unwrap();
++        assert!(load(&snapshot,&lineage,4096).unwrap_err().to_string().contains("cache identity"));
++        std::fs::remove_file(&manifest).unwrap();
++        drop(blocks);
++        std::fs::remove_file(&cache).unwrap();
++        assert!(load(&snapshot,&lineage,4096).unwrap().is_empty());
++        assert_eq!(std::fs::read(&source).unwrap(),vec![65u8;8192]);
++        std::fs::remove_dir_all(root).unwrap();
++    }
++}
+--- a/hypervisor/vmm/src/lib.rs
++++ b/hypervisor/vmm/src/lib.rs
+@@ -70,7 +70,8 @@
+ pub mod api;
+ pub mod checkpoint_metrics;
+ mod snapshot_lineage;
+ mod base_cache;
++mod warm_blocks;
+ mod clone3;
+ pub mod config;
+ #[cfg(feature = "guest_debug")]

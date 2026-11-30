@@ -1065,7 +1065,8 @@ def test_lifecycle_passes_verified_cgroup_to_numa_borrower(tmp_path) -> None:
     lifecycle.close()
 
 
-def test_checkpoint_returns_borrowed_tombstone_to_local_before_restore(tmp_path) -> None:
+@pytest.mark.parametrize('lost_response', [False, True])
+def test_checkpoint_retires_borrow_without_migrating_destroyed_vm(tmp_path, lost_response) -> None:
     _Sandbox.items = {}
     calls = []
 
@@ -1075,7 +1076,9 @@ def test_checkpoint_returns_borrowed_tombstone_to_local_before_restore(tmp_path)
         def borrowed(self):
             return (lifecycle.sandbox_id,)
         def return_local(self, sandbox_id):
-            calls.append(('return', sandbox_id))
+            raise AssertionError('checkpoint must not migrate a destroyed VM')
+        def checkpoint_destroyed(self, sandbox_id):
+            calls.append(('checkpoint_destroyed', sandbox_id))
         def release_destroyed(self, sandbox_id):
             calls.append(('destroy', sandbox_id))
 
@@ -1086,8 +1089,14 @@ def test_checkpoint_returns_borrowed_tombstone_to_local_before_restore(tmp_path)
     )
     lifecycle.start()
     sandbox_id = lifecycle.sandbox_id
+    if lost_response:
+        pause = lifecycle.client.pause_sandbox
+        def lose_response(sandbox, **kwargs):
+            pause(sandbox, **kwargs)
+            raise RuntimeError('control response lost')
+        lifecycle.client.pause_sandbox = lose_response
     lifecycle.checkpoint_and_evict()
-    assert ('return', sandbox_id) in calls
+    assert ('checkpoint_destroyed', sandbox_id) in calls
     assert ('destroy', sandbox_id) not in calls
     lifecycle.restore()
     lifecycle.close()

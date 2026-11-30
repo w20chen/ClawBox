@@ -86,6 +86,74 @@ def test_low_pressure_no_leaf_scan(tmp_path, monkeypatch):
     assert (tmp_path/'tool'/'cpu.weight').read_text() == '100'
 
 
+def test_idle_cpu_wait_restores_before_tool_admission(tmp_path):
+    c, _ = control(tmp_path, options=PressureControlSpec(idle_cpu_weight=1))
+    c.event('s', 'model_start', 'm')
+    assert [(tmp_path/r/'cpu.weight').read_text() for r in ('runtime', 'tool')] == ['1', '1']
+    c.event('s', 'ready', 'e')
+    assert [(tmp_path/r/'cpu.weight').read_text() for r in ('runtime', 'tool')] == ['100', '100']
+    c.event('s', 'dependency_wait', 'e')
+    assert [(tmp_path/r/'cpu.weight').read_text() for r in ('runtime', 'tool')] == ['1', '1']
+    c.event('s', 'dependency_ready', 'e')
+    assert [(tmp_path/r/'cpu.weight').read_text() for r in ('runtime', 'tool')] == ['100', '100']
+    c.event('s', 'start', 'e')
+    c.event('s', 'model_start', 'm2')
+    assert [(tmp_path/r/'cpu.weight').read_text() for r in ('runtime', 'tool')] == ['100', '100']
+
+
+def test_idle_cpu_requires_all_pending_requests_to_be_deferred(tmp_path):
+    c, _ = control(tmp_path, options=PressureControlSpec(idle_cpu_weight=1))
+    c.event('s', 'ready', 'a')
+    c.event('s', 'dependency_wait', 'a')
+    c.event('s', 'ready', 'b')
+    assert (tmp_path/'tool'/'cpu.weight').read_text() == '100'
+    c.event('s', 'dependency_wait', 'b')
+    assert (tmp_path/'tool'/'cpu.weight').read_text() == '1'
+    c.event('s', 'dependency_ready', 'b')
+    c.event('s', 'start', 'b')
+    assert (tmp_path/'tool'/'cpu.weight').read_text() == '100'
+    c.event('s', 'complete', 'b')
+    assert (tmp_path/'tool'/'cpu.weight').read_text() == '1'
+    c.event('s', 'complete', 'a')
+    c.event('s', 'dependency_wait', 'a')
+    assert (tmp_path/'tool'/'cpu.weight').read_text() == '100'
+
+
+def test_idle_cpu_poll_does_not_rewrite_or_scan_and_close_restores(tmp_path, monkeypatch):
+    c, _ = control(tmp_path, options=PressureControlSpec(idle_cpu_weight=1))
+    c.event('s', 'model_start', 'm')
+    revisions = [v.control_revision for v in c.vms.values()]
+    monkeypatch.setattr(c, '_sample', lambda *_: pytest.fail('idle VM scan'))
+    c.poll()
+    c.poll()
+    assert [v.control_revision for v in c.vms.values()] == revisions
+    c.close()
+    assert [(tmp_path/r/'cpu.weight').read_text() for r in ('runtime', 'tool')] == ['100', '100']
+
+
+def test_idle_cpu_transition_and_new_generation_restore_priority(tmp_path):
+    c, _ = control(tmp_path, options=PressureControlSpec(idle_cpu_weight=1))
+    c.event('s', 'model_start', 'm')
+    c.transition('s', 'tool')
+    c.poll()
+    assert [(tmp_path/r/'cpu.weight').read_text() for r in ('runtime', 'tool')] == ['100', '100']
+    c.generation('s', 'tool', 'replacement')
+    c.poll()
+    assert (tmp_path/'tool'/'cpu.weight').read_text() == '1'
+    c.event('s', 'model_end', 'm')
+    c.event('s', 'model_start', 'm')
+    assert (tmp_path/'tool'/'cpu.weight').read_text() == '100'
+
+
+def test_idle_cpu_disabled_preserves_default_weight(tmp_path):
+    c, _ = control(tmp_path)
+    c.event('s', 'model_start', 'm')
+    c.event('s', 'ready', 'e')
+    c.event('s', 'dependency_wait', 'e')
+    c.poll()
+    assert [(tmp_path/r/'cpu.weight').read_text() for r in ('runtime', 'tool')] == ['100', '100']
+
+
 def test_slow_leaf_poll_does_not_block_other_session_creation(tmp_path, monkeypatch):
     c, d = control(tmp_path)
     c.event('s', 'ready', 'e')

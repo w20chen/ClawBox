@@ -115,6 +115,20 @@ hashes or overwrite frozen bundles; the recorded responses and times stay intact
 
 ## 1. Check the host
 
+To evaluate CPU competition from waiting VMs, edit a copy of the baseline and set
+`mechanisms.runtime.pressure_control.idle_cpu_weight: 1` (default `null`, disabled).
+Keep `agent.subagents: false` and `mechanisms.placement.cpu_qos_policy: off`.
+This lowers both Runtime and Tool group weights only during actual model waits
+or dependency-install gate waits with no executing or other ready Tool request.
+Response generation and admission restore the original weights before work
+resumes; the VMs remain alive and are not frozen. It does not change arrivals,
+dependency-install concurrency, CPU affinity, or memory admission.
+Use the host checks, `experiment qualify`, and `experiment launch` steps below
+with a new run ID. No host apply, image rebuild, or retraining is needed when
+the existing per-VM cgroup routing is verified. Compare full-window Tool and
+model delivery throughput and check `idle_cpu_weight_changed` events; do not
+interpret reduced idle CPU time alone as an application speedup.
+
 ```bash
 cd "$HOME/src/ClawBox"
 bash scripts/clawbox experiment host check "$HOME/.config/clawbox/host.yaml"
@@ -753,6 +767,26 @@ growth consumes the reserve. Use a new run ID. No host apply, image rebuild, or
 retraining is required. Confirm the chosen reserve against the run's peak WARM
 growth between samples before reducing it further.
 
+After checkpoint destroys a borrowed VM, its configured borrow reservation is
+retired; residual shared cache stays in the aggregate memory charge. Restore
+verifies the new VM's LOCAL placement. Deploy the updated worker with a new run
+ID for this behavior; no host apply or guest image rebuild is required.
+
+To evaluate partial RAM reclaim while retaining an idle VM, add
+`execution.idle_page_reclaim: {max_mib: 256, min_run_kib: 4, min_reclaimed_mib: 32}`
+to a baseline with `agent_and_tool` idle reclaim and incremental-cow COLD backing.
+Install the updated native Shim on an idle host using the installation workflow,
+then run the usual `clawbox experiment qualify --baseline BASELINE --workload WORKLOAD`
+and `clawbox experiment launch --baseline BASELINE --workload WORKLOAD` commands
+with a new run ID. Qualification must include `idle_page_reclaim_verified: true`.
+Inspect `idle_page_reclaimed` events: `rebased_bytes` is written/remapped data,
+whereas `observed_reclaimed_bytes` is net cgroup relief. Insufficient relief or
+continued pressure uses ordinary whole-VM checkpoint. Set the field to `null`
+for the control, retaining the same memory budget and native binary.
+The implementation selects large contiguous private ranges first and writes
+compact backing files. It limits mappings to the available VMA budget; a VM
+with no mapping headroom uses the ordinary checkpoint path.
+
 Keep `execution.control_timing_details: false` for normal throughput runs.
 Required traces, errors, resource measurements, and compact timings remain
 enabled; expensive diagnostic detail is opt-in.
@@ -931,6 +965,98 @@ AB/BA order, use `snapshot-storage reset-cache --apply` before every arm, and
 compare matching COLD generations. This gate intentionally changes when selected
 sessions checkpoint, so it isolates preparation/decompression from the demand
 path but is not production-throughput evidence.
+
+### Expendable WARM blocks with learned restore footprints
+
+Use this mode when the experiment studies bounded DRAM caching separately from
+authoritative snapshot placement. Keep checkpoint state on SSD and select the
+following fields in a copy of the baseline:
+
+```yaml
+mechanisms:
+  checkpoint:
+    storage: disk
+  restore:
+    promotion: 'off'
+execution:
+  snapshot_page_management:
+    mode: state_driven
+    runtime_trigger_event: prefill_start
+    tool_trigger_event: first_token
+    backend: warm_blocks
+    candidate_source: restore_resident
+    warm_cache_mib: 1024
+    warm_cache_vmm_binary: /data/cubelet/root/component_versions/cube-shim/v0.7.0-clawbox-standalone/bin/containerd-shim-cube-rs
+    observe_after_seconds: 1.0
+    prefetch_budget_mib: 1024
+    max_inflight_mib: 128
+    per_vm_prefetch_mib: 32
+    candidate_chunk_kib: 128
+```
+
+Set the binary path to the installed version on your host. The WARM pool must
+already be applied as NUMA-bound tmpfs with `noswap`; changing its size or NUMA
+node requires `experiment host apply`. Build the current native patch set using
+the installation walkthrough in [installation.md](installation.md). On an idle
+host, install just the resulting Shim with the maintained installer:
+
+```bash
+sudo bash scripts/install-incremental-cubesandbox.sh --shim-only \
+  "$CUBE_SOURCE/CubeShim/target/release/containerd-shim-cube-rs" \
+  "$INSTALLED_SHIM"
+bash scripts/clawbox --sudo experiment qualify \
+  --baseline baseline.yaml --workload workload.yaml --concurrency 2 \
+  --receipt qualification.json
+```
+
+`restore_resident` reuses observations only within the same VM lifecycle, across
+checkpoint generations. A new VM starts with lineage candidates even if another
+VM uses the same template. This avoids treating unrelated private guest addresses
+as a common working set. The observation remains a resident-page estimate, not
+page-access heat. To compare block sizes, set `candidate_chunk_kib` to `64` or
+`128` while keeping byte budgets fixed; small blocks can also hit
+`max_ranges_per_vm`, so report actual selected bytes. These selection changes need
+a new run ID and qualification, but no host apply, image rebuild or retraining.
+
+For page-sized selection with batched reads, use `backend: page_cache` and
+`candidate_source: restore_resident`, set `candidate_chunk_kib: 4` and
+`prefetch_merge_kib: 64`. Keep the same byte budgets and set
+`max_ranges_per_vm: 8192` to allow up to 32 MiB of 4 KiB candidates. Selection
+precedes merging: no unselected neighboring pages are read. Compare
+`selected_range_count` with `prepared_io_range_count` and `read_bytes`; fewer
+preparation calls do not establish fewer physical SSD reads or faster execution.
+After a footprint has been observed, only its addresses are intersected with the
+current lineage before constructing page candidates. Spare budget is not filled
+with unobserved pages. `profile_filtered_candidates` reports this path. This
+avoids enumerating every page of a multi-GiB snapshot for a small observed set.
+Before the first observation, this mode reports `working_set_unobserved`, performs
+no speculative reads, and learns the footprint after the normal demand restore.
+This still uses the present-PTE footprint rather than measured access frequency.
+Qualify this baseline using the command above before running a new experiment.
+For this mode, qualification records `merged-prefetch-proof.json` with actual
+preparation reads and cross-generation footprint reuse, alongside guest-state
+and Runtime RAM checks. This is functional evidence, not a throughput benchmark.
+
+The installer reports a backup and rollback command. Qualification checks actual
+WARM file mappings, Runtime RAM/PID survival, a mutation to zero pages, a second
+incremental checkpoint, then restore after removing the expendable copies.
+`warm-cache-proof.json` records these checks under the native snapshot probe.
+Normal session cleanup releases pins; successful arm cleanup removes its cache
+directory. Failed cleanup is reported and retains the evidence instead of
+crediting space that may still be mapped.
+After an interruption, `experiment abort RUN_ID` (or `experiment cleanup RUN_ID`
+after the worker has stopped) also removes that run's abandoned block-cache
+directory. It rejects still-mapped files or unexpected directory entries and
+preserves other runs' caches and authoritative snapshots outside the owned cleanup.
+
+The cache budget is part of the shared memory budget, not extra memory. Compare
+`backend: page_cache` and `backend: warm_blocks` with identical host budgets,
+reclaim policy and LLM timing configuration. Compare demand and ETA restore with
+the same cache backend to isolate scheduling. Inspect `cache_published_bytes`,
+native `memory.restore_warm_blocks`, `learned_selected_bytes`, cache eviction,
+`snapshot_working_set_observation`, response waiting, throughput and actual NUMA
+memory. Published/mapped bytes do not by themselves establish speedup or physical
+SSD reads saved. No image rebuild or ClawTune retraining is needed.
 
 ## 5. Validate, launch, and inspect
 
@@ -1893,3 +2019,111 @@ Runtime and their actual command restores Tool.
 
 See the [inference and GPU policy options](reference.md) for defaults and which
 changes require a new run, qualification, image build or retraining.
+
+To evaluate measured snapshot timing, merge the following into a **new copy** of
+your selected baseline. The initial 2/3-second budgets below are editable starting
+budgets per VM, not measured host performance. Replace them with qualification
+observations when available. Successful operations update the rolling estimates.
+Checkpoint and restore/readiness costs determine the minimum useful idle interval.
+Measured admission waiting advances the restore lead, but does not raise the reclaim
+threshold under pressure. This avoids retaining more idle VMs merely because restore
+admission is congested; it does not guarantee every restore finishes before demand.
+
+```yaml
+mechanisms:
+  idle_reclaim:
+    policy: gpu
+    scope: agent_and_tool
+    cost_aware: true
+  restore:
+    prewarm: eta
+    promotion: 'off'
+    timing:
+      initial_checkpoint_seconds: 2.0
+      initial_restore_seconds: 3.0
+      initial_queue_seconds: 0.0
+      safety_margin_seconds: 0.5
+      minimum_released_seconds: 1.0
+      sample_window: 32
+      quantile: 0.9
+      max_concurrent_prewarms: 2
+      prewarm_memory_budget_mib: 8192
+      poll_interval_seconds: 0.1
+```
+
+Choose the speculative memory budget to fit at least one intended VM pair within
+the existing host budget. It counts configured Runtime/Tool capacities and remains
+charged after early restore until the model response; a pair that cannot fit is
+restored on demand. Native phase signals alone never invent an ETA. Expired or
+unknown forecasts stop pending preparation until a fresh forecast arrives.
+
+To test whether restoration queueing can overlap model inference, set
+`mechanisms.restore.timing.admission_mode: queued` in a new baseline copy.
+The default `idle_only` waits for the compute domain's admission queue to empty
+before starting preparation. `queued` lets a due forecast join the existing
+restore admission queue while inference is still running; it does not grant
+memory or skip the ordinary admission checks. The prewarm concurrency and memory
+bounds also cover these queued preparations. A response arriving during a
+committed preparation waits for that same work; session/arm shutdown cancels an
+uncommitted memory wait. Native restore already in progress is not interrupted.
+Earlier speculative requests may delay later real demand or trigger pressure
+reclamation, so compare full-window throughput and demand latency against
+`prewarm: off` with the same resources and CPU policies. This mode has not yet
+demonstrated a global throughput improvement. Use a new run ID and qualification;
+no host apply, image rebuild or retraining is needed.
+
+Use the same saved machine environment in each fresh shell:
+
+```bash
+bash scripts/clawbox --machine-env "$MACHINE_ENV" experiment validate --baseline timing.yaml --workload workload.yaml
+bash scripts/clawbox --machine-env "$MACHINE_ENV" experiment plan --baseline timing.yaml --workload workload.yaml
+bash scripts/clawbox --machine-env "$MACHINE_ENV" --sudo experiment qualify --baseline timing.yaml --workload workload.yaml --concurrency 2 --receipt timing-qualification.json
+```
+
+Then use the normal launch/status/abort workflow above with a new run ID. Preserve
+the selected creation and GPU standards. For a mechanism comparison, use identical
+checkpoint gates and inputs in the reactive and timed arms; gate-induced timing
+is not production throughput evidence. Compare response-to-ready and first-Tool
+latency, early-residency cost and total memory. The qualification snapshot probe
+alone does not prove ETA dispatch coverage: confirm `snapshot_preparation_dispatch`
+and `snapshot_response_timing` in the real replay events. Keep `restore.timing: null`
+for the existing fixed-lead control; disable `cost_aware` independently for ablation.
+To retain conventional pressure-driven idle reclamation, set
+`idle_reclaim.policy: wait` and `idle_reclaim.cost_aware: false` while keeping
+`restore.prewarm: eta` and `restore.timing`. Adaptive preparation skips resident
+VM roles and rechecks residency before dispatch; a later eviction remains eligible.
+With `idle_reclaim.policy: wait`, response forecasts schedule preparation without
+adding extra pressure-reclaim sweeps; only the GPU reclaim policy rechecks
+eligibility on forecast changes.
+
+To avoid checkpointing Runtime immediately before it is needed, add
+`runtime_checkpoint: amortized` under `mechanisms.idle_reclaim` in the baseline
+above. Keep `scope: agent_and_tool`, `placement.resume_policy: home`, and the
+measured `restore.timing` configuration. Tool is reclaimed first; Runtime is
+retained if the response has arrived or a fresh forecast leaves insufficient
+time to cover its checkpoint, restore/readiness and minimum released interval.
+An unavailable forecast preserves ordinary reclamation. For an ablation using
+only actual response readiness, select `response_pending`; `always` is the default.
+Launch with the same documented `clawbox experiment launch --baseline ...
+--workload ... --run-id ... --detach` workflow and a new run ID; host apply,
+image rebuilding and retraining are unnecessary. Inspect `runtime_checkpoint_decision`
+alongside throughput, actual memory and checkpoint/restore service. Fewer snapshots
+alone do not prove a benefit. Explicit profile/qualification checkpoints still
+exercise both VMs.
+
+To study how long reclaimed memory stays available, set `order: next_use` in the
+same `idle_reclaim` block while retaining `policy: wait`. Reclamation still starts
+only on the ordinary pressure path, but prefers a candidate whose fresh predicted
+response is furthest away. If none has a usable forecast, LRU remains available.
+Keep `runtime_checkpoint` and all resource budgets fixed when isolating this
+ranking change. Use the same launch command and a new run ID; inspect checkpoint
+frequency, restore latency and full-window throughput together.
+
+The maintained native Shim allows up to 60 seconds for the guest container RPC
+when restoring an existing task snapshot; ordinary template creation keeps its
+10-second limit. Install the rebuilt Shim before qualification; guest templates
+do not need rebuilding. Keep the enclosing `execution.cube_request_timeout_seconds`
+above this limit (default 130 seconds). This is a deadline, not a delay or a retry.
+If preparation fails, inspect `snapshot_preparation_failed` for the session,
+request and original exception chain. The run still fails; preparation errors
+are not treated as successful cache misses.

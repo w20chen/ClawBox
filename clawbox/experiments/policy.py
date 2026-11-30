@@ -15,10 +15,12 @@ from typing import Any, Protocol
 
 from .spec import EvictionPolicy, PolicySpec, ReclamationPolicy, RestorePolicy
 from .spec_types import SnapshotTier
-from .admission import DemandLedger
+from .admission import DemandLedger, AdmissionCancelled, admission_cancellation
 from .snapshot_pool import WarmCapacityError
+from .snapshot_timing import PreparationQueue, SnapshotCostModel
 
 MIB = 1024 * 1024
+_PAGE_RECLAIM_SLOT = Lock()  # bound the temporary private-page writeback copy across domains
 
 
 class Pausable(Protocol):
@@ -39,6 +41,8 @@ class ModelWait:
     gpu_prewarm_requested: bool = False
     gpu_prewarm_started: bool = False
     gpu_prewarm_complete: bool = False
+    prewarm_started_at: float | None = None
+    prewarm_ready_at: float | None = None
     gpu_signal_sequences: dict[str, int] = field(default_factory=dict)
 
 
@@ -60,6 +64,9 @@ class SessionState:
     shared_runtime: bool = False
     snapshot_next_use_revision: int = 0
     snapshot_ready: Callable[[], None] | None = None
+    runtime_checkpoint_decision: dict | None = None
+    snapshot_victim_selection: dict | None = None
+    page_reclaimed_waits: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,7 +113,8 @@ class PolicyEventExecutor:
     """Per-arm executor with a single-flight edge-triggered work path."""
 
     def __init__(self, *, workers: int = 4,
-                 on_failure: Callable[[dict[str, object]], None] | None = None) -> None:
+                 on_failure: Callable[[dict[str, object]], None] | None = None,
+                 preparation_spec=None, preparation_emit=None) -> None:
         self._executor = ThreadPoolExecutor(
             max_workers=max(1, workers), thread_name_prefix="policy-event"
         )
@@ -117,6 +125,8 @@ class PolicyEventExecutor:
         self.submitted_count = 0
         self.coalesced_count = 0
         self.executed_count = 0
+        self.preparation = (PreparationQueue(preparation_spec, emit=preparation_emit)
+                            if preparation_spec is not None else None)
 
     def submit(self, operation: Callable[..., object], *args: object, **kwargs: object):
         # ThreadPoolExecutor.submit only enqueues work; callers are never
@@ -187,6 +197,8 @@ class PolicyEventExecutor:
         return type(key).__name__
 
     def check(self) -> None:
+        if self.preparation is not None:
+            self.preparation.check()
         with self._lock:
             failure = self._failures[0] if self._failures else None
         if failure is not None:
@@ -200,9 +212,12 @@ class PolicyEventExecutor:
                 "executed": self.executed_count,
                 "active_keys": len(self._coalesced),
                 "failures": len(self._failures),
+                **({'preparation': self.preparation.metrics()} if self.preparation else {}),
             }
 
     def close(self, *, wait: bool = True) -> None:
+        if self.preparation is not None:
+            self.preparation.close(wait=wait)
         self._executor.shutdown(wait=wait, cancel_futures=not wait)
 
 
@@ -217,6 +232,8 @@ class PolicyCoordinator:
                  startup_headroom_mib: int = 0,
                  os_managed_lifecycle: bool = False,
                  resident_capacity_accounting: bool = False,
+                 idle_page_reclaim=None,
+                 on_page_reclaim=None,
                  demand_ledger: DemandLedger | None = None,
                  demand_scope: str = "local",
                  reclaim_cache: Callable[[], None] | None = None,
@@ -226,6 +243,8 @@ class PolicyCoordinator:
                  ] | None = None,
                  ) -> None:
         self.policy = policy
+        self.idle_page_reclaim = idle_page_reclaim
+        self.on_page_reclaim = on_page_reclaim
         self.os_managed_lifecycle = os_managed_lifecycle
         self.resident_capacity_accounting = resident_capacity_accounting
         self._resident_capacity_claims: dict[str, int] = {}
@@ -289,6 +308,89 @@ class PolicyCoordinator:
         self._gpu_policy_log_suppressed_total = 0
         self._gpu_pressure_recheck_count = 0
         self._gpu_progress_notification_count = 0
+        self.snapshot_costs = SnapshotCostModel(policy.snapshot_timing) if policy.snapshot_timing else None
+        self._restore_cost_keys: dict[tuple[str, str], tuple] = {}
+
+    def snapshot_cost_key(self, session_id: str, role: str, *, tier=None) -> tuple:
+        state = self._sessions[session_id]
+        vm = state.lifecycle if role == 'tool' else state.runtime_lifecycle
+        tier = tier or getattr(vm, '_snapshot_tier', None) or getattr(vm, 'default_snapshot_tier', None)
+        return (role, getattr(vm, 'template', ''), getattr(vm, 'configured_memory_bytes', 0),
+                getattr(vm, 'snapshot_compression', 'none'), getattr(tier, 'value', tier) or 'cold')
+
+    def observe_restore_cost(self, session_id, role, key, service_seconds, queue_seconds):
+        if self.snapshot_costs is not None:
+            self.snapshot_costs.observe(key, 'restore', service_seconds)
+            self.snapshot_costs.observe(key, 'queue', queue_seconds)
+            with self._condition:
+                self._restore_cost_keys[session_id, role] = key
+
+    def observe_restore_ready(self, session_id, role, seconds):
+        if self.snapshot_costs is not None:
+            with self._condition:
+                key = self._restore_cost_keys.pop((session_id, role), None)
+            if key is not None:
+                self.snapshot_costs.observe(key, 'ready', seconds)
+
+    def _snapshot_budget(self, state: SessionState, *, reclaim=False) -> dict:
+        config = self.policy.snapshot_timing
+        if config is None:
+            return {'lead_seconds': self.policy.gpu_prewarm_lead_seconds,
+                    'reclaim_threshold_seconds': self.policy.gpu_reclaim_min_remaining_seconds}
+        checkpoint = restore = queue = 0.
+        estimates = []
+        memory_mib = 0
+        roles = [('tool', state.lifecycle)]
+        if self.policy.runtime_snapshot and not state.shared_runtime and state.runtime_lifecycle is not None:
+            roles.append(('runtime', state.runtime_lifecycle))
+        for role, vm in roles:
+            if not reclaim and vm.resident and not state.eviction_in_progress:
+                continue
+            key = self.snapshot_cost_key(state.session_id, role)
+            values = {op: self.snapshot_costs.estimate(key, op)
+                      for op in ('checkpoint', 'restore', 'ready', 'queue')}
+            checkpoint += values['checkpoint'][0]
+            restore += values['restore'][0] + values['ready'][0]
+            queue += values['queue'][0]
+            memory_mib += math.ceil((getattr(vm, 'configured_memory_bytes', 0) or 0) / MIB)
+            estimates.append({'role': role, 'tier': key[-1],
+                              'seconds': {k: v[0] for k, v in values.items()},
+                              'samples': {k: v[1] for k, v in values.items()}})
+        lead = restore + queue + config.safety_margin_seconds
+        return {'checkpoint_seconds': checkpoint, 'restore_seconds': restore,
+                'queue_seconds': queue, 'margin_seconds': config.safety_margin_seconds,
+                'lead_seconds': lead, 'reservation_mib': memory_mib, 'estimates': estimates,
+                'reclaim_threshold_seconds': max(self.policy.gpu_reclaim_min_remaining_seconds,
+                    # Admission congestion is endogenous to memory pressure. It
+                    # advances restore preparation, but must not make that same
+                    # pressure suppress the idle reclaim needed to relieve it.
+                    checkpoint + restore + config.safety_margin_seconds
+                    + config.minimum_released_seconds)}
+
+    def prewarm_plan(self, session_id: str, wait_id: str) -> dict | None:
+        """Read-only scheduling probe. Actual claims revalidate before restore."""
+        with self._condition:
+            state = self._sessions.get(session_id)
+            wait = state.model_waits.get(wait_id) if state is not None else None
+            if wait is None or state.tool_active or state.response_ready:
+                return None
+            remaining = self._gpu_response_remaining(wait, time.monotonic())
+            if remaining is None:
+                return None
+            budget = self._snapshot_budget(state)
+            # Completed preparations keep their queue reservation until the
+            # response consumes them; resident requests with no work do not.
+            if (self.snapshot_costs is not None and not budget['estimates']
+                    and not wait.gpu_prewarm_complete):
+                return None
+            admission_mode = (self.policy.snapshot_timing.admission_mode
+                              if self.policy.snapshot_timing is not None else 'idle_only')
+            return {**budget, 'remaining_seconds': remaining,
+                    'slack_seconds': remaining - budget['lead_seconds'],
+                    'complete': wait.gpu_prewarm_complete,
+                    'admission_mode': admission_mode,
+                    'blocked': (bool(self._waiters) and admission_mode == 'idle_only')
+                               or state.eviction_in_progress or state.migration_in_progress}
 
     def set_new_session_admission_blocked(self, blocked: bool) -> None:
         """Latch only new VM-pair admission; existing sessions must make progress."""
@@ -376,7 +478,7 @@ class PolicyCoordinator:
                 wait.gpu_signal_sequences[engine] = sequence
             now = time.monotonic()
             previous_remaining = self._gpu_response_remaining(wait, now)
-            previously_protected = self._gpu_prewarm_protected(wait, now)
+            previously_protected = self._gpu_prewarm_protected(wait, now, state)
             previously_requested = wait.gpu_prewarm_requested
             # Native queue refreshes and response forecasts are independent
             # streams. Alternating message names do not mean the request changed
@@ -411,8 +513,10 @@ class PolicyCoordinator:
                 # must not imply completion of the logical request.
                 wait.gpu_response_estimate_s = None
             remaining = self._gpu_response_remaining(wait, now)
+            budget = self._snapshot_budget(state)
             due = (self.policy.gpu_prewarm == "eta" and remaining is not None
-                   and remaining <= self.policy.gpu_prewarm_lead_seconds)
+                   and (self.snapshot_costs is None or bool(budget['estimates']))
+                   and remaining <= budget['lead_seconds'])
             wait.gpu_prewarm_requested = due
             result["should_prewarm"] = due and not wait.gpu_prewarm_complete
             result["prewarm_trigger"] = "response_forecast" if due else None
@@ -424,15 +528,20 @@ class PolicyCoordinator:
             ) if pair_remaining is not None else None
             state.snapshot_next_use_revision += 1
             next_use_revision = state.snapshot_next_use_revision
-            threshold = self.policy.gpu_reclaim_min_remaining_seconds
+            threshold = (self._snapshot_budget(state, reclaim=True)['reclaim_threshold_seconds']
+                         if self.policy.snapshot_cost_aware_reclaim else self.policy.gpu_reclaim_min_remaining_seconds)
             previously_reclaimable = (not previously_protected and previous_remaining is not None
                                      and previous_remaining >= threshold)
-            reclaimable = (not self._gpu_prewarm_protected(wait, now) and remaining is not None
+            reclaimable = (not self._gpu_prewarm_protected(wait, now, state) and remaining is not None
                            and remaining >= threshold)
             eligibility_changed = previously_reclaimable != reclaimable
-            protection_changed = previously_protected != self._gpu_prewarm_protected(wait, now)
-            should_recheck_pressure = phase == "response_forecast" and (
-                phase_changed or eligibility_changed)
+            protection_changed = previously_protected != self._gpu_prewarm_protected(wait, now, state)
+            # A forecast changes reclaim eligibility only for GPU-aware
+            # reclamation. ETA preparation with wait-aware reclaim must not
+            # add token-driven eviction sweeps to the normal pressure path.
+            should_recheck_pressure = (
+                self.policy.eviction is EvictionPolicy.GPU_AWARE_PRESSURE
+                and phase == "response_forecast" and (phase_changed or eligibility_changed))
             frequent = phase in {"queued", "response_forecast"}
             should_log = (not frequent or phase_changed or eligibility_changed or protection_changed
                           or due or now - self._gpu_last_queued_log_monotonic_s >= 1.)
@@ -457,7 +566,9 @@ class PolicyCoordinator:
                         "should_log": should_log,
                         "queued_observations_suppressed": suppressed,
                         "estimated_response_remaining_seconds": remaining,
-                        "prewarm_requested": wait.gpu_prewarm_requested}
+                        "prewarm_requested": wait.gpu_prewarm_requested,
+                        **({'snapshot_budget': budget, 'reclaim_threshold_seconds': threshold}
+                           if self.snapshot_costs is not None else {})}
         # Keep per-VM metadata publication out of the global progress lock.
         # A busy checkpoint must not stall signal handling for every session.
         self._publish_snapshot_next_use(
@@ -487,12 +598,22 @@ class PolicyCoordinator:
                 if wait is None or state.tool_active or wait.gpu_prewarm_complete:
                     return False
                 remaining = self._gpu_response_remaining(wait, time.monotonic())
-                if (not wait.gpu_prewarm_requested or remaining is None
-                        or remaining > self.policy.gpu_prewarm_lead_seconds):
+                budget = self._snapshot_budget(state)
+                if self.snapshot_costs is not None and not budget['estimates']:
+                    return False
+                lead = budget['lead_seconds']
+                if ((not wait.gpu_prewarm_requested and self.snapshot_costs is None) or remaining is None
+                        or remaining > lead):
+                    return False
+                if self.snapshot_costs is not None and (
+                        state.response_ready or (self._waiters
+                            and self.policy.snapshot_timing.admission_mode == 'idle_only')):
                     return False
                 if not state.eviction_in_progress and not state.migration_in_progress:
                     if claim:
                         wait.gpu_prewarm_started = True
+                        if wait.prewarm_started_at is None:
+                            wait.prewarm_started_at = time.monotonic()
                     return True
                 if claim:
                     return False
@@ -504,6 +625,7 @@ class PolicyCoordinator:
             wait = state.model_waits.get(wait_id) if state else None
             if wait is not None:
                 wait.gpu_prewarm_complete = True
+                wait.prewarm_ready_at = time.monotonic()
 
     def _gpu_response_remaining(self, state: ModelWait, now: float) -> float | None:
         if state.gpu_response_estimate_s is None or state.gpu_response_observed_monotonic_s is None:
@@ -517,16 +639,35 @@ class PolicyCoordinator:
         values = []
         for wait in state.model_waits.values():
             remaining = self._gpu_response_remaining(wait, now)
-            if remaining is None or self._gpu_prewarm_protected(wait, now):
+            if remaining is None or self._gpu_prewarm_protected(wait, now, state):
                 return None
             values.append(remaining)
         return min(values) if values else None
 
-    def _gpu_prewarm_protected(self, wait: ModelWait, now: float) -> bool:
+    def _gpu_prewarm_protected(self, wait: ModelWait, now: float, state: SessionState | None = None) -> bool:
         remaining = self._gpu_response_remaining(wait, now)
+        lead = (self._snapshot_budget(state)['lead_seconds'] if state is not None
+                else self.policy.gpu_prewarm_lead_seconds)
         return wait.gpu_prewarm_started or (
             self.policy.gpu_prewarm == "eta" and remaining is not None
-            and remaining <= self.policy.gpu_prewarm_lead_seconds)
+            and remaining <= lead)
+
+    def snapshot_wait_outcome(self, session_id: str, wait_id: str) -> dict:
+        with self._condition:
+            state = self._sessions[session_id]
+            wait = state.model_waits.get(wait_id)
+            if wait is None:
+                return {}
+            now = time.monotonic()
+            predicted = (wait.gpu_response_observed_monotonic_s + wait.gpu_response_estimate_s
+                         if wait.gpu_response_estimate_s is not None else None)
+            return {'prewarm_started': wait.prewarm_started_at is not None,
+                    'prewarm_ready_before_response': wait.prewarm_ready_at is not None,
+                    'ready_lead_seconds': max(0., now - wait.prewarm_ready_at) if wait.prewarm_ready_at is not None else None,
+                    'preparation_overlap_seconds': max(0., min(now, wait.prewarm_ready_at or now) - wait.prewarm_started_at)
+                        if wait.prewarm_started_at is not None else 0.,
+                    'last_forecast_error_seconds': now - predicted if predicted is not None else None,
+                    'forecast_information': 'recorded_current_call_output_length'}
 
     def _publish_snapshot_next_use(
         self, state: SessionState, deadline: float | None, revision: int,
@@ -561,6 +702,9 @@ class PolicyCoordinator:
         with self._condition:
             self._sessions.pop(session_id, None)
             self._memory_samples.pop(session_id, None)
+            for key in list(self._restore_cost_keys):
+                if key[0] == session_id:
+                    self._restore_cost_keys.pop(key)
             for key in list(self.demand.claims):
                 if key[0] == session_id:
                     self.demand.release(key)
@@ -1354,6 +1498,9 @@ class PolicyCoordinator:
                     tuple[int, int] | None, tuple[int, int] | None, dict | None,
                 ] | None = None) -> float:
         started = time.monotonic()
+        cancelled = admission_cancellation()
+        if cancelled is not None and cancelled():
+            raise AdmissionCancelled(f"preparation stopped before admission for {session_id}")
         amount = amount_mib * MIB
         total = (amount_mib if total_mib is None else total_mib) * MIB
         if self.os_managed_lifecycle and wait_class == "create":
@@ -1400,6 +1547,8 @@ class PolicyCoordinator:
                 )
             try:
                 while True:
+                    if cancelled is not None and cancelled():
+                        raise AdmissionCancelled(f"preparation stopped during admission for {session_id}")
                     if self._cache_reclaim_error is not None:
                         raise RuntimeError("LOCAL cache reclamation failed") from self._cache_reclaim_error
                     # Existing sessions must be able to finish and free memory
@@ -1529,7 +1678,7 @@ class PolicyCoordinator:
                     # avoids waking hundreds of followers every 200 ms.
                     wait_seconds = (
                         min(0.2, remaining) if remaining is not None else 0.2
-                    ) if can_attempt else remaining
+                    ) if can_attempt or cancelled is not None else remaining
                     event = self._waiter_events[ticket]
                     event.clear()
                     lock_state = self._condition._release_save()
@@ -1552,6 +1701,8 @@ class PolicyCoordinator:
                         )
                     finally:
                         self._condition._acquire_restore(lock_state)
+                if cancelled is not None and cancelled():
+                    raise AdmissionCancelled(f"preparation stopped before memory commit for {session_id}")
                 with span('admission.commit', wait_class=wait_class):
                     self._waiters.remove(ticket)
                     self._waiter_requests.pop(ticket, None)
@@ -1840,10 +1991,12 @@ class PolicyCoordinator:
                     # generation count. It still uses the ordinary pair fence,
                     # reservations and lifecycle path; only victim ranking is bypassed.
                     victim.eviction_in_progress = True
+                    victim.snapshot_victim_selection = None
             if victim is None:
                 return False
-            # Once claimed, response delivery and Tool start wait for the whole
-            # pair. Do not change scope halfway through when a response arrives.
+            # Response delivery and Tool start remain fenced until release.
+            # Optional Runtime revalidation may retain the resident Runtime;
+            # it never publishes the response while Tool is checkpointing.
             runtime = (victim.runtime_lifecycle if self.policy.runtime_snapshot and not victim.shared_runtime
                        and bool(victim.model_waits) and not victim.response_ready
                        and victim.runtime_lifecycle is not None
@@ -1851,7 +2004,35 @@ class PolicyCoordinator:
         capacity_skipped = False
         reservations_ready = False
         paused = 0
+        checkpoint_started = time.monotonic()
+        victim.runtime_checkpoint_decision = None
+        page_reclaimed = False
         try:
+            waits = tuple(sorted(victim.model_waits))
+            if (self.idle_page_reclaim is not None and profile_session_id is None
+                    and waits and victim.page_reclaimed_waits != waits
+                    and _PAGE_RECLAIM_SLOT.acquire(blocking=False)):
+                try:
+                    victim.page_reclaimed_waits = waits
+                    if runtime is not None and victim.pair_before_pause is not None:
+                        victim.pair_before_pause()
+                    reports = []
+                    for vm in (victim.lifecycle, runtime):
+                        if vm is not None:
+                            reports.append(dict(role=vm.role, **vm.reclaim_idle_pages(self.idle_page_reclaim)))
+                    reclaimed = sum(r['observed_reclaimed_bytes'] for r in reports)
+                    written = sum(r['native']['rebased_bytes'] for r in reports)
+                    page_reclaimed = written > 0 and reclaimed >= self.idle_page_reclaim.min_reclaimed_mib * MIB
+                    if self.on_page_reclaim is not None:
+                        self.on_page_reclaim(dict(event='idle_page_reclaimed', session_id=victim.session_id,
+                            reports=reports, sufficient=page_reclaimed, reason=reason,
+                            victim_selection=victim.snapshot_victim_selection))
+                    if page_reclaimed:
+                        return True
+                    # Insufficient physical relief: perform the ordinary whole-VM
+                    # checkpoint below. No fallback is permitted on an API failure.
+                finally:
+                    _PAGE_RECLAIM_SLOT.release()
             with checkpoint_reservations((victim.lifecycle, runtime), tier) as tier:
                 reservations_ready = True
                 # Validate and fence Runtime before checkpointing either half
@@ -1861,12 +2042,28 @@ class PolicyCoordinator:
                     victim.pair_before_pause()
                 tool_elapsed = (victim.lifecycle.checkpoint_and_evict()
                                 if tier is None else victim.lifecycle.checkpoint_and_evict(tier=tier))
+                tool_checkpoint_cost = time.monotonic() - checkpoint_started
                 runtime_elapsed = None
+                runtime_checkpoint_started = time.monotonic()
+                if (runtime is not None and profile_session_id is None
+                        and self.policy.runtime_checkpoint != 'always'):
+                    with self._condition:
+                        decision = self._runtime_checkpoint_decision_locked(victim)
+                        victim.runtime_checkpoint_decision = decision
+                    if not decision['checkpoint']:
+                        runtime = None
                 if runtime is not None:
                     if victim.runtime_before_pause is not None:
                         victim.runtime_before_pause()
                     runtime_elapsed = (runtime.checkpoint_and_evict() if tier is None
                                        else runtime.checkpoint_and_evict(tier=tier))
+                if self.snapshot_costs is not None:
+                    for role, elapsed, cost in (
+                            ('tool', tool_elapsed, tool_checkpoint_cost),
+                            ('runtime', runtime_elapsed, time.monotonic() - runtime_checkpoint_started)):
+                        if elapsed is not None:
+                            self.snapshot_costs.observe(self.snapshot_cost_key(victim.session_id, role),
+                                                        'checkpoint', max(elapsed, cost))
             paused = sum(v is not None for v in (tool_elapsed, runtime_elapsed))
             with self._condition:
                 self.pause_count += paused
@@ -1887,10 +2084,41 @@ class PolicyCoordinator:
         finally:
             with self._condition:
                 self.release_victim(victim)
-                if capacity_skipped:
+                if capacity_skipped or page_reclaimed:
                     victim.eviction_eligible = not victim.tool_active and not victim.response_ready
+                    if page_reclaimed:
+                        victim.last_used = time.monotonic()
             if paused and victim.snapshot_ready is not None:
                 victim.snapshot_ready()
+
+    def _runtime_checkpoint_decision_locked(self, state: SessionState) -> dict:
+        """Recheck the second VM after Tool checkpoint, without undoing Tool reclaim.
+
+        Admission and the pair fence stay unchanged. Unknown/expired forecasts
+        permit ordinary reclamation; congestion is not included in the cost gate.
+        """
+        decision = dict(policy=self.policy.runtime_checkpoint, checkpoint=True,
+                        reason='response_pending', remaining_seconds=None,
+                        threshold_seconds=None)
+        if state.response_ready or not state.model_waits:
+            return {**decision, 'checkpoint': False, 'reason': 'response_already_ready'}
+        if self.policy.runtime_checkpoint == 'amortized':
+            now = time.monotonic()
+            values = [self._gpu_response_remaining(w, now) for w in state.model_waits.values()]
+            # A single imminent response is enough to need Runtime, even if
+            # another concurrent request has no usable forecast.
+            remaining = min((v for v in values if v is not None), default=None)
+            key = self.snapshot_cost_key(state.session_id, 'runtime')
+            cost = sum(self.snapshot_costs.estimate(key, op)[0]
+                       for op in ('checkpoint', 'restore', 'ready'))
+            config = self.policy.snapshot_timing
+            threshold = cost + config.safety_margin_seconds + config.minimum_released_seconds
+            decision.update(remaining_seconds=remaining, threshold_seconds=threshold)
+            if remaining is None:
+                decision['reason'] = 'forecast_unavailable'
+            elif remaining <= threshold:
+                decision.update(checkpoint=False, reason='insufficient_residency_window')
+        return decision
 
     def materialize(self, session_id: str, amount_mib: int,
                     operation: Callable[[], float], timeout_s: float) -> tuple[float, float]:
@@ -1941,7 +2169,7 @@ class PolicyCoordinator:
                       if state.session_id != exclude and state.eviction_eligible
                       and not state.eviction_in_progress and not state.migration_in_progress
                       and not state.tool_active
-                      and not any(self._gpu_prewarm_protected(w, time.monotonic())
+                      and not any(self._gpu_prewarm_protected(w, time.monotonic(), state)
                                   for w in state.model_waits.values())
                       and state.lifecycle.resident]
         if self.policy.eviction in {
@@ -1950,19 +2178,42 @@ class PolicyCoordinator:
             # GPU-aware selection additionally requires a fresh response forecast.
             candidates = [state for state in candidates
                           if bool(state.model_waits) and not state.response_ready]
+        if self.idle_page_reclaim is not None:
+            untried = [s for s in candidates if s.page_reclaimed_waits != tuple(sorted(s.model_waits))]
+            if untried:
+                candidates = untried
         if self.policy.eviction is EvictionPolicy.GPU_AWARE_PRESSURE:
             now = time.monotonic()
             estimates = [(self._pair_response_remaining(state, now), state)
                          for state in candidates]
             eligible = [(remaining, state) for remaining, state in estimates
                         if remaining is not None and remaining > 0
-                        and remaining >= self.policy.gpu_reclaim_min_remaining_seconds]
-            return max(eligible, key=lambda item: (item[0], -item[1].last_used),
+                        and remaining >= (self._snapshot_budget(state, reclaim=True)['reclaim_threshold_seconds']
+                            if self.policy.snapshot_cost_aware_reclaim else self.policy.gpu_reclaim_min_remaining_seconds)]
+            return max(eligible, key=lambda item: (
+                item[0] - (self._snapshot_budget(item[1], reclaim=True)['reclaim_threshold_seconds']
+                           if self.policy.snapshot_cost_aware_reclaim else 0.), -item[1].last_used),
                        default=(None, None))[1]
+        if self.policy.snapshot_victim_order == 'next_use':
+            # Order the same safe candidate set; never withhold reclamation
+            # because a signal is missing. No token-driven pressure sweeps.
+            now = time.monotonic()
+            ranked = [(self._pair_response_remaining(state, now), state)
+                      for state in candidates]
+            known = [(remaining, state) for remaining, state in ranked
+                     if remaining is not None and remaining > 0]
+            if known:
+                return max(known, key=lambda item: (item[0], -item[1].last_used))[1]
         return min(candidates, key=lambda state: state.last_used, default=None)
 
     def _claim_victim_locked(self, *, exclude: str) -> SessionState | None:
         victim = self._select_victim_locked(exclude=exclude)
         if victim is not None:
+            now = time.monotonic()
+            victim.snapshot_victim_selection = ({
+                'order': 'next_use', 'claimed_monotonic_s': now,
+                'predicted_response_remaining_seconds': self._pair_response_remaining(victim, now),
+                'request_ids': list(victim.model_waits),
+            } if self.policy.snapshot_victim_order == 'next_use' else None)
             victim.eviction_in_progress = True
         return victim

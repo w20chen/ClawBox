@@ -569,11 +569,29 @@ class SnapshotCheckpointGateSpec(StrictFrozenModel):
         return self
 
 
+class IdlePageReclaimSpec(StrictFrozenModel):
+    max_mib: int = Field(default=256, ge=1, strict=True)
+    min_run_kib: int = Field(default=4, ge=4, strict=True)
+    min_reclaimed_mib: int = Field(default=32, ge=1, strict=True)
+
+    @model_validator(mode='after')
+    def valid_limits(self):
+        if self.min_run_kib % 4 or self.min_run_kib > self.max_mib * 1024:
+            raise ValueError('idle_page_reclaim.min_run_kib must be 4 KiB aligned and fit max_mib')
+        if self.min_reclaimed_mib > self.max_mib:
+            raise ValueError('idle_page_reclaim.min_reclaimed_mib must not exceed max_mib')
+        return self
+
+
 class SnapshotPageManagementSpec(StrictFrozenModel):
     """Bounded snapshot preparation of authoritative shared-lineage ranges."""
 
     mode: Literal["gpu_event", "state_driven"] = "gpu_event"
-    candidate_source: Literal["shared_lineage"] = "shared_lineage"
+    candidate_source: Literal["shared_lineage", "restore_resident"] = "shared_lineage"
+    backend: Literal["page_cache", "warm_blocks"] = "page_cache"
+    warm_cache_mib: int = Field(default=1024, ge=1)
+    warm_cache_vmm_binary: str | None = None
+    observe_after_seconds: float = Field(default=1.0, gt=0, allow_inf_nan=False)
     trigger_event: Literal["queued", "prefill_start"] = "prefill_start"
     runtime_trigger_event: Literal["queued", "prefill_start", "first_token"] = "prefill_start"
     tool_trigger_event: Literal["queued", "prefill_start", "first_token", "disabled"] = "first_token"
@@ -583,6 +601,7 @@ class SnapshotPageManagementSpec(StrictFrozenModel):
     max_inflight_mib: int = Field(default=128, ge=1)
     io_workers: int = Field(default=2, ge=1, le=32)
     candidate_chunk_kib: int = Field(default=128, ge=4, le=4096)
+    prefetch_merge_kib: int | None = Field(default=None, ge=4, le=4096)
     batch_window_milliseconds: float = Field(
         default=25.0, ge=0, le=1000, allow_inf_nan=False,
     )
@@ -596,6 +615,15 @@ class SnapshotPageManagementSpec(StrictFrozenModel):
 
     @model_validator(mode="after")
     def valid_budgets(self):
+        if self.prefetch_merge_kib is not None:
+            if self.backend != "page_cache" or self.candidate_source != "restore_resident":
+                raise ValueError("prefetch_merge_kib requires page_cache and restore_resident")
+            if (self.prefetch_merge_kib % 4
+                    or self.prefetch_merge_kib < self.candidate_chunk_kib
+                    or self.prefetch_merge_kib > self.max_inflight_mib * 1024):
+                raise ValueError("prefetch_merge_kib must be 4 KiB aligned, at least candidate_chunk_kib and within max_inflight_mib")
+        if self.backend == "warm_blocks" and not self.warm_cache_vmm_binary:
+            raise ValueError("warm_blocks requires warm_cache_vmm_binary pointing to the installed patched shim")
         if self.candidate_chunk_kib % 4 or self.candidate_chunk_kib & (self.candidate_chunk_kib - 1):
             raise ValueError(
                 "snapshot_page_management.candidate_chunk_kib must be a 4 KiB-aligned power of two"
@@ -608,6 +636,8 @@ class SnapshotPageManagementSpec(StrictFrozenModel):
             raise ValueError(
                 "snapshot_page_management.max_inflight_mib exceeds prefetch_budget_mib"
             )
+        if self.candidate_chunk_kib > self.max_inflight_mib * 1024:
+            raise ValueError("snapshot page candidate chunk exceeds max_inflight_mib")
         return self
 
 
@@ -744,6 +774,7 @@ class ExecutionSpec(StrictFrozenModel):
     snapshot_page_profile: SnapshotPageProfileSpec | None = None
     snapshot_checkpoint_gate: SnapshotCheckpointGateSpec | None = None
     snapshot_page_management: SnapshotPageManagementSpec | None = None
+    idle_page_reclaim: IdlePageReclaimSpec | None = None
     snapshot_branching: SnapshotBranchingSpec | None = None
     tool_placement: ToolPlacementStudySpec | None = None
     randomized_order: bool = True
@@ -871,6 +902,7 @@ class ExecutionSpec(StrictFrozenModel):
 
 
 class PressureControlSpec(StrictFrozenModel):
+    idle_cpu_weight: int | None = Field(default=None, ge=1, lt=100)
     release_history_samples: int = Field(default=3, ge=3, le=8)
     release_forecast_ttl_factor: float = Field(default=3., gt=1, allow_inf_nan=False)
     psi_ratio: float = Field(default=.10, gt=0, le=1, allow_inf_nan=False)
@@ -1061,6 +1093,22 @@ class ResourcesSpec(StrictFrozenModel):
         return self
 
 
+class SnapshotTimingSpec(StrictFrozenModel):
+    """Explicit bootstrap budgets; observations replace them within each arm."""
+
+    initial_checkpoint_seconds: float = Field(gt=0, allow_inf_nan=False)
+    initial_restore_seconds: float = Field(gt=0, allow_inf_nan=False)
+    initial_queue_seconds: float = Field(default=0., ge=0, allow_inf_nan=False)
+    admission_mode: Literal['idle_only', 'queued'] = 'idle_only'
+    safety_margin_seconds: float = Field(default=.5, ge=0, allow_inf_nan=False)
+    minimum_released_seconds: float = Field(default=1., ge=0, allow_inf_nan=False)
+    sample_window: int = Field(default=32, ge=1, le=1024)
+    quantile: float = Field(default=.9, gt=0, le=1, allow_inf_nan=False)
+    max_concurrent_prewarms: int = Field(default=2, ge=1, le=64)
+    prewarm_memory_budget_mib: int = Field(gt=0)
+    poll_interval_seconds: float = Field(default=.1, ge=.01, le=5, allow_inf_nan=False)
+
+
 class PolicySpec(StrictFrozenModel):
     name: str = Field(min_length=1, pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
     deployment: Literal["managed", "os-default"] = "managed"
@@ -1081,11 +1129,17 @@ class PolicySpec(StrictFrozenModel):
     gpu_signal_max_age_seconds: float = Field(default=5.0, gt=0, allow_inf_nan=False)
     gpu_prewarm: Literal['off', 'eta'] = 'off'
     gpu_prewarm_lead_seconds: float = Field(default=2., gt=0, allow_inf_nan=False)
+    snapshot_cost_aware_reclaim: bool = False
+    runtime_checkpoint: Literal['always', 'response_pending', 'amortized'] = 'always'
+    snapshot_victim_order: Literal['lru', 'next_use'] = 'lru'
+    snapshot_timing: SnapshotTimingSpec | None = None
     gpu_signals: bool = False
 
     @property
     def consumes_gpu_signals(self) -> bool:
         return (self.gpu_signals or self.gpu_prewarm == 'eta'
+                or self.runtime_checkpoint == 'amortized'
+                or self.snapshot_victim_order == 'next_use'
                 or self.eviction is EvictionPolicy.GPU_AWARE_PRESSURE
                 or self.snapshot_next_use_residency)
     resource_overrides: dict[str, Any] = Field(default_factory=dict)
@@ -1100,6 +1154,21 @@ class PolicySpec(StrictFrozenModel):
 
     @model_validator(mode="after")
     def valid_tuple(self) -> "PolicySpec":
+        if self.snapshot_victim_order == 'next_use' and self.eviction is not EvictionPolicy.WAIT_AWARE_PRESSURE:
+            raise ValueError('idle_reclaim.order=next_use requires idle_reclaim.policy=wait')
+        if self.runtime_checkpoint != 'always' and (
+                self.reclamation is not ReclamationPolicy.SNAPSHOT_PAUSE or not self.runtime_snapshot):
+            raise ValueError('idle_reclaim.runtime_checkpoint requires snapshot pause and agent_and_tool scope')
+        if self.runtime_checkpoint == 'amortized' and self.snapshot_timing is None:
+            raise ValueError('amortized runtime checkpoint requires restore.timing')
+        if self.snapshot_cost_aware_reclaim and (
+                self.snapshot_timing is None or self.eviction is not EvictionPolicy.GPU_AWARE_PRESSURE):
+            raise ValueError('idle_reclaim.cost_aware requires GPU reclaim and restore.timing')
+        if self.snapshot_timing is not None and (
+                self.reclamation is not ReclamationPolicy.SNAPSHOT_PAUSE
+                or not (self.snapshot_cost_aware_reclaim or self.gpu_prewarm == 'eta'
+                        or self.runtime_checkpoint == 'amortized')):
+            raise ValueError('restore.timing requires snapshot pause and cost-aware reclaim, amortized runtime checkpoint or ETA prewarm')
         if self.idle_release_ranking or self.runtime_control.coordinates_release:
             raise ValueError("CPU-side model-wait runtime prediction is unsupported; use GPU response forecasts or wait_aware_pressure, without idle_release_ranking or release-cost runtime control")
         if self.deployment == "os-default" and (
@@ -1212,6 +1281,8 @@ class ExperimentSpec(StrictFrozenModel):
             if branching is None and not peer_storage:
                 raise ValueError("ordinary trace storage requires topology=peer-local-ssd")
         if self.execution.resume_policy != "home":
+            if any(p.runtime_checkpoint != 'always' for p in self.policies):
+                raise ValueError('adaptive runtime checkpoint requires resume_policy=home')
             if not peer_storage or branching is not None:
                 raise ValueError("non-home resume requires peer-local-ssd in the ordinary trace worker")
             if self.execution.placement_policy == "os_default" or self.execution.session_cpu_slots:
@@ -1339,8 +1410,26 @@ class ExperimentSpec(StrictFrozenModel):
                 raise ValueError(
                     "snapshot_checkpoint_gate requires agent_and_tool snapshot pause"
                 )
+        if self.execution.idle_page_reclaim is not None:
+            if self.execution.idle_page_reclaim.max_mib > self.resources.checkpoint_restore_headroom_mib:
+                raise ValueError('idle_page_reclaim.max_mib must fit checkpoint_restore_headroom_mib')
+            if (self.resources.snapshot_mechanism != 'incremental-cow'
+                    or not self.resources.cold_snapshot_root
+                    or self.resources.snapshot_scheduling_storage is not None
+                    or self.resources.resident_capacity_accounting
+                    or self.execution.snapshot_page_profile is not None
+                    or self.execution.snapshot_checkpoint_gate is not None
+                    or any(not p.runtime_snapshot or p.reclamation is not ReclamationPolicy.SNAPSHOT_PAUSE
+                           or p.eviction is EvictionPolicy.NONE for p in self.policies)):
+                raise ValueError('idle_page_reclaim requires idle snapshot reclaim, incremental-cow, local COLD storage and physical memory accounting; profiling, checkpoint gates and peer storage are unsupported')
         page_management = self.execution.snapshot_page_management
         if page_management is not None:
+            if page_management.backend == "warm_blocks":
+                if (self.resources.snapshot_destination != "cold"
+                        or not self.resources.warm_snapshot_root
+                        or page_management.warm_cache_mib > self.resources.warm_memory_capacity_mib
+                        or any(p.snapshot_restore_promotion != "off" for p in self.policies)):
+                    raise ValueError("warm_blocks requires COLD destination, WARM capacity/root and restore.promotion=off")
             if page_profile is not None:
                 raise ValueError(
                     "snapshot_page_management cannot run with snapshot_page_profile"
