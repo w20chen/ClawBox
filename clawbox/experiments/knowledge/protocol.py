@@ -66,3 +66,24 @@ def learning_records(payload):
                 data[name] = tuple(data[name])
         return cls(**data)
     return record(CompletedCall, payload['call']), tuple(record(ClauseObservation, row) for row in payload['clauses'])
+
+
+def learning_labels(payload, call, clauses):
+    """Apply the host's label policy to measurements, never a guest's priors.
+
+    The collector marks imputed values explicitly. Reapplying the policy can
+    remove those priors without discarding a measured zero. Identity, receipt
+    and wire-schema checks still precede this operation.
+    """
+    from dataclasses import replace
+    from tool_resource.training_labels import impute_clause_resources
+    quality = payload['quality']
+    allowed = (quality['collection_validity'] == 'valid'
+               and quality['cleanup'] == 'ok' and quality['loss_total'] == 0
+               and call is not None and call.outcome == 'ok'
+               and not call.censored and not call.confirmed_timeout)
+    if call is not None:
+        call = replace(call, resource_imputation_allowed=allowed and call.resource_imputation_allowed)
+    clauses = tuple(impute_clause_resources(replace(row,
+        resource_imputation_allowed=allowed and row.resource_imputation_allowed)) for row in clauses)
+    return call, clauses

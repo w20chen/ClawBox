@@ -75,6 +75,7 @@ from .spec_types import ArrivalSchedule, InferenceBackend, SessionAssignment, Sn
 from .policy_control import PolicyControlServer
 from .prediction import P50PredictionProvider, PredictionUnavailable, prediction_provider_type, prediction_requires_memory
 from .admission import DemandLedger
+from .memory_charge import MemoryChargeSample, read_memory_charge as read_priority_memory_charge
 from .runtime_model_relay import RELAY_CHECKPOINT_URL
 from .ssh_credentials import generate_ssh_credentials
 from .results import (
@@ -466,25 +467,6 @@ def creation_slot(gate, events, session_id, *, phase='sandbox_create'):
         yield started, acquired, release
     finally:
         release()
-
-
-def read_priority_memory_charge(path: Path, local_numa_node: int | None) -> tuple[int, int]:
-    """Read one session's charge without failing if cleanup wins the race."""
-    try:
-        if local_numa_node is None:
-            total = int((path / "memory.current").read_text())
-            return total, total
-        from .numa_borrow import read_numa_lru_observation
-        nodes, unknown, total = read_numa_lru_observation(path)
-        return total, nodes.get(local_numa_node, 0) + unknown
-    except FileNotFoundError:
-        # Cube may remove an emptied session cgroup immediately after its VMs
-        # are destroyed but just before coordinator.unregister() drops the
-        # corresponding demand callback.  Its remaining charge is then zero.
-        # Preserve errors for a missing controller file on a live cgroup.
-        if not path.exists():
-            return 0, 0
-        raise
 
 
 def policy_operation_headroom_mib(arm: ExperimentArm) -> int:
@@ -3250,6 +3232,7 @@ class ExperimentWorker:
                                 })
             time.sleep(arm.execution.stabilization_seconds)
             memory = sampler.stop()
+            demand_ledger.close(wait=not interrupted)
             cpu_summary = (
                 cpu_sampler.summary() if cpu_sampler is not None else {
                     "measurement": "unavailable",
@@ -3970,7 +3953,7 @@ class ExperimentWorker:
         def current_memory_samples():
             if priority_domain is None:
                 return {}
-            def role_charge(role):
+            def role_charge_plan(role):
                 leaf = priority_domain.leaves.get((index, role))
                 if leaf is not None:
                     memory_leaves[role] = leaf
@@ -3981,10 +3964,10 @@ class ExperimentWorker:
                     leaf = memory_leaves[role]
                 node = (session_binding.restore_domain.arm.resources.local_numa_node
                         if session_binding else arm.resources.local_numa_node)
-                return read_priority_memory_charge(leaf, node)
-            pair_charge = lambda: tuple(sum(values) for values in zip(
-                role_charge('tool'), role_charge('runtime')))
-            return {'tool_admission': lambda: role_charge('tool'),
+                return str(leaf), node
+            pair_charge = MemoryChargeSample(lambda: (
+                role_charge_plan('tool'), role_charge_plan('runtime')))
+            return {'tool_admission': MemoryChargeSample(lambda: (role_charge_plan('tool'),)),
                     'create': pair_charge, 'restore': pair_charge}
 
         def resume_peer_pair(role):

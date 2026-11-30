@@ -16,7 +16,7 @@ from clawbox.clawtune_integration import use_clawtune
 
 use_clawtune()
 from clawbox.experiments.knowledge.host import SharedSeed
-from clawbox.experiments.knowledge.protocol import PROTOCOL, canonical, digest, learning_records, validate_message
+from clawbox.experiments.knowledge.protocol import PROTOCOL, canonical, digest, learning_records, learning_labels, validate_message
 from command_parser import CommandFeatureService, ParseContext
 from command_parser.registry import RuleRegistry
 from tool_resource.runtime_kb import ToolCallQuery, training_target_provenance
@@ -323,16 +323,17 @@ class HostKnowledgeManager:
             if call is not None:
                 if call.repo != payload['repository'] or call.command != payload['command'] or call.tool_name != payload['tool_name']:
                     raise ValueError('call learning identity mismatch')
-                if training_target_provenance(call) != payload['call_provenance']:
-                    raise ValueError('call target provenance mismatch')
             if any(row.repo != payload['repository'] for row in clauses):
                 raise ValueError('clause learning repository mismatch')
+            call, clauses = learning_labels(payload, call, clauses)
             # Rebind the exact prediction-time features, including after restart.
             scope.features._calls[claim['call_key']] = {
                 int(k): (tuple(v[0]), v[1]) for k, v in claim['bindings'].items()}
             clauses = tuple(scope.features.bind_observations(clauses, claim['call_key'], release=True))
             from dataclasses import asdict
-            normalized = {**payload, 'clauses': [asdict(row) for row in clauses]}
+            normalized = {**payload, 'call': asdict(call) if call is not None else None,
+                          'clauses': [asdict(row) for row in clauses],
+                          'call_provenance': training_target_provenance(call) if call is not None else {}}
             payload_digest = digest(normalized)
             previous = scope.committed.get(execution_id)
             if previous is not None:
@@ -348,6 +349,7 @@ class HostKnowledgeManager:
             # durable payload stores its hash instead of the reusable wire value.
             durable = dict(normalized, prediction_receipt=receipt_hash)
             yield scope, dict(kind='observe', payload=durable, payload_digest=digest(durable),
+                             collector_call_provenance=payload['call_provenance'],
                              wire_digest=payload_digest, generation=successor.generation)
             scope.view = successor
             scope.remember_memory_measurement(call)

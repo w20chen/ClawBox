@@ -82,6 +82,59 @@ def test_durable_learning_lost_ack_and_isolation(tmp_path):
     assert receipt not in next((tmp_path / 'kb/scopes').glob('*/journal.jsonl')).read_text()
 
 
+def test_host_labels_remove_collector_priors_without_losing_measured_zero(tmp_path):
+    make = setup_manager(tmp_path)
+    manager = make()
+    manager.reserve('a', 'repo')
+    request = prediction_payload()
+    receipt = manager.predict('a', request)['prediction_receipt']
+    manager.claim('a', dict(execution_id='exec', prediction_receipt=receipt,
+        command=request['command'], command_sha256=request['command_sha256']))
+    call = CompletedCall('repo', 'exec', 'sleep 1', 1., 4.,
+                         workload_duration_seconds=3., cpu_time_seconds=0., cpu_time_eligible=True)
+    clause = ClauseObservation('repo', 'sleep', ('sleep', '1'), 1., 4., latency_ms=3000.,
+        cpu_ns_cumulative=0, memory_total_peak_bytes=0, memory_extra_peak_bytes=0,
+        imputed_targets=('memory_total_peak_bytes', 'memory_extra_peak_bytes'))
+    payload = {k:v for k,v in request.items()
+               if k not in ('event_id', 'tool_call_id', 'logical_owner', 'command_context', 'raw_params')}
+    collector_provenance = {k:('imputed_zero' if v == 'unavailable' else v)
+                            for k,v in training_target_provenance(call).items()}
+    payload.update(execution_id='exec', prediction_receipt=receipt,
+        call=asdict(call), clauses=[asdict(clause)], call_provenance=collector_provenance,
+        quality=dict(collection_validity='valid', cleanup='ok', loss_total=0, reason=None))
+    assert manager.observe('a', payload)['status'] == 'accepted'
+    assert manager.observe('a', payload)['status'] == 'duplicate'
+    journal = [json.loads(line) for line in next((tmp_path/'kb/scopes').glob('*/journal.jsonl')).read_text().splitlines()]
+    saved = next(row for row in journal if row['kind'] == 'observe')
+    assert saved['collector_call_provenance'] == collector_provenance
+    normalized = saved['payload']
+    assert normalized['call_provenance']['memory_total_peak_bytes'] == 'unavailable'
+    assert normalized['clauses'][0]['memory_total_peak_bytes'] is None
+    assert normalized['clauses'][0]['memory_extra_peak_bytes'] is None
+    assert normalized['clauses'][0]['cpu_ns_cumulative'] == 0
+    recovered = make()
+    recovered.reserve('a', 'repo')
+    assert recovered.observe('a', payload)['status'] == 'duplicate'
+
+
+@pytest.mark.parametrize('quality,outcome', [
+    ({'collection_validity':'invalid', 'cleanup':'ok', 'loss_total':0}, 'ok'),
+    ({'collection_validity':'valid', 'cleanup':'ok', 'loss_total':1}, 'ok'),
+    ({'collection_validity':'valid', 'cleanup':'ok', 'loss_total':0}, 'error'),
+])
+def test_host_labels_do_not_impute_failed_or_invalid_short_calls(quality, outcome):
+    from clawbox.experiments.knowledge.protocol import learning_labels
+    call = CompletedCall('repo', 'exec', 'sleep 1', 1., 1.01,
+                         workload_duration_seconds=.01, outcome=outcome)
+    row = ClauseObservation('repo', 'sleep', ('sleep', '1'), 1., 1.01, latency_ms=10.,
+        cpu_peak_cores=0., imputed_targets=('cpu_peak_cores',))
+    fixed_call, (fixed_row,) = learning_labels({'quality':quality}, call, [row])
+    assert fixed_call.resource_imputation_allowed is False
+    assert fixed_row.resource_imputation_allowed is False
+    assert fixed_row.cpu_peak_cores is None
+    assert training_target_provenance(fixed_call)['cpu_peak_cores'] == 'unavailable'
+
+
 def test_session_summary_does_not_wait_for_another_sessions_update(tmp_path):
     from threading import Event, Thread
     manager = setup_manager(tmp_path)()

@@ -119,6 +119,24 @@ def test_pending_long_waits_are_censored_not_dropped():
     assert value['remaining_ms'] is None
 
 
+@pytest.mark.parametrize('delta,expected', [(.5, 3), (.5000001, 0), (-.5, 3), (-.5000001, 0)])
+def test_wait_radius_pruning_keeps_boundary_neighbors(delta, expected, monkeypatch):
+    from clawbox.experiments.admission_forecast import Waiting
+    f = AdmissionForecaster(clock=lambda:100.)
+    category = ('domain', False, False)
+    sample = (90., (1., 2.+delta, *(0.,)*8), ())
+    for _ in range(3):
+        f.history.append((category, (sample,), 99.))
+    distances = []
+    original = f._distance
+    monkeypatch.setattr(f, '_distance', lambda a,b: distances.append((a,b)) or original(a,b))
+    wait, count = f._wait(Waiting('session', 'receipt', 80., category=category),
+                          (100., (1., 2., *(0.,)*8), ()))
+    assert count == expected
+    assert wait == (9. if expected else None)
+    assert len(distances) == expected
+
+
 def test_conditions_change_permanently_withdraws_eta_and_finish_does_not_resurrect():
     f, now, _, conditions = setup_forecaster()
     begin(f, 'tool')

@@ -127,6 +127,91 @@ def test_exact_claim_observation_reads_independent_cgroups_in_parallel():
         )
 
 
+def test_repeated_claim_scans_read_fresh_values_and_preserve_errors():
+    ledger = DemandLedger(sample=lambda: (0, 0), capacity=100 * MIB)
+    observed = []
+    value = [1]
+    def sample(index):
+        observed.append(index)
+        if index == 36 and value[0] == 2:
+            raise OSError('counter read failed')
+        return value[0], value[0]
+    try:
+        with ledger.condition:
+            for index in range(37):
+                ledger.add((str(index), 'create'), scope='local', amount=10, local_amount=10)
+                ledger.claims[str(index), 'create'].sample = lambda index=index: sample(index)
+        first = ledger.pending_observation()
+        with ledger.condition:
+            assert ledger.pending_from_observation_locked('local', first) == (37*9, 37*9)
+        assert sorted(observed) == list(range(37))
+        observed.clear()
+        value[0] = 2
+        second = ledger.pending_observation()
+        assert sorted(observed) == list(range(37))
+        with ledger.condition, pytest.raises(OSError, match='counter read failed'):
+            ledger.pending_from_observation_locked('local', second)
+        value[0] = 3
+        third = ledger.pending_observation()
+        with ledger.condition:
+            assert ledger.pending_from_observation_locked('local', third) == (37*7, 37*7)
+    finally:
+        ledger.close()
+
+
+def test_process_charge_reads_follow_current_binding_and_live_values(tmp_path):
+    from clawbox.experiments.memory_charge import MemoryChargeSample
+    first, second = tmp_path/'first', tmp_path/'second'
+    for root in (first, second):
+        root.mkdir()
+        (root/'memory.current').write_text('100')
+        (root/'memory.numa_stat').write_text('active_anon N0=60 N1=20\n')
+    binding = [first]
+    sampler = MemoryChargeSample(lambda: ((str(binding[0]), 0),))
+    ledger = DemandLedger(sample=lambda: (0, 0), capacity=10000)
+    try:
+        with ledger.condition:
+            ledger.add(('session', 'create'), scope='local', amount=100,
+                       local_amount=100, sample=sampler)
+        for root, total, expected in ((first, 120, (80, 80)), (second, 140, (60, 60))):
+            binding[0] = root
+            (root/'memory.current').write_text(str(total))
+            observed = ledger.pending_observation()
+            with ledger.condition:
+                assert ledger.pending_from_observation_locked('local', observed) == expected
+    finally:
+        ledger.close()
+
+
+def test_process_charge_read_errors_are_claim_scoped_and_recoverable(tmp_path):
+    from clawbox.experiments.memory_charge import MemoryChargeSample
+    live = tmp_path/'live'
+    live.mkdir()
+    (live/'memory.current').write_text('10')
+    sample = MemoryChargeSample(lambda: ((str(live), None),))
+    ledger = DemandLedger(sample=lambda: (0, 0), capacity=10000)
+    try:
+        with ledger.condition:
+            ledger.add(('session', 'create'), scope='local', amount=100,
+                       local_amount=100, sample=sample)
+        (live/'memory.current').unlink()
+        observed = ledger.pending_observation()
+        with ledger.condition, pytest.raises(FileNotFoundError):
+            ledger.pending_from_observation_locked('local', observed)
+        # Deleted cgroup is zero; a live cgroup with a missing counter is not.
+        live.rmdir()
+        observed = ledger.pending_observation()
+        with ledger.condition:
+            assert ledger.pending_from_observation_locked('local', observed) == (100, 100)
+        live.mkdir()
+        (live/'memory.current').write_text('40')
+        observed = ledger.pending_observation()
+        with ledger.condition:
+            assert ledger.pending_from_observation_locked('local', observed) == (70, 70)
+    finally:
+        ledger.close()
+
+
 def test_admission_revalidates_claims_added_after_unlocked_observation():
     reading, release = threading.Event(), threading.Event()
 

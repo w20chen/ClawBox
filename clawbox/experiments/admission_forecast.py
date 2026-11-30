@@ -177,6 +177,16 @@ class AdmissionForecaster:
         for category, samples, end, completed in evidence:
             if category != item.category or not samples:
                 continue
+            # Memory is fixed for one execution's observation history. The
+            # existing Chebyshev radius (.25 squared) cannot admit a sample
+            # farther than .5 in this coordinate. Reject it before bisecting
+            # ages and allocating candidate tuples for every live waiter.
+            if abs(samples[-1][1][1] - features[1]) > .5:
+                continue
+            # Age is monotone, so a disjoint age range cannot contribute
+            # either of the adjacent candidates used below.
+            if samples[0][1][0] - features[0] > .5 or features[0] - samples[-1][1][0] > .5:
+                continue
             # Age is monotone within an execution. Compare adjacent ages instead
             # of rescanning every poll of every historical/live waiter.
             index = bisect_left(samples, features[0], key=lambda s: s[1][0])

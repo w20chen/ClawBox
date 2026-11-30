@@ -487,6 +487,13 @@ have explicit unavailable predictions. Signals are best effort, and Session
 forecasts may be null; they do not automatically enable a GPU or KV scheduling
 policy. Existing serving_sim lifecycle signals keep their separate meaning.
 
+Host-live learning applies the host's current label policy to the collector's
+measurements and quality flags. Tagged imputed zeros are reconsidered; measured
+zeros are retained. Collector provenance is kept in the observation journal,
+while the committed payload records the host-derived provenance. Updating this
+host label policy requires updated host code, qualification and a new run ID;
+it does not require rebuilding templates or retraining the seed.
+
 Session snapshots also carry direct active children and the parent wait set after
 `sessions_yield`. One-shot completion delivery is `any`; uncertain thread-bound
 delivery remains `unknown`. ClawBox preserves the logical Session, Session key,
@@ -1093,6 +1100,10 @@ workers are busy, the host returns an unavailable ETA with reason
 `forecast_capacity_busy`; the next normal poll can retry. Tool start/end and
 completion acknowledgements do not queue behind these forecasts. This setting
 requires a new run ID, but no host apply, image rebuild or retraining.
+Large admission memory scans use a separate read-only host process. Every scan
+reads current VM charges; reservation identities and amounts are rechecked in
+the policy owner before admission. This host-code update needs qualification
+and a new run ID, without changing memory budgets, images or the prediction seed.
 In the host request ledger, `callback_queue_seconds` measures executor waiting
 and `callback_seconds` measures callback execution, including its internal locks
 and policy waits. Both are parts of `latency_seconds`, not additional time;

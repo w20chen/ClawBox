@@ -4,12 +4,14 @@ Reservations cover only growth not already visible in the measured charge.
 CPU placement, runtime congestion enforcement and snapshot policy are external.
 """
 from dataclasses import dataclass, replace
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, ProcessPoolExecutor
+import multiprocessing
 from threading import Condition, Lock
 from typing import Callable
 from pathlib import Path
 from .control_timing import span, operation
 from .admission_lock import AdmissionLock, ProgressLock
+from .memory_charge import MemoryChargeSample, read_charge_plans
 import os
 import time
 
@@ -25,7 +27,10 @@ class Claim:
     def remaining(self):
         if self.sample is None:
             return self.amount, self.local_amount
-        total, local = self.sample()
+        return self.remaining_from(self.sample())
+
+    def remaining_from(self, measured):
+        total, local = measured
         return (max(0, self.amount - max(0, total - self.baseline[0])),
                 max(0, self.local_amount - max(0, local - self.baseline[1])))
 
@@ -77,6 +82,20 @@ class DemandLedger:
         self.shared_sample_leader_count = 0
         self.shared_sample_follower_count = 0
         self._last_pending_observation = None
+        # A scan can contain hundreds of claims. Reuse its bounded I/O lane
+        # instead of starting/joining sixteen threads on every observation.
+        # Only an in-flight observation is shared; counter values are not cached.
+        self._pending_readers = ThreadPoolExecutor(
+            max_workers=16, thread_name_prefix="admission-sample")
+        # Kernel reads release/reacquire the GIL several times per VM. Hundreds
+        # of such reads in sixteen threads can starve HTTP intake even when the
+        # host has idle cores. One lazy child owns only the read-only I/O batch.
+        self._charge_reader = None
+
+    def close(self, *, wait=True):
+        self._pending_readers.shutdown(wait=wait, cancel_futures=not wait)
+        if self._charge_reader is not None:
+            self._charge_reader.shutdown(wait=wait, cancel_futures=not wait)
 
     @operation('admission.shared_sample')
     def sample_concurrently(self, key: object, sample: Callable[[], object]):
@@ -155,10 +174,29 @@ class DemandLedger:
             try:
                 observed_start = time.monotonic()
                 with span('admission.exact_sample_work', claims=len(snapshot)):
+                    plans, plan_keys, charge_results = [], [], {}
+                    for key, (_claim, frozen) in snapshot.items():
+                        if isinstance(frozen.sample, MemoryChargeSample):
+                            try:
+                                plans.append(frozen.sample.resolve())
+                                plan_keys.append(key)
+                            except Exception as exc:
+                                charge_results[key] = exc
+                    if plans:
+                        if self._charge_reader is None:
+                            self._charge_reader = ProcessPoolExecutor(
+                                max_workers=1, mp_context=multiprocessing.get_context('spawn'))
+                        charge_results.update(zip(plan_keys,
+                            self._charge_reader.submit(read_charge_plans, plans).result()))
                     def measure(item):
                         key, (claim, frozen) = item
                         try:
-                            value: tuple[int, int] | BaseException = frozen.remaining()
+                            if key in charge_results:
+                                measured_charge = charge_results[key]
+                                value = (measured_charge if isinstance(measured_charge, BaseException)
+                                         else frozen.remaining_from(measured_charge))
+                            else:
+                                value = frozen.remaining()
                         except BaseException as exc:
                             value = exc
                         return key, (claim, frozen, value)
@@ -167,11 +205,19 @@ class DemandLedger:
                     # serial leader took seconds at c1280 while all followers
                     # waited on its Future; cap parallel I/O to avoid replacing
                     # that serialization with an unbounded thread burst.
-                    with ThreadPoolExecutor(
-                        max_workers=min(16, max(1, len(snapshot))),
-                        thread_name_prefix="admission-sample",
-                    ) as readers:
-                        measured = dict(readers.map(measure, snapshot.items()))
+                    # Submit bounded chunks, not a Future (and its locks and
+                    # wakeups) for every claim. Every frozen claim still gets
+                    # one fresh read and the same per-claim exception handling.
+                    items = [(key, entry) for key, entry in snapshot.items()
+                             if key not in charge_results and entry[1].sample is not None]
+                    measured = dict(measure(item) for item in snapshot.items()
+                                    if item[0] in charge_results or item[1][1].sample is None)
+                    chunks = [items[i::16] for i in range(min(16, len(items)))]
+                    def measure_chunk(chunk):
+                        return [measure(item) for item in chunk]
+                    measured.update((key, value)
+                                    for chunk in self._pending_readers.map(measure_chunk, chunks)
+                                    for key, value in chunk)
                 self._last_pending_observation = (
                     observed_start, time.monotonic(), measured,
                 )

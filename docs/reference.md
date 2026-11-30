@@ -872,6 +872,12 @@ WARM restore separately reserves the additional raw expansion space.
 `conditions.prediction_source` maps `kb` to CLI mode `runtime`, `cold-start-kb`
 to `cold-start`, `host-live` to `host-live`, and `command-table` to `frozen`. Its schema default is `kb`.
 `evidence.prediction_artifact` points to the selected immutable seed or artifact.
+Host-live observation labels are derived by the host from measured fields and
+quality flags. Collector-tagged imputations are not treated as measurements;
+the journal retains `collector_call_provenance` separately from the canonical
+payload's `call_provenance`. Command identity and prediction receipts remain
+mandatory. This host-only policy update needs qualification and a new run ID,
+without host apply, a template rebuild or seed retraining.
 Use `clawbox experiment train --help` for training inputs and options. Keep
 training evidence separate from evaluation runs.
 
@@ -1030,6 +1036,13 @@ Both are included in `latency_seconds`. The Runtime `policy-ssh.jsonl` records
 `ssh_reaped_at` as Unix seconds, and `completion_post_seconds` for the complete
 HTTP exchange including retries. Interpreter startup is outside the bootstrap
 measurement. These fields require a new run, without host apply or image rebuild.
+
+Exact pending-memory scans read current VM cgroup charges in one read-only host
+child process; they do not cache counter values between scans. The policy owner
+revalidates claim identities, baselines and reservation amounts before committing
+admission. Counter failures still propagate. This automatic host implementation
+change requires qualification and a new run ID, without host apply, image rebuild
+or retraining.
 
 The Runtime image patch batches remote filesystem `stat` into an existence and
 canonical-path request, followed by a combined hardlink-count and attribute
