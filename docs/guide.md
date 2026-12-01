@@ -1695,8 +1695,11 @@ consumed GPU service cannot resume. After reboot, restore and verify the saved
 host configuration before starting the new run. External services remain
 manually managed when `serving_sim_launch` is absent.
 
-The default Full1280 baseline uses four independent `8A` clusters, exposing 32
-A-role engines with native calibrated token timing. Capacity is still finite;
+The default Full1280 baseline uses two independent `8A` clusters, exposing 16
+A-role engines with native calibrated token timing. This is the selected
+moderate-pressure point: prior observations showed more LLM contention than 32
+engines without the persistent queue growth seen with 8 engines. Capacity is
+still finite;
 check observed queueing before describing the LLM tier as unconstrained. This
 explicit baseline setting does not change the generic single-cluster schema
 default or existing frozen experiments:
@@ -1708,7 +1711,7 @@ default or existing frozen experiments:
       cpu_affinity: [240, 241, 242, 243, 244, 245, 246, 247]
       cores: 8
       topology: 8A
-      cluster_count: 4
+      cluster_count: 2
       decode_time_scale: null
       tpot_ms: null
       routing: sticky_balanced_by_case
@@ -1716,11 +1719,11 @@ default or existing frozen experiments:
 ```
 
 On kunpeng, the saved default baseline and matching workload are
-`/home/weitianc/.config/clawbox/standards/full1280-32engine-ab16142d-20261129/baseline.yaml`
+`/home/weitianc/.config/clawbox/standards/full1280-16engine-ab16142d-20261201/baseline.yaml`
 and `workload.yaml` in the same directory. Use these as `--baseline` and
 `--workload` in the preparation workflow above, retain the creation standard,
 and use a new run ID. `launch` qualifies the changed inputs before running;
-configuration validation alone does not qualify the 32-engine baseline.
+configuration validation alone does not qualify the 16-engine baseline.
 Leave both decode override fields null to use the simulator's native model;
 there is no fixed milliseconds-per-token value under varying load.
 
