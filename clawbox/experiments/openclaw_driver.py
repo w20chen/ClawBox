@@ -552,6 +552,9 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
     openclaw_model = model
     trace_dir = f"/state/clawtune/{session_id}/traces"
     ssh_dir = f"{home}/ssh"
+    ssh_control_dir = "/tmp/clawbox-ssh-" + hashlib.sha256(
+        session_id.encode()
+    ).hexdigest()[:16]
     identity_file = f"{ssh_dir}/id_ed25519"
     known_hosts_file = f"{ssh_dir}/known_hosts"
     launcher_dir = f"{home}/bin"
@@ -576,6 +579,11 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
     tool_home = str(configuration.get("openclaw_tool_home", "/root"))
     if not tool_home.startswith("/") or "\x00" in tool_home:
         raise ValueError("openclaw_tool_home must be an absolute Tool VM path")
+    control_persist_seconds = configuration.get('policy_ssh_control_persist_seconds', 60)
+    if (isinstance(control_persist_seconds, bool)
+            or not isinstance(control_persist_seconds, int)
+            or not 0 <= control_persist_seconds <= 300):
+        raise ValueError('policy_ssh_control_persist_seconds must be an integer from 0 to 300')
     relay_script_file = f"{launcher_dir}/model-relay.py"
     relay_pid_file = f"{home}/model-relay.pid"
     prediction_file = f"/state/clawtune/{session_id}/runtime-predictions.json"
@@ -604,6 +612,8 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
         f"CLAWBOX_RUNTIME_PREDICTION_FILE={shlex.quote(prediction_file)} "
         f"CLAWBOX_TOOL_SANDBOX_ID={shlex.quote(ssh.sandbox_id)} "
         f"CLAWBOX_SSH_HOST_KEY_ALIAS={shlex.quote(host_key_alias)} "
+        f"CLAWBOX_SSH_CONTROL_DIR={shlex.quote(ssh_control_dir)} "
+        f"CLAWBOX_SSH_CONTROL_PERSIST_SECONDS={control_persist_seconds} "
         + exec_yield_export
         + (f"CLAWBOX_PLACEMENT_CAPTURE_ROOT={shlex.quote(home + '/placement-inputs')} "
            f"CLAWBOX_POLICY_TIMEOUT_SECONDS={int(configuration['tool_placement_control_timeout_seconds'])} "
@@ -747,6 +757,7 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
         setup = runtime_executor.execute(
             prefix
         + f"mkdir -p {shlex.quote(runtime_workspace)} {shlex.quote(trace_dir + '/tool-resource')} "
+        + f"{shlex.quote(ssh_control_dir)} "
         + f"{shlex.quote(launcher_dir)} "
         + f"{shlex.quote(home + '/logs')} {shlex.quote(ssh_dir)}; "
         + f"printf %s {shlex.quote(private_b64)} | base64 -d > {shlex.quote(identity_file)}; "
@@ -773,6 +784,7 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
         + relay_setup
         + f"chmod 700 {shlex.quote(ssh_launcher)} {shlex.quote(init_state_file)} {shlex.quote(timed_sidecar_file)}; "
         + f"chmod 700 {shlex.quote(ssh_dir)}; "
+        + f"chmod 700 {shlex.quote(ssh_control_dir)}; "
         + f"chmod 600 {shlex.quote(identity_file)} {shlex.quote(known_hosts_file)}; "
         + f"printf %s {shlex.quote(encoded_predictions)} | base64 -d > {shlex.quote(prediction_file)}; "
         + (f"/opt/clawtune/venv/bin/python {shlex.quote(init_state_file)} --state {shlex.quote(trace_dir + '/tool-resource')} --owner {shlex.quote(session_id)} || exit $?; "
@@ -1441,6 +1453,7 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
             "agent_pid_file": agent_pid_file,
             "checkpoint_model_relay": checkpoint_relay,
             "policy_ssh_preload": preload_enabled,
+            "policy_ssh_control_persist_seconds": control_persist_seconds,
             "clawtune_console_mode": console_mode,
             "diagnostic_artifacts": diagnostic_artifacts,
             "runtime_trace_content_retention": trace_content_retention,

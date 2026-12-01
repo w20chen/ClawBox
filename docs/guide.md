@@ -777,6 +777,10 @@ Each ToolBridge execution record also reports `pmu_finish_seconds`,
 `collector_drain_seconds`, `resource_collect_seconds`,
 `collector_finish_seconds`, `resource_artifact_seconds`, `kb_post_seconds`, and
 `post_command_seconds` when the corresponding stage runs. Values are seconds.
+The command prefix is split into `process_start_seconds`,
+`shell_ready_seconds`, `cgroup_setup_seconds`, `resource_start_seconds`,
+`pmu_begin_seconds`, `collector_begin_seconds`, and `pre_command_seconds`;
+`payload_window_seconds` covers gate release through authoritative process exit.
 `post_command_seconds` spans payload exit through synchronous telemetry and KB
 finalization; the individual fields split that interval. ToolBridge log
 persistence, SSH `exit-status`, channel close, and Runtime reap occur afterward
@@ -1088,6 +1092,17 @@ the call without reexecuting it. The listener belongs to the Runtime and is
 removed with that VM; use updated host source and a new run ID, without rebuilding
 images or retraining. KB updates also reuse identical immutable coverage tries
 across resource targets; measured statistics and prediction ordering are unchanged.
+
+`inference.configuration.policy_ssh_control_persist_seconds: 60` (default)
+reuses the authenticated Runtime-to-Tool OpenSSH connection for Tool calls whose
+idle gap is at most 60 seconds. The control socket is private to the Runtime and
+keyed by Tool sandbox, endpoint epoch and route, so a recreated or rerouted Tool
+VM cannot inherit an old connection. Set it to `0` to force a fresh handshake per
+call; the supported range is 0 to 300 seconds. Cancellation still uses a separate
+SSH channel and Tool commands retain independent deadlines. Deploying connection
+reuse needs updated host source, the updated ToolBridge in the Tool image, Tool
+template qualification and a new run ID. It does not require a Runtime image
+rebuild, host apply or retraining.
 
 `inference.configuration.clawtune_console_mode: quiet` (default) disables the
 plugin's human-readable per-turn summaries during experiments. Structured traces,

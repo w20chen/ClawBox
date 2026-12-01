@@ -452,6 +452,8 @@ def test_openclaw_runner_uses_native_ssh_for_all_workspace_tools(
     assert "CLAWBOX_POLICY_REQUIRE_ENVELOPE=1" in "\n".join(commands)
     assert "CLAWBOX_TOOL_TIMEOUT_SECONDS=300" in "\n".join(commands)
     assert "CLAWBOX_REAL_SSH=/state/openclaw/session-a/bin/ssh.real" in "\n".join(commands)
+    assert "CLAWBOX_SSH_CONTROL_PERSIST_SECONDS=60" in "\n".join(commands)
+    assert "CLAWBOX_SSH_CONTROL_DIR=/tmp/clawbox-ssh-" in "\n".join(commands)
     assert "OPENCLAW_BASH_YIELD_MS=120000" in "\n".join(commands)
     assert "XDG_CACHE_HOME=/opt/clawtune/cache" in "\n".join(commands)
     assert (
@@ -476,6 +478,7 @@ def test_openclaw_runner_uses_native_ssh_for_all_workspace_tools(
     assert "command" not in sandbox["ssh"]
     assert config["agents"]["defaults"]["workspace"] == "/workspace"
     assert config["agents"]["defaults"]["model"] == {"primary": "vllm/test-model"}
+    assert result["policy_ssh_control_persist_seconds"] == 60
     assert "skipBootstrap" not in config["agents"]["defaults"]
     assert config["auth"]["profiles"] == {
         "vllm:default": {"provider": "vllm", "mode": "api_key"},

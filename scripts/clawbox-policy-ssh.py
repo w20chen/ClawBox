@@ -525,16 +525,35 @@ def _ssh_args_for_route(argv: list[str], route: dict[str, object]) -> list[str]:
                 continue
         prefix.append(argument)
         index += 1
+    try:
+        control_persist = int(os.environ.get("CLAWBOX_SSH_CONTROL_PERSIST_SECONDS", "0"))
+    except ValueError as exc:
+        raise RuntimeError("SSH control persistence must be an integer") from exc
+    if not 0 <= control_persist <= 300:
+        raise RuntimeError("SSH control persistence must be between 0 and 300 seconds")
+    control_options = ["-o", "ControlMaster=no", "-o", "ControlPersist=no",
+                       "-o", "ControlPath=none"]
+    if control_persist:
+        control_dir = os.environ.get("CLAWBOX_SSH_CONTROL_DIR", "")
+        if not control_dir.startswith("/") or "\x00" in control_dir:
+            raise RuntimeError("absolute SSH control directory is not configured")
+        route_identity = ":".join(str(route[name]) for name in (
+            "sandbox_id", "epoch", "host", "port", "host_key_alias",
+        ))
+        control_path = (
+            control_dir.rstrip("/") + "/tool-"
+            + hashlib.sha256(route_identity.encode()).hexdigest()[:24]
+        )
+        control_options = [
+            "-o", "ControlMaster=auto",
+            "-o", f"ControlPersist={control_persist}",
+            "-o", f"ControlPath={control_path}",
+        ]
     overrides = [
         "-o", f"HostName={route['host']}",
         "-o", f"Port={route['port']}",
         "-o", f"HostKeyAlias={route['host_key_alias']}",
-        # The Tool bridge bounds a connection from its handshake. Reusing
-        # that connection would let an earlier command consume a later
-        # command's execution window and disconnect it while it still runs.
-        "-o", "ControlMaster=no",
-        "-o", "ControlPersist=no",
-        "-o", "ControlPath=none",
+        *control_options,
     ]
     return [*prefix, *overrides, *argv[target_index:]]
 

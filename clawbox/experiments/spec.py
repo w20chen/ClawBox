@@ -226,6 +226,9 @@ class InferenceConfiguration(TypedDict, total=False):
     policy_ssh_preload: Annotated[bool, Field(strict=True,
         json_schema_extra={'default': True},
         description='Preload stdlib SSH policy imports once per Runtime; each call uses a fresh forked process')]
+    policy_ssh_control_persist_seconds: Annotated[int, Field(ge=0, le=300, strict=True,
+        json_schema_extra={'default': 60},
+        description='Reuse an authenticated Runtime-to-Tool SSH connection for this many idle seconds; zero disables reuse')]
     clawtune_console_mode: Annotated[Literal['quiet', 'verbose'], Field(
         json_schema_extra={'default': 'quiet'},
         description='Human-readable per-turn console summaries; structured traces are independent')]

@@ -29,6 +29,14 @@ const version = "0.1.0"
 
 type executionLog struct {
 	ProgressTimings         []progressTiming `json:"progress_timings,omitempty"`
+	ProcessStartSeconds     float64          `json:"process_start_seconds,omitempty"`
+	ShellReadySeconds       float64          `json:"shell_ready_seconds,omitempty"`
+	CgroupSetupSeconds      float64          `json:"cgroup_setup_seconds,omitempty"`
+	ResourceStartSeconds    float64          `json:"resource_start_seconds,omitempty"`
+	PMUBeginSeconds         float64          `json:"pmu_begin_seconds,omitempty"`
+	CollectorBeginSeconds   float64          `json:"collector_begin_seconds,omitempty"`
+	PreCommandSeconds       float64          `json:"pre_command_seconds,omitempty"`
+	PayloadWindowSeconds    float64          `json:"payload_window_seconds,omitempty"`
 	PMUFinishSeconds        float64          `json:"pmu_finish_seconds,omitempty"`
 	CollectorDrainSeconds   float64          `json:"collector_drain_seconds,omitempty"`
 	ResourceCollectSeconds  float64          `json:"resource_collect_seconds,omitempty"`
@@ -435,7 +443,9 @@ func runCommand(channel ssh.Channel, rawCommand, workdir string, timeout time.Du
 		readyRead, readyWrite, err = os.Pipe()
 		if err == nil {
 			cmd.ExtraFiles = []*os.File{gateRead, readyWrite}
+			processStartStarted := time.Now()
 			err = cmd.Start()
+			record.ProcessStartSeconds = time.Since(processStartStarted).Seconds()
 			_ = gateRead.Close()
 			_ = readyWrite.Close()
 			if err == nil {
@@ -445,11 +455,13 @@ func runCommand(channel ssh.Channel, rawCommand, workdir string, timeout time.Du
 				}
 				_ = readyRead.SetReadDeadline(time.Now().Add(readyTimeout))
 				ready := make([]byte, 1)
+				shellReadyStarted := time.Now()
 				if _, readyErr := io.ReadFull(readyRead, ready); readyErr != nil {
 					_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 					_ = cmd.Wait()
 					err = fmt.Errorf("login shell gate readiness: %w", readyErr)
 				}
+				record.ShellReadySeconds = time.Since(shellReadyStarted).Seconds()
 			}
 			_ = readyRead.Close()
 		} else {
@@ -466,20 +478,26 @@ func runCommand(channel ssh.Channel, rawCommand, workdir string, timeout time.Du
 		_ = stdinWrite.Close()
 	}
 	if err == nil {
+		cgroupStarted := time.Now()
 		cgroupPath, cgroupOK, cgroupError := tryPerExecCgroup(executionID, cmd.Process.Pid)
+		record.CgroupSetupSeconds = time.Since(cgroupStarted).Seconds()
 		if !cgroupOK {
 			cgroupPath = ""
 		}
+		resourceStartStarted := time.Now()
 		collector = startResourceCollectorPrepared(
 			cmd.Process.Pid, executionID, resourceTraceDir(),
 			envInt("CLAWBOX_COLLECT_INTERVAL_MS", 20), cgroupPath, cgroupError,
 		)
+		record.ResourceStartSeconds = time.Since(resourceStartStarted).Seconds()
 		pmuBegun := false
 		if guestCollector == nil {
 			record.PMUState = "unavailable"
 			record.PMUError = guestCollectorError
 		} else {
+			pmuBeginStarted := time.Now()
 			response, pmuErr := guestCollector.PMUBegin(executionID, cmd.Process.Pid)
+			record.PMUBeginSeconds = time.Since(pmuBeginStarted).Seconds()
 			if pmuErr != nil {
 				record.PMUState = "unavailable"
 				record.PMUError = pmuErr.Error()
@@ -503,9 +521,11 @@ func runCommand(channel ssh.Channel, rawCommand, workdir string, timeout time.Du
 			if repo == "" {
 				repo = os.Getenv("TASK_ID")
 			}
+			collectorBeginStarted := time.Now()
 			response, beginErr := guestCollector.Begin(
 				executionID, profileCommand, command, cgroupPath, cmd.Process.Pid, repo,
 			)
+			record.CollectorBeginSeconds = time.Since(collectorBeginStarted).Seconds()
 			if beginErr != nil {
 				record.TelemetryState = "failed"
 				record.TelemetryError = "begin: " + beginErr.Error()
@@ -526,6 +546,7 @@ func runCommand(channel ssh.Channel, rawCommand, workdir string, timeout time.Du
 		go func() {
 			completed <- waitCommand(cmd, executionStarted.Add(timeout), cancelled, aborted)
 		}()
+		record.PreCommandSeconds = time.Since(started).Seconds()
 		if _, releaseErr := gateWrite.Write([]byte{'\n'}); releaseErr != nil {
 			err = releaseErr
 			aborted <- struct{}{}
@@ -541,6 +562,7 @@ func runCommand(channel ssh.Channel, rawCommand, workdir string, timeout time.Du
 		completion := <-completed
 		postCommandStarted = time.Now()
 		err, executionEnded = completion.err, completion.ended
+		record.PayloadWindowSeconds = executionEnded.Sub(executionStarted).Seconds()
 		record.TimedOut, record.Cancelled = completion.timedOut, completion.cancelled
 		_ = stdinWrite.Close()
 		record.ExitCode = commandExitCode(err, record.TimedOut)
@@ -803,12 +825,11 @@ func handleConnection(raw net.Conn, config *ssh.ServerConfig, workdir string, ti
 		log.Printf("ssh handshake failed remote=%s error=%q", raw.RemoteAddr(), err)
 		return
 	}
-	// Each OpenClaw Tool invocation uses a fresh SSH connection.  Keep a
-	// connection-wide deadline after the handshake so a peer that stops
-	// reading the final output or exit-status cannot strand the handler after
-	// the command and telemetry have already completed.
-	if err := raw.SetDeadline(time.Now().Add(timeout + 30*time.Second)); err != nil {
-		log.Printf("ssh command deadline failed remote=%s error=%q", raw.RemoteAddr(), err)
+	// The Runtime may reuse this authenticated SSH connection. The handshake
+	// deadline must not become the lifetime of later commands; arm a fresh
+	// bounded deadline for every accepted session channel instead.
+	if err := raw.SetDeadline(time.Time{}); err != nil {
+		log.Printf("ssh handshake deadline clear failed remote=%s error=%q", raw.RemoteAddr(), err)
 		return
 	}
 	defer connection.Close()
@@ -817,6 +838,11 @@ func handleConnection(raw net.Conn, config *ssh.ServerConfig, workdir string, ti
 		if incoming.ChannelType() != "session" {
 			_ = incoming.Reject(ssh.UnknownChannelType, "only session channels are supported")
 			continue
+		}
+		if err := raw.SetDeadline(time.Now().Add(timeout + 30*time.Second)); err != nil {
+			log.Printf("ssh command deadline failed remote=%s error=%q", raw.RemoteAddr(), err)
+			_ = incoming.Reject(ssh.ConnectionFailed, "command deadline unavailable")
+			return
 		}
 		channel, channelRequests, err := incoming.Accept()
 		if err != nil {

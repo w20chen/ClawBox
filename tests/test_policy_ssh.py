@@ -257,6 +257,7 @@ def test_policy_route_is_injected_per_invocation_without_replacing_ssh_config(
     monkeypatch.setenv("CLAWBOX_TOOL_SANDBOX_ID", "tool-a")
     monkeypatch.setenv("CLAWBOX_SSH_HOST_KEY_ALIAS", "clawbox-tool-tool-a")
     monkeypatch.setenv("CLAWBOX_SSH_CONTROL_DIR", "/state/openclaw/session-a/ssh")
+    monkeypatch.setenv("CLAWBOX_SSH_CONTROL_PERSIST_SECONDS", "60")
     posted: list[tuple[str, dict]] = []
 
     def post(path: str, body: dict, *, attempts: int) -> dict:
@@ -288,9 +289,10 @@ def test_policy_route_is_injected_per_invocation_without_replacing_ssh_config(
     assert "HostName=192.0.2.20" in command
     assert "Port=20020" in command
     assert "HostKeyAlias=clawbox-tool-tool-a" in command
-    assert "ControlMaster=no" in command
-    assert "ControlPersist=no" in command
-    assert "ControlPath=none" in command
+    assert "ControlMaster=auto" in command
+    assert "ControlPersist=60" in command
+    assert any(value.startswith("ControlPath=/state/openclaw/session-a/ssh/tool-")
+               for value in command)
     assert command[-2] == "openclaw-sandbox"
     assert command[-1].endswith("\nprintf /run/identity\n} 2>&1")
     assert [path for path, _body in posted] == ["/v1/tool/admit", "/v1/tool/complete"]
@@ -323,11 +325,13 @@ def test_policy_route_replaces_stale_explicit_port_and_route_options() -> None:
         "executor@192.0.2.9", "true",
     ]
     route = {
-        "host": "192.0.2.20", "port": 20020,
+        "sandbox_id": "tool-a", "host": "192.0.2.20", "port": 20020,
         "host_key_alias": "clawbox-tool-tool-a", "epoch": 7,
     }
     previous = os.environ.get("CLAWBOX_SSH_CONTROL_DIR")
+    previous_persist = os.environ.get("CLAWBOX_SSH_CONTROL_PERSIST_SECONDS")
     os.environ["CLAWBOX_SSH_CONTROL_DIR"] = "/state/openclaw/session-a/ssh"
+    os.environ["CLAWBOX_SSH_CONTROL_PERSIST_SECONDS"] = "60"
     try:
         command = policy_ssh._ssh_args_for_route(argv, route)
     finally:
@@ -335,6 +339,10 @@ def test_policy_route_replaces_stale_explicit_port_and_route_options() -> None:
             os.environ.pop("CLAWBOX_SSH_CONTROL_DIR", None)
         else:
             os.environ["CLAWBOX_SSH_CONTROL_DIR"] = previous
+        if previous_persist is None:
+            os.environ.pop("CLAWBOX_SSH_CONTROL_PERSIST_SECONDS", None)
+        else:
+            os.environ["CLAWBOX_SSH_CONTROL_PERSIST_SECONDS"] = previous_persist
 
     assert "-p" not in command
     assert "20009" not in command
@@ -347,9 +355,29 @@ def test_policy_route_replaces_stale_explicit_port_and_route_options() -> None:
     assert "HostName=192.0.2.20" in command
     assert "Port=20020" in command
     assert "HostKeyAlias=clawbox-tool-tool-a" in command
-    assert "ControlMaster=no" in command
-    assert "ControlPath=none" in command
+    assert "ControlMaster=auto" in command
+    assert "ControlPersist=60" in command
+    assert any(value.startswith("ControlPath=/state/openclaw/session-a/ssh/tool-")
+               for value in command)
     assert command[-2:] == ["executor@192.0.2.9", "true"]
+
+
+def test_policy_route_changes_control_path_with_endpoint_epoch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CLAWBOX_SSH_CONTROL_DIR", "/run/clawbox-ssh")
+    monkeypatch.setenv("CLAWBOX_SSH_CONTROL_PERSIST_SECONDS", "60")
+    argv = ["executor@tool", "true"]
+    route = {
+        "sandbox_id": "tool-a", "epoch": 7, "host": "192.0.2.20",
+        "port": 20020, "host_key_alias": "clawbox-tool-tool-a",
+    }
+    first = policy_ssh._ssh_args_for_route(argv, route)
+    route["epoch"] = 8
+    second = policy_ssh._ssh_args_for_route(argv, route)
+    first_path = next(value for value in first if value.startswith("ControlPath="))
+    second_path = next(value for value in second if value.startswith("ControlPath="))
+    assert first_path != second_path
 
 
 @pytest.mark.parametrize(
