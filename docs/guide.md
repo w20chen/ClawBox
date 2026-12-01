@@ -773,6 +773,16 @@ timings remain enabled without detailed tracing. Updated Tool images and a new
 run ID are needed for guest timings; host timings only need updated worker code
 and a new run ID. Neither requires retraining or host apply.
 
+Each ToolBridge execution record also reports `pmu_finish_seconds`,
+`collector_drain_seconds`, `resource_collect_seconds`,
+`collector_finish_seconds`, `resource_artifact_seconds`, `kb_post_seconds`, and
+`post_command_seconds` when the corresponding stage runs. Values are seconds.
+`post_command_seconds` spans payload exit through synchronous telemetry and KB
+finalization; the individual fields split that interval. ToolBridge log
+persistence, SSH `exit-status`, channel close, and Runtime reap occur afterward
+and are therefore not included. These fields require an updated Tool image and
+a new run ID, but no host apply or retraining.
+
 To compare Tool collector finalization delays, set the baseline field
 `execution.guest_collector_drain_ms` to `1` (the default) or `50` (the former
 fixed delay). The unit is
@@ -781,6 +791,12 @@ accept positive values, so testing `1` does not require rebuilding the templates
 `0` removes the outer wait completely, but requires a ToolBridge whose
 `--self-test` reports `collector_drain_zero: true`; older binaries reject zero.
 The installed collector's own finalization and integrity checks remain active.
+The current ClawTune collector uses a completed ring-poll generation as its
+drain barrier, with the former 30 ms wait retained only as an upper bound. This
+removes an unconditional post-command sleep without relaxing event-loss or
+eligibility checks. Deploying that collector change requires rebuilding and
+qualifying the selected Tool image; Runtime images, host apply, and retraining
+are unchanged.
 Use the same workload and templates with a different run ID for each value,
 then run the usual `experiment validate --inputs` and `experiment launch`
 commands with `--baseline` and `--workload`. Launch qualifies the selected delay.

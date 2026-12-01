@@ -28,43 +28,49 @@ import (
 const version = "0.1.0"
 
 type executionLog struct {
-	ProgressTimings    []progressTiming `json:"progress_timings,omitempty"`
-	KBPostSeconds      float64          `json:"kb_post_seconds,omitempty"`
-	TelemetryEvidence  map[string]any   `json:"telemetry_evidence,omitempty"`
-	KBStatus           string           `json:"kb_status,omitempty"`
-	KBGeneration       int64            `json:"kb_generation,omitempty"`
-	KBError            string           `json:"kb_error,omitempty"`
-	Timestamp          string           `json:"timestamp"`
-	CellID             string           `json:"cell_id"`
-	TaskID             string           `json:"task_id"`
-	ExecutionID        string           `json:"execution_id"`
-	ExecutionSource    string           `json:"execution_source"`
-	CommandSHA256      string           `json:"command_sha256"`
-	CommandBytes       int              `json:"command_bytes"`
-	EffectiveSHA256    string           `json:"effective_command_sha256"`
-	EffectiveBytes     int              `json:"effective_command_bytes"`
-	DurationMS         int64            `json:"duration_ms"`
-	ExitCode           int              `json:"exit_code"`
-	TimedOut           bool             `json:"timed_out"`
-	Cancelled          bool             `json:"cancelled"`
-	StdoutBytes        int64            `json:"stdout_bytes"`
-	StderrBytes        int64            `json:"stderr_bytes"`
-	OutputTruncated    bool             `json:"output_truncated"`
-	UserCPUMS          int64            `json:"user_cpu_ms"`
-	SystemCPUMS        int64            `json:"system_cpu_ms"`
-	MaxRSSKiB          int64            `json:"max_rss_kib"`
-	TelemetryState     string           `json:"telemetry_state"`
-	TelemetryError     string           `json:"telemetry_error,omitempty"`
-	TelemetryArtifact  string           `json:"telemetry_artifact,omitempty"`
-	TelemetryEligible  bool             `json:"telemetry_eligible_for_kb"`
-	TelemetryQuality   string           `json:"telemetry_quality,omitempty"`
-	TelemetryValidity  string           `json:"telemetry_collection_validity,omitempty"`
-	TelemetryCleanup   string           `json:"telemetry_cleanup,omitempty"`
-	TelemetryLossTotal int64            `json:"telemetry_loss_total"`
-	PMUState           string           `json:"pmu_state,omitempty"`
-	PMUQuality         string           `json:"pmu_quality,omitempty"`
-	PMUError           string           `json:"pmu_error,omitempty"`
-	PMUArtifact        string           `json:"pmu_artifact,omitempty"`
+	ProgressTimings         []progressTiming `json:"progress_timings,omitempty"`
+	PMUFinishSeconds        float64          `json:"pmu_finish_seconds,omitempty"`
+	CollectorDrainSeconds   float64          `json:"collector_drain_seconds,omitempty"`
+	ResourceCollectSeconds  float64          `json:"resource_collect_seconds,omitempty"`
+	CollectorFinishSeconds  float64          `json:"collector_finish_seconds,omitempty"`
+	ResourceArtifactSeconds float64          `json:"resource_artifact_seconds,omitempty"`
+	KBPostSeconds           float64          `json:"kb_post_seconds,omitempty"`
+	PostCommandSeconds      float64          `json:"post_command_seconds,omitempty"`
+	TelemetryEvidence       map[string]any   `json:"telemetry_evidence,omitempty"`
+	KBStatus                string           `json:"kb_status,omitempty"`
+	KBGeneration            int64            `json:"kb_generation,omitempty"`
+	KBError                 string           `json:"kb_error,omitempty"`
+	Timestamp               string           `json:"timestamp"`
+	CellID                  string           `json:"cell_id"`
+	TaskID                  string           `json:"task_id"`
+	ExecutionID             string           `json:"execution_id"`
+	ExecutionSource         string           `json:"execution_source"`
+	CommandSHA256           string           `json:"command_sha256"`
+	CommandBytes            int              `json:"command_bytes"`
+	EffectiveSHA256         string           `json:"effective_command_sha256"`
+	EffectiveBytes          int              `json:"effective_command_bytes"`
+	DurationMS              int64            `json:"duration_ms"`
+	ExitCode                int              `json:"exit_code"`
+	TimedOut                bool             `json:"timed_out"`
+	Cancelled               bool             `json:"cancelled"`
+	StdoutBytes             int64            `json:"stdout_bytes"`
+	StderrBytes             int64            `json:"stderr_bytes"`
+	OutputTruncated         bool             `json:"output_truncated"`
+	UserCPUMS               int64            `json:"user_cpu_ms"`
+	SystemCPUMS             int64            `json:"system_cpu_ms"`
+	MaxRSSKiB               int64            `json:"max_rss_kib"`
+	TelemetryState          string           `json:"telemetry_state"`
+	TelemetryError          string           `json:"telemetry_error,omitempty"`
+	TelemetryArtifact       string           `json:"telemetry_artifact,omitempty"`
+	TelemetryEligible       bool             `json:"telemetry_eligible_for_kb"`
+	TelemetryQuality        string           `json:"telemetry_quality,omitempty"`
+	TelemetryValidity       string           `json:"telemetry_collection_validity,omitempty"`
+	TelemetryCleanup        string           `json:"telemetry_cleanup,omitempty"`
+	TelemetryLossTotal      int64            `json:"telemetry_loss_total"`
+	PMUState                string           `json:"pmu_state,omitempty"`
+	PMUQuality              string           `json:"pmu_quality,omitempty"`
+	PMUError                string           `json:"pmu_error,omitempty"`
+	PMUArtifact             string           `json:"pmu_artifact,omitempty"`
 }
 
 var executionLogMu sync.Mutex
@@ -421,6 +427,7 @@ func runCommand(channel ssh.Channel, rawCommand, workdir string, timeout time.Du
 	gateRead, gateWrite, pipeErr := os.Pipe()
 	var err error
 	var executionEnded time.Time
+	var postCommandStarted time.Time
 	var readyRead, readyWrite *os.File
 	if pipeErr != nil {
 		err = pipeErr
@@ -532,6 +539,7 @@ func runCommand(channel ssh.Channel, rawCommand, workdir string, timeout time.Du
 			}
 		}
 		completion := <-completed
+		postCommandStarted = time.Now()
 		err, executionEnded = completion.err, completion.ended
 		record.TimedOut, record.Cancelled = completion.timedOut, completion.cancelled
 		_ = stdinWrite.Close()
@@ -546,7 +554,9 @@ func runCommand(channel ssh.Channel, rawCommand, workdir string, timeout time.Du
 		// is independent of the eBPF drain below; its local RPC is bounded and
 		// failure never changes the tool result.
 		if pmuBegun {
+			pmuFinishStarted := time.Now()
 			response, pmuErr := guestCollector.PMUFinish(executionID)
+			record.PMUFinishSeconds = time.Since(pmuFinishStarted).Seconds()
 			if pmuErr != nil {
 				record.PMUState = "unavailable"
 				record.PMUError = pmuErr.Error()
@@ -566,23 +576,31 @@ func runCommand(channel ssh.Channel, rawCommand, workdir string, timeout time.Du
 			// bounded drain window before asking the collector to finalize.
 			drainMS := envIntMin("CLAWBOX_GUEST_COLLECTOR_DRAIN_MS", 50, 0)
 			if drainMS > 0 {
+				drainStarted := time.Now()
 				time.Sleep(time.Duration(drainMS) * time.Millisecond)
+				record.CollectorDrainSeconds = time.Since(drainStarted).Seconds()
 			}
 			var response guestCollectorResponse
 			var finishErr error
 			if receipt != "" && collector != nil {
+				resourceCollectStarted := time.Now()
 				stats := collector.Finish(executionEnded)
+				record.ResourceCollectSeconds = time.Since(resourceCollectStarted).Seconds()
 				stats.PMUProfile = pmuProfile
 				finalStats = &stats
 				if extended, ok := guestCollector.(interface {
 					FinishWithResources(string, int, string, resourceStats, bool, bool, string) (guestCollectorResponse, error)
 				}); ok {
+					collectorFinishStarted := time.Now()
 					response, finishErr = extended.FinishWithResources(executionID, record.ExitCode, receipt, stats, record.TimedOut, record.Cancelled, envelopeField(rawCommand, "tool_name"))
+					record.CollectorFinishSeconds = time.Since(collectorFinishStarted).Seconds()
 				} else {
 					finishErr = fmt.Errorf("guest collector lacks host KB protocol")
 				}
 			} else {
+				collectorFinishStarted := time.Now()
 				response, finishErr = guestCollector.Finish(executionID, record.ExitCode)
+				record.CollectorFinishSeconds = time.Since(collectorFinishStarted).Seconds()
 			}
 			if finishErr != nil {
 				record.TelemetryState = "failed"
@@ -633,13 +651,17 @@ func runCommand(channel ssh.Channel, rawCommand, workdir string, timeout time.Du
 		if finalStats != nil {
 			stats = *finalStats
 		} else {
+			resourceCollectStarted := time.Now()
 			stats = collector.Finish(ended)
+			record.ResourceCollectSeconds = time.Since(resourceCollectStarted).Seconds()
 		}
 		stats.PMUProfile = pmuProfile
 		record.UserCPUMS = int64(stats.CPUUserSeconds * 1000)
 		record.SystemCPUMS = int64(stats.CPUSystemSeconds * 1000)
 		record.MaxRSSKiB = stats.RSSPeakBytes / 1024
+		artifactStarted := time.Now()
 		writeResourceArtifact(executionID, stats, resourceTraceDir())
+		record.ResourceArtifactSeconds = time.Since(artifactStarted).Seconds()
 	} else if cmd.ProcessState != nil {
 		record.UserCPUMS = durationMS(cmd.ProcessState.UserTime())
 		record.SystemCPUMS = durationMS(cmd.ProcessState.SystemTime())
@@ -660,6 +682,9 @@ func runCommand(channel ssh.Channel, rawCommand, workdir string, timeout time.Du
 				record.KBStatus, record.KBGeneration = status, generation
 			}
 		}
+	}
+	if !postCommandStarted.IsZero() {
+		record.PostCommandSeconds = time.Since(postCommandStarted).Seconds()
 	}
 	return record
 }
