@@ -64,6 +64,8 @@ def image_content_manifest(image: str) -> dict[str, Any]:
         "/opt/clawtune-guest/tools",
         "/opt/clawbox/clawbox",
         "/opt/clawtune/cache/agent-sched-bench",
+        "/opt/clawtune/venv/lib/python3.11/site-packages/jsonschema_rs",
+        "/opt/clawtune/venv/lib/python3.11/site-packages/jsonschema_rs-0.63.2.dist-info",
         "/usr/local/bin/tool-bridge",
         "/usr/local/bin/cube-tool-entrypoint.sh",
     )
@@ -96,6 +98,13 @@ COPY --from=collector /opt/clawtune-guest/services/sidecar /opt/clawtune-guest/s
 COPY --from=collector /opt/clawtune-guest/contracts /opt/clawtune-guest/contracts
 COPY --from=collector /opt/clawbox/clawbox /opt/clawbox/clawbox
 ENV PYTHONPATH=/opt/clawbox:/opt/clawtune-guest/services/sidecar/src
+# The collector calls ClawBox's host-KB protocol validator.  Workload images
+# predate its compiled jsonschema-rs dependency, so copying only the updated
+# Python sources leaves every real Tool call incomplete at finalization.
+# Keep this overlay small: the workload environment is separate, and these two
+# paths are the complete pinned runtime package installed in the collector venv.
+COPY --from=collector /opt/clawtune/venv/lib/python3.11/site-packages/jsonschema_rs /opt/clawtune/venv/lib/python3.11/site-packages/jsonschema_rs
+COPY --from=collector /opt/clawtune/venv/lib/python3.11/site-packages/jsonschema_rs-0.63.2.dist-info /opt/clawtune/venv/lib/python3.11/site-packages/jsonschema_rs-0.63.2.dist-info
 COPY --from=collector /opt/clawtune-guest/tools /opt/clawtune-guest/tools
 COPY --from=collector /opt/clawtune/cache/agent-sched-bench /opt/clawtune/cache/agent-sched-bench
 COPY --from=collector /usr/local/bin/tool-bridge /usr/local/bin/tool-bridge
@@ -169,6 +178,14 @@ def parse_args() -> argparse.Namespace:
         help="delete each recorded old template through CubeSandbox after its replacement is READY; preserve Docker images",
     )
     parser.add_argument(
+        "--cleanup-local-images-after-template", action="store_true",
+        help=(
+            "after each replacement template is READY, remove only that case's "
+            "local old/new Docker image references; registry images and templates "
+            "are preserved"
+        ),
+    )
+    parser.add_argument(
         "--reregister-case", action="append", default=[], metavar="CASE_ID",
         help=(
             "register a new immutable template for this already-completed case "
@@ -238,6 +255,7 @@ def main() -> int:
         json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
     )
     state_lock = threading.Lock()
+    docker_cleanup_lock = threading.Lock()
     collector_image = immutable_digest(args.collector_image)
     manifest = image_content_manifest(collector_image)
     dockerfile = overlay_dockerfile(collector_image, args.clawtune_revision,
@@ -273,6 +291,31 @@ def main() -> int:
                     f"{free / 1024**3:.1f} GiB < {args.minimum_free_gib:.1f} GiB"
                 )
 
+    def cleanup_local_case_images(record: dict[str, Any]) -> None:
+        if not args.cleanup_local_images_after_template:
+            return
+        if record.get("status") != "template-ready":
+            return
+        case_id = str(record["case_id"])
+        tag = f"{args.registry}:{safe_name(case_id)}-{args.clawtune_revision[:12]}"
+        refs = list(dict.fromkeys(
+            value for value in (
+                tag,
+                str(record.get("new_image") or ""),
+                str(record.get("old_image") or ""),
+            ) if value
+        ))
+        with docker_cleanup_lock:
+            with (logs / "local-image-cleanup.log").open("a", encoding="utf-8") as log:
+                log.write(f"\n=== {case_id} at {time.time()} ===\n")
+                subprocess.run(
+                    ["docker", "image", "rm", *refs],
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    check=False,
+                    timeout=300,
+                )
+
     def retire(record: dict[str, Any]) -> None:
         if args.retire_replaced_templates:
             retire_replaced_template(record, Template, TemplateNotFoundError)
@@ -293,6 +336,7 @@ def main() -> int:
             and not reregister
         ):
             retire(previous)
+            cleanup_local_case_images(previous)
             return previous
         if reregister and previous.get("status") == "template-ready":
             if previous.get("template_reregister_generation") == args.reregister_generation:
@@ -464,6 +508,7 @@ def main() -> int:
             record.pop("error", None)
             save(case_id, record)
             retire(record)
+            cleanup_local_case_images(record)
             print(case_id, record["status"], template_id, flush=True)
             return record
         except Exception as exc:
@@ -480,6 +525,8 @@ def main() -> int:
         batch = tasks[start:start + batch_size]
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
             records.extend(pool.map(update, batch))
+        for record in records[start:start + len(batch)]:
+            cleanup_local_case_images(record)
         finished = start + len(batch)
         print(f"collector refresh batch complete: {finished}/{len(tasks)}", flush=True)
         if args.prune_build_cache_between_batches and finished < len(tasks):

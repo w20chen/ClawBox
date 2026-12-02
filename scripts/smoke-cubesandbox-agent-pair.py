@@ -342,6 +342,8 @@ def main() -> int:
             env_vars={
                 "CLAWBOX_VM_ROLE": "tool", "TOOL_BRIDGE_LOG_PATH": BRIDGE_LOG,
                 "TOOL_BRIDGE_WORKDIR": "/workspace", "TOOL_MAX_CONCURRENCY": "1",
+                # This diagnostic reads clause artifacts; normal runs may omit them.
+                "CLAWBOX_RETAIN_CLAUSE_TELEMETRY": "1",
                 "CLAWBOX_TOOL_HOST_KEY_B64": base64.b64encode(
                     credentials.host_private.encode()).decode(),
                 "CLAWBOX_TOOL_AUTHORIZED_KEY_B64": base64.b64encode(

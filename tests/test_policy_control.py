@@ -132,6 +132,30 @@ def test_runtime_completion_is_authenticated_and_does_not_release_tool_admission
         assert session.token not in json.dumps(rows)
 
 
+def test_async_observation_acknowledges_queue_without_waiting_for_commit():
+    enqueued = []
+    class Knowledge:
+        observation_mode = 'async'
+        async def request(self, operation, session, payload):
+            assert operation == 'claim', 'observe must not await the commit request'
+            return {}
+        def enqueue_observation(self, session, payload):
+            enqueued.append((session, payload['execution_id']))
+            return dict(status='queued', scope_generation=0, update_state='pending')
+    with PolicyControlServer(advertise_host='127.0.0.1', advertised_port=0,
+                             bind_host='127.0.0.1', bind_port=0) as server:
+        server.knowledge_manager = Knowledge()
+        session = server.register('async-kb', admit=lambda _: {}, complete=lambda _: {})
+        with pytest.raises(urllib.error.HTTPError) as error:
+            _post(session, '/v1/kb/observe', 'not-admitted')
+        assert error.value.code == 400 and not enqueued
+        _post(session, '/v1/tool/admit', 'exec-a')
+        assert _post(session, '/v1/kb/observe', 'exec-a') == dict(
+            status='queued', scope_generation=0, update_state='pending')
+        assert enqueued == [('async-kb', 'exec-a')]
+        _post(session, '/v1/tool/complete', 'exec-a')
+
+
 def test_admission_thread_start_cannot_block_http_or_completion_wakeup(monkeypatch):
     entered, release = Event(), Event()
     original = Thread.start

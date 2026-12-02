@@ -287,7 +287,12 @@ class _Owner:
 class ProcessKnowledgeManager:
     """The existing manager interface; only compact requests cross processes."""
     def __init__(self, *, processes=4, queue_capacity=1024, cyclic_gc_enabled=False,
-                 thread_switch_interval_seconds=.001, update_threads=2, **options):
+                 thread_switch_interval_seconds=.001, update_threads=2, observation_mode='sync', **options):
+        if observation_mode not in {'sync', 'async'}:
+            raise ValueError('KB observation_mode must be sync or async')
+        self.observation_mode = observation_mode
+        self._observations = {}
+        self._observations_lock = threading.Lock()
         if isinstance(update_threads, bool) or not isinstance(update_threads, int) or not 0 <= update_threads <= 8:
             raise ValueError('KB update_threads must be an integer from 0 through 8')
         if os.name != 'nt':
@@ -334,13 +339,57 @@ class ProcessKnowledgeManager:
     def observe(self, session_id, payload):
         return self.submit('observe', session_id, payload).result()
 
+    def enqueue_observation(self, session_id, payload):
+        """Acknowledge ownership, not a committed generation.
+
+        The bounded owner queue survives HTTP disconnects. Normal session/arm
+        finalization drains it. A process crash is NOT durable acceptance:
+        the existing claim journal exposes any missing observation on recovery.
+        """
+        from .protocol import canonical, validate_message
+        validate_message(payload, 'observe')
+        if payload['session_id'] != session_id:
+            raise ValueError('observation session mismatch')
+        encoded = canonical(payload)
+        signature = hashlib.sha256(encoded).hexdigest()
+        key = session_id, payload['execution_id']
+        with self._observations_lock:
+            previous = self._observations.get(key)
+            if previous is not None:
+                if previous[0] != signature:
+                    raise ValueError('execution reused with different learning payload')
+                future = previous[1]
+            else:
+                # Snapshot the caller's payload before the sender serializes it.
+                future = self.submit('observe', session_id, json.loads(encoded))
+                self._observations[key] = signature, future
+        if future.done():
+            return future.result()  # includes validation/commit errors
+        return dict(status='queued', scope_generation=0, update_state='pending')
+
+    def drain_observations(self, session_id=None):
+        with self._observations_lock:
+            jobs = [(key, value[1]) for key, value in self._observations.items()
+                    if session_id is None or key[0] == session_id]
+        failures = []
+        deadline = time.monotonic() + 120
+        for (session, execution), future in jobs:
+            try:
+                future.result(timeout=max(0., deadline - time.monotonic()))
+            except Exception as exc:
+                failures.append(f'{session}/{execution}: {type(exc).__name__}: {exc}')
+        if failures:
+            raise RuntimeError('Asynchronous KB observations failed or did not drain: ' + '; '.join(failures[:8]))
+
     def mark_degraded(self, session_id, execution_id, reason):
         return self.submit('mark_degraded', session_id, execution_id, reason).result()
 
     def scope_summary(self, session_id):
+        self.drain_observations(session_id)
         return self.submit('scope_summary', session_id).result()
 
     def summary(self):
+        self.drain_observations()
         futures = [owner.submit('summary') for owner in self.owners]
         values = [future.result() for future in futures]
         return {**values[0], 'scopes': {k: v for value in values for k, v in value['scopes'].items()},
@@ -370,10 +419,16 @@ class ProcessKnowledgeManager:
                     cpu_seconds=cpu.user+cpu.system, threads=parent.num_threads(), kb_owners=children)
 
     def close(self):
-        if self.closed:
-            return
-        self.closed = True
+        # Stop accepting observations before taking the drain snapshot.
+        with self._observations_lock:
+            if self.closed:
+                return
+            self.closed = True
         failures = []
+        try:
+            self.drain_observations()
+        except Exception as exc:
+            failures.append(str(exc))
         for owner in self.owners:
             try:
                 owner.close()

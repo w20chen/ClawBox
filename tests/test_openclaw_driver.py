@@ -1,5 +1,13 @@
 from __future__ import annotations
 
+
+def test_async_kb_bootstrap_requires_explicit_bridge_capability():
+    from clawbox.experiments.openclaw_driver import native_tool_bridge_setup_command
+    command = native_tool_bridge_setup_command(kb_observation_mode='async')
+    assert 'kb_async_ack' in command
+    assert 'execution.kb_observation_mode=sync' in command
+    assert 'kb_async_ack' not in native_tool_bridge_setup_command(kb_observation_mode='sync')
+
 import base64
 import io
 import json

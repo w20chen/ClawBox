@@ -1043,6 +1043,24 @@ for its durable commit before proceeding, preserving learning order and generati
 visibility. Change this with updated host code and a new run ID; no host apply,
 image rebuild or retraining is needed.
 
+`execution.kb_observation_mode` defaults to `async`. The Tool waits for the host
+to take ownership of the observation, then returns without waiting for KB
+computation and journal completion. `queued` is distinct from `accepted` or
+`duplicate`: it has no applied generation. Same-pair KB requests remain ordered.
+Session finalization drains outstanding updates and reports failures; an abrupt
+host process crash can leave queued updates unapplied, which the claim journal
+reports as incomplete learning. Choose `sync` to require a durable commit before
+each Tool response. Rebuild and qualify Tool templates advertising `kb_async_ack`
+for async delivery, then use the normal `clawbox experiment` workflow with a new
+run ID. Sampling, metric definitions, quality gates and prediction models are
+unchanged. No retraining or host apply is needed.
+
+Updated Tool collectors also publish nested `collector_timings` in each bridge
+record: wall and thread CPU seconds for event isolation, lineage, resource
+analysis, clause reduction, finalization and compact observation generation.
+Nested timings are diagnostic counters, not additive E2E categories. They allow
+later host-side analysis without another collector rebuild.
+
 Host-live learning keeps measured targets, including real zeros. Missing resource
 targets may use a zero prior only for successful, valid workloads of at most
 500 ms; long, interrupted or unknown-duration executions retain missing targets.

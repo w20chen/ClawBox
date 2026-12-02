@@ -28,6 +28,7 @@ import (
 const version = "0.1.0"
 
 type executionLog struct {
+	CollectorTimings        map[string]any   `json:"collector_timings,omitempty"`
 	ProgressTimings         []progressTiming `json:"progress_timings,omitempty"`
 	ProcessStartSeconds     float64          `json:"process_start_seconds,omitempty"`
 	ShellReadySeconds       float64          `json:"shell_ready_seconds,omitempty"`
@@ -630,6 +631,7 @@ func runCommand(channel ssh.Channel, rawCommand, workdir string, timeout time.Du
 				_ = guestCollector.Abort(executionID)
 			} else {
 				observation = response.Observation
+				record.CollectorTimings = response.Timings
 				record.TelemetryEvidence = response.TelemetryEvidence
 				record.TelemetryState = "complete"
 				record.TelemetryArtifact = response.ArtifactPath
@@ -859,7 +861,7 @@ func handleConnection(raw net.Conn, config *ssh.ServerConfig, workdir string, ti
 
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "--self-test" {
-		fmt.Printf("{\"name\":\"clawbox-tool-bridge\",\"version\":%q,\"arch\":%q,\"progress_events\":true,\"collector_drain_zero\":true}\n", version, runtime.GOARCH)
+		fmt.Printf("{\"name\":\"clawbox-tool-bridge\",\"version\":%q,\"arch\":%q,\"progress_events\":true,\"collector_drain_zero\":true,\"kb_async_ack\":true}\n", version, runtime.GOARCH)
 		if runtime.GOARCH != "arm64" {
 			os.Exit(1)
 		}

@@ -43,3 +43,25 @@ func TestPredictionReceiptSurvivesWrappedEnvelope(t *testing.T) {
 		t.Fatal("lost envelope binding")
 	}
 }
+
+func TestQueuedObservationDoesNotClaimCommittedGeneration(t *testing.T) {
+	for _, body := range []string{
+		`{"status":"queued","scope_generation":0}`,
+		`{"status":"queued","scope_generation":4}`,
+		`{"status":"accepted","scope_generation":0}`,
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte(body))
+		}))
+		t.Setenv("CLAWTUNE_HOST_KB_ENDPOINT", server.URL)
+		status, generation, err := postKnowledge(map[string]any{"execution_id": "exec-a"})
+		server.Close()
+		if body == `{"status":"queued","scope_generation":0}` {
+			if err != nil || status != "queued" || generation != 0 {
+				t.Fatalf("queued acknowledgement: %s %d %v", status, generation, err)
+			}
+		} else if err == nil {
+			t.Fatalf("accepted invalid acknowledgement %s", body)
+		}
+	}
+}

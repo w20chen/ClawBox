@@ -653,6 +653,7 @@ class ExecutionSpec(StrictFrozenModel):
     retain_clause_telemetry_artifacts: bool = False
     kb_http_timeout_seconds: float = Field(default=30., gt=0, allow_inf_nan=False)
     kb_observation_retries: int = Field(default=2, ge=0, le=5)
+    kb_observation_mode: Literal['sync', 'async'] = 'async'
     kb_processes: int = Field(default=4, ge=1, le=64)
     kb_update_threads: int = Field(default=2, ge=0, le=8, strict=True,
         description='Observation threads per KB owner; 0 runs updates on the request thread')

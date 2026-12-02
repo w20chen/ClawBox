@@ -322,6 +322,7 @@ def qualify_placement(spec, *, artifact_root):
             knowledge_environment={}, require_progress_events=False,
             command_timeout_seconds=arm.execution.command_timeout_seconds,
             guest_collector_drain_ms=arm.execution.guest_collector_drain_ms,
+            kb_observation_mode=arm.execution.kb_observation_mode,
             allow_internet_access=arm.sandbox.allow_internet_access), timeout_s=60)
         if setup.exit_code:
             raise RuntimeError('placement qualification bridge setup failed: '+setup.stderr[-1000:])

@@ -327,6 +327,7 @@ def native_tool_bridge_setup_command(*, restart: bool = False,
                                      require_progress_events: bool = False,
                                      command_timeout_seconds: int = 300,
                                      guest_collector_drain_ms: int = 1,
+                                     kb_observation_mode: str = 'sync',
                                      apt_cache_proxy_url: str | None = None,
                                      pypi_cache_index_url: str | None = None,
                                      allow_internet_access: bool = True,
@@ -339,6 +340,12 @@ def native_tool_bridge_setup_command(*, restart: bool = False,
     the native bridge before any Agent operation is admitted.
     """
     restart_command = ""
+    if kb_observation_mode not in {'sync', 'async'}:
+        raise ValueError('kb_observation_mode must be sync or async')
+    kb_check = (
+        "/usr/local/bin/tool-bridge --self-test | grep -q '\"kb_async_ack\":true' || "
+        "{ echo 'ToolBridge lacks async KB acknowledgements; rebuild the Tool image or set execution.kb_observation_mode=sync for a new run' >&2; exit 1; }; "
+    ) if kb_observation_mode == 'async' else ""
     if restart:
         restart_command = (
             "pkill -x tool-bridge 2>/dev/null || true; "
@@ -391,6 +398,7 @@ def native_tool_bridge_setup_command(*, restart: bool = False,
         "{ found=1 } END { exit !found }' /proc/net/tcp; }; "
         + progress_check
         + drain_check
+        + kb_check
         + apt_proxy_setup
         + "mkdir -p /etc/profile.d; "
         "printf 'export PYTHONHASHSEED=0\\n' > /etc/profile.d/clawbox-experiment.sh; "

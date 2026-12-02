@@ -219,7 +219,11 @@ class PolicyHTTPServer:
                     raise RuntimeError('host KB is not configured')
                 if path.endswith('/observe'):
                     await self._callback(self._validate_observation, state, body, record=record)
-                response = await self._knowledge(path.rsplit('/', 1)[1], state.session_id, body, record)
+                if path.endswith('/observe') and getattr(owner.knowledge_manager, 'observation_mode', 'sync') == 'async':
+                    response = await self._callback(owner.knowledge_manager.enqueue_observation,
+                                                    state.session_id, body, record=record)
+                else:
+                    response = await self._knowledge(path.rsplit('/', 1)[1], state.session_id, body, record)
                 record.update(status=200, session_id=state.session_id,
                               kb_status=response.get('status'), execution_id=body.get('execution_id'))
             else:

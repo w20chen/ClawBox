@@ -2367,6 +2367,7 @@ class ExperimentWorker:
                 clawtune_revision=source_revision(tune_root),
                 processes=arm.execution.kb_processes, queue_capacity=arm.execution.kb_queue_capacity,
                 update_threads=arm.execution.kb_update_threads,
+                observation_mode=arm.execution.kb_observation_mode,
                 cyclic_gc_enabled=arm.execution.worker_cyclic_gc_enabled,
                 thread_switch_interval_seconds=arm.execution.worker_thread_switch_interval_seconds,
                 metadata=AdmissionMetadata(str(arm.resources.prediction_artifact),
@@ -4849,6 +4850,7 @@ class ExperimentWorker:
                                 restart=bridge_attempt in (2, 10, 20),
                                 command_timeout_seconds=arm.execution.command_timeout_seconds,
                                 guest_collector_drain_ms=arm.execution.guest_collector_drain_ms,
+                                kb_observation_mode=arm.execution.kb_observation_mode,
                                 apt_cache_proxy_url=arm.execution.apt_cache_proxy_url,
                                 pypi_cache_index_url=arm.execution.pypi_cache_index_url,
                                 allow_internet_access=arm.sandbox.allow_internet_access,
@@ -5527,6 +5529,7 @@ class ExperimentWorker:
                     require_progress_events=(arm.policy.runtime_control.adaptive or (arm.resources.prediction_mode == 'host-live' and arm.execution.clawtune_signals.admission_eta)),
                     command_timeout_seconds=arm.execution.command_timeout_seconds,
                     guest_collector_drain_ms=arm.execution.guest_collector_drain_ms,
+                    kb_observation_mode=arm.execution.kb_observation_mode,
                     apt_cache_proxy_url=arm.execution.apt_cache_proxy_url,
                     pypi_cache_index_url=arm.execution.pypi_cache_index_url,
                     allow_internet_access=arm.sandbox.allow_internet_access,
@@ -5737,6 +5740,8 @@ class ExperimentWorker:
                             runtime_trace_paths=outcome["runtime_traces"],
                         )
                         if self.host_knowledge is not None:
+                            with span('finalize.kb_drain'):
+                                self.host_knowledge.drain_observations(session_id)
                             for bridge in native_artifacts.bridge_records:
                                 if bridge.get('kb_status') == 'degraded':
                                     self.host_knowledge.mark_degraded(session_id, bridge['execution_id'], bridge.get('kb_error'))

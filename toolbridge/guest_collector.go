@@ -28,6 +28,7 @@ func guestCollectorRequestTimeout() time.Duration {
 }
 
 type guestCollectorResponse struct {
+	Timings            map[string]any `json:"timings"`
 	TelemetryEvidence  map[string]any `json:"telemetry_evidence"`
 	Observation        map[string]any `json:"observation"`
 	OK                 bool           `json:"ok"`

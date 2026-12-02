@@ -76,8 +76,14 @@ func postKnowledge(observation map[string]any) (string, int64, error) {
 					Status     string `json:"status"`
 					Generation int64  `json:"scope_generation"`
 				}
-				if json.Unmarshal(body, &ack) == nil && (ack.Status == "accepted" || ack.Status == "duplicate") && ack.Generation > 0 {
-					return ack.Status, ack.Generation, nil
+				if json.Unmarshal(body, &ack) == nil {
+					if (ack.Status == "accepted" || ack.Status == "duplicate") && ack.Generation > 0 {
+						return ack.Status, ack.Generation, nil
+					}
+					// Queued means host-owned work, not an applied/durable generation.
+					if ack.Status == "queued" && ack.Generation == 0 {
+						return ack.Status, 0, nil
+					}
 				}
 				return "", 0, fmt.Errorf("invalid host KB acknowledgement")
 			}

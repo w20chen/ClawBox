@@ -12,6 +12,7 @@ import socketserver
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -289,8 +290,16 @@ class CollectorService:
         return_code = int(request.get("return_code") or 0)
         collector, token, artifact_path = self._pop(execution_id)
         retain = request.get("retain_artifact", self._retain) is True
+        timings = {}
+        def measured(name, operation, *args, **kwargs):
+            started, cpu = time.monotonic(), time.thread_time()
+            try:
+                return operation(*args, **kwargs)
+            finally:
+                timings[name] = {"seconds": time.monotonic() - started,
+                                 "thread_cpu_seconds": time.thread_time() - cpu}
         try:
-            call = collector.finish_tool_call(
+            call = measured('finish_tool_call', collector.finish_tool_call,
                 token,
                 replay_response={
                     "result": str(request.get("result") or ""),
@@ -298,7 +307,9 @@ class CollectorService:
                     "returncode": return_code,
                 },
             )
-            artifact = collector.finalize(replay_execution="completed", write_artifact=retain)
+            timings.update(getattr(collector, 'analysis_timings', {}))
+            artifact = measured('finalize', collector.finalize,
+                                replay_execution="completed", write_artifact=retain)
             # Keep the integrity witnesses used by result validation, without
             # raw process events, maps, timelines, or a telemetry file.
             evidence = {key: artifact.get(key) for key in
@@ -313,7 +324,7 @@ class CollectorService:
             if request.get('prediction_receipt'):
                 from clawbox.experiments.knowledge.observation import compact_observation
                 try:
-                    observation = compact_observation(call=call, artifact=artifact, stats=request['resource_stats'],
+                    observation = measured('compact_observation', compact_observation, call=call, artifact=artifact, stats=request['resource_stats'],
                         repository=request['repository'], session_id=request['session_id'],
                         execution_id=execution_id, receipt=request['prediction_receipt'], command=call['command'],
                         exit_code=return_code, timed_out=bool(request.get('timed_out')),
@@ -322,6 +333,7 @@ class CollectorService:
                     observation_error = f"{type(exc).__name__}: {exc}"
             return {
                 "ok": True,
+                "timings": timings,
                 "v": PROTOCOL_VERSION,
                 "execution_id": execution_id,
                 "artifact_path": str(artifact_path) if retain else "",

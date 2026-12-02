@@ -1,8 +1,9 @@
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, Future
 from dataclasses import asdict
 from dataclasses import dataclass
 from pathlib import Path
 import time
+import threading
 
 import pytest
 
@@ -42,8 +43,41 @@ def manager_at(tmp_path, **kwargs):
         metadata=metadata, processes=2, **kwargs)
 
 
+def test_async_receipt_is_pending_not_applied_and_conflicting_retry_fails(monkeypatch):
+    from clawbox.experiments.knowledge import protocol
+    monkeypatch.setattr(protocol, 'validate_message', lambda *_: None)
+    manager = object.__new__(ProcessKnowledgeManager)
+    manager._observations = {}
+    manager._observations_lock = threading.Lock()
+    future = Future()
+    submitted = []
+    manager.submit = lambda *args: (submitted.append(args), future)[1]
+    payload = dict(session_id='a', execution_id='exec', value=[1])
+    assert manager.enqueue_observation('a', payload) == dict(
+        status='queued', scope_generation=0, update_state='pending')
+    payload['value'].append(2)
+    assert submitted[0][2]['value'] == [1]  # caller mutation cannot change queued evidence
+    with pytest.raises(ValueError, match='different learning payload'):
+        manager.enqueue_observation('a', payload)
+    assert len(submitted) == 1
+    future.set_result(dict(status='accepted', scope_generation=1))
+    manager.drain_observations('a')
+    assert manager.enqueue_observation('a', dict(session_id='a', execution_id='exec', value=[1]))['scope_generation'] == 1
+
+
+def test_async_commit_failure_is_reported_at_drain(monkeypatch):
+    manager = object.__new__(ProcessKnowledgeManager)
+    manager._observations_lock = threading.Lock()
+    failed = Future()
+    failed.set_exception(OSError('journal unavailable'))
+    manager._observations = {('a', 'exec'): ('digest', failed)}
+    with pytest.raises(RuntimeError, match='journal unavailable'):
+        manager.drain_observations('a')
+
+
 @pytest.mark.parametrize('update_threads', [0, 2])
-def test_process_ownership_commit_retry_recovery_and_equivalence(tmp_path, update_threads):
+@pytest.mark.parametrize('asynchronous', [False, True])
+def test_process_ownership_commit_retry_recovery_and_equivalence(tmp_path, update_threads, asynchronous):
     reference = setup_manager(tmp_path)()
     manager = manager_at(tmp_path, update_threads=update_threads)
     pids = [owner.process.pid for owner in manager.owners]
@@ -68,9 +102,15 @@ def test_process_ownership_commit_retry_recovery_and_equivalence(tmp_path, updat
             call_provenance=training_target_provenance(call),
             quality=dict(collection_validity='valid', cleanup='ok', loss_total=0, reason=None))
         with ThreadPoolExecutor(max_workers=8) as pool:
-            acknowledgements = list(pool.map(lambda _: manager.observe('a', observation), range(8)))
-        assert sum(v['status']=='accepted' for v in acknowledgements) == 1
-        assert {v['scope_generation'] for v in acknowledgements} == {1}
+            submit = manager.enqueue_observation if asynchronous else manager.observe
+            acknowledgements = list(pool.map(lambda _: submit('a', observation), range(8)))
+        manager.drain_observations('a')
+        if asynchronous:
+            assert {v['status'] for v in acknowledgements} <= {'accepted', 'queued'}
+            assert {v['scope_generation'] for v in acknowledgements} <= {0, 1}
+        else:
+            assert sum(v['status']=='accepted' for v in acknowledgements) == 1
+            assert {v['scope_generation'] for v in acknowledgements} == {1}
         assert manager.scope_summary('b')['generation'] == 0
         assert manager.summary()['scopes']['a']['generation'] == 1
         metrics = manager.metrics
