@@ -5,6 +5,13 @@ ClawBox's supported interface is `clawbox experiment`. Each session has a
 in the task workspace. Complete the [host installation](installation.md) before
 following this walkthrough.
 
+For the selected kunpeng Full1280 default (main, retained collector templates,
+16 GPU engines and study options off), use the baseline and workload in
+`/home/weitianc/.config/clawbox/standards/full1280-main16-20261203/`.
+See [the version and default settings](../FINAL_VERSION.md). The CLI always
+uses the explicitly supplied `--baseline` and `--workload`; it does not silently
+replace older experiment inputs.
+
 Start new experiments with `clawbox experiment launch --baseline B.yaml
 --workload W.yaml`; use `resume` to continue a saved run. The supervisor starts
 the internal experiment worker.
@@ -1895,11 +1902,29 @@ default or existing frozen experiments:
 ```
 
 On kunpeng, the saved default baseline and matching workload are
-`/home/weitianc/.config/clawbox/standards/full1280-16engine-ab16142d-20261201/baseline.yaml`
+`/home/weitianc/.config/clawbox/standards/full1280-main16-20261203/baseline.yaml`
 and `workload.yaml` in the same directory. Use these as `--baseline` and
 `--workload` in the preparation workflow above, retain the creation standard,
 and use a new run ID. `launch` qualifies the changed inputs before running;
 configuration validation alone does not qualify the 16-engine baseline.
+This selects main's retained collector templates and synchronous KB. Python
+preload and authenticated SSH reuse remain enabled. Native-client and HTTP-pool
+candidate implementations are not included in this main. Optional snapshot
+timing, prewarm, page management, partial page reclaim and idle CPU weighting
+are explicitly disabled; Runtime checkpoint remains `always`. See
+[the default version record](../FINAL_VERSION.md) for the complete settings.
+The previous standard and frozen 32-engine performance inputs remain unchanged.
+This selection needs no image rebuild, retraining or host apply; qualify the
+new combination before its first formal run.
+
+From a configured checkout on kunpeng, validate the saved inputs without creating VMs:
+
+```bash
+bash scripts/clawbox experiment validate \
+  --baseline /home/weitianc/.config/clawbox/standards/full1280-main16-20261203/baseline.yaml \
+  --workload /home/weitianc/.config/clawbox/standards/full1280-main16-20261203/workload.yaml --inputs
+```
+
 Leave both decode override fields null to use the simulator's native model;
 there is no fixed milliseconds-per-token value under varying load.
 

@@ -1,5 +1,34 @@
 # 最终保留版本
 
+## 当前默认：main + Full1280 16 engines
+
+2026-12-03 选定当前 main（代码基点 `84acc46`）作为日常默认版本，
+ClawTune 固定 `5fc6e11`。后续仅配置及文档标记提交不改变此代码基点。
+默认基线：[baseline.yaml](.artifacts/experiment-standards/kunpeng-full1280-main16-20261203/baseline.yaml)，
+配套 [workload.yaml](.artifacts/experiment-standards/kunpeng-full1280-main16-20261203/workload.yaml)。
+主机同一份输入位于 `/home/weitianc/.config/clawbox/standards/full1280-main16-20261203/`。
+它复用下述 R 版模板、任务环境和到达时间，将模拟器改为 16 engines，
+取代旧 20261201 标准作为未来默认；旧标准及 32-engine 实测封存均保留。
+
+| 项目 | 当前默认 |
+|---|---|
+| GPU | `topology: 8A` × `cluster_count: 2`，共 16 engines；资格验证也使用 2 clusters |
+| 模拟器计时 | `tpot_ms: null`、`decode_time_scale: null`，源码固定 `ab16142d9835052d5966f3c19679ce6d22789004` |
+| KB 更新 | `kb_observation_mode: sync`；异步关闭 |
+| SSH | 保留 Python preload、60 秒认证连接复用；原生客户端及 HTTP 连接池候选代码未纳入当前 main |
+| 快照准备 | `restore.prewarm: off`、`restore.timing: null`、`restore.promotion: off` |
+| 快照决策 | `idle_reclaim.cost_aware: false`、`runtime_checkpoint: always`、`order: lru` |
+| 页面研究机制 | `snapshot_page_management: null`、`idle_page_reclaim: null`；WARM 块缓存、工作集预读及部分页回收均关闭 |
+| 其他研究控制 | `idle_cpu_weight: null`；快照页面 profiling、checkpoint gate、branching 均关闭 |
+
+原有 GPU 感知回收、增量 CoW、分层存储、资源采集和预测集成继续保留。
+该默认配置的选定不代表获得新的性能或可靠性证明。正式实验仍通过
+`clawbox experiment launch` 使用新 run ID，并执行资格验证；本次不启动实验、
+不重建镜像或模板、不部署 Shim。主机配置读取检查与实测资格验证分别记录在
+[manifest.json](.artifacts/experiment-standards/kunpeng-full1280-main16-20261203/manifest.json)。
+
+## 原始实测版本与模板
+
 按用户 2026-12-03 的决定，暂停扩大端到端优化，以已验证的 R 版为基础。
 随后按用户要求，将 R 版优化与 `snapshot-study` 合并到 main。
 main 是后续使用的维护版本；下面的固定标签保留原始实测版本，便于复现。
