@@ -20,7 +20,9 @@ def test_clawtune_writer_output_replays_without_modification(tmp_path):
                   call_id="model-1", provider="test", model="test-model",
                   runtime_id="session-a", gateway_id="session-a",
                   outcome="completed")
-    writer = AgentTestBenchTraceWriter(tmp_path / "native")
+    writer = AgentTestBenchTraceWriter(
+        tmp_path / "native", include_llm_messages=True, include_model_outputs=True,
+    )
     writer.record_model(ModelEvent(**common, event_id="start", event_type="model_call_started",
                                   occurred_at="2026-09-08T00:00:00Z"))
     started = datetime(2026, 9, 8, tzinfo=timezone.utc).timestamp()

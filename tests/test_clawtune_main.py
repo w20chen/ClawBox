@@ -94,7 +94,9 @@ def test_main_native_model_recording_is_replayable(tmp_path):
                   gateway_id="gateway", runtime_id="runtime", call_id="model-1",
                   provider="test", model="test", outcome="completed")
     messages = [{"role": "user", "content": "hello"}]
-    writer = AgentTestBenchTraceWriter(tmp_path)
+    writer = AgentTestBenchTraceWriter(
+        tmp_path, include_llm_messages=True, include_model_outputs=True,
+    )
     try:
         writer.record_model(ModelEvent(**common, event_type="model_call_started",
             occurred_at="2026-09-13T00:00:00Z", raw_input=messages))
