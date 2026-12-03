@@ -250,6 +250,12 @@ bash scripts/clawbox --sudo experiment base-cache prepare base-cache.yaml --appl
 bash scripts/clawbox --sudo experiment base-cache status --verify-bytes
 ```
 
+For the guest-agent reconnect correction, follow the source preparation,
+Shim build and `--shim-only` installation in [installation](installation.md).
+Clean the active base cache before installation, then prepare it again and
+launch a new run ID with `--force-qualify`. Reuse the existing Tool and Runtime
+templates.
+
 Preparation copies each unique SSD base once to NUMA-bound, non-swapping tmpfs,
 verifies its bytes and activates a fixed cache. Repeat prepare reuses an identical
 cache. Keep the host idle during prepare/cleanup; do not launch VMs concurrently.

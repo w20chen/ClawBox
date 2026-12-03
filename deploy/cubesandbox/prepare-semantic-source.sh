@@ -31,6 +31,7 @@ EGRESS_STARTUP_PATCH_FILE=$SCRIPT_DIR/egress-before-cubelet.patch
 CREATE_TIMEOUT_PATCH_FILE=$SCRIPT_DIR/cube-api-create-timeout.patch
 ENVD_INIT_RETRY_PATCH_FILE=$SCRIPT_DIR/envd-init-retry.patch
 GUEST_RECONNECT_PATCH_FILE=$SCRIPT_DIR/guest-agent-reconnect.patch
+GUEST_HANDSHAKE_PATCH_FILE=$SCRIPT_DIR/guest-agent-handshake-timeout.patch
 NUMA_MIGRATION_PATCH_FILE=$SCRIPT_DIR/numa-migration-pause.patch
 CGROUP_RECLAIM_PATCH_FILE=$SCRIPT_DIR/cgroup-reuse-reclaim.patch
 NETWORK_ASYNC_GC_PATCH_FILE=$SCRIPT_DIR/network-startup-async-gc.patch
@@ -63,6 +64,21 @@ require git
 require sha256sum
 require awk
 
+# Apply just this host fix to a selected experiment baseline. Do not upgrade
+# unrelated native mechanisms or relabel its full patch-set stamp.
+if [[ ${1:-} == --guest-handshake-only && $# == 1 ]]; then
+  [[ -d "$SOURCE_DIR/.git" ]] || { echo "existing CubeSandbox source required: $SOURCE_DIR" >&2; exit 1; }
+  if ! git -C "$SOURCE_DIR" apply --reverse --check "$GUEST_HANDSHAKE_PATCH_FILE" >/dev/null 2>&1; then
+    git -C "$SOURCE_DIR" apply --reverse --check "$GUEST_RECONNECT_PATCH_FILE"
+    git -C "$SOURCE_DIR" apply --check "$GUEST_HANDSHAKE_PATCH_FILE"
+    git -C "$SOURCE_DIR" apply "$GUEST_HANDSHAKE_PATCH_FILE"
+  fi
+  git -C "$SOURCE_DIR" diff --check
+  echo "guest CONNECT handshake fix prepared; other source patches retained: $SOURCE_DIR"
+  exit 0
+fi
+(( $# == 0 )) || { echo "usage: CUBE_SOURCE_DIR=DIR bash $0 [--guest-handshake-only]" >&2; exit 2; }
+
 PATCH_FILES=(
   "$PATCH_FILE" "$HAIRPIN_PATCH_FILE" "$PROVENANCE_PATCH_FILE"
   "$TIER_API_PATCH_FILE" "$TIER_ISOLATION_PATCH_FILE" "$TIMING_PATCH_FILE"
@@ -94,6 +110,7 @@ PATCH_FILES=(
   "$WARM_BLOCKS_PATCH_FILE"
   "$RESTORE_RPC_PATCH_FILE"
   "$PRIVATE_PAGES_PATCH_FILE"
+  "$GUEST_HANDSHAKE_PATCH_FILE"
 )
 for patch_file in "${PATCH_FILES[@]}"; do
   [[ -f "$patch_file" ]] || { echo "missing CubeSandbox patch: $patch_file" >&2; exit 1; }
@@ -104,6 +121,25 @@ PATCHSET_DIGEST=$(
   done | sha256sum | awk '{print $1}'
 )
 PATCHSET_ID="$CUBE_SOURCE_TAG $PATCHSET_DIGEST"
+
+# Only the immediately preceding, fully recorded patch set can be upgraded
+# in place. Its source edits and unrelated host patches remain intact.
+PRE_HANDSHAKE_PATCHSET_ID="$CUBE_SOURCE_TAG $(
+  for patch_file in "${PATCH_FILES[@]}"; do
+    [[ "$patch_file" == "$GUEST_HANDSHAKE_PATCH_FILE" ]] && continue
+    sha256sum "$patch_file" | awk '{print $1}'
+  done | sha256sum | awk '{print $1}'
+)"
+
+finish_patchset() {
+  if ! git -C "$SOURCE_DIR" apply --reverse --check "$GUEST_HANDSHAKE_PATCH_FILE" >/dev/null 2>&1; then
+    git -C "$SOURCE_DIR" apply --check "$GUEST_HANDSHAKE_PATCH_FILE"
+    git -C "$SOURCE_DIR" apply "$GUEST_HANDSHAKE_PATCH_FILE"
+  fi
+  git -C "$SOURCE_DIR" diff --check
+  printf '%s\n' "$PATCHSET_ID" > "$PATCHSET_STAMP"
+  rm -f "$PATCHSET_PENDING"
+}
 
 require_current_patchset() {
   local marker=$1
@@ -123,7 +159,10 @@ require_current_patchset() {
 # cross-tier patch means the final patch landed before the process was
 # interrupted.
 if [[ -d "$SOURCE_DIR/.git" ]]; then
-  if [[ -f "$PATCHSET_STAMP" ]] && [[ "$(cat "$PATCHSET_STAMP")" == "$PATCHSET_ID" ]]; then
+  if [[ -f "$PATCHSET_STAMP" ]] && {
+    [[ "$(cat "$PATCHSET_STAMP")" == "$PATCHSET_ID" ]] ||
+    [[ "$(cat "$PATCHSET_STAMP")" == "$PRE_HANDSHAKE_PATCHSET_ID" ]];
+  }; then
     # The final compression patch overlaps cross-tier/bidirectional relocation.
     # The matching complete stamp plus final reverse check owns that sequence.
     git -C "$SOURCE_DIR" apply --reverse --check "$COMPRESSED_RELOCATION_PATCH_FILE"
@@ -133,6 +172,7 @@ if [[ -d "$SOURCE_DIR/.git" ]]; then
     git -C "$SOURCE_DIR" apply --reverse --check "$LIFECYCLE_IDENTITY_PATCH_FILE"
     git -C "$SOURCE_DIR" apply --reverse --check "$PAUSED_DISPATCH_PATCH_FILE"
     git -C "$SOURCE_DIR" diff --check
+    finish_patchset
     echo "standalone patch set already prepared: $SOURCE_DIR"
     exit 0
   fi
@@ -163,8 +203,7 @@ if [[ -d "$SOURCE_DIR/.git" ]]; then
       git -C "$SOURCE_DIR" apply "$PRIVATE_PAGES_PATCH_FILE"
     fi
     git -C "$SOURCE_DIR" diff --check
-    printf '%s\n' "$PATCHSET_ID" > "$PATCHSET_STAMP"
-    rm -f "$PATCHSET_PENDING"
+    finish_patchset
     echo "standalone patch set recovered after cross-tier final patch: $SOURCE_DIR"
     exit 0
   fi
@@ -286,8 +325,7 @@ if [[ -d "$SOURCE_DIR/.git" ]] && git -C "$SOURCE_DIR" apply --reverse --check "
   fi
   apply_cross_tier_patch
   git -C "$SOURCE_DIR" diff --check
-  printf '%s\n' "$PATCHSET_ID" > "$PATCHSET_STAMP"
-  rm -f "$PATCHSET_PENDING"
+  finish_patchset
   echo "standalone peer-domain patch set already prepared: $SOURCE_DIR"
   exit 0
 fi
@@ -310,8 +348,7 @@ if [[ -d "$SOURCE_DIR/.git" ]] && git -C "$SOURCE_DIR" apply --reverse --check "
   git -C "$SOURCE_DIR" diff --check
   apply_peer_domain_patch
   apply_cross_tier_patch
-  printf '%s\n' "$PATCHSET_ID" > "$PATCHSET_STAMP"
-  rm -f "$PATCHSET_PENDING"
+  finish_patchset
   echo "standalone patch set already prepared: $SOURCE_DIR"
   exit 0
 fi
@@ -330,8 +367,7 @@ if [[ -d "$SOURCE_DIR/.git" ]] && git -C "$SOURCE_DIR" apply --reverse --check "
   git -C "$SOURCE_DIR" diff --check
   apply_peer_domain_patch
   apply_cross_tier_patch
-  printf '%s\n' "$PATCHSET_ID" > "$PATCHSET_STAMP"
-  rm -f "$PATCHSET_PENDING"
+  finish_patchset
   echo "standalone patch set already prepared: $SOURCE_DIR"
   exit 0
 fi
@@ -419,8 +455,7 @@ if [[ -d "$SOURCE_DIR/.git" ]] && git -C "$SOURCE_DIR" apply --reverse --check "
   apply_base_cache_patch
   apply_peer_domain_patch
   apply_cross_tier_patch
-  printf '%s\n' "$PATCHSET_ID" > "$PATCHSET_STAMP"
-  rm -f "$PATCHSET_PENDING"
+  finish_patchset
   echo "standalone priority patch set already prepared: $SOURCE_DIR"
   exit 0
 fi
@@ -529,8 +564,7 @@ if [[ -d "$SOURCE_DIR/.git" ]] && { git -C "$SOURCE_DIR" apply --reverse --check
   apply_base_cache_patch
   apply_peer_domain_patch
   apply_cross_tier_patch
-  printf '%s\n' "$PATCHSET_ID" > "$PATCHSET_STAMP"
-  rm -f "$PATCHSET_PENDING"
+  finish_patchset
   echo "standalone patch set already prepared: $SOURCE_DIR"
   exit 0
 fi
@@ -604,6 +638,5 @@ apply_peer_domain_patch
 apply_cross_tier_patch
 apply_once "$PAUSE_RECONCILE_PATCH_FILE" "retain in-flight snapshots across control timeouts"
 git -C "$SOURCE_DIR" diff --check
-printf '%s\n' "$PATCHSET_ID" > "$PATCHSET_STAMP"
-rm -f "$PATCHSET_PENDING"
+finish_patchset
 printf '%s\n' "$SOURCE_DIR"

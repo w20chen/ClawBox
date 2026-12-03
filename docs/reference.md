@@ -756,6 +756,18 @@ Remove the active cache with `experiment base-cache cleanup` followed by
 `experiment base-cache cleanup --apply` before installation, then repeat
 `experiment base-cache prepare PLAN.yaml --apply` before qualification.
 
+The native guest-agent reconnect fix bounds each restored-VM CONNECT handshake
+to 2 seconds within the unchanged 10-second overall retry deadline. Ordinary
+boot and guest RPC deadlines are unchanged. This requires preparing/building
+and installing the host Shim, followed by `launch --force-qualify` and a new run ID;
+it does not require Tool or Runtime template rebuilds, host-plan apply or
+retraining. See [installation](installation.md) for the Shim-only commands.
+`CUBE_SOURCE_DIR=DIR bash deploy/cubesandbox/prepare-semantic-source.sh
+--guest-handshake-only` applies only this fix to an existing source that already
+has the guest reconnect patch. Repeat execution is safe; unrelated patches and
+the previous full patch-set stamp are retained. Record the scoped source change
+and installed binary identity separately from the frozen creation baseline.
+
 `build-cubesandbox-release.sh --lifecycle-components --source DIR [--jobs N]`
 builds Cubelet, Shim and cube-runtime using an existing builder image. `N` is
 the positive compiler parallelism, default `1`; this mode needs no guest asset

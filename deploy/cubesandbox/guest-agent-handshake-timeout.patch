@@ -1,0 +1,21 @@
+diff --git a/CubeShim/shim/src/sandbox/sb.rs b/CubeShim/shim/src/sandbox/sb.rs
+--- a/CubeShim/shim/src/sandbox/sb.rs
++++ b/CubeShim/shim/src/sandbox/sb.rs
+@@ -299,9 +299,16 @@
+             loop {
+                 attempt += 1;
+                 let res: CResult<()> = async {
+-                    self.connect_agent().await?;
+                     if restore {
++                        // Bound only CONNECT, before a client can issue guest RPCs.
++                        // A lost ACK must leave time for a fresh connection within
++                        // the unchanged overall reconnect deadline.
++                        tokio::time::timeout(Duration::from_secs(2), self.connect_agent())
++                            .await
++                            .map_err(|_| "agent CONNECT handshake timed out after 2s".to_string())??;
+                         self.reset_guest().await?;
++                    } else {
++                        self.connect_agent().await?;
+                     }
+                     Ok(())
+                 }

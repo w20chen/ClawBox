@@ -487,8 +487,28 @@ bash scripts/build-cubesandbox-release.sh --peer-components --source "$CUBE_SOUR
 The full release build used for a fresh installation already builds this patched
 Shim. The separate Shim build above is for the existing-host component update.
 
-After building, clean up all VMs. Install the peer components **before replacing
-the Shim** so the complete backup retains the original matching components:
+The guest-agent reconnect correction is also a Shim-only update. On snapshot
+restore, each CONNECT handshake has a 2-second limit within the existing
+10-second reconnect deadline. It does not shorten guest RPC deadlines or change
+cold-boot connection handling. To retain all other patches of a selected native
+experiment baseline, prepare only this fix before the Shim build:
+
+```bash
+CUBE_SOURCE_DIR="$CUBE_SOURCE_DIR" bash deploy/cubesandbox/prepare-semantic-source.sh --guest-handshake-only
+```
+
+This requires an existing source with the guest reconnect patch and can be
+repeated. It preserves unrelated source edits and the full patch-set stamp;
+record the new source diff and binary identity with the new experiment.
+Install with `--shim-only` below on an idle host, then launch a new run ID with
+`--force-qualify` so an older receipt cannot bypass real VM verification.
+Existing Tool and Runtime templates remain reusable; no image rebuild,
+host-plan apply or predictor retraining is required.
+
+After building, clean up all VMs. For a peer-component update, install the peer
+components **before replacing the Shim** so the complete backup retains the
+original matching components. For only the reconnect fix, skip this peer update
+and continue with the Shim-only installation below:
 
 ```bash
 export PEER_CONTROL_SOCKET=/run/clawbox-peer/native.sock
