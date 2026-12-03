@@ -187,6 +187,12 @@ adds collector-only layers, carries over prewarm settings, registers templates,
 and writes `workload-collector-refreshed.json` and `catalog.json`. Old images and
 templates are preserved by default. Use the generated workload in a new qualified run.
 
+The overlay also copies the pinned `jsonschema-rs==0.63.2` package from the
+validated collector's Python 3.11 environment, including its compiled extension
+and package metadata. This keeps host-KB validation usable in older task images
+without changing their `/testbed` dependencies. Apply this fix when refreshing
+collector images/templates; it does not require KB retraining or host apply.
+
 When replacing a large corpus under a disk limit, add
 `--retire-replaced-templates` only after testing initial replacements. It verifies
 each new template is READY with the expected image, then deletes the recorded

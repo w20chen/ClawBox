@@ -64,6 +64,8 @@ def image_content_manifest(image: str) -> dict[str, Any]:
         "/opt/clawtune-guest/tools",
         "/opt/clawbox/clawbox",
         "/opt/clawtune/cache/agent-sched-bench",
+        "/opt/clawtune/venv/lib/python3.11/site-packages/jsonschema_rs",
+        "/opt/clawtune/venv/lib/python3.11/site-packages/jsonschema_rs-0.63.2.dist-info",
         "/usr/local/bin/tool-bridge",
         "/usr/local/bin/cube-tool-entrypoint.sh",
     )
@@ -96,6 +98,13 @@ COPY --from=collector /opt/clawtune-guest/services/sidecar /opt/clawtune-guest/s
 COPY --from=collector /opt/clawtune-guest/contracts /opt/clawtune-guest/contracts
 COPY --from=collector /opt/clawbox/clawbox /opt/clawbox/clawbox
 ENV PYTHONPATH=/opt/clawbox:/opt/clawtune-guest/services/sidecar/src
+# The collector calls ClawBox's host-KB protocol validator.  Workload images
+# predate its compiled jsonschema-rs dependency, so copying only the updated
+# Python sources leaves every real Tool call incomplete at finalization.
+# Keep this overlay small: the workload environment is separate, and these two
+# paths are the complete pinned runtime package installed in the collector venv.
+COPY --from=collector /opt/clawtune/venv/lib/python3.11/site-packages/jsonschema_rs /opt/clawtune/venv/lib/python3.11/site-packages/jsonschema_rs
+COPY --from=collector /opt/clawtune/venv/lib/python3.11/site-packages/jsonschema_rs-0.63.2.dist-info /opt/clawtune/venv/lib/python3.11/site-packages/jsonschema_rs-0.63.2.dist-info
 COPY --from=collector /opt/clawtune-guest/tools /opt/clawtune-guest/tools
 COPY --from=collector /opt/clawtune/cache/agent-sched-bench /opt/clawtune/cache/agent-sched-bench
 COPY --from=collector /usr/local/bin/tool-bridge /usr/local/bin/tool-bridge

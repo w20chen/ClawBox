@@ -80,3 +80,19 @@ def test_api_refusal_does_not_claim_retirement():
         module.retire_replaced_template(state, api, Missing)
     assert "old_template_retired_at" not in state
     assert "old" in api.items and "new" in api.items
+
+
+def test_overlay_copies_compiled_protocol_validator_from_collector():
+    dockerfile = module.overlay_dockerfile(
+        "collector@sha256:abc", "revision",
+    )
+    assert (
+        "COPY --from=collector "
+        "/opt/clawtune/venv/lib/python3.11/site-packages/jsonschema_rs "
+        "/opt/clawtune/venv/lib/python3.11/site-packages/jsonschema_rs"
+    ) in dockerfile
+    assert (
+        "COPY --from=collector "
+        "/opt/clawtune/venv/lib/python3.11/site-packages/jsonschema_rs-0.63.2.dist-info "
+        "/opt/clawtune/venv/lib/python3.11/site-packages/jsonschema_rs-0.63.2.dist-info"
+    ) in dockerfile

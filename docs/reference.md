@@ -1103,6 +1103,12 @@ a new run ID; no Tool image rebuild, host apply, or retraining is needed.
 
 ## Inference and measurement
 
+Collector refresh includes the source collector's `jsonschema-rs==0.63.2`
+compiled package and metadata in its content manifest and image overlay.
+The source Tool image must supply these files in its Python 3.11 environment.
+Existing templates are unaffected; refreshed images/templates need a new
+qualified run, without host apply or KB retraining.
+
 The collector refresh helper's `--retire-replaced-templates` option defaults to
 off. When enabled, it deletes each recorded old Cube template only after checking
 its distinct replacement is READY and image identities match. It preserves
