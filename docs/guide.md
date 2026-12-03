@@ -806,6 +806,14 @@ with no mapping headroom uses the ordinary checkpoint path.
 Keep `execution.control_timing_details: false` for normal throughput runs.
 Required traces, errors, resource measurements, and compact timings remain
 enabled; expensive diagnostic detail is opt-in.
+Compact `tool_admission_timing`, `session_placement_timing`, and
+`model_response_timing` events retain `resource_queue_wait_seconds` and
+`resource_queue_intervals` (host Unix seconds), including Runtime restore
+admission after model generation. These intervals exclude accounting-lock
+reacquisition. Attribute their union to Queue; do not classify the whole
+admission callback as waiting. Model response timing separately reports
+`lifecycle_lock_wait_seconds`, which remains control overhead. This host-only
+measurement update needs a new run ID but no image or template rebuild.
 For progress acknowledgement delays, join `policy_http_timing` events with the
 ToolBridge log's `progress_timings` by session/execution ID and phase. Host
 events cover admission, progress and completion boundaries, separating

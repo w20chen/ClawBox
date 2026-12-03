@@ -12,7 +12,9 @@ _details_enabled = True
 _WAITS = {'admission.condition_wait', 'admission.eviction_wait', 'placement.cpu_capacity_wait'}
 _LOCK_WAITS = {'admission.lock.acquire', 'admission.condition.reacquire',
                'admission.lifecycle_reacquire'}
-_LIGHT_STAGES = _WAITS | _LOCK_WAITS | {'callback', 'prepare.total'}
+_LIGHT_STAGES = _WAITS | _LOCK_WAITS | {
+    'callback', 'prepare.total', 'model_response.lifecycle.wait',
+}
 
 
 @contextmanager
@@ -109,22 +111,33 @@ def _merged_intervals(intervals):
     return merged
 
 
-def _resource_wait_seconds(records, start, end):
+def _resource_wait_intervals(records, start, end):
     waits = _merged_intervals([(max(start,s['start_ns']), min(end,s['end_ns'])) for s in records
              if s['stage'] in _WAITS and s['end_ns']>start and s['start_ns']<end])
     locks = _merged_intervals([(s['start_ns'],s['end_ns']) for s in records if s['stage'] in _LOCK_WAITS])
-    i = j = overlap = 0
-    while i < len(waits) and j < len(locks):
-        a,b = waits[i]
-        c,d = locks[j]
-        overlap += max(0,min(b,d)-max(a,c))
-        if b <= d:
-            i += 1
-        else:
-            j += 1
     # Reacquiring an accounting lock is implementation overhead, even when
     # it occurs inside Condition.wait(). Nested lock spans count only once.
-    return (sum(b-a for a,b in waits)-overlap)/1e9
+    result = []
+    j = 0
+    for a,b in waits:
+        while j < len(locks) and locks[j][1] <= a:
+            j += 1
+        k = j
+        while k < len(locks) and locks[k][0] < b:
+            c,d = locks[k]
+            if c > a:
+                result.append((a, min(c,b)))
+            a = max(a,d)
+            if a >= b:
+                break
+            k += 1
+        if a < b:
+            result.append((a,b))
+    return result
+
+
+def _resource_wait_seconds(records, start, end):
+    return sum(b-a for a,b in _resource_wait_intervals(records, start, end))/1e9
 
 
 @contextmanager
@@ -147,6 +160,8 @@ def trace_scope(event, emit, session_id, **identity):
     previous = getattr(_state, 'records', None)
     records = _state.records = _Records()
     status = 'error'
+    started_unix_s = time.time()
+    clock_anchor_ns = time.monotonic_ns()
     try:
         with span('callback') as root:
             yield
@@ -154,12 +169,26 @@ def trace_scope(event, emit, session_id, **identity):
     finally:
         _state.records = previous
         root_span = records[-1]
+        waits = _resource_wait_intervals(records, root_span['start_ns'], root_span['end_ns'])
         summary = {
+            'started_unix_s': started_unix_s,
+            'completed_unix_s': time.time(),
             'duration_seconds': (root_span['end_ns']-root_span['start_ns'])/1e9,
             'thread_cpu_seconds': root_span['thread_cpu_ns']/1e9,
-            'resource_queue_wait_seconds': _resource_wait_seconds(
-                records, root_span['start_ns'], root_span['end_ns']),
+            'resource_queue_wait_seconds': sum(b-a for a,b in waits)/1e9,
+            # Only resource-wait intervals survive light tracing. Host-clock
+            # positions allow analysis to remove overlaps without assigning
+            # the entire admission callback to Queue.
+            'resource_queue_intervals': [
+                [started_unix_s + (a-clock_anchor_ns)/1e9,
+                 started_unix_s + (b-clock_anchor_ns)/1e9] for a,b in waits
+            ],
         }
+        if event == 'model_response_timing':
+            summary['lifecycle_lock_wait_seconds'] = sum(
+                (s['end_ns'] - s['start_ns']) / 1e9 for s in records
+                if s['stage'] == 'model_response.lifecycle.wait'
+            )
         # Queueing behind another admission or an ongoing eviction is not
         # proof of a memory shortage. Retain that distinction without full spans.
         wait_groups = {}

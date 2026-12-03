@@ -4504,6 +4504,15 @@ class ExperimentWorker:
 
             def before_model_response_ready(step: int | None, message: dict[str, Any],
                                             event: dict[str, Any]) -> dict[str, Any]:
+                # Restore admission runs outside the Tool HTTP callbacks. Give
+                # it its own timing scope so real resource waits do not vanish
+                # into the model-return residual when detailed tracing is off.
+                with trace_scope('model_response_timing', events.write, session_id,
+                                 request_id=event.get('request_id'), model_step=step):
+                    return prepare_model_response(step, message, event)
+
+            def prepare_model_response(step: int | None, message: dict[str, Any],
+                                       event: dict[str, Any]) -> dict[str, Any]:
                 request_id = str(event.get("request_id"))
                 progress_event('model_end', request_id)
                 response_ready_monotonic = time.monotonic()
@@ -4529,7 +4538,7 @@ class ExperimentWorker:
                 # Restore it synchronously in the gateway producer before the
                 # response becomes visible to OpenClaw. A Tool not already
                 # prewarmed by response ETA resumes on the next SSH invocation.
-                with wait_lock:
+                with timed_lock(wait_lock, 'model_response.lifecycle'):
                     if page_prefetch is not None:
                         page_prefetch.cancel(runtime_lifecycle, request_id)
                     # Claim completion before checking residency. Otherwise a

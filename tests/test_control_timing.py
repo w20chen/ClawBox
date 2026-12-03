@@ -160,7 +160,7 @@ def test_light_timing_retains_resource_wait_without_gc_or_detail_payload():
 
 
 def test_light_resource_wait_excludes_nested_lock_reacquisition_once():
-    from clawbox.experiments.control_timing import _resource_wait_seconds
+    from clawbox.experiments.control_timing import _resource_wait_seconds, _resource_wait_intervals
     records = [dict(stage=stage,start_ns=a,end_ns=b) for stage,a,b in (
         ('admission.condition_wait',0,100),
         ('admission.condition.reacquire',70,100),
@@ -170,3 +170,40 @@ def test_light_resource_wait_excludes_nested_lock_reacquisition_once():
     )]
     assert _resource_wait_seconds(records,0,200) == pytest.approx(150/1e9)
     assert _resource_wait_seconds(records,50,150) == pytest.approx(60/1e9)
+    assert _resource_wait_intervals(records,0,200) == [(0,70),(110,180),(190,200)]
+    assert _resource_wait_intervals(records,50,150) == [(50,70),(110,150)]
+
+
+def test_model_response_light_timing_separates_resource_and_lifecycle_waits():
+    from clawbox.experiments.control_timing import timing_details, trace_scope
+    events = []
+    with timing_details(False):
+        with trace_scope('model_response_timing', events.append, 's', request_id='r'):
+            with timed_lock(Lock(), 'model_response.lifecycle'):
+                with span('admission.condition_wait', reasons=['configured_memory_budget']):
+                    pass
+                with span('restore.service'):
+                    pass
+    event = events[0]
+    assert event['request_id'] == 'r'
+    assert event['started_unix_s'] <= event['completed_unix_s']
+    assert 0 <= event['lifecycle_lock_wait_seconds'] <= event['duration_seconds']
+    assert event['resource_queue_wait_seconds'] == event['queue_wait_seconds_by_reason']['configured_memory_budget']
+    assert event['lifecycle_lock_wait_seconds'] + event['resource_queue_wait_seconds'] <= event['duration_seconds']
+    assert event['dropped_spans'] == 0 and 'spans' not in event
+    waits = event['resource_queue_intervals']
+    assert all(event['started_unix_s'] <= a <= b <= event['completed_unix_s'] for a,b in waits)
+    assert sum(b-a for a,b in waits) == pytest.approx(event['resource_queue_wait_seconds'], abs=1e-6)
+
+
+def test_resource_wait_intervals_union_nested_waits_and_crossing_locks():
+    from clawbox.experiments.control_timing import _resource_wait_intervals
+    records = [dict(stage=stage,start_ns=a,end_ns=b) for stage,a,b in (
+        ('admission.condition_wait',0,100),
+        ('admission.eviction_wait',20,80),
+        ('admission.condition_wait',150,200),
+        ('admission.lock.acquire',-10,10),
+        ('admission.condition.reacquire',90,170),
+        ('admission.lock.acquire',195,250),
+    )]
+    assert _resource_wait_intervals(records,0,200) == [(10,90),(170,195)]
