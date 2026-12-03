@@ -38,7 +38,7 @@ from .supervisor import ExperimentSupervisor, process_is_alive, process_identity
 from .worker import atomic_json, session_case_for, session_worker_count
 
 
-QUALIFICATION_SCHEMA_VERSION = 25
+QUALIFICATION_SCHEMA_VERSION = 26
 _TEMPLATE_PROBE_TRANSIENT_RETRY_LIMIT = 2
 _DEFAULT_QUALIFICATION_CASE_LIMIT = 16
 _DEFAULT_QUALIFICATION_SIMULATOR_CLUSTER_COUNT = 1
@@ -125,6 +125,7 @@ def qualification_input_manifest(
         **serving_sim_input_identity(spec),
         **_peer_qualification_inputs(spec),
         **qualification_input(spec.resources),
+        "snapshot_warm_cache_binary": _warm_cache_binary_identity(spec),
         "traces": [
             {
                 "case_id": item["case_id"],
@@ -148,6 +149,14 @@ def qualification_input_manifest(
             if sharing_artifact else None
         ),
     }
+
+
+def _warm_cache_binary_identity(spec):
+    pages = spec.execution.snapshot_page_management
+    if pages is None or pages.backend != 'warm_blocks':
+        return None
+    path = Path(pages.warm_cache_vmm_binary)
+    return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
 
 
 def current_qualification_input_manifest(spec: ExperimentSpec) -> dict[str, Any]:
@@ -214,6 +223,7 @@ def current_qualification_input_manifest(spec: ExperimentSpec) -> dict[str, Any]
         **serving_sim_input_identity(spec),
         **_peer_qualification_inputs(spec),
         **qualification_input(spec.resources),
+        "snapshot_warm_cache_binary": _warm_cache_binary_identity(spec),
         "traces": traces,
         "prediction_files": prediction_files,
         "template_base_sharing_artifact": (
@@ -576,6 +586,7 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
                     item.get("incremental_delta_verified", False)
                     for item in templates.values()
                 ),
+                "idle_page_reclaim_verified": all(item.get('idle_page_reclaim_verified') is True for item in templates.values()),
                 "cold_relocation_verified": all(
                     item.get("cold_relocation_verified") is True
                     for item in templates.values()
@@ -598,6 +609,7 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
                   "peer_bidirectional_restore_verified": all(r.get('peer_bidirectional_restore_verified') is True for r in nodes.values()),
                   "direct_cold_checkpoint_verified": all(r.get('direct_cold_checkpoint_verified') is True for r in nodes.values()),
                   "incremental_delta_verified": all(r.get("incremental_delta_verified", False) for r in nodes.values()),
+                  "idle_page_reclaim_verified": all(r.get('idle_page_reclaim_verified') is True for r in nodes.values()),
                   "cold_relocation_verified": all(
                       r.get("cold_relocation_verified") is True for r in nodes.values()
                   ) if spec.resources.snapshot_storage == "tiered"
@@ -672,7 +684,35 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
     cold_relocation_verified: bool | None = None
     direct_cold_checkpoint_verified: bool | None = None
     peer_transitions = []
+    page_controller = None
+    cache_proof = []
+    merged_prefetch_proof = []
+    page_reclaim_proof = []
     try:
+        page_spec = spec.execution.snapshot_page_management
+        cache_required = page_spec is not None and page_spec.backend == 'warm_blocks'
+        merge_required = page_spec is not None and page_spec.prefetch_merge_kib is not None
+        reclaim_spec = spec.execution.idle_page_reclaim
+        ram_witness_required = bool(_peer_nodes or cache_required or merge_required or reclaim_spec is not None)
+        if cache_required:
+            from .snapshot_cache import WarmBlockCache, validate_backend
+            from .page_prefetch import SnapshotPagePrefetchController
+            validate_backend(page_spec, Path(spec.resources.warm_snapshot_root), spec.resources.warm_numa_node)
+            usage = os.statvfs(spec.resources.warm_snapshot_root)
+            pool.external_warm_bytes = max(pool.external_warm_bytes,
+                (usage.f_blocks - usage.f_bfree) * usage.f_frsize)
+            cache = WarmBlockCache(Path(spec.resources.warm_snapshot_root) / ('.clawbox-blocks-' + probe_id),
+                                   page_spec.warm_cache_mib * 1024 * 1024, pool)
+            page_controller = SnapshotPagePrefetchController(page_spec, emit=cache_proof.append, cache=cache)
+            for vm in (lifecycle, runtime):
+                if vm is not None:
+                    vm.snapshot_page_controller = page_controller
+        elif merge_required:
+            from .page_prefetch import SnapshotPagePrefetchController
+            page_controller = SnapshotPagePrefetchController(page_spec, emit=merged_prefetch_proof.append)
+            for vm in (lifecycle, runtime):
+                if vm is not None:
+                    vm.snapshot_page_controller = page_controller
         lifecycle.start()
         before = lifecycle.sandbox.commands.run("printf qualification-before", timeout=30)
         if before.exit_code or before.stdout != "qualification-before":
@@ -682,20 +722,26 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
             runtime.start()
             witness = (
                 "import os,hashlib,signal,time,pathlib; "
-                "data=os.urandom(8*1024*1024); "
+                "data=bytearray(os.urandom(8*1024*1024)); "
                 "p=pathlib.Path('/tmp/clawbox-ram-witness'); "
                 "signal.signal(signal.SIGUSR1,lambda *_:p.write_text(hashlib.sha256(data).hexdigest())); "
+                "signal.signal(signal.SIGUSR2,lambda *_:(data.__setitem__(slice(0,4*1024*1024),bytes(4*1024*1024)),p.write_text(hashlib.sha256(data).hexdigest()))); "
                 "p.write_text(hashlib.sha256(data).hexdigest()); time.sleep(1200)"
             )
+            if reclaim_spec is not None:
+                # A known idle data region separates physical reclaim from the
+                # interpreter's hot startup pages and per-CPU accounting noise.
+                witness = witness.replace('8*1024*1024', '128*1024*1024').replace(
+                    '4*1024*1024', '64*1024*1024')
             witness_command = (
                 f"nohup python3 -c {shlex.quote(witness)} >/tmp/clawbox-ram-witness.log 2>&1 & echo $!; "
                 "for i in $(seq 1 100); do test -s /tmp/clawbox-ram-witness && exit 0; sleep 0.05; done; exit 1"
-            ) if _peer_nodes else 'nohup sleep 600 >/dev/null 2>&1 & echo $!'
+            ) if ram_witness_required else 'nohup sleep 600 >/dev/null 2>&1 & echo $!'
             process = runtime.sandbox.commands.run(witness_command, timeout=30)
             runtime_pid = process.stdout.strip()
             if process.exit_code or not runtime_pid.isdigit():
                 raise RuntimeError("Runtime snapshot probe could not start PID witness")
-            if _peer_nodes:
+            if ram_witness_required:
                 runtime_ram_digest = runtime.sandbox.files.read('/tmp/clawbox-ram-witness').strip()
             # This isolated capability probe has no model request or GPU feed.
             # Select its known idle pair without inventing a GPU observation;
@@ -710,6 +756,31 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
             coordinator.register_runtime(probe_id, runtime)
         generations = 2 if spec.resources.snapshot_mechanism == "incremental-cow" else 1
         for generation in range(1, generations + 1):
+            if (cache_required or merge_required or reclaim_spec is not None) and runtime is not None and generation == 2:
+                mutation = runtime.sandbox.commands.run(
+                    f'rm /tmp/clawbox-ram-witness; kill -USR2 {runtime_pid}; '
+                    'for i in $(seq 1 100); do test -s /tmp/clawbox-ram-witness && cat /tmp/clawbox-ram-witness && exit 0; sleep 0.05; done; exit 1', timeout=30)
+                if mutation.exit_code or mutation.stdout.strip() == runtime_ram_digest:
+                    raise RuntimeError('cache qualification could not mutate Runtime RAM to zeros')
+                runtime_ram_digest = mutation.stdout.strip()
+            if reclaim_spec is not None:
+                if runtime is None:
+                    raise RuntimeError('page reclaim qualification requires agent_and_tool scope')
+                # Cover every private Runtime page, including the random/zero
+                # witness, rather than assuming it lies in a bounded prefix.
+                probe_spec = reclaim_spec.model_copy(update={'max_mib': spec.runtime.memory_mib,
+                                                            'min_run_kib': 4})
+                proof = runtime.reclaim_idle_pages(probe_spec)
+                page_reclaim_proof.append(dict(generation=generation, **proof))
+                if (proof['native']['rebased_bytes'] <= 0
+                        or proof['native']['rebased_bytes'] != proof['native']['private_candidate_bytes']
+                        or proof['observed_reclaimed_bytes'] <= 0):
+                    raise RuntimeError('page reclaim probe did not release all private Runtime RAM with measured net relief')
+                witness_check = runtime.sandbox.commands.run(
+                    f'rm /tmp/clawbox-ram-witness; kill -USR1 {runtime_pid}; '
+                    'for i in $(seq 1 100); do test -s /tmp/clawbox-ram-witness && cat /tmp/clawbox-ram-witness && exit 0; sleep 0.05; done; exit 1', timeout=30)
+                if witness_check.exit_code or witness_check.stdout.strip() != runtime_ram_digest:
+                    raise RuntimeError('Runtime RAM changed during private page reclaim')
             marker = f"qualification-state-{generation}"
             lifecycle.sandbox.files.write("/tmp/clawbox-qualification-state", marker)
             if coordinator is not None:
@@ -788,6 +859,36 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
                     'target': target.node_id, 'manifests': manifests, 'replicas': replicas,
                     'imports': imported, 'missing_target_rejection': missing_target_proof})
             isolation = nullcontext({})
+            if merge_required:
+                from threading import Event
+                for vm in (lifecycle, runtime):
+                    if vm is None:
+                        continue
+                    preparation = vm.prepare_snapshot_pages(controller=page_controller, cancel=Event(),
+                        context={'request_id': probe_id, 'expected_generation': vm._generation})
+                    merged_prefetch_proof.append({'role': vm.role, 'generation': generation,
+                                                   'preparation': preparation})
+                    if generation == 1 and preparation.get('reason') != 'working_set_unobserved':
+                        raise RuntimeError('merged prefetch qualification did not defer an unobserved VM')
+                    if generation > 1 and preparation.get('read_bytes', 0) <= 0:
+                        raise RuntimeError('merged prefetch qualification read zero bytes; use COLD snapshots')
+                    if generation > 1 and preparation.get('learned_selected_bytes', 0) <= 0:
+                        raise RuntimeError('merged prefetch qualification did not reuse the VM footprint')
+            if cache_required:
+                if generation == 1:
+                    from threading import Event
+                    for vm in (lifecycle, runtime):
+                        if vm is not None:
+                            preparation = vm.prepare_snapshot_pages(controller=page_controller, cancel=Event(),
+                                context={'request_id': probe_id, 'expected_generation': vm._generation})
+                            cache_proof.append({'role': vm.role, 'preparation': preparation})
+                            if preparation.get('cache_published_bytes', 0) <= 0:
+                                raise RuntimeError('cache qualification prepared zero WARM bytes')
+                else:
+                    freed = page_controller.cache.evict_unpinned()
+                    cache_proof.append({'evicted_before_ssd_restore_bytes': freed})
+                    if not freed or page_controller.cache.metrics()['cache_used_bytes']:
+                        raise RuntimeError('cache qualification failed to evict all copies after checkpoint')
             if _peer_nodes:
                 from clawbox.cube.peer_replica import source_domain_unavailable
                 isolation = source_domain_unavailable(storage.native_control_socket, source_domain)
@@ -798,7 +899,7 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
                     alive = runtime.sandbox.commands.run(f"kill -0 {runtime_pid}", timeout=30)
                     if alive.exit_code:
                         raise RuntimeError("Runtime PID did not survive pair checkpoint/restore")
-                    if _peer_nodes:
+                    if ram_witness_required:
                         witness_check = runtime.sandbox.commands.run(
                             f"rm /tmp/clawbox-ram-witness; kill -USR1 {runtime_pid}; "
                             "for i in $(seq 1 100); do test -s /tmp/clawbox-ram-witness && cat /tmp/clawbox-ram-witness && exit 0; sleep 0.05; done; exit 1",
@@ -810,6 +911,17 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
                 lifecycle.restore()
                 if lifecycle.sandbox.files.read("/tmp/clawbox-qualification-state") != marker:
                     raise RuntimeError(f"snapshot probe lost guest state after generation {generation}")
+                if cache_required and generation == 1:
+                    for vm in (lifecycle, runtime):
+                        if vm is None:
+                            continue
+                        mapped = []
+                        for pid in _sandbox_pids(vm.sandbox_id):
+                            mapped.extend(line for line in Path(f'/proc/{pid}/maps').read_text().splitlines()
+                                          if str(page_controller.cache.root) + '/' in line)
+                        if not mapped:
+                            raise RuntimeError('cache qualification found no actual WARM VM mapping')
+                        cache_proof.append({'role': vm.role, 'warm_mappings': mapped})
                 if _peer_nodes:
                     proof = {}
                     for vm in (runtime, lifecycle):
@@ -841,6 +953,20 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
                         runtime_ram_sha256=runtime_ram_digest, runtime_pid=runtime_pid)
             if _peer_nodes:
                 atomic_json(artifact_root / f'peer-generation-{generation}.json', peer_transitions[-1])
+            if merge_required and generation < generations:
+                deadline = time.monotonic() + page_spec.observe_after_seconds + 30
+                roles = {vm.role for vm in (lifecycle, runtime) if vm is not None}
+                while True:
+                    page_controller.check()
+                    observed = {event['role'] for event in merged_prefetch_proof
+                                if event.get('event') == 'snapshot_working_set_observation'
+                                and event.get('generation') == generation
+                                and event.get('selected_blocks', 0) > 0}
+                    if roles <= observed:
+                        break
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError('merged prefetch qualification did not observe the restored VM footprint')
+                    time.sleep(.05)
         if spec.resources.snapshot_mechanism == "incremental-cow":
             checkpoints = [
                 item for item in lifecycle.timings
@@ -908,6 +1034,14 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
                 vm.close()
             except Exception as exc:
                 cleanup_errors.append(f"{vm.role} lifecycle close: {type(exc).__name__}: {exc}")
+    if page_controller is not None:
+        try:
+            page_controller.close(wait=True, cancel=True)
+        except Exception as exc:
+            cleanup_errors.append(f'WARM block cache cleanup: {type(exc).__name__}: {exc}')
+    atomic_json(artifact_root / 'warm-cache-proof.json', cache_proof)
+    atomic_json(artifact_root / 'merged-prefetch-proof.json', merged_prefetch_proof)
+    atomic_json(artifact_root / 'page-reclaim-proof.json', page_reclaim_proof)
     try:
         client.kill_owned_sandboxes(probe_id)
     except Exception as exc:
@@ -932,6 +1066,7 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
         "timings": lifecycle.timings,
         "pair_checkpoint_verified": bool(runtime is not None and primary_error is None),
         "pair_probe_eligibility": "known_idle_pair" if runtime is not None else None,
+        "idle_page_reclaim_verified": bool(len(page_reclaim_proof) == 2 and primary_error is None),
         "runtime_pid": runtime_pid,
         "runtime_timings": runtime.timings if runtime is not None else [],
         "placements": lifecycle.numa_borrower.placements if lifecycle.numa_borrower else [],
@@ -969,6 +1104,7 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
         "timings": lifecycle.timings,
         "pair_checkpoint_verified": bool(runtime is not None and primary_error is None),
         "pair_probe_eligibility": "known_idle_pair" if runtime is not None else None,
+        "idle_page_reclaim_verified": len(page_reclaim_proof) == 2,
         "runtime_pid": runtime_pid,
         "runtime_timings": runtime.timings if runtime is not None else [],
         "placements": lifecycle.numa_borrower.placements if lifecycle.numa_borrower else [],
@@ -1996,6 +2132,9 @@ def validate_receipt(spec: ExperimentSpec, path: Path) -> dict[str, Any]:
 
 def _probe_mismatches(spec, receipt):
     mismatches = []
+    if (spec.execution.idle_page_reclaim is not None
+            and receipt.get('snapshot_roundtrip_test', {}).get('idle_page_reclaim_verified') is not True):
+        mismatches.append('idle_page_reclaim_verified')
     storage = spec.resources.snapshot_scheduling_storage
     if (storage is not None and storage.topology == 'peer-local-ssd'
             and receipt.get('snapshot_roundtrip_test', {}).get('peer_bidirectional_restore_verified') is not True):
@@ -2077,6 +2216,8 @@ def design_probes(spec, probe, *, artifact_root):
         identity['snapshot_enabled'] = policy.reclamation.value == 'snapshot_pause'
         identity['cpu_qos_policy'] = child.execution.cpu_qos_policy
         identity['cpu_qos_group_idle'] = child.execution.cpu_qos_group_idle
+        if child.execution.idle_page_reclaim is not None:
+            identity['idle_page_reclaim'] = child.execution.idle_page_reclaim.model_dump(mode='json')
         digest = hashlib.sha256(canonical_json(identity).encode()).hexdigest()[:16]
         policies[policy.name] = digest
         if digest not in groups:

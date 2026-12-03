@@ -8,8 +8,10 @@ new byte. Linux still owns page-cache residency and replacement.
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -28,6 +30,8 @@ class FileRange:
     offset: int
     length: int
     layer_index: int
+    gpa: int = 0
+    physical_id: tuple[int, int] | None = None
 
 
 @dataclass(slots=True)
@@ -86,7 +90,8 @@ def _cover(covered: list[tuple[int, int]], start: int, stop: int) -> None:
 
 
 def resolve_lineage_ranges(
-    snapshot: Path, *, chunk_bytes: int,
+    snapshot: Path, *, chunk_bytes: int, cancel: Event | None = None,
+    candidate_gpas=None,
 ) -> tuple[tuple[FileRange, ...], dict[str, int]]:
     """Return only authoritative physical chunks from the current lineage."""
     sidecar = Path(str(snapshot) + ".lineage.json")
@@ -100,20 +105,23 @@ def resolve_lineage_ranges(
     if chunk_bytes < PAGE or chunk_bytes % PAGE:
         raise ValueError("snapshot page candidate chunk must be 4 KiB aligned")
 
-    covered: list[tuple[int, int]] = []
-    authoritative: list[FileRange] = []
+    intervals = []
+    boundaries = set()
+    identities = {}
     listed_bytes = 0
-    stale_bytes_excluded = 0
     for layer_index in range(len(layers) - 1, -1, -1):
         layer = layers[layer_index]
         if not isinstance(layer, Mapping):
             raise RuntimeError(f"invalid lineage layer in {sidecar}")
         path = _layer_path(snapshot, layer)
-        stat = path.stat()
-        if path.is_symlink() or stat.st_size != logical:
-            raise RuntimeError(f"missing or truncated lineage layer for page preparation: {path}")
-        owned = []
+        if path not in identities:
+            stat = path.stat()
+            if path.is_symlink() or stat.st_size != logical:
+                raise RuntimeError(f"missing or truncated lineage layer for page preparation: {path}")
+            identities[path] = (stat.st_dev, stat.st_ino)
         for item in layer.get("ranges") or []:
+            if cancel is not None and cancel.is_set():
+                return (), {"candidate_resolution_cancelled": True}
             if not isinstance(item, Mapping):
                 raise RuntimeError(f"invalid lineage range in {sidecar}")
             gpa, offset, length = item.get("gpa"), item.get("offset"), item.get("length")
@@ -127,39 +135,86 @@ def resolve_lineage_ranges(
                     # backing file's logical length.
                     or offset + length > logical):
                 raise RuntimeError(f"invalid or unaligned lineage range in {sidecar}")
-            owned.append((gpa, offset, length))
-        for gpa, offset, length in sorted(owned):
             listed_bytes += length
-            current = _uncovered(gpa, gpa + length, covered)
-            stale_bytes_excluded += length - sum(right - left for left, right in current)
-            for left, right in current:
-                authoritative.append(FileRange(
-                    path, offset + left - gpa, right - left, layer_index,
-                ))
-            _cover(covered, gpa, gpa + length)
+            intervals.append((gpa, gpa + length, layer_index, path, offset))
+            boundaries.update((gpa, gpa + length))
 
-    chunks: dict[tuple[int, int, int, int], FileRange] = {}
-    for item in authoritative:
+    # Sweep ownership once, O(ranges log ranges). Repeatedly rebuilding an
+    # interval union is quadratic for the fragmented dirty layers seen at scale.
+    intervals.sort(key=lambda r: r[0])
+    points = sorted(boundaries)
+    active = []
+    cursor = 0
+    authoritative: list[FileRange] = []
+    for left, right in zip(points, points[1:]):
+        if cancel is not None and cancel.is_set():
+            return (), {"candidate_resolution_cancelled": True}
+        while cursor < len(intervals) and intervals[cursor][0] <= left:
+            start, end, layer_index, path, offset = intervals[cursor]
+            heapq.heappush(active, (-layer_index, start, cursor, end))
+            cursor += 1
+        while active and active[0][3] <= left:
+            heapq.heappop(active)
+        if not active:
+            continue
+        start, end, layer_index, path, offset = intervals[active[0][2]]
+        physical_offset = offset + left - start
+        if (authoritative and authoritative[-1].path == path
+                and authoritative[-1].gpa + authoritative[-1].length == left
+                and authoritative[-1].offset + authoritative[-1].length == physical_offset
+                and authoritative[-1].layer_index == layer_index):
+            previous = authoritative[-1]
+            authoritative[-1] = FileRange(path, previous.offset,
+                previous.length + right - left, layer_index, previous.gpa, identities[path])
+        else:
+            authoritative.append(FileRange(path, physical_offset, right-left,
+                layer_index, left, identities[path]))
+
+    # Resolve current ownership first, then intersect the small observed set.
+    # Never enumerate every page of a multi-GiB VM to prepare a few MiB.
+    eligible = authoritative
+    if candidate_gpas is not None:
+        addresses = sorted(set(candidate_gpas))
+        if any(type(gpa) is not int or gpa < 0 or gpa % chunk_bytes for gpa in addresses):
+            raise ValueError('candidate GPAs must be nonnegative chunk-aligned integers')
+        eligible = []
+        for item in authoritative:
+            first = bisect_right(addresses, item.gpa - chunk_bytes)
+            last = bisect_left(addresses, item.gpa + item.length)
+            for index in range(first, last):
+                if cancel is not None and cancel.is_set():
+                    return (), {"candidate_resolution_cancelled": True}
+                start = max(item.gpa, addresses[index])
+                end = min(item.gpa + item.length, addresses[index] + chunk_bytes)
+                eligible.append(FileRange(item.path, item.offset + start - item.gpa,
+                    end-start, item.layer_index, start, item.physical_id))
+    chunks: dict[tuple[int, int, int, int, int], FileRange] = {}
+    for item in eligible:
         position = item.offset
         stop = item.offset + item.length
-        stat = item.path.stat()
         while position < stop:
+            if cancel is not None and cancel.is_set():
+                return (), {"candidate_resolution_cancelled": True}
             boundary = ((position // chunk_bytes) + 1) * chunk_bytes
             length = min(stop, boundary) - position
-            candidate = FileRange(item.path, position, length, item.layer_index)
-            chunks.setdefault((stat.st_dev, stat.st_ino, position, length), candidate)
+            candidate = FileRange(item.path, position, length, item.layer_index,
+                                  item.gpa + position - item.offset, item.physical_id)
+            chunks.setdefault((*item.physical_id, position, length, candidate.gpa), candidate)
             position += length
     return tuple(chunks.values()), {
         "lineage_listed_bytes": listed_bytes,
         "authoritative_bytes": sum(item.length for item in authoritative),
-        "stale_version_bytes_excluded": stale_bytes_excluded,
+        "stale_version_bytes_excluded": listed_bytes - sum(item.length for item in authoritative),
         "authoritative_fragment_count": len(authoritative),
         "physical_candidate_count": len(chunks),
         "physical_candidate_bytes": sum(item.length for item in chunks.values()),
+        "profile_filtered_candidates": candidate_gpas is not None,
     }
 
 
 def _physical_key(item: FileRange) -> tuple[int, int, int, int]:
+    if item.physical_id is not None:
+        return *item.physical_id, item.offset, item.length
     stat = item.path.stat()
     return stat.st_dev, stat.st_ino, item.offset, item.length
 
@@ -173,6 +228,30 @@ def _pread(fd: int, amount: int, offset: int) -> bytes:
         return os.pread(fd, amount, offset)
     os.lseek(fd, offset, os.SEEK_SET)
     return os.read(fd, amount)
+
+
+def merge_prefetch_ranges(ranges: list[FileRange], *, max_bytes: int):
+    """Merge already-selected neighbors without reading any extra bytes.
+
+    Keep the earliest member's priority. Never cross a hole, a generation's
+    ownership boundary, or a discontinuity in either GPA or file offset.
+    """
+    groups = []
+    for rank, item in sorted(enumerate(ranges), key=lambda pair: (
+            str(pair[1].path), pair[1].layer_index, pair[1].offset, pair[1].gpa)):
+        if groups:
+            previous, members, priority = groups[-1]
+            if (previous.path == item.path and previous.physical_id == item.physical_id
+                    and previous.layer_index == item.layer_index
+                    and previous.offset + previous.length == item.offset
+                    and previous.gpa + previous.length == item.gpa
+                    and previous.length + item.length <= max_bytes):
+                groups[-1] = (FileRange(previous.path, previous.offset,
+                    previous.length + item.length, previous.layer_index,
+                    previous.gpa, previous.physical_id), members + (item,), min(priority, rank))
+                continue
+        groups.append((item, (item,), rank))
+    return [(item, members) for item, members, _ in sorted(groups, key=lambda group: group[2])]
 
 
 def select_shared_ranges(
@@ -338,9 +417,15 @@ class SnapshotPreparationSession:
 class SnapshotPagePrefetchController:
     """Arm-wide bounded executor for shared-lineage page preparation."""
 
-    def __init__(self, spec: Any, *, emit: Callable[[Mapping[str, Any]], None]) -> None:
+    def __init__(self, spec: Any, *, emit: Callable[[Mapping[str, Any]], None],
+                 cache: Any = None) -> None:
         self.spec = spec
         self.emit = emit
+        self.cache = cache
+        self.working_set = None
+        if spec.candidate_source == "restore_resident":
+            from .snapshot_working_set import RestoreWorkingSet
+            self.working_set = RestoreWorkingSet(spec, emit)
         self._executor = ThreadPoolExecutor(
             max_workers=spec.io_workers, thread_name_prefix="snapshot-page-prefetch",
         )
@@ -517,11 +602,25 @@ class SnapshotPagePrefetchController:
                 self._batch_ready.wait(timeout=remaining)
             return batch, member, batch.leader == member.token
 
-    def prefetch_snapshot(self, snapshot: Path, role: str, cancel: Event) -> dict[str, Any]:
+    def prefetch_snapshot(self, snapshot: Path, role: str, cancel: Event, *, vm=None) -> dict[str, Any]:
         del role  # Deliberately independent of task and VM role.
+        profile = (self.working_set.profile(vm) if self.working_set is not None
+                   and self.spec.prefetch_merge_kib is not None else {})
+        if self.working_set is not None and self.spec.prefetch_merge_kib is not None and not profile:
+            return dict(status='skipped', reason='working_set_unobserved',
+                        selected_bytes=0, read_bytes=0, selected_range_count=0,
+                        prepared_io_range_count=0, working_set_bootstrap=True,
+                        cancelled_for_demand=cancel.is_set(),
+                        working_set_scope='vm_lifecycle',
+                        prefetch_merge_kib=self.spec.prefetch_merge_kib)
         ranges, metrics = resolve_lineage_ranges(
-            snapshot, chunk_bytes=self.spec.candidate_chunk_kib * 1024,
+            snapshot, chunk_bytes=self.spec.candidate_chunk_kib * 1024, cancel=cancel,
+            candidate_gpas=[gpa for gpa, score in profile.items() if score > 0] if profile else None,
         )
+        if cancel.is_set():
+            return {**metrics, "selected_bytes": 0, "read_bytes": 0, "cancelled_for_demand": True}
+        if self.cache is not None or self.working_set is not None:
+            return self._prepare_blocks(snapshot, ranges, metrics, cancel, vm)
         batch, member, leader = self._join_batch(ranges, metrics, cancel)
         if leader:
             try:
@@ -548,6 +647,87 @@ class SnapshotPagePrefetchController:
             raise batch.error
         assert member.result is not None
         return member.result
+
+    def _prepare_blocks(self, snapshot, ranges, metrics, cancel, vm):
+        scores = {item: self.working_set.score(vm, item) for item in ranges} if self.working_set else {}
+        ordered = sorted(ranges, key=lambda item: (
+            -scores.get(item, 0), _stable_order(_physical_key(item)), item.gpa))
+        selected_bytes = read_bytes = hit_bytes = learned_bytes = 0
+        entries = []
+        count = read_ranges = 0
+
+        def read(item):
+            nonlocal read_bytes
+            if not self._throttle(item.length, cancelled=cancel.is_set) or not self._reserve_io(item.length):
+                return None
+            try:
+                fd = os.open(item.path, os.O_RDONLY)
+                try:
+                    data = _pread(fd, item.length, item.offset)
+                finally:
+                    os.close(fd)
+                if len(data) != item.length:
+                    raise RuntimeError(f"short snapshot preparation read: {item.path}")
+                read_bytes += len(data)
+                return data
+            finally:
+                self._release_io(item.length)
+
+        merge_kib = self.spec.prefetch_merge_kib
+        if merge_kib is not None:
+            chosen, chosen_bytes = [], 0
+            for item in ordered:
+                if cancel.is_set() or self._closed or len(chosen) >= self.spec.max_ranges_per_vm:
+                    break
+                if chosen_bytes + item.length <= self.spec.per_vm_prefetch_mib * MIB:
+                    chosen.append(item)
+                    chosen_bytes += item.length
+            batches = merge_prefetch_ranges(chosen, max_bytes=merge_kib * 1024)
+        else:
+            batches = ((item, (item,)) for item in ordered)
+
+        for item, members in batches:
+            if cancel.is_set() or self._closed or count >= self.spec.max_ranges_per_vm:
+                break
+            if selected_bytes + item.length > self.spec.per_vm_prefetch_mib * MIB:
+                continue
+            if self.cache is not None:
+                entry, hit = self.cache.add(snapshot, item, read)
+                if entry is None:
+                    continue
+                entries.append(entry)
+                hit_bytes += item.length if hit else 0
+            elif read(item) is None:
+                break
+            selected_bytes += item.length
+            learned_bytes += sum(member.length for member in members if scores.get(member, 0))
+            count += len(members)
+            read_ranges += 1
+        if self.cache is not None:
+            self.cache.publish(snapshot, entries)
+        return {**metrics, "selected_bytes": selected_bytes, "selected_range_count": count,
+                "read_bytes": read_bytes, "cache_reused_bytes": hit_bytes,
+                "prepared_io_range_count": read_ranges,
+                "prefetch_merge_kib": merge_kib,
+                "cache_published_bytes": sum(entry['length'] for entry in entries),
+                "learned_selected_bytes": learned_bytes,
+                "working_set_scope": "vm_lifecycle" if self.working_set else None,
+                "working_set_bootstrap": not metrics.get('profile_filtered_candidates', False) and not any(scores.values()),
+                "cancelled_for_demand": cancel.is_set(),
+                **(self.cache.metrics() if self.cache else {})}
+
+    def restored(self, vm, cgroup, snapshot):
+        if self.working_set is not None:
+            if cgroup is None or snapshot is None:
+                raise RuntimeError("restore footprint requires verified cgroup and snapshot path")
+            self.working_set.schedule(vm, cgroup, snapshot)
+
+    def release_vm(self, vm):
+        if self.working_set is not None:
+            self.working_set.cancel(vm)
+        if self.cache is not None and vm._cache_snapshot is not None:
+            self.cache.release(vm._cache_snapshot)
+            vm._cache_snapshot = None
 
     def _execute_batch(self, batch: _Batch) -> None:
         members_by_token = {member.token: member for member in batch.members}
@@ -643,12 +823,17 @@ class SnapshotPagePrefetchController:
         return False
 
     def check(self) -> None:
+        if self.working_set is not None:
+            self.working_set.check()
         with self._lock:
             error = self._error
         if error is not None:
             raise RuntimeError("snapshot page preparation failed") from error
 
     def metrics(self) -> dict[str, Any]:
+        # Cache admission holds its lock while acquiring the I/O budget. Never
+        # invert that order from the periodic metrics thread.
+        cache_metrics = self.cache.metrics() if self.cache else {}
         with self._lock:
             return {
                 "candidate_source": self.spec.candidate_source,
@@ -656,6 +841,7 @@ class SnapshotPagePrefetchController:
                 "inflight_bytes": self._inflight_bytes,
                 "prepared_expansion_bytes": sum(self._expansions.values()),
                 "failed": self._error is not None,
+                **cache_metrics,
             }
 
     def close(self, *, wait: bool, cancel: bool = False) -> None:
@@ -675,3 +861,7 @@ class SnapshotPagePrefetchController:
                 self._open_batch = None
             self._batch_ready.notify_all()
         self._executor.shutdown(wait=wait, cancel_futures=cancel)
+        if self.working_set is not None:
+            self.working_set.close()
+        if wait and self.cache is not None:
+            self.cache.close()

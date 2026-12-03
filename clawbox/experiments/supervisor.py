@@ -684,16 +684,23 @@ def cleanup_run(
     failures: list[str] = []
     cleaned: list[str] = []
     try:
+        cleanup_arms = expand_matrix(load_experiment(run_root / "experiment.yaml"))
         cleanup_cold_roots = {
             arm.arm_id: Path(arm.resources.cold_snapshot_root)
-            for arm in expand_matrix(load_experiment(run_root / "experiment.yaml"))
+            for arm in cleanup_arms
             if arm.resources.cold_snapshot_root
+        }
+        cleanup_cache_roots = {
+            arm.arm_id: Path(arm.resources.warm_snapshot_root) for arm in cleanup_arms
+            if arm.execution.snapshot_page_management is not None
+            and arm.execution.snapshot_page_management.backend == 'warm_blocks'
         }
         unique_cleanup_cold_roots = set(cleanup_cold_roots.values())
     except Exception:
         # The existing spec-validation block below reports this as a cleanup
         # failure; sandbox destruction must still be attempted first.
         cleanup_cold_roots = {}
+        cleanup_cache_roots = {}
         unique_cleanup_cold_roots = set()
     for arm_id, arm in state.get("arms", {}).items():
         task_uid = arm.get("task_uid")
@@ -731,6 +738,12 @@ def cleanup_run(
                 arm["cold_snapshot_cleanup"] = cleanup_owned_snapshot_directories(
                     artifact_path / "owned-sandboxes.jsonl", str(task_uid), cold_root,
                 )
+            if arm_id in cleanup_cache_roots:
+                if process_is_alive(arm.get('worker')):
+                    raise RuntimeError('worker still active; abort it before cleaning its WARM cache')
+                from .snapshot_cache import cleanup_owned_cache
+                arm['warm_cache_cleanup'] = cleanup_owned_cache(
+                    cleanup_cache_roots[arm_id], str(state['run_id']), arm_id)
             cleaned.append(arm_id)
             arm["cleanup_verified"] = True
             arm["cleanup_error"] = None

@@ -2440,6 +2440,10 @@ class ExperimentWorker:
             state: Any, tool_elapsed: float | None,
             runtime_elapsed: float | None, reason: str,
         ) -> None:
+            if state.runtime_checkpoint_decision is not None:
+                events.write({'event': 'runtime_checkpoint_decision',
+                              'session_id': state.session_id,
+                              **state.runtime_checkpoint_decision})
             for role, lifecycle, elapsed in (
                 ("tool", state.lifecycle, tool_elapsed),
                 ("runtime", state.runtime_lifecycle, runtime_elapsed),
@@ -2456,6 +2460,7 @@ class ExperimentWorker:
                     "request_id": next(iter(state.model_waits)) if len(state.model_waits) == 1 else None,
                     "request_ids": list(state.model_waits),
                     "snapshot_tier": lifecycle.tier.value,
+                    "victim_selection": state.snapshot_victim_selection,
                     "lifecycle_timing": timings[-1] if timings else None,
                 })
             if peer_enabled and placement is not None:
@@ -2594,6 +2599,8 @@ class ExperimentWorker:
                 reclaim_cache=(reclaim_local_cache if isinstance(sampler, CgroupMemorySampler)
                                and arm.resources.proactive_cache_reclaim else None),
                 on_pressure_pause=record_pressure_pause,
+                idle_page_reclaim=arm.execution.idle_page_reclaim,
+                on_page_reclaim=events.write,
             )
             numa_borrower = (
                 SandboxNumaBorrower(
@@ -2763,6 +2770,8 @@ class ExperimentWorker:
             sampler.sample_hook = queue_memory_sample
         policy_events = PolicyEventExecutor(
             workers=policy_event_workers(arm),
+            preparation_spec=(arm.policy.snapshot_timing if arm.policy.gpu_prewarm == 'eta' else None),
+            preparation_emit=events.write,
             on_failure=lambda failure: events.write({
                 "event": "policy_executor_failed", **failure,
             }),
@@ -3064,8 +3073,19 @@ class ExperimentWorker:
         try:
             if arm.execution.snapshot_page_management is not None:
                 from .page_prefetch import SnapshotPagePrefetchController
+                block_cache = None
+                if arm.execution.snapshot_page_management.backend == "warm_blocks":
+                    from .snapshot_cache import WarmBlockCache, validate_backend
+                    validate_backend(arm.execution.snapshot_page_management,
+                                     Path(arm.resources.warm_snapshot_root),
+                                     arm.resources.warm_numa_node)
+                    block_cache = WarmBlockCache(
+                        Path(arm.resources.warm_snapshot_root) / f".clawbox-blocks-{self.run_id}-{arm.arm_id}",
+                        arm.execution.snapshot_page_management.warm_cache_mib * 1024 * 1024,
+                        snapshot_pool,
+                    )
                 page_prefetch = SnapshotPagePrefetchController(
-                    arm.execution.snapshot_page_management, emit=events.write,
+                    arm.execution.snapshot_page_management, emit=events.write, cache=block_cache,
                 )
                 events.write({
                     "event": "snapshot_page_management_initialized",
@@ -3132,8 +3152,8 @@ class ExperimentWorker:
                 wait=not interrupted, cancel_futures=interrupted,
             )
             if page_prefetch is not None:
-                page_prefetch.close(wait=not interrupted, cancel=interrupted)
                 try:
+                    page_prefetch.close(wait=not interrupted, cancel=interrupted)
                     page_prefetch.check()
                 except Exception as exc:
                     infrastructure_error = infrastructure_error or exc
@@ -3943,6 +3963,7 @@ class ExperimentWorker:
         policy_drained = True
         lifetime_acquired = False
         wait_lock = Lock()
+        prewarm_stopping = Event()
         wait_states: dict[str, dict[str, Any]] = {}
         pair_wait_state: dict[str, Any] = {}
         completed_model_requests: set[str] = set()
@@ -4157,6 +4178,8 @@ class ExperimentWorker:
 
         snapshot_preparation = None
         if page_prefetch is not None:
+            runtime_lifecycle.snapshot_page_controller = page_prefetch
+            lifecycle.snapshot_page_controller = page_prefetch
             from .page_prefetch import SnapshotPreparationSession
             snapshot_preparation = SnapshotPreparationSession(
                 page_prefetch, session_id=session_id, case_id=arm.case.case_id,
@@ -4293,6 +4316,7 @@ class ExperimentWorker:
                     arm, session_id, runtime_lifecycle, coordinator, events,
                     role="runtime",
                 )
+                ready_started_monotonic = time.monotonic()
                 relay_started = time.time()
                 relay_result = _execute_idempotent(
                     runtime_executor,
@@ -4326,6 +4350,7 @@ class ExperimentWorker:
                         f"{agent_pid_before} -> {agent_pid_after}"
                     )
                 finished = time.time()
+                coordinator.observe_restore_ready(session_id, 'runtime', time.monotonic() - ready_started_monotonic)
                 if session_binding is not None:
                     events.write(session_binding.event('session_runtime_resume_ready',
                         role='runtime', request_id=event.get('request_id'),
@@ -4368,17 +4393,31 @@ class ExperimentWorker:
                     )
 
             def prewarm_pair_from_gpu(event: dict[str, Any]) -> None:
-                if arm_cancel is not None and arm_cancel.is_set():
+                from clawbox.experiments.admission import cancellable_admission
+                if prewarm_stopping.is_set() or (arm_cancel is not None and arm_cancel.is_set()):
                     return
                 request_id = str(event["request_id"])
                 trigger = str(event["event"])
                 operation = f"gpu_{trigger}"
+                queued_admission = (arm.policy.snapshot_timing is not None
+                                    and arm.policy.snapshot_timing.admission_mode == 'queued')
+                if arm.policy.snapshot_timing is not None and not queued_admission:
+                    for vm, memory_mib in ((runtime_lifecycle, arm.runtime.memory_mib),
+                                           (lifecycle, arm.sandbox.memory_mib)):
+                        if not vm.resident and coordinator.restore_queue_observation(
+                                session_id, arm.resources.lifecycle_reservation_mib(memory_mib))['blocked']:
+                            return
                 # Do not hold wait_lock while an already-claimed checkpoint finishes.
                 if not coordinator.wait_for_gpu_prewarm(session_id, request_id):
                     return
                 if arm_cancel is not None and arm_cancel.is_set():
                     return
-                with wait_lock:
+                with wait_lock, cancellable_admission(
+                        (lambda: prewarm_stopping.is_set()
+                         or (arm_cancel is not None and arm_cancel.is_set()))
+                        if queued_admission else None):
+                    if prewarm_stopping.is_set():
+                        return
                     with generated_model_requests_lock:
                         if (request_id not in wait_states
                                 or request_id in generated_model_requests
@@ -4391,7 +4430,8 @@ class ExperimentWorker:
                         snapshot_preparation.cancel(request_id)
                     events.write({"event": "gpu_pair_prewarm_started", "session_id": session_id,
                                   "request_id": request_id, "source": event.get("source"),
-                                  "trigger": trigger, "gpu_virtual_time": event.get("t")})
+                                  "trigger": trigger, "gpu_virtual_time": event.get("t"),
+                                  "admission_mode": "queued" if queued_admission else "idle_only"})
                     # Runtime chooses the pair's resume placement first when
                     # peer placement is enabled. Tool then uses that domain.
                     restore_runtime_for_model_wait_locked(event, phase=operation)
@@ -4399,10 +4439,10 @@ class ExperimentWorker:
                         reservation_mib = arm.resources.lifecycle_reservation_mib(
                             arm.sandbox.memory_mib
                         )
-                        admission = coordinator.restore_queue_observation(
+                        admission = (None if queued_admission else coordinator.restore_queue_observation(
                             session_id, reservation_mib,
-                        )
-                        if admission["blocked"]:
+                        ))
+                        if admission is not None and admission["blocked"]:
                             events.write({
                                 "event": "gpu_tool_prewarm_deferred",
                                 "session_id": session_id,
@@ -4450,15 +4490,27 @@ class ExperimentWorker:
                                   "signal_sequence": event.get("signal_sequence"), "decision": decision})
                 if snapshot_preparation is not None and decision.get("accepted"):
                     snapshot_preparation.observe(str(event["request_id"]), event)
-                if decision.get("should_prewarm"):
+                if policy_events.preparation is not None and decision.get('accepted'):
+                    request_id = str(event['request_id'])
+                    policy_events.preparation.submit(
+                        (session_id, request_id),
+                        lambda rid=request_id: coordinator.prewarm_plan(session_id, rid),
+                        lambda ev=dict(event): prewarm_pair_from_gpu(ev),
+                    )
+                elif decision.get("should_prewarm"):
                     policy_events.submit_coalesced((session_id, "gpu_prewarm", str(event["request_id"])), prewarm_pair_from_gpu, event)
-                elif decision.get("should_recheck_pressure"):
+                if not decision.get('should_prewarm') and decision.get("should_recheck_pressure"):
                     policy_events.submit_coalesced((session_id, "gpu_pressure"), pause_for_model_wait, event)
 
             def before_model_response_ready(step: int | None, message: dict[str, Any],
                                             event: dict[str, Any]) -> dict[str, Any]:
                 request_id = str(event.get("request_id"))
                 progress_event('model_end', request_id)
+                response_ready_monotonic = time.monotonic()
+                snapshot_outcome = (coordinator.snapshot_wait_outcome(session_id, request_id)
+                                    if arm.policy.snapshot_timing is not None else {})
+                if policy_events.preparation is not None:
+                    policy_events.preparation.cancel((session_id, request_id))
                 if snapshot_preparation is not None:
                     snapshot_preparation.finish(request_id)
                 # Publish generation before waiting for lifecycle serialization.
@@ -4499,6 +4551,10 @@ class ExperimentWorker:
                     restore_runtime_for_model_wait_locked(
                         event, phase="response",
                     )
+                    if arm.policy.snapshot_timing is not None:
+                        events.write({'event': 'snapshot_response_timing', 'session_id': session_id,
+                                      'request_id': request_id, **snapshot_outcome,
+                                      'response_to_runtime_ready_seconds': time.monotonic() - response_ready_monotonic})
                     started = float(event["request_started_at"])
                     generated = float(event["model_generated_at"])
                     actual_wait = max(0.0, generated - started)
@@ -4881,6 +4937,7 @@ class ExperimentWorker:
                     "attempts": bridge_attempt,
                     "service_seconds": time.monotonic() - bridge_ready_started,
                 })
+                coordinator.observe_restore_ready(session_id, 'tool', time.monotonic() - bridge_ready_started)
 
             exit_mismatches = 0
             model_steps = 0
@@ -5036,6 +5093,7 @@ class ExperimentWorker:
                     control_marks["prediction_and_queue"] = time.monotonic()
                     if dependency_limited:
                         try:
+                            progress_event('dependency_wait', execution_id)
                             dependency_install_gate.acquire(
                                 execution_id,
                                 session_id,
@@ -5058,6 +5116,8 @@ class ExperimentWorker:
                                 "dependency_install_gate": True,
                             })
                             raise
+                        finally:
+                            progress_event('dependency_ready', execution_id)
                     if snapshot_preparation is not None:
                         snapshot_preparation.tool_demand()
                     with wait_lock:
@@ -5994,6 +6054,7 @@ class ExperimentWorker:
                      "timeline": timeline}
         finally:
             session_error = sys.exception()
+            prewarm_stopping.set()
             if snapshot_preparation is not None:
                 snapshot_preparation.close()
             cleanup_errors: list[str] = []
@@ -6006,6 +6067,10 @@ class ExperimentWorker:
                 except Exception as exc:
                     cleanup_errors.append(f"{label}: {type(exc).__name__}: {exc}")
                     return None
+
+            if policy_events.preparation is not None:
+                cleanup_step('snapshot preparation',
+                             lambda: policy_events.preparation.cancel_session(session_id, wait=True))
 
             if locals().get("trace_writer") is not None:
                 cleanup_step("trace writer", trace_writer.close)
@@ -6141,6 +6206,7 @@ class ExperimentWorker:
                                  coordinator: PolicyCoordinator, events: EventWriter,
                                  *, role: str = "tool") -> float:
         resume_started = time.monotonic()
+        cost_key = coordinator.snapshot_cost_key(session_id, role) if coordinator.snapshot_costs is not None else None
         binding = getattr(lifecycle, '_session_binding', None)
         if binding is not None:
             events.write(binding.event('session_resume_requested', role=role))
@@ -6158,6 +6224,9 @@ class ExperimentWorker:
                 session_id, reservation_mib, lifecycle.restore,
                 arm.execution.arm_timeout_seconds,
             )
+        if cost_key is not None:
+            coordinator.observe_restore_cost(session_id, role, cost_key,
+                max(elapsed, time.monotonic() - resume_started - reservation_wait), reservation_wait)
         events.write({"event": "sandbox_restored", "session_id": session_id,
                       "role": role, "service_seconds": elapsed,
                       "materialization_reservation_mib": reservation_mib,

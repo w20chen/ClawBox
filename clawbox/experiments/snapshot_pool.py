@@ -141,6 +141,7 @@ class WarmSnapshotPool:
         self._reservations: dict[SnapshotKey, int] = {}
         self._expansion_reservations: dict[SnapshotKey, int] = {}
         self._borrow_reservations: dict[str, int] = {}
+        self._cache_reservations: dict[str, int] = {}
         # A new rebind keeps its complete configured footprint charged until a
         # post-rebind parent-cgroup observation proves its physical residency.
         # Periodic accounting remains one O(1) aggregate update, not one NUMA
@@ -398,6 +399,16 @@ class WarmSnapshotPool:
             excess = max(0, self._usage_locked() - self.capacity_bytes)
             self._changed.notify_all()
             return excess
+
+    def settle_checkpoint_borrow(self, sandbox_id: str, shared_live_bytes: int) -> None:
+        """Retire a destroyed VM's reservation, retaining aggregate physical charge.
+
+        Its pooled cgroup can already belong to another VM. Residual file cache
+        remains covered by the parent observation, never by migrating that leaf.
+        """
+        with self._lock:
+            self.observe_shared_live(shared_live_bytes, settle_borrow=sandbox_id)
+            self.release_borrow(sandbox_id)
 
     def reserve(self, key: SnapshotKey, upper_bound_bytes: int) -> None:
         if upper_bound_bytes <= 0:
@@ -984,6 +995,7 @@ class WarmSnapshotPool:
                 "committed_bytes": self._committed_bytes_locked(),
                 "managed_warm_bytes": self._managed_warm_bytes_locked(),
                 "borrowed_bytes": sum(self._borrow_reservations.values()),
+                "cache_reserved_bytes": sum(self._cache_reservations.values()),
                 "borrow_accounted_bytes": self._borrow_charge_locked(),
                 "accounted_bytes": self._usage_locked(),
                 "observed_shared_live_bytes": self._observed_shared_live_bytes,
@@ -1030,6 +1042,7 @@ class WarmSnapshotPool:
                 "observed_shared_live_bytes": self._observed_shared_live_bytes,
                 "unobserved_borrows": sorted(self._unobserved_borrows),
                 "borrow_reservations": dict(sorted(self._borrow_reservations.items())),
+                "cache_reserved_bytes": sum(self._cache_reservations.values()),
                 "reservations": {
                     repr(key): value for key, value in self._reservations.items()
                 },
@@ -1058,8 +1071,21 @@ class WarmSnapshotPool:
                 },
             }
 
+    def reserve_cache(self, owner: str, amount: int) -> None:
+        with self._lock:
+            if amount <= 0 or owner in self._cache_reservations:
+                raise ValueError("invalid or duplicate WARM cache reservation")
+            if self._usage_locked() + amount > self.capacity_bytes:
+                raise WarmCapacityError("WARM block cache exceeds available shared pool capacity")
+            self._cache_reservations[owner] = amount
+
+    def release_cache(self, owner: str) -> None:
+        with self._changed:
+            del self._cache_reservations[owner]
+            self._changed.notify_all()
+
     def _usage_locked(self) -> int:
-        return self.external_warm_bytes + self._borrow_charge_locked() + sum(self._reservations.values()) + sum(
+        return self.external_warm_bytes + sum(self._cache_reservations.values()) + self._borrow_charge_locked() + sum(self._reservations.values()) + sum(
             self._expansion_reservations.values()
         ) + self._committed_bytes_locked() + sum(
             getattr(item, "runtime_reserved_bytes", 0)
@@ -1068,15 +1094,16 @@ class WarmSnapshotPool:
 
     def _borrow_charge_locked(self) -> int:
         configured = sum(self._borrow_reservations.values())
-        if self.borrow_resident_headroom_bytes is None:
-            return self.external_shared_live_bytes + configured
-        observed = max(
-            self.external_shared_live_bytes, self._observed_shared_live_bytes,
-        )
         pending = sum(
             self._borrow_reservations[sandbox_id]
             for sandbox_id in self._unobserved_borrows
             if sandbox_id in self._borrow_reservations
+        )
+        if self.borrow_resident_headroom_bytes is None:
+            return max(self.external_shared_live_bytes + configured,
+                       self._observed_shared_live_bytes + pending)
+        observed = max(
+            self.external_shared_live_bytes, self._observed_shared_live_bytes,
         )
         growth_headroom = (
             self.borrow_resident_headroom_bytes if self._borrow_reservations else 0

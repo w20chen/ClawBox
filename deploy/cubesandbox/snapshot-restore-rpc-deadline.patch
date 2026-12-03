@@ -1,0 +1,70 @@
+diff --git a/CubeShim/shim/src/container/mod.rs b/CubeShim/shim/src/container/mod.rs
+--- a/CubeShim/shim/src/container/mod.rs
++++ b/CubeShim/shim/src/container/mod.rs
+@@ -30,7 +30,9 @@
+ };
+ use crate::container::rootfs::ANNO_CONTAINER_CUSTOM_FILE;
+ use crate::log::{stat_defer, stat_defer::StatDefer, Log};
+-use crate::sandbox::config::{Config, ANNO_APP_SNAPSHOT_CREATE};
++use crate::sandbox::config::{
++    Config, ANNO_APP_SNAPSHOT_CREATE, ANNO_PAUSE_SNAPSHOT_ID, ANNO_RUNTIME_SNAPSHOT_ID,
++};
+ use crate::{infof, warnf};
+ 
+ pub const GUEST_DEV_SHM: &str = "/run/cube-containers/sandbox/shm";
+@@ -40,6 +42,19 @@
+ /// while holding log_forward_lifecycle, so an unbounded connect would serialize
+ /// and stall all other log-forward lifecycle operations on this container.
+ const LOG_FORWARD_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
++
++// Rebinding an existing task can fault its working set from SSD. A 10 s
++// deadline can abandon a still-running, non-idempotent guest operation. Keep
++// ordinary template creation unchanged and bound only task restore at 60 s,
++// below the enclosing CubeAPI/SDK deadlines. This adds no sleep or retry.
++fn create_container_timeout_ns(annotations: Option<&HashMap<String, String>>) -> i64 {
++    let task_restore = annotations.is_some_and(|values| {
++        [ANNO_PAUSE_SNAPSHOT_ID, ANNO_RUNTIME_SNAPSHOT_ID]
++            .iter()
++            .any(|key| values.get(*key).is_some_and(|value| !value.trim().is_empty()))
++    });
++    if task_restore { 60_000_000_000 } else { 10_000_000_000 }
++}
+ 
+ #[derive(Default)]
+ struct LogForward {
+@@ -557,7 +572,10 @@
+         let client = self.client.as_ref().unwrap().lock().await;
+ 
+         client
+-            .create_container(self.ctx.clone(), &req)
++            .create_container(
++                context::with_timeout(create_container_timeout_ns(self.spec.annotations().as_ref())),
++                &req,
++            )
+             .await
+             .map_err(|e: ttrpc::Error| format!("create container failed:{}", e))?;
+ 
+@@ -1296,3 +1314,23 @@
+         );
+     }
+ }
++
++#[cfg(test)]
++mod restore_deadline_tests {
++    use super::*;
++
++    #[test]
++    fn task_restore_deadline_does_not_change_template_creation() {
++        assert_eq!(create_container_timeout_ns(None), 10_000_000_000);
++        let mut annotations = HashMap::new();
++        annotations.insert("cube.appsnapshot.restore".into(), "true".into());
++        assert_eq!(create_container_timeout_ns(Some(&annotations)), 10_000_000_000);
++        for key in [ANNO_PAUSE_SNAPSHOT_ID, ANNO_RUNTIME_SNAPSHOT_ID] {
++            annotations.insert(key.into(), " ".into());
++            assert_eq!(create_container_timeout_ns(Some(&annotations)), 10_000_000_000);
++            annotations.insert(key.into(), "task-snapshot".into());
++            assert_eq!(create_container_timeout_ns(Some(&annotations)), 60_000_000_000);
++            annotations.remove(key);
++        }
++    }
++}

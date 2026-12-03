@@ -9,7 +9,7 @@ from typing import Any, Literal
 from pydantic import Field, create_model
 import yaml
 
-from .spec import (StrictFrozenModel, ResourcesSpec, ExecutionSpec, SandboxSpec, RuntimeSandboxSpec,
+from .spec import (StrictFrozenModel, SnapshotTimingSpec, ResourcesSpec, ExecutionSpec, SandboxSpec, RuntimeSandboxSpec,
                    WorkloadSpec, AgentSpec, InferenceSpec, ValidationSpec, OutputSpec)
 
 DIMENSIONS = ('admission', 'runtime', 'placement', 'idle_reclaim', 'shared_memory', 'checkpoint')
@@ -72,6 +72,9 @@ Placement = subset('Placement', ExecutionSpec, PLACEMENT_FIELDS,
                    template_affinity=(bool, False))
 IdleReclaim = subset('IdleReclaim', ResourcesSpec, RESOURCE_FIELDS['idle_reclaim'],
                      policy=(Literal['off', 'wait', 'gpu'], 'off'),
+                     cost_aware=(bool, False),
+                     runtime_checkpoint=(Literal['always', 'response_pending', 'amortized'], 'always'),
+                     order=(Literal['lru', 'next_use'], 'lru'),
                      gpu_reclaim_min_remaining_seconds=(float, Field(default=1.0, ge=0, allow_inf_nan=False)),
                      gpu_signal_max_age_seconds=(float, Field(default=5.0, gt=0, allow_inf_nan=False)),
                      scope=(Literal['tool', 'agent_and_tool'], 'tool'))
@@ -86,6 +89,7 @@ Checkpoint = subset('Checkpoint', ResourcesSpec, RESOURCE_FIELDS['checkpoint'],
 class Restore(StrictFrozenModel):
     prewarm: Literal['off', 'eta'] = 'off'
     prewarm_lead_seconds: float = Field(default=2., gt=0, allow_inf_nan=False)
+    timing: SnapshotTimingSpec | None = None
     promotion: Literal['off', 'if_fit'] = 'off'
 
 
@@ -210,7 +214,8 @@ def lower_arm(design, name, m):
             raise ValueError(f'{name}: LLC Tool-call CPU placement requires managed NUMA placement')
     if os_deployment and (pl['policy'] != 'os_default' or a['tool'] != 'off'
             or snapshots or shared['borrow'] != 'off' or pl['template_affinity']
-            or rt['memory_protection'] or rt['cpu_release_boost'] or rt['proactive_memory_reclaim']):
+            or rt['memory_protection'] or rt['cpu_release_boost'] or rt['proactive_memory_reclaim']
+            or rt['pressure_control']['idle_cpu_weight'] is not None):
         raise ValueError(f'{name}: os-default deployment requires OS placement, no tool admission, resident VMs and all runtime controls/borrowing/affinity off')
     r['lifecycle_admission'] = 'os-managed' if os_deployment else 'configured-capacity'
     r['resident_capacity_accounting'] = m['deployment']['resident_capacity_accounting']
@@ -283,7 +288,10 @@ def lower_arm(design, name, m):
         r.update(compute_nodes=[], local_numa_node=None, local_memory_capacity_mib=capacity,
                  pool_memory_budget_mib=capacity, local_memory_low_watermark_mib=None,
                  local_memory_high_watermark_mib=None)
-    adaptive = rt['memory_protection'] or rt['cpu_release_boost']
+    idle_cpu = rt['pressure_control']['idle_cpu_weight'] is not None
+    if idle_cpu and (design.agent.subagents or pl['cpu_qos_policy'] != 'off'):
+        raise ValueError(f'{name}: idle_cpu_weight requires subagents=false and cpu_qos_policy=off')
+    adaptive = rt['memory_protection'] or rt['cpu_release_boost'] or idle_cpu
     p = dict(name=name, deployment=m['deployment']['mode'], admission=a['tool'],
              runtime_control='explicit' if adaptive else 'off',
              memory_protection=rt['memory_protection'], cpu_release_boost=rt['cpu_release_boost'],
@@ -295,6 +303,10 @@ def lower_arm(design, name, m):
              gpu_signal_max_age_seconds=idle['gpu_signal_max_age_seconds'],
              gpu_prewarm=m['restore']['prewarm'],
              gpu_prewarm_lead_seconds=m['restore']['prewarm_lead_seconds'],
+             snapshot_cost_aware_reclaim=idle['cost_aware'],
+             runtime_checkpoint=idle['runtime_checkpoint'],
+             snapshot_victim_order=idle['order'],
+             snapshot_timing=m['restore']['timing'],
              gpu_signals=design.execution.snapshot_page_management is not None,
              template_aware_placement=pl['template_affinity'],
              snapshot_aware_residency=snapshots and ck['residency'] == 'value',

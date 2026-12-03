@@ -4,6 +4,8 @@ Reservations cover only growth not already visible in the measured charge.
 CPU placement, runtime congestion enforcement and snapshot policy are external.
 """
 from dataclasses import dataclass, replace
+from contextlib import contextmanager
+from contextvars import ContextVar
 from concurrent.futures import Future, ThreadPoolExecutor, ProcessPoolExecutor
 import multiprocessing
 from threading import Condition, Lock
@@ -14,6 +16,27 @@ from .admission_lock import AdmissionLock, ProgressLock
 from .memory_charge import MemoryChargeSample, read_charge_plans
 import os
 import time
+
+
+class AdmissionCancelled(RuntimeError):
+    """A stopping preparation left admission before committing memory."""
+
+
+_admission_cancellation = ContextVar('admission_cancellation', default=None)
+
+
+@contextmanager
+def cancellable_admission(cancelled):
+    """Carry a stop predicate through nested/peer restore admission on this thread."""
+    token = _admission_cancellation.set(cancelled)
+    try:
+        yield
+    finally:
+        _admission_cancellation.reset(token)
+
+
+def admission_cancellation():
+    return _admission_cancellation.get()
 
 
 @dataclass

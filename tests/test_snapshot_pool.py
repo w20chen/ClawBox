@@ -311,6 +311,20 @@ def test_live_borrow_cannot_exceed_half_pool_limit() -> None:
         pool.reserve_borrow("vm-b", 1)
 
 
+def test_checkpoint_residue_and_new_unobserved_borrow_are_both_charged():
+    pool = WarmSnapshotPool(128, borrow_capacity_bytes=128)
+    pool.reserve_borrow('old-vm', 60)
+    pool.settle_checkpoint_borrow('old-vm', 90)
+    assert pool.borrowed_bytes == 0
+    assert pool.accounted_bytes == 90
+    pool.reserve_borrow('new-vm', 30)
+    assert pool.accounted_bytes == 120
+    with pytest.raises(WarmCapacityError):
+        pool.reserve_borrow('another-vm', 9)
+    pool.observe_shared_live(110, settle_borrow='new-vm')
+    assert pool.accounted_bytes == 110
+
+
 def test_preexisting_shared_cache_and_files_remain_inside_the_same_capacity():
     pool = WarmSnapshotPool(100, borrow_capacity_bytes=100,
                             external_shared_live_bytes=4, external_warm_bytes=2)

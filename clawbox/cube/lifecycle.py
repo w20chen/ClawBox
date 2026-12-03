@@ -160,6 +160,7 @@ class CubeSandboxLifecycle:
         self._state = SandboxState.NEW
         self._lock = RLock()
         self._timings: list[LifecycleTiming] = []
+        self._page_reclaim_files: list[Path] = []
         self._tier = SnapshotTier.LOCAL
         self._generation = 0
         self._snapshot_key: SnapshotKey | None = None
@@ -170,6 +171,8 @@ class CubeSandboxLifecycle:
         self._restore_fault_sampler = None
         self.snapshot_page_profiler = snapshot_page_profiler
         self.snapshot_page_event = snapshot_page_event
+        self.snapshot_page_controller = None
+        self._cache_snapshot: Path | None = None
         self._snapshot_cold_ready: Callable[[int], None] | None = None
 
     def set_snapshot_cold_ready(
@@ -759,6 +762,9 @@ class CubeSandboxLifecycle:
                     self._snapshot_tier = tier
                     self._tier = tier
                 self._state = SandboxState.SWAPPED
+                self._release_page_reclaim_files()
+                if self.snapshot_page_controller is not None:
+                    self.snapshot_page_controller.release_vm(self)
                 if tier is SnapshotTier.WARM and self.snapshot_pool is not None:
                     # Close the commit/state-publication race with a concurrent
                     # GPU deadline update that deliberately skipped the pool.
@@ -768,12 +774,9 @@ class CubeSandboxLifecycle:
                         expires_at=self._snapshot_next_use_expires_at,
                     )
                 if self.numa_borrower is not None and self.sandbox_id is not None:
-                    # Pause keeps a Cube tombstone/shim for resume, so its
-                    # cgroup may remain populated even though guest memory is
-                    # gone. Restore LOCAL placement and retain only any
-                    # reservation still backed by measured shared residency.
-                    if self.sandbox_id in self.numa_borrower.borrowed():
-                        self.numa_borrower.return_local(self.sandbox_id)
+                    # Native pause destroys the VM and returns its pooled
+                    # cgroup. Settle accounting without migrating a reused leaf.
+                    self.numa_borrower.checkpoint_destroyed(self.sandbox_id)
                 return self._record("checkpoint", before, self._state,
                                     started_wall, started_mono,
                                     host_memory_before=host_memory_before,
@@ -897,6 +900,7 @@ class CubeSandboxLifecycle:
                         self._snapshot_tier = tier
                         self._tier = tier
                         self._state = SandboxState.SWAPPED
+                        self._release_page_reclaim_files()
                         if tier is SnapshotTier.WARM and self.snapshot_pool is not None:
                             self.snapshot_pool.update_next_use(
                                 key, self._snapshot_next_use_monotonic_s,
@@ -906,9 +910,8 @@ class CubeSandboxLifecycle:
                         if (
                             self.numa_borrower is not None
                             and self.sandbox_id is not None
-                            and self.sandbox_id in self.numa_borrower.borrowed()
                         ):
-                            self.numa_borrower.return_local(self.sandbox_id)
+                            self.numa_borrower.checkpoint_destroyed(self.sandbox_id)
                         return self._record(
                             "checkpoint", before, self._state,
                             started_wall, started_mono,
@@ -1262,6 +1265,42 @@ class CubeSandboxLifecycle:
 
     pause_and_evict = checkpoint_and_evict
 
+    def _release_page_reclaim_files(self) -> None:
+        # Only after native checkpoint/kill destroyed all mappings. Selected
+        # pages were marked dirty and are now contained in the new snapshot.
+        for path in self._page_reclaim_files:
+            path.unlink(missing_ok=True)
+        self._page_reclaim_files.clear()
+
+    def reclaim_idle_pages(self, spec) -> dict:
+        """Caller must hold the policy's idle pair fence through this operation."""
+        from clawbox.experiments.page_reclaim import invoke
+        import uuid
+        with self._snapshot_access():
+            if self._state is not SandboxState.RUNNING or not self.sandbox_id:
+                raise LifecycleError('private page reclaim requires a resident idle VM')
+            if not self.cold_snapshot_root or self.snapshot_mechanism != 'incremental-cow':
+                raise LifecycleError('private page reclaim requires COLD backing and incremental-cow')
+            directory = Path(self.cold_snapshot_root)/self.sandbox_id
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory/f'{self.role}-pages-{uuid.uuid4().hex}.mem'
+            self._page_reclaim_files.extend([path, path.with_suffix('.rebase.json')])
+            before = self._state
+            started_wall, started_mono = time.time(), time.monotonic()
+            self._state = SandboxState.CHECKPOINTING
+            try:
+                result = invoke(self.sandbox_id, dict(data_path=str(path.resolve()),
+                    max_bytes=spec.max_mib * 1024**2, min_run_bytes=spec.min_run_kib * 1024))
+                self._state = SandboxState.RUNNING
+                self._record('page_reclaim', before, self._state, started_wall, started_mono,
+                             snapshot_metrics=result)
+                return result
+            except Exception as exc:
+                self._state = SandboxState.UNKNOWN
+                self._record('page_reclaim', before, self._state, started_wall, started_mono,
+                             status='error', error_type=type(exc).__name__)
+                raise
+
     @contextmanager
     def _snapshot_access(self):
         # Do not hold this lifecycle's lock while waiting for an in-flight
@@ -1410,14 +1449,16 @@ class CubeSandboxLifecycle:
                     "reason": "demand_restore_after_expansion",
                     "prepare_service_seconds": time.monotonic() - started_mono,
                 }
-            prefetch = controller.prefetch_snapshot(snapshot, self.role, cancel)
+            if controller.cache is not None:
+                self._cache_snapshot = snapshot
+            prefetch = controller.prefetch_snapshot(snapshot, self.role, cancel, vm=self)
             return {
                 **base,
                 **prefetch,
-                "status": "cancelled" if prefetch["cancelled_for_demand"] else "ok",
+                "status": "cancelled" if prefetch["cancelled_for_demand"] else prefetch.get("status", "ok"),
                 "reason": (
                     "demand_restore_during_prefetch"
-                    if prefetch["cancelled_for_demand"] else "prepared"
+                    if prefetch["cancelled_for_demand"] else prefetch.get("reason", "prepared")
                 ),
                 "prepare_service_seconds": time.monotonic() - started_mono,
             }
@@ -1776,6 +1817,8 @@ class CubeSandboxLifecycle:
                 # Native success makes the target hardlinks authoritative. Drop
                 # source names only now; target/successor inode references remain.
                 self._release_peer_retired_warm_paths()
+                if self.snapshot_page_controller is not None:
+                    self.snapshot_page_controller.restored(self, verified_cgroup, self._replica_memory_path)
                 from clawbox.experiments.memory import SandboxRSSSampler
                 with self._measure_stage(stage_seconds, "restore_fault_observation_s"):
                     try:
@@ -2049,8 +2092,11 @@ class CubeSandboxLifecycle:
             try:
                 if self.sandbox_id is not None:
                     self.client.kill_sandbox(self.sandbox_id)
+                    self._release_page_reclaim_files()
                     if self.numa_borrower is not None:
                         self.numa_borrower.release_destroyed(self.sandbox_id)
+                if self.snapshot_page_controller is not None:
+                    self.snapshot_page_controller.release_vm(self)
                 # A staged Tool may be bound locally while Master still owns its
                 # source paused handle. After kill succeeds, every path tracked
                 # in _warm_paths is now ClawBox-owned dead state. Cube does not

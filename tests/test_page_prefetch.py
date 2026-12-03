@@ -255,6 +255,22 @@ def test_warm_snapshot_preparation_is_explicitly_skipped(tmp_path):
     assert result["reason"] == "warm_snapshot"
 
 
+def test_cold_lifecycle_preserves_unobserved_footprint_skip(tmp_path):
+    lifecycle = _bare_lifecycle(tmp_path, SnapshotTier.COLD)
+    lifecycle.snapshot_compression = 'none'
+    spec = SnapshotPageManagementSpec(prefetch_budget_mib=128,
+        candidate_source='restore_resident', candidate_chunk_kib=4, prefetch_merge_kib=64)
+    controller = SnapshotPagePrefetchController(spec, emit=lambda _: None)
+    try:
+        # No lineage file is needed: this must defer before resolving/reading it.
+        result = lifecycle.prepare_snapshot_pages(controller=controller, cancel=Event(), context={})
+        assert result['status'] == 'skipped'
+        assert result['reason'] == 'working_set_unobserved'
+        assert result['read_bytes'] == 0 and not result['cancelled_for_demand']
+    finally:
+        controller.close(wait=True)
+
+
 def test_cold_preparation_preserves_compression_reuse_manifest(tmp_path, monkeypatch):
     lifecycle = _bare_lifecycle(tmp_path, SnapshotTier.COLD)
     reuse = tmp_path / "reuse.json"
@@ -269,7 +285,9 @@ def test_cold_preparation_preserves_compression_reuse_manifest(tmp_path, monkeyp
     )
 
     class Controller:
-        def prefetch_snapshot(self, snapshot, role, cancel):
+        cache = None
+
+        def prefetch_snapshot(self, snapshot, role, cancel, *, vm):
             assert snapshot == Path(lifecycle._replica_memory_path)
             assert role == "runtime"
             return {"read_bytes": 4096, "cancelled_for_demand": False}

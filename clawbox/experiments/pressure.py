@@ -51,6 +51,8 @@ class VMState:
     modified: set[str] = field(default_factory=set)
     cpu_idle: bool = False
     control_revision: int = 0
+    dependency_waits: set[str] = field(default_factory=set)
+    idle_weight_applied: bool = False
 
     def refresh(self):
         self.phase = (Phase.TOOL_ACTIVE if self.active else Phase.READY if self.pending
@@ -90,7 +92,8 @@ class PressureControl:
         self.thread = None
         self.error = None
         self.stats = {'polls': 0, 'poll_seconds': 0., 'cpu_boosts': 0,
-                      'memory_protections': 0, 'rollbacks': 0, 'oom_kill_events': 0}
+                      'memory_protections': 0, 'rollbacks': 0, 'oom_kill_events': 0,
+                      'idle_cpu_demotions': 0}
         self.provenance = {'backend': self.mode.value, 'mapping': 'stable_flat_per_vm',
                            'memory_protection_enabled': self.memory_protection,
                            'cpu_release_boost_enabled': self.cpu_release_boost,
@@ -238,6 +241,10 @@ class PressureControl:
                 elif kind == 'model_end':
                     vm.responses.add(identifier)
                     vm.waits.discard(identifier)
+                elif kind == 'dependency_wait' and identifier not in vm.finished:
+                    vm.dependency_waits.add(identifier)
+                elif kind == 'dependency_ready':
+                    vm.dependency_waits.discard(identifier)
                 elif role == 'tool':
                     if kind == 'ready' and identifier not in vm.finished:
                         vm.pending.add(identifier)
@@ -262,6 +269,7 @@ class PressureControl:
                                     'source': 'same_template_command_measured_transient_release'}
                     elif kind == 'complete':
                         vm.finished.add(identifier)
+                        vm.dependency_waits.discard(identifier)
                         vm.active.discard(identifier)
                         vm.pending.discard(identifier)
                         self.release_forecasts.pop((session, identifier), None)
@@ -270,6 +278,30 @@ class PressureControl:
                 # End-of-tool/model conditions must remove biases immediately.
                 if kind in ('complete', 'model_end'):
                     self._restore(vm)
+
+            if self.options.idle_cpu_weight is not None and self.mode.adaptive:
+                # Update both roles after the Tool state has changed. A ready
+                # callback must restore priority before admission returns.
+                for role in ('runtime', 'tool'):
+                    vm = self.vms.get((session, role))
+                    if vm is None:
+                        continue
+                    idle = self._idle_cpu_eligible(vm)
+                    if idle or vm.idle_weight_applied:
+                        self._restore(vm, idle_cpu=idle)
+
+    def _idle_cpu_eligible(self, vm):
+        if (self.options.idle_cpu_weight is None or not self.mode.adaptive
+                or vm.phase is Phase.TRANSITION or vm.cpu_idle):
+            return False
+        tool = self.vms.get((vm.session, 'tool'))
+        if tool is None or tool.active or tool.phase is Phase.TRANSITION:
+            return False
+        # Pending commands stay protected except those explicitly blocked in
+        # the host dependency gate, before any guest command is dispatched.
+        return bool((vm.waits and not tool.pending)
+                    or (vm.dependency_waits and tool.pending
+                        and tool.pending <= vm.dependency_waits))
 
     def unregister(self, session):
         with self._session_state(session):
@@ -281,10 +313,12 @@ class PressureControl:
             with timed_lock(self.lock, 'pressure.state'):
                 self.domains.pop(session, None)
 
-    def _restore(self, vm):
+    def _restore(self, vm, *, idle_cpu=False):
         if vm.action_since is not None:
             vm.cooldown_until = max(vm.cooldown_until, time.monotonic() + self.options.cooldown_seconds)
         for name in tuple(vm.modified):
+            if name == 'cpu.weight' and idle_cpu and vm.idle_weight_applied:
+                continue
             value = vm.saved[name]
             path = vm.group / name
             if path.exists():
@@ -292,7 +326,24 @@ class PressureControl:
                 vm.control_revision += 1
                 self.stats['rollbacks'] += 1
             vm.modified.discard(name)
+            if name == 'cpu.weight':
+                if vm.idle_weight_applied:
+                    self.emit({'event': 'idle_cpu_weight_changed', 'session_id': vm.session,
+                               'role': vm.role, 'generation': vm.generation,
+                               'control': name, 'value': value, 'reason': 'demand_or_lifecycle'})
+                vm.idle_weight_applied = False
         vm.action_since = None
+        if idle_cpu and not vm.idle_weight_applied:
+            value = str(self.options.idle_cpu_weight)
+            (vm.group / 'cpu.weight').write_text(value)
+            vm.modified.add('cpu.weight')
+            vm.idle_weight_applied = True
+            vm.control_revision += 1
+            self.stats['idle_cpu_demotions'] += 1
+            self.emit({'event': 'idle_cpu_weight_changed', 'session_id': vm.session,
+                       'role': vm.role, 'generation': vm.generation,
+                       'control': 'cpu.weight', 'value': value,
+                       'reason': 'dependency_wait' if vm.dependency_waits else 'model_wait'})
 
     def _sample(self, vm, now):
         stat = counters(vm.group / 'memory.stat')
@@ -362,7 +413,7 @@ class PressureControl:
                     self.last_pressure[domain] = began
                 contended = blocked or reclaim_contended or began - previous_pressure < self.options.exit_hysteresis_seconds
                 if vm.role != 'tool' or vm.phase is not Phase.TOOL_ACTIVE:
-                    self._restore(vm)
+                    self._restore(vm, idle_cpu=self._idle_cpu_eligible(vm))
                     continue
                 if not contended:
                     self._restore(vm)

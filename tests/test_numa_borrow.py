@@ -141,6 +141,64 @@ def test_live_borrow_rebinds_leaf_and_conserves_pool(tmp_path: Path) -> None:
     assert leaf.joinpath("cpuset.mems.effective").read_text() == "0"
 
 
+@pytest.mark.parametrize('resident_headroom', [None, 10])
+def test_checkpoint_does_not_touch_reused_leaf_or_lose_shared_cache(tmp_path, resident_headroom):
+    root, leaf, proc = make_tree(tmp_path)
+    pool = WarmSnapshotPool(128, borrow_capacity_bytes=128,
+                            borrow_resident_headroom_bytes=resident_headroom)
+    writes = []
+    def write(path, value):
+        writes.append((path, value))
+        path.write_text(value)
+        path.with_name(path.name + '.effective').write_text(value)
+    borrower = SandboxNumaBorrower(root, local_node=0, shared_node=1,
+        shared_pool=pool, proc_root=proc, cgroup_mount=tmp_path/'sys/fs/cgroup',
+        writer=write)
+    borrower.pin_local('sandbox-abc', verified_cgroup=leaf)
+    borrower.borrow('sandbox-abc', 60)
+    # The native snapshot completed and another VM took the old pooled leaf.
+    (proc/'7/cmdline').write_bytes(b'qemu\0unrelated-vm')
+    (leaf/'cgroup.events').write_text('populated 1\n')
+    (root/'memory.numa_stat').write_text('active_file N0=0 N1=90\n')
+    writes.clear()
+    borrower.checkpoint_destroyed('sandbox-abc')
+    assert writes == []
+    assert borrower.borrowed() == ()
+    assert pool.borrowed_bytes == 0
+    assert pool.accounted_bytes == 90
+    assert pool.borrow_headroom_bytes == 38 - (resident_headroom or 0)
+    assert 'sandbox-abc' not in borrower._verified_leaves
+    assert 'sandbox-abc' not in borrower._leaf_cache
+    # Physical charge falls only after a new aggregate observation proves it.
+    pool.observe_shared_live(20)
+    assert pool.accounted_bytes == 20
+    # Restoring the same identity binds to its new leaf, not the reused one.
+    restored = root/'43'
+    shutil.copytree(leaf, restored)
+    (restored/'cpuset.mems').write_text('0')
+    (restored/'cpuset.mems.effective').write_text('0')
+    borrower.pin_local('sandbox-abc', verified_cgroup=restored)
+    assert borrower._leaf_for('sandbox-abc') == restored
+    assert writes == []
+
+
+def test_checkpoint_accounting_failure_retains_borrow(tmp_path):
+    root, leaf, proc = make_tree(tmp_path)
+    pool = WarmSnapshotPool(128, borrow_capacity_bytes=64)
+    def write(path, value):
+        path.write_text(value)
+        path.with_name(path.name + '.effective').write_text(value)
+    borrower = SandboxNumaBorrower(root, local_node=0, shared_node=1,
+        shared_pool=pool, proc_root=proc, cgroup_mount=tmp_path/'sys/fs/cgroup',
+        writer=write)
+    borrower.borrow('sandbox-abc', 60)
+    (root/'memory.numa_stat').unlink()
+    with pytest.raises(FileNotFoundError):
+        borrower.checkpoint_destroyed('sandbox-abc')
+    assert pool.borrowed_bytes == 60
+    assert borrower.borrowed() == ('sandbox-abc',)
+
+
 def test_return_keeps_reservation_for_residual_remote_pages(tmp_path):
     cgroup, leaf, proc = make_tree(tmp_path)
     pool = WarmSnapshotPool(128, borrow_capacity_bytes=64)
