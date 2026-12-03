@@ -34,7 +34,8 @@ def controller(mode, *, idle=False, costs=None):
     c = WatermarkController(arm, SimpleNamespace(
         set_new_session_admission_blocked=lambda _: None,
         evict_one_for_watermark=evict, blocked_demand_pressure=lambda: True),
-        SimpleNamespace(tier_usage=lambda: (33*1024**2, 0, 33*1024**2)),
+        SimpleNamespace(tier_usage=lambda: (33*1024**2, 0, 33*1024**2),
+                        pressure_usage=lambda local: (local, 100*1024**2)),
         SimpleNamespace(node_id='n0', shared_pool=WarmSnapshotPool(100*1024**2)),
         SimpleNamespace(write=events.append))
     c._borrow_one = lambda: calls.append('borrow') or True

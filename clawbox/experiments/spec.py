@@ -292,6 +292,8 @@ class InferenceSpec(StrictFrozenModel):
             'runtime_trace_content_retention': 'execution.runtime_trace_content_retention',
             'runtime_trace_flush_span_start': 'execution.runtime_trace_flush_span_start',
             'runtime_fast_module_resolution': 'execution.runtime_fast_module_resolution',
+            'runtime_workdir_validation': 'execution.runtime_workdir_validation',
+            'runtime_signal_validation': 'execution.runtime_signal_validation',
             'runtime_node_compile_cache': 'execution.runtime_node_compile_cache',
             'policy_http_loop': 'execution.policy_http_loop',
             'runtime_log_retention': 'execution.runtime_log_retention',
@@ -698,6 +700,8 @@ class ExecutionSpec(StrictFrozenModel):
     # optional host-crash durability barrier, not part of event delivery.
     runtime_trace_flush_span_start: bool = Field(default=False, strict=True)
     runtime_fast_module_resolution: bool = Field(default=True, strict=True)
+    runtime_workdir_validation: Literal['per_call', 'root_once'] = 'root_once'
+    runtime_signal_validation: Literal['python', 'compiled'] = 'compiled'
     runtime_node_compile_cache: bool = Field(default=False, strict=True)
     # Successful sessions normally retain only compact sidecar client timing.
     # Full Runtime stderr/relay/policy logs remain mandatory on failures.

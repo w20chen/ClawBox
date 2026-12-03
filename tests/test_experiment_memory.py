@@ -168,6 +168,28 @@ def test_light_lifecycle_observation_preserves_memory_totals(tmp_path, monkeypat
     assert 'cgroup_memory' not in sample
 
 
+def test_numa_admission_keeps_host_occupancy_out_of_vm_measurement(tmp_path):
+    from clawbox.experiments.memory import NumaCgroupMemorySampler
+    gib = 1024**3
+    sampler = NumaCgroupMemorySampler.__new__(NumaCgroupMemorySampler)
+    sampler.total = 500 * gib
+    sampler.local_numa_nodes = (0,)
+    sampler.numa_allocation_root = tmp_path
+    node = tmp_path / 'node0'
+    node.mkdir()
+    info = node / 'meminfo'
+    info.write_text(f'Node 0 MemTotal: {504*1024**2} kB\nNode 0 MemFree: {8*1024**2} kB\n')
+    sampler.current = lambda: (420*gib, 900*gib)
+    # Abundant remote memory and charges below LOW must not hide LOCAL pressure.
+    assert sampler.admission_current() == (492*gib, 8*gib)
+    assert sampler.current() == (420*gib, 900*gib)
+    info.write_text(f'Node 0 MemTotal: {504*1024**2} kB\nNode 0 MemFree: {100*1024**2} kB\n')
+    assert sampler.admission_current() == (420*gib, 100*gib)
+    info.unlink()
+    with pytest.raises(FileNotFoundError):
+        sampler.admission_current()
+
+
 def test_sandbox_rss_sampler_reports_execution_increment(tmp_path: Path) -> None:
     process = tmp_path / "123"
     process.mkdir()

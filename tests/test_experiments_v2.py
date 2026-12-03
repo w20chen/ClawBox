@@ -161,12 +161,16 @@ def test_shared_memory_watermarks_are_ordered_and_use_half_pool() -> None:
         )
 
 
-def test_watermark_controller_drains_to_low_after_crossing_high() -> None:
+@pytest.mark.parametrize('external_gib', [0, 12])
+def test_watermark_controller_drains_to_low_after_crossing_high(external_gib) -> None:
     gib = 1024 ** 3
-    usage = [33 * gib, 0, 33 * gib]
+    usage = [(33-external_gib) * gib, 0, (33-external_gib) * gib]
 
     class Sampler:
         interval_s = 0.01
+
+        def pressure_usage(self, local):
+            return local + external_gib*gib, 100 * gib
 
         def tier_usage(self):
             return tuple(usage)
@@ -211,11 +215,13 @@ def test_watermark_controller_drains_to_low_after_crossing_high() -> None:
 
     latched = controller._sample_once(0.5, False)
     assert latched and coordinator.evictions == 1
+    assert controller.peak_local_bytes == (33-external_gib)*gib
+    assert controller.peak_admission_bytes == 33*gib
     assert coordinator.new_sessions_blocked is True
-    usage[:] = [31 * gib, 0, 31 * gib]
+    usage[:] = [(31-external_gib) * gib, 0, (31-external_gib) * gib]
     latched = controller._sample_once(0.5, latched)
     assert latched and coordinator.evictions == 2
-    usage[:] = [28 * gib, 0, 28 * gib]
+    usage[:] = [(28-external_gib) * gib, 0, (28-external_gib) * gib]
     assert controller._sample_once(0.5, latched) is False
     assert coordinator.new_sessions_blocked is False
     assert [row["event"] for row in events.rows if row["event"] != "memory_scheduling_decision"] == [
@@ -233,6 +239,7 @@ def test_watermark_controller_rejects_shared_live_plus_snapshots_over_pool() -> 
     sampler = SimpleNamespace(
         interval_s=0.01,
         tier_usage=lambda: (10 * gib, 60 * gib, 70 * gib),
+        pressure_usage=lambda local: (local, 100 * gib),
     )
     borrower = SimpleNamespace(shared_pool=pool, borrowed=lambda: (), node_id=None)
     arm = SimpleNamespace(
@@ -294,7 +301,8 @@ def test_predicted_hard_crossing_routes_existing_tool_to_shared_memory() -> None
     events = []
     controller = WatermarkController(
         arm, coordinator,
-        SimpleNamespace(interval_s=.2, tier_usage=lambda: (35 * gib, 0, 35 * gib)),
+        SimpleNamespace(interval_s=.2, tier_usage=lambda: (35 * gib, 0, 35 * gib),
+                        pressure_usage=lambda local: (local, 100 * gib)),
         Borrower(), SimpleNamespace(write=events.append),
     )
 
@@ -341,7 +349,8 @@ def test_tool_routing_skips_exact_memory_check_below_conservative_low_bound() ->
     )
     controller = WatermarkController(
         arm, coordinator,
-        SimpleNamespace(interval_s=.2, tier_usage=lambda: (10*gib, 0, 10*gib)),
+        SimpleNamespace(interval_s=.2, tier_usage=lambda: (10*gib, 0, 10*gib),
+                        pressure_usage=lambda local: (local, 100 * gib)),
         borrower, SimpleNamespace(write=lambda _row: None),
     )
     controller.peak_local_bytes = 10 * gib

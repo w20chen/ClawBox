@@ -520,6 +520,7 @@ class WatermarkController:
         self.high_overshoot_seconds = 0.0
         self.hard_overshoot_seconds = 0.0
         self.peak_local_bytes = 0
+        self.peak_admission_bytes = 0
         self.peak_shared_live_bytes = 0
         self.peak_combined_live_bytes = 0
         self.peak_shared_total_bytes = 0
@@ -847,7 +848,7 @@ class WatermarkController:
             headroom = int(getattr(
                 self.coordinator, 'operation_headroom_bytes', 0,
             ))
-            if self.peak_local_bytes + pending + predicted + headroom <= self.low:
+            if max(self.peak_local_bytes, self.peak_admission_bytes) + pending + predicted + headroom <= self.low:
                 self.low_route_fast_path_count += 1
                 return True
         return False
@@ -967,6 +968,8 @@ class WatermarkController:
     def _sample_once(self, elapsed: float, above_high: bool) -> bool:
         """Apply one deterministic watermark decision; split out for audit tests."""
         local, shared, combined = self.sampler.tier_usage()
+        charged_local = local
+        local, local_free = self.sampler.pressure_usage(charged_local)
         accounted_excess = self.shared_pool.observe_shared_live(shared)
         if accounted_excess:
             try:
@@ -998,7 +1001,8 @@ class WatermarkController:
         # overage as irrecoverable.
         external_warm = int(pool["external_warm_bytes"])
         shared_total = shared + snapshot_claim + external_warm
-        self.peak_local_bytes = max(self.peak_local_bytes, local)
+        self.peak_local_bytes = max(self.peak_local_bytes, charged_local)
+        self.peak_admission_bytes = max(self.peak_admission_bytes, local)
         self.peak_shared_live_bytes = max(self.peak_shared_live_bytes, shared)
         self.peak_combined_live_bytes = max(self.peak_combined_live_bytes, combined)
         self.peak_shared_total_bytes = max(self.peak_shared_total_bytes, shared_total)
@@ -1021,7 +1025,8 @@ class WatermarkController:
             self.high_crossings += 1
             self.events.write({
                 "event": "local_high_watermark_crossed", "compute_node": self.node_id,
-                "local_used_bytes": local, "shared_live_used_bytes": shared,
+                "local_used_bytes": charged_local, "shared_live_used_bytes": shared,
+                "admission_used_bytes": local, "local_free_bytes": local_free,
                 "combined_live_used_bytes": combined,
             })
         if local <= self.low and above_high:
@@ -1029,7 +1034,8 @@ class WatermarkController:
             self.coordinator.set_new_session_admission_blocked(False)
             self.events.write({
                 "event": "local_low_watermark_reached", "compute_node": self.node_id,
-                "local_used_bytes": local, "shared_live_used_bytes": shared,
+                "local_used_bytes": charged_local, "shared_live_used_bytes": shared,
+                "admission_used_bytes": local, "local_free_bytes": local_free,
             })
         blocked_demand = (
             self.coordinator.blocked_demand_pressure()
@@ -2595,7 +2601,9 @@ class ExperimentWorker:
                 startup_headroom_mib=self._startup_headroom_mib(domain_arm, prediction_provider),
                 os_managed_lifecycle=domain_arm.resources.lifecycle_admission == "os-managed",
                 resident_capacity_accounting=domain_arm.resources.resident_capacity_accounting,
-                physical_sample=domain_sampler.current,
+                physical_sample=(domain_sampler.admission_current
+                                 if isinstance(domain_sampler, NumaCgroupMemorySampler)
+                                 else domain_sampler.current),
                 reclaim_cache=(reclaim_local_cache if isinstance(sampler, CgroupMemorySampler)
                                and arm.resources.proactive_cache_reclaim else None),
                 on_pressure_pause=record_pressure_pause,
@@ -3295,7 +3303,7 @@ class ExperimentWorker:
                                if row['compute_numa'] == domain.arm.resources.local_numa_node]
                               if self._priority_domain else [],
                 "watermarks": {name: getattr(c, name) for name in (
-                    "low", "high", "hard", "peak_local_bytes", "high_crossings",
+                    "low", "high", "hard", "peak_local_bytes", "peak_admission_bytes", "high_crossings",
                     "high_overshoot_byte_seconds", "high_overshoot_seconds",
                     "hard_overshoot_byte_seconds", "hard_overshoot_seconds", "borrow_count",
                     "return_count", "return_release_count", "reclaim_rejection_count",
@@ -5735,6 +5743,8 @@ class ExperimentWorker:
                                 "runtime_log_retention": arm.execution.runtime_log_retention,
                                 "runtime_trace_flush_span_start": arm.execution.runtime_trace_flush_span_start,
                                 "runtime_fast_module_resolution": arm.execution.runtime_fast_module_resolution,
+                                "runtime_workdir_validation": arm.execution.runtime_workdir_validation,
+                                "runtime_signal_validation": arm.execution.runtime_signal_validation,
                                 "runtime_node_compile_cache": arm.execution.runtime_node_compile_cache,
                                 "retain_tool_resource_timelines": (
                                     arm.execution.retain_tool_resource_timelines

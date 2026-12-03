@@ -15,6 +15,34 @@ from typing import Any
 _request_stages: ContextVar[list | None] = ContextVar("sidecar_request_stages", default=None)
 
 
+def _install_compiled_signal_validation() -> None:
+    """Compile the immutable signal schema once, before sidecar imports bind it.
+
+    Keep validation, identity checks and error behavior; remove Python schema
+    traversal and filesystem resolution from each successful signal. This
+    adapter is delivered with the experiment launcher, not a template rebuild.
+    """
+    import jsonschema_rs
+    from clawtune_kb import contracts
+
+    root = (contracts.data_root() / 'contracts').resolve()
+    schemas, _ = contracts._schemas(root)
+    registry = jsonschema_rs.Registry([(value['$id'], value) for value in schemas.values()])
+    compiled = jsonschema_rs.Draft202012Validator(
+        schemas['signal.schema.json'], registry=registry,
+        validate_formats=False, offline=True,
+    )
+
+    def validate(value: dict, name: str) -> None:
+        if name == 'signal.schema.json' and compiled.is_valid(value):
+            return
+        # Preserve the original exception type/path for rejected signals and
+        # the existing validator for every other contract, including KB data.
+        contracts._validator(root, name).validate(value)
+
+    contracts.validate = validate
+
+
 def _time_stage(owner: Any, name: str, label: str) -> None:
     operation = getattr(owner, name)
 
@@ -144,6 +172,11 @@ def main() -> None:
     try:
         import_started = time.monotonic()
         import uvicorn
+        signal_validation = os.environ.get('CLAWBOX_RUNTIME_SIGNAL_VALIDATION', 'python')
+        if signal_validation == 'compiled':
+            _install_compiled_signal_validation()
+        elif signal_validation != 'python':
+            raise ValueError('CLAWBOX_RUNTIME_SIGNAL_VALIDATION must be compiled or python')
         from clawtune_sidecar.api.app import create_app
         if os.environ.get('CLAWTUNE_HOST_KB_ENDPOINT'):
             from clawbox.experiments.knowledge.runtime_state import build_state
@@ -151,6 +184,7 @@ def main() -> None:
             from clawtune_sidecar.api.dependencies import build_state
         imported = time.monotonic()
         timing.update({
+            "signal_validation": signal_validation,
             "process_entry_to_import_start_seconds": import_started - process_entry,
             "module_import_seconds": imported - import_started,
             "status": "building_state",

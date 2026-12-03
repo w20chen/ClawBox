@@ -38,7 +38,7 @@ from .supervisor import ExperimentSupervisor, process_is_alive, process_identity
 from .worker import atomic_json, session_case_for, session_worker_count
 
 
-QUALIFICATION_SCHEMA_VERSION = 27
+QUALIFICATION_SCHEMA_VERSION = 28
 _TEMPLATE_PROBE_TRANSIENT_RETRY_LIMIT = 2
 _DEFAULT_QUALIFICATION_CASE_LIMIT = 16
 _DEFAULT_QUALIFICATION_SIMULATOR_CLUSTER_COUNT = 1

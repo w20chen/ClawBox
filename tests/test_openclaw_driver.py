@@ -383,7 +383,9 @@ def test_openclaw_runner_uses_native_ssh_for_all_workspace_tools(
                        "runtime_trace_flush_span_start": diagnostic_artifacts,
                        **({'clawtune_console_mode': 'verbose'} if diagnostic_artifacts else {}),
                        "runtime_node_compile_cache": diagnostic_artifacts,
-                       "runtime_fast_module_resolution": not diagnostic_artifacts},
+                       "runtime_fast_module_resolution": not diagnostic_artifacts,
+                       "runtime_workdir_validation": 'per_call' if diagnostic_artifacts else 'root_once',
+                       "runtime_signal_validation": 'python' if diagnostic_artifacts else 'compiled'},
         ssh=NativeSSHConfig(
             target="executor@2222-tool.cube.local:2222",
             identity_private_key="PRIVATE KEY\n",
@@ -405,7 +407,10 @@ def test_openclaw_runner_uses_native_ssh_for_all_workspace_tools(
     preloads = re.findall(r"printf %s ([A-Za-z0-9+/=]+) \|", patch_command)
     assert base64.b64decode(preloads[1]).decode() == openclaw_auth_preload(
         fast_module_resolution=not diagnostic_artifacts,
+        workdir_validation='per_call' if diagnostic_artifacts else 'root_once',
     )
+    assert result['runtime_workdir_validation'] == ('per_call' if diagnostic_artifacts else 'root_once')
+    assert result['runtime_signal_validation'] == ('python' if diagnostic_artifacts else 'compiled')
     sandbox = config["agents"]["defaults"]["sandbox"]
     assert sandbox["backend"] == "ssh"
     assert sandbox["ssh"]["target"] == "executor@2222-tool.cube.local:2222"

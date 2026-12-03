@@ -608,6 +608,25 @@ class NumaCgroupMemorySampler(CgroupMemorySampler):
         local = sum(resident.get(n, 0) for n in self.local_numa_nodes) + unattributed
         return local, available
 
+    def pressure_usage(self, local_bytes: int) -> tuple[int, int]:
+        """Apply the configured headroom to actual LOCAL free pages too.
+
+        VM charges omit host kernel memory, tmpfs and unrelated processes.
+        A bound VM cannot use free pages on another NUMA node. Keep this
+        admission quantity separate from measured VM memory attribution.
+        """
+        root = self.numa_allocation_root
+        if not root.exists():
+            root = Path('/sys/devices/system/node')
+        free = sum(read_numa_meminfo(root / f'node{node}' / 'meminfo')[1]
+                   for node in self.local_numa_nodes)
+        return max(local_bytes, self.total - free), free
+
+    def admission_current(self) -> tuple[int, int]:
+        local, host_available = self.current()
+        pressure, local_free = self.pressure_usage(local)
+        return pressure, min(host_available, local_free)
+
     def observe(self, *, details: bool = True) -> dict[str, int | str]:
         observation = NodeMemorySampler.observe(self, details=details)
         local, shared, total = self.tier_usage()

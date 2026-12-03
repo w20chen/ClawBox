@@ -31,10 +31,12 @@ The smallest inputs are
 [`smoke.jsonl`](examples/traces/smoke.jsonl). See the
 [example index](examples/README.md) for configuration and supporting assets.
 
-The selected kunpeng Full1280 default is maintained under
-[`configs/experiments/full1280/kunpeng/`](configs/experiments/full1280/kunpeng/README.md).
-It uses 16 GPU engines and the retained R collector templates; see
-[the selected version](FINAL_VERSION.md) for settings and measurement limits.
+The selected kunpeng Full1280 defaults are the maintained
+[baseline](configs/experiments/full1280/kunpeng/baseline.yaml) and
+[workload](configs/experiments/full1280/kunpeng/workload.yaml), with source and
+host asset references in the [manifest](configs/experiments/full1280/kunpeng/manifest.json).
+They use 16 GPU engines and retained collector templates. Their paths refer to
+assets on kunpeng; use the generic examples above for a new host.
 
 From a configured checkout:
 

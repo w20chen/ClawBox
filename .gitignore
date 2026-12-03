@@ -35,6 +35,8 @@ htmlcov/
 # Keep experiment evidence local; maintained inputs belong under /configs/.
 # Do not force-add generated reports, validation receipts or scratch scripts.
 /.artifacts/
+/FINAL_VERSION.md
+/configs/experiments/full1280/kunpeng/README.md
 /.verification/
 /validation/
 /traces/

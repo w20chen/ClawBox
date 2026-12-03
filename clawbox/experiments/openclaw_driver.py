@@ -141,8 +141,11 @@ if (!saved) throw new Error('OpenClaw native session credential initialization f
 """
 
 
-def openclaw_auth_preload(*, fast_module_resolution: bool = True) -> str:
-    return (OPENCLAW_MODULE_RESOLVER if fast_module_resolution else "") + OPENCLAW_AUTH_PRELOAD
+def openclaw_auth_preload(*, fast_module_resolution: bool = True,
+                          workdir_validation: str = 'per_call') -> str:
+    workdir_preload = (Path(__file__).resolve().parents[2] / 'scripts/openclaw-workdir-preload.mjs').read_text(
+        encoding='utf-8') if workdir_validation == 'root_once' else ''
+    return workdir_preload + (OPENCLAW_MODULE_RESOLVER if fast_module_resolution else "") + OPENCLAW_AUTH_PRELOAD
 
 
 def openclaw_shared_ssh_runtime_directory(workspace_root: str) -> str:
@@ -514,6 +517,12 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
     node_compile_cache = configuration.get("runtime_node_compile_cache", False)
     if not isinstance(node_compile_cache, bool):
         raise ValueError("runtime_node_compile_cache must be a boolean")
+    workdir_validation = configuration.get('runtime_workdir_validation', 'root_once')
+    if workdir_validation not in {'root_once', 'per_call'}:
+        raise ValueError('runtime_workdir_validation must be root_once or per_call')
+    signal_validation = configuration.get('runtime_signal_validation', 'compiled')
+    if signal_validation not in {'compiled', 'python'}:
+        raise ValueError('runtime_signal_validation must be compiled or python')
     trace_message_limit = 67_108_864 if full_trace_content else 131_072
     trace_string_limit = 67_108_864 if full_trace_content else 16_384
     trace_tool_output_limit = 67_108_864 if full_trace_content else 65_536
@@ -635,7 +644,7 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
     # Fresh session VMs run one agent process; persisting its compiled modules
     # adds writes without benefiting that process. Keep an explicit opt-in for
     # experiments with a prepared cache in the Runtime template.
-    agent_prefix = prefix + (
+    agent_prefix = prefix + f'export CLAWBOX_RUNTIME_WORKDIR_VALIDATION={workdir_validation}; ' + (
         'unset NODE_DISABLE_COMPILE_CACHE; ' if node_compile_cache
         else 'export NODE_DISABLE_COMPILE_CACHE=1; '
     ) + (
@@ -803,6 +812,7 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
            f"CLAWTUNE_HOST_KB_TIMEOUT_SECONDS={configuration['kb_http_timeout_seconds']}; "
            if configuration.get('host_live') else '')
         + "export CLAWTUNE_POLICY=observe-only "
+        + f"CLAWBOX_RUNTIME_SIGNAL_VALIDATION={signal_validation} "
         + f"CLAWTUNE_TRACE_DIR={shlex.quote(trace_dir)} "
         + f"CLAWTUNE_TOOL_RESOURCE_ARTIFACT_DIR={shlex.quote(trace_dir + '/tool-resource')} "
         + "CLAWTUNE_TOOL_RESOURCE_EBPF_ENABLED=false "
@@ -1002,6 +1012,7 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
     config_b64 = base64.b64encode(json.dumps(native_config).encode()).decode()
     auth_preload_b64 = base64.b64encode(openclaw_auth_preload(
         fast_module_resolution=fast_module_resolution,
+        workdir_validation=workdir_validation,
     ).encode()).decode()
     config_started = time.monotonic()
     try:
@@ -1461,6 +1472,8 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
             "agent_pid_file": agent_pid_file,
             "checkpoint_model_relay": checkpoint_relay,
             "policy_ssh_preload": preload_enabled,
+            "runtime_workdir_validation": workdir_validation,
+            "runtime_signal_validation": signal_validation,
             "policy_ssh_control_persist_seconds": control_persist_seconds,
             "clawtune_console_mode": console_mode,
             "diagnostic_artifacts": diagnostic_artifacts,

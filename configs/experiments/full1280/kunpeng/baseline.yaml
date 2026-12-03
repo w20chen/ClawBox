@@ -227,6 +227,8 @@ execution:
   runtime_trace_content_retention: failures
   runtime_trace_flush_span_start: false
   runtime_fast_module_resolution: true
+  runtime_workdir_validation: root_once
+  runtime_signal_validation: compiled
   runtime_node_compile_cache: false
   runtime_log_retention: failures
   retain_standalone_pmu_artifacts: true

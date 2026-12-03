@@ -7,10 +7,11 @@ following this walkthrough.
 
 For the selected kunpeng Full1280 default (main, retained collector templates,
 16 GPU engines and study options off), use the maintained
-[baseline and workload](../configs/experiments/full1280/kunpeng/README.md).
-The host's frozen copy remains in
-`/home/weitianc/.config/clawbox/standards/full1280-main16-20261203/`.
-See [the version and default settings](../FINAL_VERSION.md). The CLI always
+[baseline](../configs/experiments/full1280/kunpeng/baseline.yaml) and
+[workload](../configs/experiments/full1280/kunpeng/workload.yaml).
+The [manifest](../configs/experiments/full1280/kunpeng/manifest.json) records
+the selected versions and host asset locations. Historical host copies remain
+frozen; use the checked-in inputs for current defaults. The CLI always
 uses the explicitly supplied `--baseline` and `--workload`; it does not silently
 replace older experiment inputs.
 
@@ -75,6 +76,16 @@ VMs or repair the host. `--json` saves the same report for audit. `launch`
 rechecks transient readiness and reuses a matching qualification receipt;
 otherwise it runs the existing real-VM qualification. Qualification finishes
 before `--detach` returns. Readiness does not prove Full1280 performance.
+
+On NUMA-bound hosts, LOW/HIGH watermarks protect actual free memory on the
+selected compute node as well as the VM cgroup budget. For example, capacity
+500 GiB and HIGH 480 GiB trigger relief when that node has less than 20 GiB free,
+even if VM charges alone are below HIGH. Existing tmpfs and kernel allocations
+therefore cannot silently consume the headroom. Check `local_free_bytes` and
+`admission_used_bytes` in watermark events; VM resource reports still contain
+only VM charges. Deploying this host-side correction needs a new qualification
+and run ID, with no host apply, image rebuild or retraining. Use the unchanged
+baseline/workload in the launch command above.
 
 After interruption, use the same directory and run ID:
 
@@ -1380,6 +1391,26 @@ packages and a separate `dist/package.json` use Node's normal resolution.
 Set `false` for a resolver comparison. Changes need a new run ID, without
 host apply, image rebuild, or retraining.
 
+Recorded replay defaults to `execution.runtime_workdir_validation: root_once`.
+It performs the original remote check on first use of a direct fixed root such
+as `/testbed`, then reuses a successful result in that SSH backend. This removes
+a separate maintenance command before subsequent exec calls. Subdirectories,
+nested roots, live remote-skills sessions and failed checks are not cached.
+Keep the root directory stable throughout the task; use `per_call` if a workload
+replaces its root with a symlink. Actual command startup still fails if its
+working directory is missing. Command content, prediction/admission and Tool
+resource collection are unchanged.
+
+`execution.runtime_signal_validation: compiled` compiles the immutable signal
+schema once using the Runtime's installed `jsonschema-rs==0.63.2`, avoiding
+Python schema traversal and repeated protocol-path lookup on each signal.
+Schema/identity checks and synchronous KB completion remain enabled. Set
+`python` for the original validator. Both options are delivered by the existing
+Runtime startup preload/sidecar launcher; change the baseline, choose a new run
+ID, and use the normal `experiment launch` qualification. Neither option needs
+host apply, a Runtime/Tool template rebuild, or retraining. For an unchanged
+control arm, explicitly set `per_call` and `python`.
+
 For repeated package downloads, set `execution.apt_cache_proxy_url` and
 `execution.pypi_cache_index_url` to your reachable host caches. Explicit cache
 settings apply even with `sandbox.allow_internet_access: true`; other network
@@ -1930,8 +1961,8 @@ default or existing frozen experiments:
       startup_timeout_seconds: 600
 ```
 
-On kunpeng, the saved default baseline and matching workload are
-`/home/weitianc/.config/clawbox/standards/full1280-main16-20261203/baseline.yaml`
+On kunpeng, the current default baseline and matching workload are
+`configs/experiments/full1280/kunpeng/baseline.yaml`
 and `workload.yaml` in the same directory. Use these as `--baseline` and
 `--workload` in the preparation workflow above, retain the creation standard,
 and use a new run ID. `launch` qualifies the changed inputs before running;
@@ -1940,18 +1971,18 @@ This selects main's retained collector templates and synchronous KB. Python
 preload and authenticated SSH reuse remain enabled. Native-client and HTTP-pool
 candidate implementations are not included in this main. Optional snapshot
 timing, prewarm, page management, partial page reclaim and idle CPU weighting
-are explicitly disabled; Runtime checkpoint remains `always`. See
-[the default version record](../FINAL_VERSION.md) for the complete settings.
+are explicitly disabled; Runtime checkpoint remains `always`. Fixed-root
+directory-check reuse and compiled signal validation are enabled explicitly.
 The previous standard and frozen 32-engine performance inputs remain unchanged.
 This selection needs no image rebuild, retraining or host apply; qualify the
 new combination before its first formal run.
 
-From a configured checkout on kunpeng, validate the saved inputs without creating VMs:
+From a configured checkout on kunpeng, validate the current inputs without creating VMs:
 
 ```bash
 bash scripts/clawbox experiment validate \
-  --baseline /home/weitianc/.config/clawbox/standards/full1280-main16-20261203/baseline.yaml \
-  --workload /home/weitianc/.config/clawbox/standards/full1280-main16-20261203/workload.yaml --inputs
+  --baseline configs/experiments/full1280/kunpeng/baseline.yaml \
+  --workload configs/experiments/full1280/kunpeng/workload.yaml --inputs
 ```
 
 Leave both decode override fields null to use the simulator's native model;
