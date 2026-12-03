@@ -360,6 +360,11 @@ of the host's physical capacity.
 
 ## Environment and workload
 
+For explicit ClawBox NUMA placement, Cubelet must use the requested node for
+both native cgroup allocation and VM CPU affinity. Updating the placement patch
+requires a Cubelet rebuild/install on an idle host and a newly qualified run;
+it does not require guest image rebuilds or model retraining.
+
 Each VM specifies exactly one of `template_id` or `template_alias`. Optional
 `source_image_reference` and `image_digest` identify its immutable image.
 `architecture` is `arm64`, `vcpu` defaults to 2, `memory_mib` defaults to 1024

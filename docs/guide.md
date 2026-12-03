@@ -164,7 +164,13 @@ follow each VM's cpuset; explicit borrow/return migrations and the WARM tmpfs
 policy remain effective. The explicit task policy prevents Linux automatic
 NUMA fault balancing from repeatedly migrating pages shared by many VMs.
 It leaves the host-wide NUMA balancing switch and unrelated services unchanged.
-For an existing host, add this field to a copy of its reviewed host plan, then:
+The Cubelet placement patch must use ClawBox's requested NUMA node for both
+the native cgroup pool and VM CPU affinity. A host built with the older patch
+can fail VM creation with `set NUMA-node CPU affinity: Invalid argument` when
+Cube selects a node outside the experiment CPU pool. Update Cubelet on an idle
+host, then qualify a new run; Tool/Runtime templates do not need rebuilding.
+For an existing host, add `cubelet_numa_policy: local` to a copy of its reviewed
+host plan, then:
 
 ```bash
 bash scripts/clawbox experiment host check "$HOME/.config/clawbox/host.yaml"

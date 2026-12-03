@@ -363,13 +363,18 @@ index 8b35058..64872c6 100644
  	dynamConf "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
  	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
  	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
-@@ -319,6 +320,10 @@ func (l *CgPlugin) Create(ctx context.Context, opts *workflow.CreateContext) (er
+@@ -319,6 +320,15 @@ func (l *CgPlugin) Create(ctx context.Context, opts *workflow.CreateContext) (er
  	var fullCgID *uint32
  	usePoolV2 := false
  	numa := opts.GetNumaNode()
 +	placement, err := clawboxplacement.FromRequest(realReq)
 +	if err != nil {
 +		return ret.Errorf(errorcode.ErrorCode_CreateCgroupFailed, "%s", err)
++	}
++	if placement != nil {
++		// Use the requested node for both the native pool and VM CPU affinity.
++		// Cube's own placement may select a node outside the experiment CPU set.
++		numa = placement.NumaNode
 +	}
  
  	defer func() {
