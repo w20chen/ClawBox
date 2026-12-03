@@ -337,6 +337,13 @@ kernel change or predictor retraining is needed. This update does not enable
 crash rollback or peer storage; those require their matching API/Master setup.
 The matching Cubelet also decodes compressed WARM victims directly on COLD,
 so a full WARM pool can spill without first reserving raw expansion space.
+With `checkpoint.storage: tiered`, a demand restore also moves its own paused
+generation to COLD if other spillable snapshots cannot provide expansion space.
+This avoids waiting for space retained by live VMs. `warm-only` keeps its capacity
+wait and never falls back to disk. This host-code change requires fresh
+qualification and a new run ID, without rebuilding Runtime or Tool templates.
+The normal `experiment qualify` snapshot probe forces this full-WARM restore
+case for compressed tiered storage and verifies both Runtime and Tool state.
 Keep the configured compression helper installed at its absolute path on the
 host; do not replace Cubelet while an experiment is running.
 

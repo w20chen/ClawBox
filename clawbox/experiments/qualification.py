@@ -12,7 +12,7 @@ import shutil
 import shlex
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import asdict
 from pathlib import Path
 from threading import Lock
@@ -546,6 +546,34 @@ def _snapshot_sandbox_representatives(
     }
 
 
+def _requires_warm_restore_probe(spec) -> bool:
+    storage = spec.resources.snapshot_scheduling_storage
+    pages = spec.execution.snapshot_page_management
+    return (any(p.reclamation is ReclamationPolicy.SNAPSHOT_PAUSE for p in spec.policies)
+            and spec.resources.warm_memory_capacity_mib > 0
+            and spec.resources.snapshot_storage == "tiered"
+            and spec.resources.snapshot_compression == "zstd-page"
+            and spec.resources.snapshot_destination != "cold"
+            and not (storage is not None and storage.topology == "peer-local-ssd")
+            and not (pages is not None and (pages.backend == "warm_blocks"
+                                           or pages.prefetch_merge_kib is not None)))
+
+
+def _warm_restore_fallback_proven(probe) -> bool:
+    if not isinstance(probe, dict) or probe.get("passed") is not True:
+        return False
+    for group in ("templates", "nodes"):
+        if group in probe:
+            children = probe[group]
+            return bool(children) and all(_warm_restore_fallback_proven(child)
+                                          for child in children.values())
+    roles = ["timings", "runtime_timings"] if probe.get("pair_checkpoint_verified") else ["timings"]
+    return all(any(t.get("operation") == "restore" and t.get("status") == "ok"
+                   and (t.get("storage_observations") or {}).get(
+                       "warm_expansion_fallback", {}).get("tier") == "cold"
+                   for t in probe.get(role, [])) for role in roles)
+
+
 def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=None,
                             _template: str | None = None, _peer_nodes=()) -> dict[str, Any]:
     if spec.schema_version == 4:
@@ -754,6 +782,31 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
                 emergency_free_mib=0, operation_headroom_mib=0)
             coordinator.register(probe_id, lifecycle)
             coordinator.register_runtime(probe_id, runtime)
+        def restore_probe(vm, generation):
+            # Exercise demand restore under full WARM accounting, in addition
+            # to the existing final-generation background spill probe. Pins
+            # model the other snapshots being unavailable as spill victims.
+            pressure = generation == 1 and pool is not None and _requires_warm_restore_probe(spec)
+            if not pressure:
+                return vm.restore()
+            from .snapshot_pool import SnapshotKey
+            pressure_key = SnapshotKey(probe_id, "qualification-restore-pressure", generation)
+            with ExitStack() as pins:
+                for sibling in (runtime, lifecycle):
+                    if sibling is not None and sibling is not vm and not sibling.resident:
+                        pins.enter_context(pool.consume_guard(sibling._snapshot_key))
+                free_bytes = pool.capacity_bytes - pool.accounted_bytes
+                if free_bytes:
+                    pool.reserve(pressure_key, free_bytes)
+                try:
+                    elapsed = vm.restore()
+                    observation = vm.timings[-1].get("storage_observations", {})
+                    if observation.get("warm_expansion_fallback", {}).get("tier") != "cold":
+                        raise RuntimeError("full WARM restore did not verify COLD fallback")
+                    return elapsed
+                finally:
+                    pool.abort(pressure_key)
+
         generations = 2 if spec.resources.snapshot_mechanism == "incremental-cow" else 1
         for generation in range(1, generations + 1):
             if (cache_required or merge_required or reclaim_spec is not None) and runtime is not None and generation == 2:
@@ -821,7 +874,6 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
             if _peer_nodes:
                 if runtime is None or lifecycle.resident or runtime.resident:
                     raise RuntimeError('peer qualification requires a fully SWAPPED Runtime/Tool pair')
-                from contextlib import ExitStack
                 from .peer_transport import PeerReplicaStore
                 storage = spec.resources.snapshot_scheduling_storage
                 target = next(node for node in _peer_nodes if node.node_id != lifecycle.storage_domain)
@@ -895,7 +947,7 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
             with isolation as isolation_receipt:
                 if coordinator is not None:
                     coordinator.complete_model_wait(probe_id, str(generation))
-                    runtime.restore()
+                    restore_probe(runtime, generation)
                     alive = runtime.sandbox.commands.run(f"kill -0 {runtime_pid}", timeout=30)
                     if alive.exit_code:
                         raise RuntimeError("Runtime PID did not survive pair checkpoint/restore")
@@ -908,7 +960,7 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
                             raise RuntimeError('Runtime random RAM contents did not survive checkpoint/restore')
                     if lifecycle.resident:
                         raise RuntimeError("Runtime response restore unexpectedly restored Tool")
-                lifecycle.restore()
+                restore_probe(lifecycle, generation)
                 if lifecycle.sandbox.files.read("/tmp/clawbox-qualification-state") != marker:
                     raise RuntimeError(f"snapshot probe lost guest state after generation {generation}")
                 if cache_required and generation == 1:
@@ -2132,6 +2184,9 @@ def validate_receipt(spec: ExperimentSpec, path: Path) -> dict[str, Any]:
 
 def _probe_mismatches(spec, receipt):
     mismatches = []
+    if (_requires_warm_restore_probe(spec)
+            and not _warm_restore_fallback_proven(receipt.get("snapshot_roundtrip_test"))):
+        mismatches.append("warm_expansion_fallback_verified")
     if (spec.execution.idle_page_reclaim is not None
             and receipt.get('snapshot_roundtrip_test', {}).get('idle_page_reclaim_verified') is not True):
         mismatches.append('idle_page_reclaim_verified')

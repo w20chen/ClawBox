@@ -25,6 +25,25 @@ from clawbox.experiments.spec import (
 EXAMPLE = Path("tests/fixtures/experiments/getting-started.yaml")
 
 
+def test_warm_restore_receipt_requires_success_for_each_node_and_both_roles():
+    import copy
+    module = qualification_module
+    restored = {"operation": "restore", "status": "ok", "storage_observations": {
+        "warm_expansion_fallback": {"tier": "cold"}}}
+    leaf = {"passed": True, "pair_checkpoint_verified": True,
+            "timings": [restored], "runtime_timings": [restored]}
+    evidence = {"passed": True, "templates": {"tpl": {"passed": True,
+        "nodes": {"node0": leaf, "node1": copy.deepcopy(leaf)}}}}
+    assert module._warm_restore_fallback_proven(evidence)
+    node1 = evidence["templates"]["tpl"]["nodes"]["node1"]
+    node1["runtime_timings"] = []
+    assert not module._warm_restore_fallback_proven(evidence)
+    node1["runtime_timings"] = [dict(restored, status="error")]
+    assert not module._warm_restore_fallback_proven(evidence)
+    assert not module._warm_restore_fallback_proven({"passed": True,
+        "cold_relocation_verified": True})  # Old background-spill-only receipt.
+
+
 @pytest.mark.parametrize('assignment,count,tool_mib,tool_cpus', [
     ('round_robin', 5, 3 * 3072 + 2 * 16384, 3 * 2 + 2 * 4),
     ('unique', 2, 3072 + 16384, 2 + 4),
@@ -838,6 +857,7 @@ def test_snapshot_roundtrip_uses_configured_mechanism_and_cleans(
         "resources": spec.resources.model_copy(update={
             "prediction_artifact": "/data/p50.json",
             "snapshot_storage": storage,
+            "snapshot_compression": "none",  # This fake models raw snapshot spills.
             "memory_scheduling": scheduling,
             "pool_transfer_concurrency": 2,
             "pool_transfer_timeout_seconds": 17,

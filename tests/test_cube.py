@@ -2005,6 +2005,7 @@ def test_compressed_restore_capacity_failure_precedes_decompression(
         warm_snapshot_root=str(tmp_path / "warm"),
         cold_snapshot_root=str(tmp_path / "cold"),
         snapshot_pool=pool, snapshot_reservation_bytes=1024,
+        snapshot_storage="warm-only",
         snapshot_mechanism="full-copy", snapshot_compression="zstd-page",
         snapshot_compression_binary="/bin/true",
     )
@@ -2237,6 +2238,98 @@ def test_compressed_spill_from_full_warm_does_not_reserve_raw(
     assert event["snapshot_metrics"]["compression"]["baseline_allocated_bytes"] == 900
     pool.abort(other)
     lifecycle.close()
+
+
+@pytest.mark.parametrize("storage,fail_spill", [("tiered", False), ("tiered", True), ("warm-only", False)])
+def test_compressed_restore_with_no_warm_headroom_honors_storage_policy(
+    tmp_path, monkeypatch, storage, fail_spill,
+) -> None:
+    import clawbox.cube.snapshot as snapshot_module
+    import clawbox.cube.snapshot_compression as compression_module
+
+    _Sandbox.items = {}
+    client = CubeSandboxClient(sandbox_class=_Sandbox)
+    pool = WarmSnapshotPool(1200)
+    lifecycle = CubeSandboxLifecycle(
+        client, template="tpl", node_name="node-a", ownership=_owner(),
+        warm_snapshot_root=str(tmp_path / "warm"),
+        cold_snapshot_root=str(tmp_path / "cold"),
+        snapshot_pool=pool, snapshot_reservation_bytes=1024,
+        snapshot_storage=storage, snapshot_mechanism="full-copy",
+        snapshot_compression="zstd-page", snapshot_compression_binary="/bin/true",
+    )
+    compressed = []
+    def compress(path, **_kwargs):
+        compressed.append(path)
+        return {
+            "baseline_allocated_bytes": 900, "compressed_allocated_bytes": 20,
+            "raw_native_allocated_bytes": 1024, "compressed_container_allocated_bytes": 16,
+            "compression_manifest_allocated_bytes": 4,
+        }
+    monkeypatch.setattr(compression_module, "compress_snapshot", compress)
+    monkeypatch.setattr(snapshot_module, "read_snapshot_metadata",
+                        lambda *_a, **_k: {"allocated_bytes": 1024})
+    expanded = []
+
+    def decompress(path, **_kwargs):
+        assert str(path).startswith(str(tmp_path / "cold"))
+        assert pool.expansion_reserved_bytes == 0
+        expanded.append(path)
+        return {"wall_seconds": .1}
+
+    monkeypatch.setattr(compression_module, "decompress_snapshot", decompress)
+    reserve = pool.reserve_expansion_for_restore
+    timeouts = []
+
+    def bounded_reserve(*args, timeout_s=120):
+        timeouts.append(timeout_s)
+        # Keep the warm-only negative case fast while checking its real policy.
+        return reserve(*args, timeout_s=0)
+
+    monkeypatch.setattr(pool, "reserve_expansion_for_restore", bounded_reserve)
+    lifecycle.start()
+    lifecycle.checkpoint_and_evict(tier=SnapshotTier.WARM)
+    key = lifecycle._snapshot_key
+    original_charge = pool.committed_bytes
+    other = SnapshotKey("unavailable-writer", "tool", 1)
+    pool.reserve(other, pool.capacity_bytes - pool.accounted_bytes)
+    relocate = client.relocate_snapshot
+
+    if fail_spill:
+        def failed_relocate(*_args, **_kwargs):
+            raise RuntimeError("COLD relocation failed")
+        monkeypatch.setattr(client, "relocate_snapshot", failed_relocate)
+        with pytest.raises(RuntimeError, match="COLD relocation failed"):
+            lifecycle.restore()
+        assert lifecycle.state.value == "swapped"
+        assert lifecycle.tier is SnapshotTier.WARM
+        assert pool.committed_bytes == original_charge
+        assert pool.manifest(key).pinned == 0
+        assert not expanded
+        monkeypatch.setattr(client, "relocate_snapshot", relocate)
+
+    if storage == "warm-only":
+        with pytest.raises(WarmCapacityError, match="no spillable"):
+            lifecycle.restore()
+        assert timeouts == [120]
+        assert lifecycle.state.value == "swapped"
+        assert lifecycle.tier is SnapshotTier.WARM
+        assert pool.committed_bytes == original_charge
+        assert pool.manifest(key).pinned == 0
+        assert not expanded
+    else:
+        lifecycle.restore()
+        assert all(timeout == 0 for timeout in timeouts)
+        assert lifecycle.state.value == "running"
+        assert lifecycle._snapshot_tier is SnapshotTier.COLD
+        assert pool.committed_bytes == 0
+        assert pool.expansion_reserved_bytes == 0
+        assert len(expanded) == 1
+        assert lifecycle.timings[-1]["storage_observations"]["warm_expansion_fallback"]["tier"] == "cold"
+    pool.abort(other)
+    lifecycle.close()
+    assert pool.accounted_bytes == 0
+    assert len(compressed) == 1  # No recompression immediately before COLD restore.
 
 
 def test_compressed_spill_retry_keeps_original_compressed_charge(

@@ -917,6 +917,21 @@ WARM allocated-byte savings are released tmpfs DRAM while parked;
 COLD allocated-byte savings are disk savings only. Pool admission reserves the
 conservative native allocation, then charges committed compressed allocation;
 WARM restore separately reserves the additional raw expansion space.
+For `checkpoint.storage: tiered`, reservation first spills eligible WARM victims;
+if that cannot provide space, the still-paused target moves to COLD and restores
+the relocated raw layers without recompressing them. Its WARM charge is removed
+only after successful native relocation and
+file-removal verification. Relocation errors remain failures. `warm-only`, or
+a lifecycle without a configured COLD root, retains the bounded WARM capacity
+wait instead. The restore timing records `snapshot_restore_spill_s` and
+`storage_observations.warm_expansion_fallback` when this path is used. Updating
+this host logic needs fresh qualification and a new run ID; it does not require
+host apply, a guest template rebuild or retraining when the matching native
+relocation support above is already installed.
+Qualification receipts must contain successful demand-fallback evidence for
+every tested template and compute node; an older background-spill-only receipt
+does not cover this path. Optional peer-storage and page-preparation studies
+retain their dedicated qualification probes.
 
 ## Prediction and evidence
 

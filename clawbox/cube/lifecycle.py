@@ -1200,7 +1200,7 @@ class CubeSandboxLifecycle:
         reservation += CubeSandboxLifecycle._owned_materialization_headroom(manifest)
         return reservation
 
-    def _spill_to_cold(self, manifest: SnapshotManifest) -> None:
+    def _spill_to_cold(self, manifest: SnapshotManifest, *, compress_cold: bool = True) -> None:
         cold_ready = None
         cold_generation = None
         with self._lock:
@@ -1254,13 +1254,12 @@ class CubeSandboxLifecycle:
                         parent=self._snapshot_parent_key,
                         tier=SnapshotTier.COLD,
                     )
-                    spill_snapshot_metrics = {
-                        **annotated_metrics,
-                        "compression": compress_snapshot(
+                    spill_snapshot_metrics = annotated_metrics
+                    if compress_cold:
+                        spill_snapshot_metrics = {**annotated_metrics, "compression": compress_snapshot(
                             destination, binary=self.snapshot_compression_binary,
                             native_snapshot_metrics=annotated_metrics,
-                        ),
-                    }
+                        )}
                 self._release_peer_retired_warm_paths()
                 self._verify_warm_files_removed()
                 self._tier = SnapshotTier.COLD
@@ -1693,7 +1692,6 @@ class CubeSandboxLifecycle:
             if self.sandbox_id is None or self._state is not SandboxState.SWAPPED:
                 raise LifecycleError("CubeSandbox is not swapped out")
             before = self._state
-            self._state = SandboxState.RESTORING
             started_wall, started_mono = time.time(), time.monotonic()
             stage_seconds: dict[str, float] = _StageSeconds()
             restore_snapshot_metrics = None
@@ -1702,6 +1700,39 @@ class CubeSandboxLifecycle:
                 host_memory_before = self._observe_physical()
             resume_attempted = False
             try:
+                expansion_reserved = False
+                if (self.snapshot_compression == "zstd-page"
+                        and self._snapshot_tier is SnapshotTier.WARM
+                        and self._snapshot_key is not None
+                        and self.snapshot_pool is not None
+                        and self.snapshot_storage == "tiered"
+                        and self.cold_snapshot_root):
+                    manifest = self.snapshot_pool.manifest(self._snapshot_key)
+                    if not manifest.expanded and manifest.expansion_allocated_bytes > 0:
+                        try:
+                            with self._measure_stage(stage_seconds, "snapshot_expansion_reserve_s"):
+                                self.snapshot_pool.reserve_expansion_for_restore(
+                                    self._snapshot_key,
+                                    manifest.expansion_allocated_bytes
+                                    + manifest.owned_materialization_headroom_bytes,
+                                    timeout_s=0,
+                                )
+                            expansion_reserved = True
+                        except WarmCapacityError as exc:
+                            # Live lazy restores can retain every other WARM
+                            # generation. Move this still-paused generation to
+                            # COLD instead of failing its command after 120s.
+                            # Native relocation decodes there without requiring
+                            # extra WARM space; retire the charge only on success.
+                            with self._measure_stage(stage_seconds, "snapshot_restore_spill_s"):
+                                # Relocation already materializes raw COLD
+                                # layers. Demand restore uses them immediately.
+                                self._spill_to_cold(manifest, compress_cold=False)
+                                self.snapshot_pool.remove(self._snapshot_key, consume_pinned=True)
+                            storage_observations["warm_expansion_fallback"] = {
+                                "reason": str(exc), "tier": SnapshotTier.COLD.value,
+                            }
+                self._state = SandboxState.RESTORING
                 if self.prepare_cgroup is not None:
                     with self._measure_stage(stage_seconds, "prepare_cgroup_s"):
                         self.prepare_cgroup()
@@ -1748,14 +1779,15 @@ class CubeSandboxLifecycle:
                             runtime_extra = (
                                 pool_manifest.owned_materialization_headroom_bytes
                             )
-                            with self._measure_stage(
-                                stage_seconds, "snapshot_expansion_reserve_s",
-                            ):
-                                self.snapshot_pool.reserve_expansion_for_restore(
-                                    self._snapshot_key,
-                                    pool_manifest.expansion_allocated_bytes
-                                    + runtime_extra,
-                                )
+                            if not expansion_reserved:
+                                with self._measure_stage(
+                                    stage_seconds, "snapshot_expansion_reserve_s",
+                                ):
+                                    self.snapshot_pool.reserve_expansion_for_restore(
+                                        self._snapshot_key,
+                                        pool_manifest.expansion_allocated_bytes
+                                        + runtime_extra,
+                                    )
                             self._capture_storage(
                                 storage_observations, "after_expansion_reserve",
                             )
