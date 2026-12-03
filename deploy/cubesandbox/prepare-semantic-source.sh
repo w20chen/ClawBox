@@ -40,6 +40,7 @@ NUMA_CLEAN_FILE_PATCH_FILE=$SCRIPT_DIR/numa-clean-file-and-checkpoint-summary.pa
 CGROUP_BIRTH_PATCH_FILE=$SCRIPT_DIR/cgroup-birth.patch
 COLD_STREAM_PATCH_FILE=$SCRIPT_DIR/cold-snapshot-streaming.patch
 MEMORY_RECLAIM_PATCH_FILE=$SCRIPT_DIR/memory-snapshot-reclaim.patch
+PAUSE_RECONCILE_PATCH_FILE=$SCRIPT_DIR/pause-timeout-reconciliation.patch
 BASE_CACHE_PATCH_FILE=$SCRIPT_DIR/base-template-warm-cache.patch
 PEER_DOMAIN_PATCH_FILE=$SCRIPT_DIR/peer-local-storage-domain.patch
 CROSS_TIER_PATCH_FILE=$SCRIPT_DIR/cross-tier-managed-lineage.patch
@@ -82,6 +83,7 @@ PATCH_FILES=(
   "$CGROUP_BIRTH_PATCH_FILE"
   "$COLD_STREAM_PATCH_FILE"
   "$MEMORY_RECLAIM_PATCH_FILE"
+  "$PAUSE_RECONCILE_PATCH_FILE"
   "$BASE_CACHE_PATCH_FILE"
   "$PEER_DOMAIN_PATCH_FILE"
   "$CROSS_TIER_PATCH_FILE"
@@ -600,6 +602,7 @@ apply_once "$BASE_CACHE_PATCH_FILE" "fixed shared-DRAM base mappings and buffere
 
 apply_peer_domain_patch
 apply_cross_tier_patch
+apply_once "$PAUSE_RECONCILE_PATCH_FILE" "retain in-flight snapshots across control timeouts"
 git -C "$SOURCE_DIR" diff --check
 printf '%s\n' "$PATCHSET_ID" > "$PATCHSET_STAMP"
 rm -f "$PATCHSET_PENDING"

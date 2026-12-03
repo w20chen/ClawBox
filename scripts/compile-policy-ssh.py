@@ -5,7 +5,8 @@ import sys
 from pathlib import Path
 
 
-def install(source: Path, launcher: Path, preload_source: Path | None = None) -> None:
+def install(source: Path, launcher: Path, preload_source: Path | None = None,
+            startup_timeout_seconds: float = 15) -> None:
     bytecode = launcher.with_name(launcher.name + '.pyc').resolve()
     py_compile.compile(str(source), cfile=str(bytecode), doraise=True)
     # Compile and execute with the same guest interpreter. The shim uses only
@@ -21,12 +22,16 @@ def install(source: Path, launcher: Path, preload_source: Path | None = None) ->
             process = subprocess.Popen(
                 [sys.executable, '-S', str(preload), 'serve', endpoint, str(bytecode)],
                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + startup_timeout_seconds
         while not Path(endpoint + '.ready').exists():
             if process.poll() is not None or time.monotonic() >= deadline:
                 if process.poll() is None:
                     process.terminate()
-                    process.wait(timeout=5)
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
                 raise RuntimeError('SSH preload did not start; inspect policy-preload.log and use a fresh session directory')
             time.sleep(.01)
         command = [sys.executable, '-S', str(preload), 'client', endpoint]
@@ -35,4 +40,5 @@ def install(source: Path, launcher: Path, preload_source: Path | None = None) ->
 
 
 if __name__ == '__main__':
-    install(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]) if len(sys.argv) > 3 else None)
+    install(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]) if len(sys.argv) > 3 else None,
+            float(sys.argv[4]) if len(sys.argv) > 4 else 15)

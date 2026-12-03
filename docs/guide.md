@@ -45,8 +45,7 @@ bash scripts/clawbox --machine-env /absolute/machine.env \
   --baseline /absolute/baseline.yaml --workload /absolute/workload.yaml \
   --machine-env /absolute/machine.env --host-config /absolute/host.yaml
 cd /data/my-experiment
-# Review baseline.yaml and workload.yaml, then:
-bash experiment.sh --sudo preflight
+# Review baseline.yaml and workload.yaml, then launch (includes readiness checks):
 bash experiment.sh --sudo launch --run-id my-new-run --detach
 bash experiment.sh status my-new-run
 ```
@@ -59,6 +58,10 @@ root; it calls the existing CLI. It does not install services or copy credential
 An existing preparation directory is never overwritten. Relative input paths
 become absolute; per-case Tool templates, arrivals, replay times and policies
 are retained. Host profiles do not silently replace experiment resources.
+
+Use standalone `preflight` when you want a diagnostic report before launch;
+routine repeats do not need `doctor`, explicit `qualify`, and `preflight` before
+`launch`. Launch reuses a matching qualification receipt automatically.
 
 `preflight` checks actual Ready/unowned TAPs, CubeAPI and experiment-process
 NOFILE, idle cgroup **and its lease**, disk reserve, service/template/resource
@@ -1146,7 +1149,17 @@ sandbox resume while its state transition settles. The baseline field
 individual Cube HTTP request and the total resume retry window. Increase it only
 when retained logs show a longer transient transition; a change requires a new
 run ID, not host apply, image rebuild or predictor retraining. Permanent resume
-failure still fails the session after this budget.
+failure still fails the session after this budget. A timed-out pause uses one
+additional request-budget window to observe the original operation reaching
+PAUSED with complete snapshot metadata; it never resubmits Pause. Unresolved
+timeouts leave the VM unavailable and fail the operation.
+
+The current Cubelet patch lets native checkpoint work finish for up to 240
+seconds independently of the 120-second control RPC. If its own wait expires,
+it retains in-flight snapshot files until explicit VM teardown. Install the
+updated Cubelet on an idle host and qualify once; no guest template rebuild or
+predictor retraining is needed. Runtime SSH preload now uses the existing
+`runtime_startup_timeout_seconds` budget instead of a separate 15-second limit.
 
 Qualification executes the first model step and its real Tool calls for up to
 16 cases, selected at evenly spaced positions in workload order (including both

@@ -539,9 +539,25 @@ class CubeSandboxLifecycle:
                     self._pending_snapshot_keys.discard(key)
 
     @staticmethod
+    def _pause_application_code(exc: BaseException) -> int | None:
+        # The SDK exposes the HTTP status; CubeMaster's code is in its message.
+        import re
+        match = re.search(r"CubeMaster returned error code (\d+):", str(exc))
+        return int(match.group(1)) if match else getattr(exc, "status_code", None)
+
+    @staticmethod
+    def _is_pause_incomplete_error(exc: BaseException) -> bool:
+        from requests import Timeout
+        code = CubeSandboxLifecycle._pause_application_code(exc)
+        return (isinstance(exc, (Timeout, TimeoutError))
+                or code in {408, 504}
+                or (code == 130595 and any(word in str(exc).lower()
+                    for word in ('deadline exceeded', 'timed out'))))
+
+    @staticmethod
     def _is_pause_begin_connection_error(exc: BaseException) -> bool:
         return (
-            getattr(exc, "status_code", None) == 130400
+            CubeSandboxLifecycle._pause_application_code(exc) == 130400
             and "begin pause snapshot: invalid connection" in str(exc).lower()
         )
 
@@ -556,7 +572,7 @@ class CubeSandboxLifecycle:
         reconciles the operation.
         """
         return (
-            getattr(exc, "status_code", None) == 130400
+            CubeSandboxLifecycle._pause_application_code(exc) == 130400
             and "begin pause snapshot:" in str(exc).lower()
             and "already has pause snapshot" in str(exc).lower()
         )
@@ -799,6 +815,20 @@ class CubeSandboxLifecycle:
                         remote_state = self.client.get_sandbox_state(self.sandbox)
                     except Exception:
                         pass
+                incomplete_pause = self._is_pause_incomplete_error(exc)
+                if pause_attempted and not pause_completed and incomplete_pause:
+                    # A timeout does not cancel native snapshot IO. Keep the
+                    # lifecycle lock/reservation and wait for this operation;
+                    # never issue another Pause or admit work to a running-looking
+                    # VM while the first checkpoint may still be writing.
+                    deadline = time.monotonic() + self.client.restore_retry_deadline_s
+                    with self._measure_stage(stage_seconds, "pause_reconcile_wait_s"):
+                        while remote_state != "paused" and time.monotonic() < deadline:
+                            time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+                            try:
+                                remote_state = self.client.get_sandbox_state(self.sandbox)
+                            except Exception:
+                                remote_state = None
                 # Cube can finish PauseToSnapshot and lose or time out the
                 # control response under a large lifecycle wave.  The paused
                 # state plus Cube's complete native snapshot metadata are the
@@ -809,7 +839,8 @@ class CubeSandboxLifecycle:
                 if (
                     pause_attempted and not pause_completed
                     and (
-                        getattr(exc, "status_code", None) in {None, 130595}
+                        self._pause_application_code(exc) in {None, 130595}
+                        or incomplete_pause
                         or self._is_pause_already_committed_error(exc)
                     )
                     and remote_state == "paused"
@@ -938,7 +969,7 @@ class CubeSandboxLifecycle:
                     if path is not None:
                         self._warm_paths.discard(path)
                     self._generation -= 1
-                self._state = (before if not pause_attempted or remote_state == "running"
+                self._state = (before if not pause_attempted or (remote_state == "running" and not incomplete_pause)
                                else SandboxState.UNKNOWN)
                 self._record(
                     "checkpoint", before, self._state, started_wall, started_mono,

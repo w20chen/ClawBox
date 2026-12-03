@@ -1325,9 +1325,10 @@ def test_checkpoint_does_not_retry_begin_failure_when_remote_state_is_not_runnin
     assert lifecycle.state.value == "unknown"
 
 
-def test_checkpoint_reconciles_already_committed_pause_with_complete_metadata(tmp_path) -> None:
+@pytest.mark.parametrize('http_code', [130400, 500])
+def test_checkpoint_reconciles_already_committed_pause_with_complete_metadata(tmp_path, http_code) -> None:
     class AlreadyCommitted(RuntimeError):
-        status_code = 130400
+        status_code = http_code
 
     _Sandbox.items = {}
     client = CubeSandboxClient(sandbox_class=_Sandbox)
@@ -1344,7 +1345,7 @@ def test_checkpoint_reconciles_already_committed_pause_with_complete_metadata(tm
     def commit_then_report_existing(sandbox, **kwargs):
         pause(sandbox, **kwargs)
         raise AlreadyCommitted(
-            "begin pause snapshot: sandbox sandbox already has pause snapshot snap-id"
+            "CubeMaster returned error code 130400: begin pause snapshot: sandbox sandbox already has pause snapshot snap-id"
         )
 
     client.pause_sandbox = commit_then_report_existing
@@ -1419,7 +1420,7 @@ def test_checkpoint_releases_generation_after_repeated_begin_failure(tmp_path) -
     assert pool.reserved_bytes == 0
 
 
-def test_checkpoint_does_not_reconcile_server_timeout_as_completed_pause(tmp_path) -> None:
+def test_checkpoint_reconciles_server_timeout_only_after_completed_pause(tmp_path) -> None:
     class ServerTimeout(RuntimeError):
         status_code = 408
 
@@ -1440,13 +1441,52 @@ def test_checkpoint_does_not_reconcile_server_timeout_as_completed_pause(tmp_pat
         raise ServerTimeout("HTTP 408")
 
     client.pause_sandbox = server_timeout_after_writing_snapshot
-    with pytest.raises(ServerTimeout, match="HTTP 408"):
-        lifecycle.checkpoint_and_evict(tier=SnapshotTier.WARM)
-    assert lifecycle.state.value == "unknown"
-    assert pool.reserved_bytes == 8192
+    lifecycle.checkpoint_and_evict(tier=SnapshotTier.WARM)
+    assert lifecycle.state.value == "swapped"
+    assert pool.reserved_bytes == 0
+    assert lifecycle.timings[-1]['snapshot_metrics']['control_response_reconciled']
     lifecycle.close()
     assert not any(path.is_file() for path in (tmp_path / "warm").rglob("*"))
     assert pool.reserved_bytes == pool.committed_bytes == 0
+
+
+@pytest.mark.parametrize('completes', [True, False])
+def test_checkpoint_timeout_waits_without_reissuing_pause(tmp_path, monkeypatch, completes):
+    class ServerTimeout(RuntimeError):
+        status_code = 500
+
+    _Sandbox.items = {}
+    client = CubeSandboxClient(sandbox_class=_Sandbox, request_timeout_s=0.02)
+    lifecycle = CubeSandboxLifecycle(
+        client, template='tpl', node_name='node-a', ownership=_owner(),
+        warm_snapshot_root=str(tmp_path / 'warm'), cold_snapshot_root=str(tmp_path / 'cold'),
+        snapshot_pool=WarmSnapshotPool(65536), snapshot_reservation_bytes=8192,
+    )
+    lifecycle.start()
+    native_pause = client.pause_sandbox
+    calls, pending = [], {}
+
+    def timed_out(sandbox, **kwargs):
+        calls.append(kwargs['generation'])
+        pending.update(sandbox=sandbox, kwargs=kwargs)
+        raise ServerTimeout('CubeMaster returned error code 130595: rpc error: code = DeadlineExceeded desc = context deadline exceeded')
+
+    def complete_after_wait(_seconds):
+        if completes and pending:
+            native_pause(pending['sandbox'], **pending['kwargs'])
+            pending.clear()
+
+    client.pause_sandbox = timed_out
+    monkeypatch.setattr('clawbox.cube.lifecycle.time.sleep', complete_after_wait)
+    if completes:
+        lifecycle.checkpoint_and_evict(tier=SnapshotTier.WARM)
+        assert lifecycle.state.value == 'swapped'
+        assert lifecycle.timings[-1]['snapshot_metrics']['control_response_reconciled']
+    else:
+        with pytest.raises(ServerTimeout):
+            lifecycle.checkpoint_and_evict(tier=SnapshotTier.WARM)
+        assert lifecycle.state.value == 'unknown'  # never advertise RUNNING on an ambiguous timeout
+    assert calls == [1]
 
 
 def test_checkpoint_slot_timeout_aborts_unstarted_warm_reservation(tmp_path) -> None:

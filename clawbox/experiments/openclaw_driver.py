@@ -776,7 +776,7 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
            if preload_enabled else '')
         + f"python3 -S {shlex.quote(compiler_file)} {shlex.quote(ssh_launcher + '.py')} "
           f"{shlex.quote(ssh_launcher)} "
-        + (shlex.quote(preload_file) if preload_enabled else '') + " || exit $?; "
+        + (shlex.quote(preload_file) + f" {startup_timeout_seconds}" if preload_enabled else '') + " || exit $?; "
         + completion_setup
         # OpenClaw uses two SSH paths: backend preparation resolves
         # /usr/local/bin/ssh, while Agent exec calls resolve /usr/bin/ssh.

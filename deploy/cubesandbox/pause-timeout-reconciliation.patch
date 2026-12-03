@@ -1,0 +1,78 @@
+diff --git a/Cubelet/services/cubebox/pause_cow.go b/Cubelet/services/cubebox/pause_cow.go
+--- a/Cubelet/services/cubebox/pause_cow.go
++++ b/Cubelet/services/cubebox/pause_cow.go
+@@ -460,9 +460,9 @@
+ 
+ 	// Detach from the Master RPC deadline: if the client times out, Cubelet must
+ 	// still finish PauseToSnapshot + keep_tombstone Destroy. Budget covers both
+-	// under Master pauseCubeletRPCTimeout (120s); Destroy itself is still capped
+-	// by destroy_dead_line (60s).
+-	const pauseCowWorkTimeout = 120 * time.Second
++	// beyond Master's 120s RPC budget. The caller reconciles PAUSED rather than
++	// resubmitting Pause. Destroy itself is still capped by destroy_dead_line.
++	const pauseCowWorkTimeout = 240 * time.Second
+ 	workCtx, workCancel := context.WithTimeout(context.WithoutCancel(ctx), pauseCowWorkTimeout)
+ 	defer workCancel()
+ 
+@@ -532,9 +532,13 @@
+ 		shimUpdateActionAnnotation:        shimUpdatePauseToSnapshotAction,
+ 		shimUpdatePauseSnapshotAnnotation: string(cfgJSON),
+ 	})); err != nil {
+-		cleanupArtifacts()
+-		markLocalPauseFailed(sb, err)
+-		_ = s.cubeboxMgr.cubeboxManger.SyncByID(workCtx, sb.ID)
++		// Canceling ttrpc does not stop the VMM's snapshot writer. On an
++		// expired work context retain its files and PAUSING fence; explicit
++		// owned-VM teardown will collect them after the writer is stopped.
++		finishFailedPause(workCtx, cleanupArtifacts, func() {
++			markLocalPauseFailed(sb, err)
++			_ = s.cubeboxMgr.cubeboxManger.SyncByID(workCtx, sb.ID)
++		})
+ 		rsp.Ret.RetCode = errorcode.ErrorCode_TaskPauseFailed
+ 		rsp.Ret.RetMsg = err.Error()
+ 		return rsp, nil
+diff --git a/Cubelet/services/cubebox/pause_failure.go b/Cubelet/services/cubebox/pause_failure.go
+new file mode 100644
+--- /dev/null
++++ b/Cubelet/services/cubebox/pause_failure.go
+@@ -0,0 +1,12 @@
++package cubebox
++
++import "context"
++
++// A canceled wait is not proof that the native snapshot writer has stopped.
++func finishFailedPause(ctx context.Context, cleanup, markFailed func()) {
++	if ctx.Err() != nil {
++		return
++	}
++	cleanup()
++	markFailed()
++}
+diff --git a/Cubelet/services/cubebox/pause_failure_test.go b/Cubelet/services/cubebox/pause_failure_test.go
+new file mode 100644
+--- /dev/null
++++ b/Cubelet/services/cubebox/pause_failure_test.go
+@@ -0,0 +1,23 @@
++package cubebox
++
++import (
++	"context"
++	"testing"
++	"time"
++)
++
++func TestFailedPauseRetainsInflightArtifacts(t *testing.T) {
++	for _, expired := range []bool{false, true} {
++		ctx := context.Background()
++		if expired {
++			var cancel context.CancelFunc
++			ctx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
++			defer cancel()
++		}
++		cleaned, marked := false, false
++		finishFailedPause(ctx, func() { cleaned = true }, func() { marked = true })
++		if cleaned == expired || marked == expired {
++			t.Fatalf("expired=%v cleaned=%v marked=%v", expired, cleaned, marked)
++		}
++	}
++}
