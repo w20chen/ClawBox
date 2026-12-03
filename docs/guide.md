@@ -6,7 +6,9 @@ in the task workspace. Complete the [host installation](installation.md) before
 following this walkthrough.
 
 For the selected kunpeng Full1280 default (main, retained collector templates,
-16 GPU engines and study options off), use the baseline and workload in
+16 GPU engines and study options off), use the maintained
+[baseline and workload](../configs/experiments/full1280/kunpeng/README.md).
+The host's frozen copy remains in
 `/home/weitianc/.config/clawbox/standards/full1280-main16-20261203/`.
 See [the version and default settings](../FINAL_VERSION.md). The CLI always
 uses the explicitly supplied `--baseline` and `--workload`; it does not silently

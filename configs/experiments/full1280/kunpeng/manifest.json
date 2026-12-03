@@ -1,0 +1,23 @@
+{
+  "status": "selected-default",
+  "baseline": "baseline.yaml",
+  "workload": "workload.yaml",
+  "host": "kunpeng",
+  "clawbox_branch": "main",
+  "clawbox_code_base_revision": "84acc468c8f9054680013aa027f9a48f66b7b6ad",
+  "clawtune_revision": "5fc6e1145ca35ebb40323e814abd22e5c891738b",
+  "performance_reference_tag": "e2e-final-20261203",
+  "performance_reference_gpu_engines": 32,
+  "gpu_engines": 16,
+  "simulator_revision": "ab16142d9835052d5966f3c19679ce6d22789004",
+  "kb_observation_mode": "sync",
+  "runtime_client": "python",
+  "http_pool": false,
+  "runtime_template": "tpl-b0a7d998b338482a83717d55",
+  "tool_template": "tpl-97a81027d4c3412a8e11b8ae",
+  "host_config": "/home/weitianc/.config/clawbox/standards/e2e-final-20261203/host.yaml",
+  "creation_standard": "/home/weitianc/.config/clawbox/standards/e2e-final-20261203/creation-standard.json",
+  "host_frozen_inputs": "/home/weitianc/.config/clawbox/standards/full1280-main16-20261203",
+  "host_template_inventory": "/home/weitianc/.config/clawbox/standards/e2e-final-20261203/template-retention-verification.json",
+  "qualification": "Required before a new formal run; configuration selection is not a 16-engine performance measurement."
+}

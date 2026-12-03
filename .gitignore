@@ -32,6 +32,8 @@ htmlcov/
 /.clawbox-workspaces/
 /release-evidence/
 /.runtime/
+# Keep experiment evidence local; maintained inputs belong under /configs/.
+# Do not force-add generated reports, validation receipts or scratch scripts.
 /.artifacts/
 /.verification/
 /validation/
