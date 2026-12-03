@@ -325,7 +325,7 @@ VM pool and writes a profile only after checks succeed.
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `runtime_template`, `tool_template`, `node` | Placeholders until configured | Actual registered identities |
-| `cube_source` | `/home/you/src/CubeSandbox` | Patched SDK/server source; replace for this host |
+| `cube_source` | `/home/you/src/CubeSandbox` | Patched SDK source used by the host runtime; replace for this host. Verify native build sources separately against the installed component's build receipt. |
 | `compute_nodes[]` | Empty | Named compute domains with `node_id`, `numa_node`, `cpus`, `memory_gib`, `low_gib`, `high_gib` |
 | `compute_nodes[].cpus` | Node's CPU list | Disjoint logical CPU ranges; e.g. `0-15,32-47` |
 | `memory_gib`, `low_gib`, `high_gib` within a node | 36, 28, 32 | Require `0 < LOW < HIGH < capacity` |
@@ -757,8 +757,11 @@ Remove the active cache with `experiment base-cache cleanup` followed by
 `experiment base-cache prepare PLAN.yaml --apply` before qualification.
 
 The native guest-agent reconnect fix bounds each restored-VM CONNECT handshake
-to 2 seconds within the unchanged 10-second overall retry deadline. Ordinary
-boot and guest RPC deadlines are unchanged. This requires preparing/building
+to 2 seconds within a 30-second overall retry deadline, with up to 15 attempts
+and 200 ms between attempts. A snapshot clock jump can trigger a 10-second
+guest RCU/NMI diagnostic; the previous 10-second limit could kill a recovering
+guest. Healthy guests continue immediately. Ordinary boot retains its single
+attempt and 10-second deadline; guest RPC deadlines are unchanged. This requires preparing/building
 and installing the host Shim, followed by `launch --force-qualify` and a new run ID;
 it does not require Tool or Runtime template rebuilds, host-plan apply or
 retraining. See [installation](installation.md) for the Shim-only commands.

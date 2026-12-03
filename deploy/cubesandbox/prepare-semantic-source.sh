@@ -32,6 +32,7 @@ CREATE_TIMEOUT_PATCH_FILE=$SCRIPT_DIR/cube-api-create-timeout.patch
 ENVD_INIT_RETRY_PATCH_FILE=$SCRIPT_DIR/envd-init-retry.patch
 GUEST_RECONNECT_PATCH_FILE=$SCRIPT_DIR/guest-agent-reconnect.patch
 GUEST_HANDSHAKE_PATCH_FILE=$SCRIPT_DIR/guest-agent-handshake-timeout.patch
+GUEST_RESTORE_DEADLINE_PATCH_FILE=$SCRIPT_DIR/guest-agent-restore-deadline.patch
 NUMA_MIGRATION_PATCH_FILE=$SCRIPT_DIR/numa-migration-pause.patch
 CGROUP_RECLAIM_PATCH_FILE=$SCRIPT_DIR/cgroup-reuse-reclaim.patch
 NETWORK_ASYNC_GC_PATCH_FILE=$SCRIPT_DIR/network-startup-async-gc.patch
@@ -73,6 +74,10 @@ if [[ ${1:-} == --guest-handshake-only && $# == 1 ]]; then
     git -C "$SOURCE_DIR" apply --check "$GUEST_HANDSHAKE_PATCH_FILE"
     git -C "$SOURCE_DIR" apply "$GUEST_HANDSHAKE_PATCH_FILE"
   fi
+  if ! git -C "$SOURCE_DIR" apply --reverse --check "$GUEST_RESTORE_DEADLINE_PATCH_FILE" >/dev/null 2>&1; then
+    git -C "$SOURCE_DIR" apply --check "$GUEST_RESTORE_DEADLINE_PATCH_FILE"
+    git -C "$SOURCE_DIR" apply "$GUEST_RESTORE_DEADLINE_PATCH_FILE"
+  fi
   git -C "$SOURCE_DIR" diff --check
   echo "guest CONNECT handshake fix prepared; other source patches retained: $SOURCE_DIR"
   exit 0
@@ -111,6 +116,7 @@ PATCH_FILES=(
   "$RESTORE_RPC_PATCH_FILE"
   "$PRIVATE_PAGES_PATCH_FILE"
   "$GUEST_HANDSHAKE_PATCH_FILE"
+  "$GUEST_RESTORE_DEADLINE_PATCH_FILE"
 )
 for patch_file in "${PATCH_FILES[@]}"; do
   [[ -f "$patch_file" ]] || { echo "missing CubeSandbox patch: $patch_file" >&2; exit 1; }
@@ -124,9 +130,9 @@ PATCHSET_ID="$CUBE_SOURCE_TAG $PATCHSET_DIGEST"
 
 # Only the immediately preceding, fully recorded patch set can be upgraded
 # in place. Its source edits and unrelated host patches remain intact.
-PRE_HANDSHAKE_PATCHSET_ID="$CUBE_SOURCE_TAG $(
+PRE_RESTORE_DEADLINE_PATCHSET_ID="$CUBE_SOURCE_TAG $(
   for patch_file in "${PATCH_FILES[@]}"; do
-    [[ "$patch_file" == "$GUEST_HANDSHAKE_PATCH_FILE" ]] && continue
+    [[ "$patch_file" == "$GUEST_RESTORE_DEADLINE_PATCH_FILE" ]] && continue
     sha256sum "$patch_file" | awk '{print $1}'
   done | sha256sum | awk '{print $1}'
 )"
@@ -135,6 +141,10 @@ finish_patchset() {
   if ! git -C "$SOURCE_DIR" apply --reverse --check "$GUEST_HANDSHAKE_PATCH_FILE" >/dev/null 2>&1; then
     git -C "$SOURCE_DIR" apply --check "$GUEST_HANDSHAKE_PATCH_FILE"
     git -C "$SOURCE_DIR" apply "$GUEST_HANDSHAKE_PATCH_FILE"
+  fi
+  if ! git -C "$SOURCE_DIR" apply --reverse --check "$GUEST_RESTORE_DEADLINE_PATCH_FILE" >/dev/null 2>&1; then
+    git -C "$SOURCE_DIR" apply --check "$GUEST_RESTORE_DEADLINE_PATCH_FILE"
+    git -C "$SOURCE_DIR" apply "$GUEST_RESTORE_DEADLINE_PATCH_FILE"
   fi
   git -C "$SOURCE_DIR" diff --check
   printf '%s\n' "$PATCHSET_ID" > "$PATCHSET_STAMP"
@@ -161,7 +171,7 @@ require_current_patchset() {
 if [[ -d "$SOURCE_DIR/.git" ]]; then
   if [[ -f "$PATCHSET_STAMP" ]] && {
     [[ "$(cat "$PATCHSET_STAMP")" == "$PATCHSET_ID" ]] ||
-    [[ "$(cat "$PATCHSET_STAMP")" == "$PRE_HANDSHAKE_PATCHSET_ID" ]];
+    [[ "$(cat "$PATCHSET_STAMP")" == "$PRE_RESTORE_DEADLINE_PATCHSET_ID" ]];
   }; then
     # The final compression patch overlaps cross-tier/bidirectional relocation.
     # The matching complete stamp plus final reverse check owns that sequence.

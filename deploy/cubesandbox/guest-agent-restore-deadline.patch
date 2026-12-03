@@ -1,0 +1,40 @@
+diff --git a/CubeShim/shim/src/sandbox/sb.rs b/CubeShim/shim/src/sandbox/sb.rs
+--- a/CubeShim/shim/src/sandbox/sb.rs
++++ b/CubeShim/shim/src/sandbox/sb.rs
+@@ -131,9 +131,12 @@
+ }
+ 
+ // Bounded native reconnects after restoring a guest from a snapshot.
+-const RECONNECT_ATTEMPTS: u32 = 5;
++const RECONNECT_ATTEMPTS: u32 = 15;
+ const RECONNECT_BACKOFF_MS: u64 = 200;
+ const RECONNECT_DEADLINE: Duration = Duration::from_secs(10);
++// A restored guest can spend 10 s in an RCU-triggered NMI backtrace before
++// its agent responds. Leave recovery time without delaying healthy restores.
++const RECONNECT_RESTORE_DEADLINE: Duration = Duration::from_secs(30);
+ 
+ impl SandBox {
+     pub fn new(
+@@ -285,7 +288,7 @@
+     /// transient surfaces both at the connect handshake and at the first
+     /// RPC. What follows the first RPC is not retried: it is not idempotent,
+     /// and reset_guest passing is the signal that the guest can serve again.
+-    /// A restored guest whose agent is dead pays the full 10 s deadline
++    /// A restored guest whose agent is dead pays the full 30 s deadline
+     /// before the create or resume fails.
+     async fn connect_agent_with_retry(&mut self, restore: bool) -> CResult<()> {
+         // One stat for the whole sequence: a failed attempt that a later one
+@@ -330,7 +333,12 @@
+                 }
+             }
+         };
+-        let res = match tokio::time::timeout(RECONNECT_DEADLINE, retry).await {
++        let deadline = if restore {
++            RECONNECT_RESTORE_DEADLINE
++        } else {
++            RECONNECT_DEADLINE
++        };
++        let res = match tokio::time::timeout(deadline, retry).await {
+             Ok(res) => res,
+             Err(_) => Err(format!(
+                 "agent reconnect exceeded the deadline (last attempt: {})",

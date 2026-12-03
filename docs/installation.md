@@ -488,10 +488,15 @@ The full release build used for a fresh installation already builds this patched
 Shim. The separate Shim build above is for the existing-host component update.
 
 The guest-agent reconnect correction is also a Shim-only update. On snapshot
-restore, each CONNECT handshake has a 2-second limit within the existing
-10-second reconnect deadline. It does not shorten guest RPC deadlines or change
-cold-boot connection handling. To retain all other patches of a selected native
-experiment baseline, prepare only this fix before the Shim build:
+restore, each CONNECT handshake has a 2-second limit within a 30-second total
+reconnect deadline (up to 15 attempts, 200 ms between attempts). This allows a
+guest's 10-second RCU/NMI diagnostic to finish after a snapshot clock jump.
+Healthy guests continue immediately. It does not shorten guest RPC deadlines or change
+cold-boot connection handling. Select the native source using the installed
+Shim's build receipt and verify
+its binary SHA-256. `host.yaml`'s `cube_source` selects the SDK source; it is not
+proof that this checkout produced the installed Shim. Copy frozen experiment
+sources to a new directory, then prepare only this fix before the Shim build:
 
 ```bash
 CUBE_SOURCE_DIR="$CUBE_SOURCE_DIR" bash deploy/cubesandbox/prepare-semantic-source.sh --guest-handshake-only

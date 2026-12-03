@@ -2274,6 +2274,14 @@ Keep `runtime_checkpoint` and all resource budgets fixed when isolating this
 ranking change. Use the same launch command and a new run ID; inspect checkpoint
 frequency, restore latency and full-window throughput together.
 
+Before guest RPCs, the native Shim gives snapshot-restored guests up to 30 seconds
+to reconnect, with 2 seconds per CONNECT attempt and 200 ms between attempts
+(at most 15 attempts). This accommodates the guest's 10-second RCU/NMI diagnostic
+after a snapshot clock jump. Healthy restores do not wait for this deadline.
+Ordinary boot retains its single attempt and 10-second deadline. This correction
+requires only a host Shim rebuild and installation; keep existing Tool and Runtime
+templates, qualify the changed binary, and use a new run ID.
+
 The maintained native Shim allows up to 60 seconds for the guest container RPC
 when restoring an existing task snapshot; ordinary template creation keeps its
 10-second limit. Install the rebuilt Shim before qualification; guest templates
