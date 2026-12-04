@@ -891,9 +891,10 @@ Shared snapshots, bounded codec workspace, external occupancy and borrowed VM
 memory use one budget. Admission respects pinned data.
 Cost estimates use sparse data blocks and actual encoded object sizes, plus
 recent measured operation-queue delay, rather than the full guest address space.
-Placement checks coalesce forecast updates at `placement_interval_seconds`; memory
-promotion stays within HIGH to avoid promoting and immediately evicting the same
-objects on every pass.
+Unknown and distant returns start on SSD. Placement checks coalesce forecast
+updates at `placement_interval_seconds`; an object is considered for memory when
+promotion plus restore reaches its return window. Promotion stays within HIGH and
+is skipped when the observed uncached SSD time saved cannot repay the copy.
 
 Inspect `snapshot_access_coverage` for observed windows, valid samples, capacity
 skips and discarded samples. `snapshot_storage_usage` reports shared/local
@@ -905,6 +906,11 @@ subtotals to the totals they belong to. `peak_shared_total_bytes` includes manag
 shared backing and workspace; it is a ledger/cgroup total, not a measurement of
 every host page on that NUMA node. Unrelated cache and kernel memory remain visible
 in NUMA physical free-memory observations.
+
+The controller calls targeted `POSIX_FADV_DONTNEED` after durably publishing an
+experiment-owned cold object, so checkpoint writes do not make the entire cold tier
+look warm. Demand reads may populate Linux page cache again. No global `drop_caches`
+or host-wide page-cache limit is used.
 
 Memory roots must be tmpfs and the cold root disk backed. Requires 4 KiB host
 pages, `CONFIG_IDLE_PAGE_TRACKING`, privileged pagemap/userfaultfd, libnuma/libzstd
@@ -1775,6 +1781,12 @@ mechanisms:
       prewarm_memory_budget_mib: 8192
       poll_interval_seconds: 0.1
 ```
+
+The selected Full1280 baseline uses this adaptive ETA path as the standard policy,
+with queued admission, at most 8 concurrent preparations and a 32768 MiB pair
+budget. These values are bootstrap limits that rolling observations replace or
+bound; they are not separate placement-policy choices. `prewarm: off` remains
+useful only for a matched experimental control.
 
 Choose the speculative memory budget to fit at least one intended VM pair within
 the existing host budget. It counts configured Runtime/Tool capacities and remains

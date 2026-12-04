@@ -583,16 +583,21 @@ Under `environment.resources.managed_snapshot`:
 
 `snapshot_compression` is `block-zstd`: independent checksummed 64 KiB Zstd-1
 blocks, raw blocks when compression saves no space, and explicit zero blocks.
-Original templates are never converted. Buffered SSD reads keep Linux page cache;
-there is no global cache tuning or decoded shared cache. Native restore writes
-private anonymous VM pages charged to compute-node running memory.
+Original templates are never converted. After an owned object is durably written
+to SSD, the controller releases that object's clean write cache with targeted
+`POSIX_FADV_DONTNEED`; it never changes global cache limits. Later demand reads may
+remain in Linux page cache and are observed per object. Native restore writes private
+anonymous VM pages charged to compute-node running memory.
 
 Shared snapshots, external occupancy, codec workspace (up to 16 MiB, capped at one
 quarter of capacity), pending allocations and borrowing use one budget. Local
 compressed capacity is reserved per compute node. Running readers pin snapshot
 sources; pressure reclaims only unpinned idle storage, ordered by return forecast
-and transfer/restore feasibility. Unknown forecasts favor SSD. Capacity failures
-propagate; this policy never reclaims executing VM pages.
+and transfer/restore feasibility. Unknown and distant returns favor SSD. An SSD
+object becomes eligible for memory only when its promotion-plus-restore estimate
+reaches the return deadline. Promotion is skipped when its uncached SSD read time
+is no greater than the full-object copy time. Capacity failures propagate; this
+policy never reclaims executing VM pages.
 
 Publication tries bounded memory output directly. Same-encoding tier moves copy
 compressed bytes. Admission can replace later-use objects below HIGH; forecast

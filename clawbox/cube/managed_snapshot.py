@@ -101,6 +101,15 @@ def file_resident_bytes(path):
         return total
 
 
+def release_file_cache(path):
+    """Release clean cache for one owned SSD object after durable publication."""
+    if not hasattr(os, 'posix_fadvise'):
+        return
+    with open(path, 'rb', buffering=0) as stream:
+        os.fsync(stream.fileno())
+        os.posix_fadvise(stream.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+
+
 def atomic_json(path: Path, value):
     temporary = path.with_name(path.name + '.pending')
     with temporary.open('w', encoding='utf-8') as stream:
@@ -304,6 +313,19 @@ class SnapshotStore:
         return stored/self.reclaim_rate+data/self.restore_rate + (
             delay if time.monotonic()-observed < 5 else 0)
 
+    def _promotion_estimate(self, record):
+        """Return bytes and seconds relevant to an SSD-to-memory promotion."""
+        stored = allocated(record.container)
+        cached = min(stored, file_resident_bytes(record.container)) if record.tier == 'ssd' else 0
+        uncached = max(0, stored-cached)
+        return dict(stored=stored, cached=cached, uncached=uncached,
+                    copy_seconds=stored/self.reclaim_rate,
+                    saved_seconds=uncached/self.restore_rate)
+
+    def _promotion_due(self, record, deadline):
+        estimate = self._promotion_estimate(record)
+        return deadline-time.monotonic() <= self._cost(estimate['stored'], record.data_bytes)
+
     @property
     def used(self):
         return self.workspace+sum(self.charges.values())
@@ -391,19 +413,23 @@ class SnapshotStore:
             if 2*(ALIGN+((size+BLOCK-1)//BLOCK*24+ALIGN-1)//ALIGN*ALIGN)+3*BLOCK > self.workspace:
                 raise ValueError('snapshot index exceeds codec workspace; increase shared capacity')
             key = uuid.uuid4().hex
-            # Small/soon-returning deltas avoid compression if memory fits.
+            # Unknown or safely distant returns use SSD. Memory is reserved for
+            # objects whose cold round trip no longer fits before their return.
             data = increment_bytes(path)
             upper = data+index_bytes(size)
             remaining = None if next_use is None else max(0., next_use-time.monotonic())
             raw = remaining is not None and remaining < self._cost(data, data)
             candidates = []
-            if raw and self._fits('shared_raw', upper, home_node):
-                candidates.append(('shared_raw', upper))
-            if next_use is not None:
+            cold_is_safe = remaining is None or remaining > self._cost(upper, data)
+            if cold_is_safe:
+                candidates.append(('ssd', upper))
+            else:
+                if raw and self._fits('shared_raw', upper, home_node):
+                    candidates.append(('shared_raw', upper))
                 candidates.extend([('shared_compressed', min(upper, self.headroom(),
                                        max(0, int(self.capacity*self.high)-self.used))),
-                                   ('local_compressed', min(upper, self._local_headroom(home_node)))])
-            candidates.append(('ssd', upper))
+                                   ('local_compressed', min(upper, self._local_headroom(home_node))),
+                                   ('ssd', upper)])
             for tier, limit in candidates:
                 if limit < index_bytes(size):
                     continue
@@ -414,6 +440,8 @@ class SnapshotStore:
                     record = ObjectRecord(key, str(target.resolve()), size, tier,
                                           'raw' if tier == 'shared_raw' else 'zstd', str(path.resolve()),
                                           home_node, next_use, data)
+                    if tier == 'ssd':
+                        release_file_cache(target)
                     # Publish representation before replacing staging data with its tag.
                     (self.registry/(key+'.lease')).touch()
                     atomic_json(self.registry/(key+'.json'), asdict(record))
@@ -428,7 +456,8 @@ class SnapshotStore:
             with path.open('r+b', buffering=0) as stream:
                 if lib.fallocate(stream.fileno(), 3, 0, size):
                     raise OSError(C.get_errno(), 'release committed staging pages')
-            if not tier.startswith('shared_') and next_use is not None:
+            if (not tier.startswith('shared_') and next_use is not None
+                    and self._promotion_due(record, next_use)):
                 self._promote(record, next_use)
             self.emit(dict(event='snapshot_object_committed', **asdict(record), shared_bytes=self.used))
             return record
@@ -457,6 +486,8 @@ class SnapshotStore:
                         self.native.copy(record.container, target, node)
                     else:
                         self.native.repack(record.container, target, tier != 'shared_raw', node)
+                    if tier == 'ssd':
+                        release_file_cache(target)
                     updated = replace(record, container=str(target.resolve()), tier=tier,
                                       encoding='raw' if tier == 'shared_raw' else 'zstd')
                     atomic_json(self.registry/(record.object_id+'.json'), asdict(updated))
@@ -522,8 +553,18 @@ class SnapshotStore:
 
     def _promote(self, record, deadline, *, deadlines=None, victims=None, blocked=None):
         import fcntl
-        amount = allocated(record.container)
+        estimate = self._promotion_estimate(record)
+        amount = estimate['stored']
         if amount > int(self.capacity*self.high)-self.workspace:
+            return False
+        if deadline-time.monotonic() > self._cost(amount, record.data_bytes):
+            return False
+        if record.tier == 'ssd' and estimate['saved_seconds'] <= estimate['copy_seconds']:
+            self.emit(dict(event='snapshot_promotion_skipped', object_id=record.object_id,
+                           reason='ssd_page_cache', cached_bytes=estimate['cached'],
+                           uncached_bytes=estimate['uncached'],
+                           copy_seconds=estimate['copy_seconds'],
+                           expected_saved_seconds=estimate['saved_seconds']))
             return False
         # Avoid displacing other snapshots for an object already in use.
         with (self.registry/(record.object_id+'.lease')).open('r+b') as lease:
@@ -546,7 +587,8 @@ class SnapshotStore:
             candidates = [(deadlines.get(r.object_id), r) for r in self.records.values()
                           if not r.tier.startswith('shared_')]
             blocked = set()
-            for deadline, record in sorted(candidates, key=lambda item: item[0] or float('inf')):
+            for deadline, record in sorted(candidates,
+                    key=lambda item: item[0] if item[0] is not None else float('inf')):
                 if deadline is not None:
                     self._promote(record, deadline, deadlines=deadlines, victims=victims, blocked=blocked)
             self.make_room(0, deadlines=deadlines)

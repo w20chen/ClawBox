@@ -1,7 +1,7 @@
 # Default Full1280 configuration with managed snapshots; see manifest.json for validation scope.
 # Python preload and SSH reuse are retained. Native-client/HTTP-pool candidates are absent from this main.
 kind: clawbox-baseline
-name: full1280-managed16-default-20261204
+name: full1280-managed16-unified-snapshot-20261205
 environment:
   runtime:
     template_id: tpl-b0a7d998b338482a83717d55
@@ -202,10 +202,21 @@ mechanisms:
     storage: tiered
     residency: next-use
   restore:
-    prewarm: 'off'
+    prewarm: eta
     prewarm_lead_seconds: 2.0
     promotion: 'off'
-    timing: null
+    timing:
+      initial_checkpoint_seconds: 2.0
+      initial_restore_seconds: 3.0
+      initial_queue_seconds: 0.0
+      admission_mode: queued
+      safety_margin_seconds: 0.5
+      minimum_released_seconds: 1.0
+      sample_window: 32
+      quantile: 0.9
+      max_concurrent_prewarms: 8
+      prewarm_memory_budget_mib: 32768
+      poll_interval_seconds: 0.1
   deployment:
     mode: managed
     resident_capacity_accounting: false

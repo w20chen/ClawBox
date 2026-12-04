@@ -4,9 +4,9 @@
   "workload": "workload.yaml",
   "host": "kunpeng",
   "clawbox_branch": "feat/unified-snapshot-policy",
-  "updated_date": "2026-12-04",
-  "clawbox_code_base_revision": "868eecb",
-  "clawbox_source": "feat/unified-snapshot-policy at the commit containing this manifest; idle private increments, native local restore, background access sampling and shared borrowing budget",
+  "updated_date": "2026-12-05",
+  "clawbox_code_base_revision": "eeff831",
+  "clawbox_source": "feat/unified-snapshot-policy at the commit containing this manifest; deadline-driven SSD placement, cache-aware promotion, adaptive ETA pre-restoration and shared borrowing budget",
   "native_baseline_source": "/data/clawbox-snapshot-benefit-20261130/CubeSandbox-page-rebase",
   "native_baseline_shim_sha256": "48931088966ba79f889d112bf9094942789ea6ca00d55727e20785fe5641c605",
   "native_source": "/data/clawbox-idle-snapshot-20261204/CubeSandbox",
@@ -30,9 +30,9 @@
   "host_frozen_inputs": "/data/clawbox-e2e-fastpath-20261203/inputs",
   "previous_host_frozen_inputs": "/home/weitianc/.config/clawbox/standards/full1280-main16-20261203",
   "host_template_inventory": "/home/weitianc/.config/clawbox/standards/e2e-final-20261203/template-retention-verification.json",
-  "qualification": "20261204 idle repair: standard CLI qualify succeeded for 16 sessions; 48 RAM-witness restores across three template shapes, two nodes, two roles and four tiers passed; borrowing/return and cleanup passed. Full1280 density/performance is not established.",
-  "snapshot_policy": "idle-private-increments-v2",
+  "qualification": "20261205 unified policy: standard CLI qualification passed with the selected 16-engine baseline, current managed snapshot library, real VM tier/restore probes, live borrow/return checks and verified cleanup. The attempted 16-session performance screen was stopped before run-state creation because its repeated qualification did not finish promptly; throughput benefit is not established.",
+  "snapshot_policy": "deadline-tiering-with-eta-prerestore-v1",
   "native_revision": "cc4e78883339e97257089156fe6058dafbc0a2c7",
-  "snapshot_library_sha256": "bee9000f413b806e6aeee3b9527cf69408a345117e7cf7540d4877df85b38ee0",
-  "qualification_receipt": "/data/clawbox-idle-snapshot-20261204/qualification.json"
+  "snapshot_library_sha256": "c592857d91d883ebddee8cd0f39bc05f4eee78268843049bbef6f7799236b2c1",
+  "qualification_receipt": "/data/clawbox-unified-policy-20261205/qualification.json"
 }
