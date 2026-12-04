@@ -142,6 +142,9 @@ class WarmSnapshotPool:
         self._expansion_reservations: dict[SnapshotKey, int] = {}
         self._borrow_reservations: dict[str, int] = {}
         self._cache_reservations: dict[str, int] = {}
+        self._physical_shared_cache = None
+        self._physical_shared_node = None
+        self._physical_shared_limit = None
         # A new rebind keeps its complete configured footprint charged until a
         # post-rebind parent-cgroup observation proves its physical residency.
         # Periodic accounting remains one O(1) aggregate update, not one NUMA
@@ -397,6 +400,10 @@ class WarmSnapshotPool:
             if settle_borrow is not None:
                 self._unobserved_borrows.discard(settle_borrow)
             excess = max(0, self._usage_locked() - self.capacity_bytes)
+            if self._physical_shared_cache is not None:
+                observation = self._physical_cache_observation_locked()
+                excess = max(excess, observation['physical_shared_used_bytes']
+                             - observation['physical_shared_limit_bytes'])
             self._changed.notify_all()
             return excess
 
@@ -988,6 +995,7 @@ class WarmSnapshotPool:
         with self._lock:
             self.refresh_managed_warm_layers(force=False)
             return {
+                **self._physical_cache_observation_locked(),
                 "reserved_bytes": sum(self._reservations.values()),
                 "expansion_reserved_bytes": sum(
                     self._expansion_reservations.values()
@@ -1010,6 +1018,7 @@ class WarmSnapshotPool:
         with self._lock:
             self.refresh_managed_warm_layers(force=False)
             return {
+                **self._physical_cache_observation_locked(),
                 "capacity_bytes": self.capacity_bytes,
                 "external_occupied_bytes": self.external_occupied_bytes,
                 "external_shared_live_bytes": self.external_shared_live_bytes,
@@ -1079,12 +1088,54 @@ class WarmSnapshotPool:
                 raise WarmCapacityError("WARM block cache exceeds available shared pool capacity")
             self._cache_reservations[owner] = amount
 
+    def enable_physical_shared_cache(self, cache, node, physical_limit_bytes):
+        """One physical-node total includes ordinary SSD cache and pinned pages.
+
+This mode is restricted to disk checkpoints without live NUMA borrowing. The
+reservation is a maximum pinned working set, not additional resident memory.
+"""
+        with self._lock:
+            if node is None or self._borrow_reservations or self._manifests:
+                raise ValueError('physical shared cache needs an explicit NUMA node and no WARM/borrow owners')
+            self._physical_shared_node = node
+            self._physical_shared_limit = physical_limit_bytes
+            self._physical_shared_cache = cache
+            if not self.physical_cache_fits():
+                self._physical_shared_cache = None
+                raise WarmCapacityError('shared NUMA physical occupancy plus pin budget exceeds shared_node_limit_mib; review the measured occupancy and configured ceiling')
+
+    def physical_cache_fits(self):
+        with self._lock:
+            if self._physical_shared_cache is None:
+                return True
+            observation = self._physical_cache_observation_locked()
+            return (observation['physical_shared_used_bytes']
+                    + sum(self._cache_reservations.values()) - observation['cache_pinned_bytes']
+                    <= observation['physical_shared_limit_bytes'])
+
+    def _physical_cache_observation_locked(self):
+        if self._physical_shared_cache is None:
+            return {}
+        from .memory import read_numa_meminfo
+        total, free = read_numa_meminfo(Path(
+            f'/sys/devices/system/node/node{self._physical_shared_node}/meminfo'))
+        if not 0 < self._physical_shared_limit <= total:
+            raise ValueError('shared_node_limit_mib must fit the actual shared NUMA node')
+        return dict(shared_accounting_basis='whole_numa_physical',
+                    physical_shared_used_bytes=total - free,
+                    physical_shared_limit_bytes=self._physical_shared_limit,
+                    cache_pinned_bytes=self._physical_shared_cache.used)
+
     def release_cache(self, owner: str) -> None:
         with self._changed:
             del self._cache_reservations[owner]
             self._changed.notify_all()
 
     def _usage_locked(self) -> int:
+        if self._physical_shared_cache is not None:
+            # Pin reservations and the whole-node physical ceiling are separate
+            # constraints. Never add page-cache occupancy to itself.
+            return sum(self._cache_reservations.values())
         return self.external_warm_bytes + sum(self._cache_reservations.values()) + self._borrow_charge_locked() + sum(self._reservations.values()) + sum(
             self._expansion_reservations.values()
         ) + self._committed_bytes_locked() + sum(

@@ -1043,6 +1043,109 @@ compare matching COLD generations. This gate intentionally changes when selected
 sessions checkpoint, so it isolates preparation/decompression from the demand
 path but is not production-throughput evidence.
 
+### Tool access history without a second page cache
+
+Use `tool_access` to learn pages referenced during Tool calls. The tracker arms
+Linux page-idle before returning admission and samples it after the SSH process
+has exited, before making the Tool reclaimable. It keeps the last few completed
+windows across snapshot generations. Overlapping calls on one Tool form one
+window. Runtime is not tracked by this mode; its preparations are skipped.
+
+`pinned_page_cache` retains the selected SSD file pages with read-only shared
+mappings and `mlock`, and verifies placement on the configured shared NUMA node.
+It creates no tmpfs copies or alternate RAM lineage. Restored VMs use the same
+inode pages through their ordinary private mappings; writes still use CoW.
+LRU eviction releases the lock and mapping. File-cache discard is advisory:
+still-resident pages continue to count against the physical node ceiling.
+
+Start from a copy of your baseline and keep its workload unchanged. Edit these
+fields, retaining the other environment and mechanism settings:
+
+```yaml
+environment:
+  resources:
+    snapshot_compression: none
+    base_template_cache: disabled
+mechanisms:
+  shared_memory:
+    borrow: 'off'
+  checkpoint:
+    storage: disk
+    residency: lru
+  restore:
+    promotion: 'off'
+    prewarm: 'off'
+execution:
+  snapshot_page_management:
+    mode: state_driven
+    candidate_source: tool_access
+    backend: pinned_page_cache
+    access_history_steps: 3
+    candidate_chunk_kib: 4
+    prefetch_merge_kib: 1024
+    prefetch_budget_mib: 64
+    per_vm_prefetch_mib: 32
+    max_inflight_mib: 64
+    max_ranges_per_vm: 8192
+    warm_cache_mib: 64
+    warm_cache_max_mappings: 4096
+    shared_node_limit_mib: 262144  # example only: review your actual node occupancy
+```
+
+`warm_cache_mib` is a reservation inside the existing WARM budget. Separately,
+`shared_node_limit_mib` is the maximum physical use of the **whole shared NUMA
+node**, including ordinary SSD page cache, pinned pages, kernel memory and other
+occupants. Pinned pages are counted once. Select this ceiling using the node's
+current `MemTotal` and `MemFree`, not its installed capacity alone:
+
+```bash
+grep -E 'MemTotal|MemFree' /sys/devices/system/node/node2/meminfo
+```
+
+Replace `node2` with `environment.resources.warm_numa_node`. Keep the same
+physical ceiling, compute budgets, CPU placement and workload across comparisons.
+If measured occupancy plus the unused pin reservation cannot fit, qualification
+fails with the capacity remedy; preparation skips when later pressure consumes
+that headroom. A physical ceiling breach fails the experiment.
+
+This mode requires a 4 KiB-page Linux host with `CONFIG_IDLE_PAGE_TRACKING`, root
+access to pagemap/kpageflags, `libnuma.so.1`, permission to lock/migrate pages and
+the existing native file-backed incremental restore. It does not support copy
+restore, compressed snapshots, peer SSD domains, live shared-memory borrowing or
+the separate template cache. Keep diagnostic `snapshot_page_profile` disabled.
+No kernel, Shim or guest-template rebuild is needed on a host meeting these
+prerequisites. Changing the mode requires a new run ID and fresh qualification;
+it requires no ClawTune retraining or host apply unless host prerequisites change.
+
+Save `CLAWBOX_NOFILE_LIMIT=65536` in your selected `machine.env` before using
+the wrapper in a fresh shell (the login hard limit must permit it).
+
+```bash
+bash scripts/clawbox --sudo experiment validate --baseline hotset-baseline.yaml --workload workload.yaml
+bash scripts/clawbox --sudo --output-root /data/hotset-check experiment qualify --baseline hotset-baseline.yaml --workload workload.yaml --concurrency 1 --receipt /data/hotset-check/qualification.json
+bash scripts/clawbox --sudo --output-root /data/hotset-runs experiment launch --baseline hotset-baseline.yaml --workload workload.yaml --run-id hotset-study-001 --qualification /data/hotset-check/qualification.json
+```
+
+Qualification checks known read-only and untouched guest pages, two incremental
+generations, restored contents, and identical physical pages in the keeper and
+VM mappings. It does not prove Full1280 throughput. Inspect
+`snapshot_tool_access.service_seconds` and `thread_cpu_seconds`: scanning runs on
+the Tool boundary and its cost must be included in results.
+
+For a matched retention control, change only `backend` to `page_cache`. With
+`tool_access`, that control selects and places the same hot pages but releases
+the lock after preparation, leaving normal Linux replacement enabled. Compare
+first-Tool latency, actual SSD I/O, physical memory and collection overhead;
+`read_bytes` here means newly resident file-cache bytes, not device I/O.
+`cache_copied_bytes: 0` and same-inode/PFN qualification distinguish this mode
+from the existing copied `warm_blocks` backend. Do not use global `drop_caches`.
+
+The access signal is conservative: shared physical aliases can inherit another
+VM's accesses, and a host compound page is tracked as one folio. A newly faulted
+or replaced page is included conservatively. These are real access-window
+observations, not exact per-VM instruction counts or 4 KiB heat within a hugepage.
+Unobserved VMs skip speculative preparation; there is no resident-page fallback.
+
 ### Expendable WARM blocks with learned restore footprints
 
 Use this mode when the experiment studies bounded DRAM caching separately from

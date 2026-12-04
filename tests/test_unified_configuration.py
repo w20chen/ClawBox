@@ -234,6 +234,37 @@ def test_page_preparation_allows_uncompressed_wait_tool_snapshots(compression):
     assert spec.policies[0].consumes_gpu_signals
 
 
+@pytest.mark.parametrize('invalid', [None, 'compressed', 'borrow', 'warm', 'promotion', 'no-ceiling'])
+def test_tool_access_configuration_enforces_cache_accounting_prerequisites(invalid):
+    b, w = documents()
+    b['inference'] = dict(backend='serving_sim', configuration=simulator_configuration())
+    b['mechanisms']['idle_reclaim'].update(policy='wait', scope='tool')
+    b['mechanisms']['shared_memory']['borrow'] = 'off'
+    b['mechanisms']['checkpoint'].update(storage='disk', residency='lru')
+    b['mechanisms']['restore']['promotion'] = 'off'
+    b['environment']['resources'].update(snapshot_compression='none', base_template_cache='disabled')
+    page = dict(candidate_source='tool_access', backend='pinned_page_cache',
+        candidate_chunk_kib=4, prefetch_budget_mib=128, shared_node_limit_mib=8192)
+    b['execution']['snapshot_page_management'] = page
+    if invalid == 'compressed':
+        b['environment']['resources']['snapshot_compression'] = 'zstd-page'
+    elif invalid == 'borrow':
+        b['mechanisms']['shared_memory']['borrow'] = 'hard'
+    elif invalid == 'warm':
+        b['mechanisms']['checkpoint']['storage'] = 'tiered'
+    elif invalid == 'promotion':
+        b['mechanisms']['restore']['promotion'] = 'if_fit'
+    elif invalid == 'no-ceiling':
+        del page['shared_node_limit_mib']
+    if invalid:
+        with pytest.raises(ValueError):
+            compile_pair(b, w)
+    else:
+        spec = compile_pair(b, w)
+        assert spec.execution.snapshot_page_management.backend == 'pinned_page_cache'
+        assert spec.resources.shared_memory_borrow_limit_mib is None
+
+
 def test_snapshot_checkpoint_gate_is_independent_of_page_preparation():
     b, w = documents()
     b['inference'] = dict(backend='serving_sim', configuration=simulator_configuration())

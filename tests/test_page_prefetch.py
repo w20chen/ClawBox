@@ -22,6 +22,8 @@ from clawbox.experiments.spec_types import SnapshotTier
 
 def _spec(**overrides):
     values = {
+        "backend": "page_cache",
+        "prefetch_merge_kib": None,
         "candidate_source": "shared_lineage",
         "io_workers": 1,
         "signal_max_age_seconds": 5.0,

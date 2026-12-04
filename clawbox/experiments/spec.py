@@ -592,8 +592,11 @@ class SnapshotPageManagementSpec(StrictFrozenModel):
     """Bounded snapshot preparation of authoritative shared-lineage ranges."""
 
     mode: Literal["gpu_event", "state_driven"] = "gpu_event"
-    candidate_source: Literal["shared_lineage", "restore_resident"] = "shared_lineage"
-    backend: Literal["page_cache", "warm_blocks"] = "page_cache"
+    candidate_source: Literal["shared_lineage", "restore_resident", "tool_access"] = "shared_lineage"
+    backend: Literal["page_cache", "warm_blocks", "pinned_page_cache"] = "page_cache"
+    access_history_steps: int = Field(default=3, ge=1, le=16)
+    warm_cache_max_mappings: int = Field(default=4096, ge=1, le=16384)
+    shared_node_limit_mib: int | None = Field(default=None, ge=1)
     warm_cache_mib: int = Field(default=1024, ge=1)
     warm_cache_vmm_binary: str | None = None
     observe_after_seconds: float = Field(default=1.0, gt=0, allow_inf_nan=False)
@@ -620,9 +623,13 @@ class SnapshotPageManagementSpec(StrictFrozenModel):
 
     @model_validator(mode="after")
     def valid_budgets(self):
+        if self.candidate_source == 'tool_access' and self.candidate_chunk_kib != 4:
+            raise ValueError('tool_access requires candidate_chunk_kib: 4; do not label unobserved neighboring pages hot')
+        if self.backend == 'pinned_page_cache' and self.candidate_source != 'tool_access':
+            raise ValueError('pinned_page_cache requires tool_access candidates')
         if self.prefetch_merge_kib is not None:
-            if self.backend != "page_cache" or self.candidate_source != "restore_resident":
-                raise ValueError("prefetch_merge_kib requires page_cache and restore_resident")
+            if self.backend not in {"page_cache", "pinned_page_cache"} or self.candidate_source not in {"restore_resident", "tool_access"}:
+                raise ValueError("prefetch_merge_kib requires page_cache/pinned_page_cache and a working set")
             if (self.prefetch_merge_kib % 4
                     or self.prefetch_merge_kib < self.candidate_chunk_kib
                     or self.prefetch_merge_kib > self.max_inflight_mib * 1024):
@@ -1432,6 +1439,23 @@ class ExperimentSpec(StrictFrozenModel):
                 raise ValueError('idle_page_reclaim requires idle snapshot reclaim, incremental-cow, local COLD storage and physical memory accounting; profiling, checkpoint gates and peer storage are unsupported')
         page_management = self.execution.snapshot_page_management
         if page_management is not None:
+            if page_management.candidate_source == 'tool_access':
+                if page_management.shared_node_limit_mib is None:
+                    raise ValueError('tool_access requires shared_node_limit_mib: an explicit whole-node physical limit, identical in cache comparison arms')
+                if (self.resources.snapshot_destination != 'cold'
+                        or self.resources.snapshot_compression != 'none'
+                        or self.resources.shared_memory_borrow_limit_mib
+                        or self.resources.base_template_cache != 'disabled'
+                        or self.resources.warm_numa_node is None
+                        or not self.resources.warm_memory_capacity_mib
+                        or self.resources.snapshot_scheduling_storage is not None
+                        or page_management.backend == 'warm_blocks'
+                        or any(p.snapshot_restore_promotion != 'off' for p in self.policies)):
+                    raise ValueError('tool_access requires disk checkpoints, compression=none, borrow=off, '
+                        'base_template_cache=disabled, a shared NUMA budget, promotion=off and local storage; '
+                        'use page_cache or pinned_page_cache')
+                if page_management.warm_cache_mib > self.resources.warm_memory_capacity_mib:
+                    raise ValueError('hot-page pin budget exceeds shared memory capacity')
             if page_management.backend == "warm_blocks":
                 if (self.resources.snapshot_destination != "cold"
                         or not self.resources.warm_snapshot_root

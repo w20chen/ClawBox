@@ -1,0 +1,266 @@
+"""Tool-window access history, separate from dirty and resident-page histories.
+
+Linux page-idle is a physical-page signal. Shared aliases conservatively inherit
+activity from any accessor; this is not per-VM instruction attribution. One
+controller owns arming, so overlapping tools cannot erase each other's evidence.
+"""
+from __future__ import annotations
+
+from collections import Counter, deque
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+from threading import RLock
+import time
+from weakref import WeakKeyDictionary
+
+import numpy as np
+
+from .page_access import (
+    PAGEMAP_PRESENT, PAGEMAP_PFN_MASK, _LineageRange, _PageIdleSegment,
+    _coalesce_scan_ranges, discover_virtual_ranges, validate_page_idle_host,
+)
+
+
+def template_layout(storage: Path, template: str):
+    """Read native GPA/file offsets, never infer GPA from file length or ISA."""
+    if Path(template).name != template or template in {'.', '..'}:
+        raise ValueError('invalid native template identity')
+    metadata = storage / 'snapshots' / template / 'metadata'
+    catalog = json.loads((metadata / 'catalog.json').read_text())
+    if catalog['snapshot_id'] != template or catalog['memory_kind'] != 'volume':
+        raise RuntimeError('tool access requires a native volume template catalog')
+    volume = catalog['memory_vol']
+    if Path(volume).name != volume:
+        raise RuntimeError('invalid native memory volume')
+    path = storage / 'objects' / 'volumes' / volume / volume
+    state = json.loads((metadata / 'snapshot/state.json').read_text())
+    memory = json.loads(state['snapshots']['memory-manager']['snapshot_data']
+                        ['memory-manager-section']['snapshot'])
+    ranges, offset = [], 0
+    for item in memory['memory_ranges']['data']:
+        length = int(item['length'])
+        ranges.append(_LineageRange(offset, offset + length, int(item['gpa'])))
+        offset += length
+    stat = path.stat()
+    if offset != stat.st_size or not ranges:
+        raise RuntimeError('native template memory ranges do not match RAM file')
+    return {(stat.st_dev, stat.st_ino): (0, path.name, 'template', ranges)}
+
+
+def scan_pages(ranges, proc_root: Path = Path('/proc')):
+    """Compact sorted (GPA, PFN) pairs; newly faulted/COW pages remain visible."""
+    page = os.sysconf('SC_PAGE_SIZE')
+    result = []
+    with ExitStack() as stack:
+        descriptors = {}
+        for item in _coalesce_scan_ranges(ranges):
+            if item.pid not in descriptors:
+                descriptors[item.pid] = stack.enter_context(
+                    (proc_root / str(item.pid) / 'pagemap').open('rb', buffering=0))
+            for start in range(0, item.length, 16 * 1024 * 1024):
+                size = min(16 * 1024 * 1024, item.length - start)
+                raw = os.pread(descriptors[item.pid].fileno(), size // page * 8,
+                               (item.hva + start) // page * 8)
+                if len(raw) != size // page * 8:
+                    raise RuntimeError('short pagemap read during tool access tracking')
+                values = np.frombuffer(raw, dtype='<u8')
+                indices = np.flatnonzero(values & np.uint64(PAGEMAP_PRESENT))
+                pfns = values[indices] & np.uint64(PAGEMAP_PFN_MASK)
+                if np.any(pfns == 0):
+                    raise RuntimeError('PFNs unavailable; tool access requires CAP_SYS_ADMIN')
+                result.append(np.column_stack((item.gpa + start + indices * page, pfns)))
+    if not result:
+        return np.empty((0, 2), dtype=np.uint64)
+    rows = np.concatenate(result).astype(np.uint64)
+    return rows[np.argsort(rows[:, 0])]
+
+
+class LinuxAccessBackend:
+    def __init__(self, storage: Path):
+        validate_page_idle_host()
+        if os.sysconf('SC_PAGE_SIZE') != 4096:
+            raise RuntimeError('tool access history currently requires 4 KiB host pages')
+        import fcntl
+        self.guard = open('/run/clawbox-tool-access.lock', 'a')
+        try:
+            fcntl.flock(self.guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self.guard.close()
+            raise RuntimeError('another tool-access tracker owns page-idle; finish that run first')
+        self.storage = storage
+        self.fd = None
+        try:
+            self.fd = os.open('/sys/kernel/mm/page_idle/bitmap', os.O_RDWR)
+            self.flags_fd = os.open('/proc/kpageflags', os.O_RDONLY)
+        except BaseException:
+            if self.fd is not None:
+                os.close(self.fd)
+            self.guard.close()
+            raise
+        self.compound_pages = 0
+
+    def scan(self, vm, cgroup):
+        snapshot = getattr(vm, '_replica_memory_path', None)
+        layout = None if snapshot else template_layout(self.storage, vm.template)
+        ranges, _ = discover_virtual_ranges(cgroup=Path(cgroup),
+            snapshot=Path(snapshot) if snapshot else Path('.'), layout=layout)
+        rows = scan_pages(ranges)
+        # page-idle tracks a compound page at its head, not its tail PFNs.
+        # Propagate a folio's access to all mapped base pages conservatively.
+        pfns = sorted(set(map(int, rows[:, 1])))
+        flags = _PageIdleSegment._read_words(self.flags_fd, pfns)
+        heads = {}
+        for pfn in pfns:
+            if pfn in heads:
+                continue
+            if not flags[pfn] & (1 << 16):  # KPF_COMPOUND_TAIL
+                heads[pfn] = pfn
+                continue
+            trail = [pfn]
+            cursor = pfn - 1
+            while cursor >= 0:
+                if cursor in heads:
+                    for tail in trail:
+                        heads[tail] = heads[cursor]
+                    break
+                if cursor not in flags:
+                    start = max(0, cursor - 511)
+                    flags.update(_PageIdleSegment._read_words(self.flags_fd, list(range(start, cursor + 1))))
+                if flags[cursor] & (1 << 15):  # KPF_COMPOUND_HEAD
+                    for tail in trail:
+                        heads[tail] = cursor
+                    heads[cursor] = cursor
+                    break
+                if not flags[cursor] & (1 << 16) or pfn - cursor > 262144:
+                    raise RuntimeError('compound-page topology changed during access scan; retry qualification on a stable host')
+                trail.append(cursor)
+                cursor -= 1
+            else:
+                raise RuntimeError('compound-page head is unavailable')
+        self.compound_pages = sum(heads[pfn] != pfn for pfn in map(int, rows[:, 1]))
+        rows[:, 1] = [heads[int(pfn)] for pfn in rows[:, 1]]
+        return rows
+
+    def arm(self, pfns):
+        _PageIdleSegment._arm_words(self.fd, _PageIdleSegment._word_masks(
+            (0, int(pfn)) for pfn in pfns))
+
+    def accessed(self, pfns):
+        words = _PageIdleSegment._read_words(self.fd, sorted({int(pfn) // 64 for pfn in pfns}))
+        return {int(pfn) for pfn in pfns
+                if not words[int(pfn) // 64] & (1 << (int(pfn) % 64))}
+
+    def close(self):
+        os.close(self.fd)
+        os.close(self.flags_fd)
+        self.guard.close()
+
+
+class ToolAccessHistory:
+    """Last N completed tool windows per VM; overlapping calls form one window.
+
+Armed PFNs are reference-counted across open windows. A second alias never
+re-arms an existing PFN, which would erase the first window's accesses.
+"""
+    def __init__(self, spec, emit, *, backend):
+        self.spec, self.emit, self.backend = spec, emit, backend
+        self._lock = RLock()
+        self._windows = {}
+        self._history = WeakKeyDictionary()
+        self._profiles = WeakKeyDictionary()
+        self._references = Counter()
+
+    def begin(self, vm, execution_id, cgroup):
+        if vm.role != 'tool':
+            return
+        started, cpu = time.monotonic(), time.thread_time()
+        with self._lock:
+            window = self._windows.get(vm)
+            if window is not None:
+                if execution_id in window['executions']:
+                    raise RuntimeError('duplicate tool access begin')
+                window['executions'].add(execution_id)
+                window['calls'] += 1
+                return
+            rows = self.backend.scan(vm, cgroup)
+            pfns = set(map(int, rows[:, 1]))
+            fresh = pfns - self._references.keys()
+            self.backend.arm(fresh)
+            self._references.update(pfns)
+            self._windows[vm] = dict(executions={execution_id}, calls=1,
+                rows=rows, pfns=pfns, cgroup=cgroup, generation=vm._generation,
+                started=started, begin_cpu=time.thread_time() - cpu,
+                begin_seconds=time.monotonic() - started)
+
+    def finish(self, vm, execution_id, *, cancelled=False):
+        started, cpu = time.monotonic(), time.thread_time()
+        with self._lock:
+            window = self._windows.get(vm)
+            if window is None or execution_id not in window['executions']:
+                if cancelled:
+                    return
+                raise RuntimeError('tool access completion has no matching begin')
+            window['executions'].remove(execution_id)
+            window['cancelled'] = window.get('cancelled', False) or cancelled
+            if window['executions']:
+                return
+            try:
+                if window['cancelled']:
+                    return
+                if vm._generation != window['generation'] or not vm.resident:
+                    raise RuntimeError('VM changed during a tool access window')
+                rows = self.backend.scan(vm, window['cgroup'])
+                previous = window['rows']
+                active = self.backend.accessed(set(map(int, rows[:, 1])) | window['pfns'])
+                old = dict((int(gpa), int(pfn)) for gpa, pfn in previous)
+                hot = {int(gpa) for gpa, pfn in rows
+                       if int(pfn) in active or old.get(int(gpa)) != int(pfn)}
+                # Retain evidence for pages evicted since the start as well.
+                hot.update(int(gpa) for gpa, pfn in previous if int(pfn) in active)
+                history = self._history.setdefault(vm, deque(maxlen=self.spec.access_history_steps))
+                history.append(frozenset(hot))
+                self._profiles[vm] = dict(Counter(gpa for step in history for gpa in step))
+                self.emit(dict(event='snapshot_tool_access', role=vm.role,
+                    sandbox_id=vm.sandbox_id, generation=vm._generation,
+                    metric='physical_page_referenced_during_tool_window',
+                    tracking_granularity='host_folio',
+                    compound_base_pages=getattr(self.backend, 'compound_pages', 0),
+                    shared_alias_attribution='conservative', tool_calls=window['calls'],
+                    history_windows=len(history), accessed_pages=len(hot),
+                    hot_pages=len(set().union(*history)), present_pages=len(rows),
+                    pagemap_record_bytes=previous.nbytes + rows.nbytes,
+                    service_seconds=window['begin_seconds'] + time.monotonic() - started,
+                    thread_cpu_seconds=window['begin_cpu'] + time.thread_time() - cpu))
+            finally:
+                del self._windows[vm]
+                self._references.subtract(window['pfns'])
+                self._references += Counter()  # remove zero entries
+
+    def profile(self, vm):
+        with self._lock:
+            return dict(self._profiles.get(vm, {}))
+
+    def score(self, vm, item):
+        with self._lock:
+            profile = self._profiles.get(vm, {})
+            return sum(profile.get(gpa, 0) for gpa in range(item.gpa, item.gpa + item.length, 4096))
+
+    def cancel(self, vm):
+        with self._lock:
+            window = self._windows.get(vm)
+            if window is not None:
+                for execution in tuple(window['executions']):
+                    self.finish(vm, execution, cancelled=True)
+
+    def check(self):
+        pass
+
+    def close(self):
+        with self._lock:
+            for vm in tuple(self._windows):
+                self.cancel(vm)
+            self._history.clear()
+            self._profiles.clear()
+            self.backend.close()

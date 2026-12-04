@@ -38,7 +38,7 @@ from .supervisor import ExperimentSupervisor, process_is_alive, process_identity
 from .worker import atomic_json, session_case_for, session_worker_count
 
 
-QUALIFICATION_SCHEMA_VERSION = 28
+QUALIFICATION_SCHEMA_VERSION = 29
 _TEMPLATE_PROBE_TRANSIENT_RETRY_LIMIT = 2
 _DEFAULT_QUALIFICATION_CASE_LIMIT = 16
 _DEFAULT_QUALIFICATION_SIMULATOR_CLUSTER_COUNT = 1
@@ -716,13 +716,22 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
     cache_proof = []
     merged_prefetch_proof = []
     page_reclaim_proof = []
+    hotset_proof = []
     try:
         page_spec = spec.execution.snapshot_page_management
         cache_required = page_spec is not None and page_spec.backend == 'warm_blocks'
-        merge_required = page_spec is not None and page_spec.prefetch_merge_kib is not None
+        hotset_required = page_spec is not None and page_spec.candidate_source == 'tool_access'
+        merge_required = page_spec is not None and page_spec.prefetch_merge_kib is not None and not hotset_required
         reclaim_spec = spec.execution.idle_page_reclaim
         ram_witness_required = bool(_peer_nodes or cache_required or merge_required or reclaim_spec is not None)
-        if cache_required:
+        if hotset_required:
+            from .page_prefetch import SnapshotPagePrefetchController
+            from .hotset_qualification import start_witness, sample_witness
+            page_controller = SnapshotPagePrefetchController(page_spec, emit=hotset_proof.append,
+                storage_root=spec.resources.cubelet_storage_root, pool=pool,
+                warm_node=spec.resources.warm_numa_node)
+            lifecycle.snapshot_page_controller = page_controller
+        elif cache_required:
             from .snapshot_cache import WarmBlockCache, validate_backend
             from .page_prefetch import SnapshotPagePrefetchController
             validate_backend(page_spec, Path(spec.resources.warm_snapshot_root), spec.resources.warm_numa_node)
@@ -742,6 +751,8 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
                 if vm is not None:
                     vm.snapshot_page_controller = page_controller
         lifecycle.start()
+        if hotset_required:
+            access_witness = start_witness(lifecycle)
         before = lifecycle.sandbox.commands.run("printf qualification-before", timeout=30)
         if before.exit_code or before.stdout != "qualification-before":
             raise RuntimeError("snapshot probe could not execute before checkpoint")
@@ -809,6 +820,9 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
 
         generations = 2 if spec.resources.snapshot_mechanism == "incremental-cow" else 1
         for generation in range(1, generations + 1):
+            if hotset_required:
+                hotset_proof.append(sample_witness(lifecycle, page_controller, access_witness,
+                    Path(spec.resources.local_memory_cgroup), f'before-checkpoint-{generation}'))
             if (cache_required or merge_required or reclaim_spec is not None) and runtime is not None and generation == 2:
                 mutation = runtime.sandbox.commands.run(
                     f'rm /tmp/clawbox-ram-witness; kill -USR2 {runtime_pid}; '
@@ -911,6 +925,13 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
                     'target': target.node_id, 'manifests': manifests, 'replicas': replicas,
                     'imports': imported, 'missing_target_rejection': missing_target_proof})
             isolation = nullcontext({})
+            if hotset_required:
+                from threading import Event
+                preparation = lifecycle.prepare_snapshot_pages(controller=page_controller, cancel=Event(),
+                    context={'request_id': probe_id, 'expected_generation': lifecycle._generation})
+                hotset_proof.append(dict(generation=generation, preparation=preparation))
+                if preparation.get('learned_selected_bytes', 0) <= 0:
+                    raise RuntimeError('hotset qualification prepared no observed Tool pages')
             if merge_required:
                 from threading import Event
                 for vm in (lifecycle, runtime):
@@ -963,6 +984,13 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
                 restore_probe(lifecycle, generation)
                 if lifecycle.sandbox.files.read("/tmp/clawbox-qualification-state") != marker:
                     raise RuntimeError(f"snapshot probe lost guest state after generation {generation}")
+                if hotset_required:
+                    hotset_proof.append(sample_witness(lifecycle, page_controller, access_witness,
+                        Path(spec.resources.local_memory_cgroup), f'after-restore-{generation}'))
+                    if page_controller.keeper is not None:
+                        from .hotset_qualification import verify_same_file_pages
+                        hotset_proof.append(verify_same_file_pages(lifecycle, page_controller.keeper,
+                            Path(spec.resources.local_memory_cgroup)))
                 if cache_required and generation == 1:
                     for vm in (lifecycle, runtime):
                         if vm is None:
@@ -1094,6 +1122,7 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
     atomic_json(artifact_root / 'warm-cache-proof.json', cache_proof)
     atomic_json(artifact_root / 'merged-prefetch-proof.json', merged_prefetch_proof)
     atomic_json(artifact_root / 'page-reclaim-proof.json', page_reclaim_proof)
+    atomic_json(artifact_root / 'tool-hotset-proof.json', hotset_proof)
     try:
         client.kill_owned_sandboxes(probe_id)
     except Exception as exc:
@@ -1119,6 +1148,7 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
         "pair_checkpoint_verified": bool(runtime is not None and primary_error is None),
         "pair_probe_eligibility": "known_idle_pair" if runtime is not None else None,
         "idle_page_reclaim_verified": bool(len(page_reclaim_proof) == 2 and primary_error is None),
+        "tool_access_hotset_verified": bool(hotset_proof and primary_error is None),
         "runtime_pid": runtime_pid,
         "runtime_timings": runtime.timings if runtime is not None else [],
         "placements": lifecycle.numa_borrower.placements if lifecycle.numa_borrower else [],
@@ -1157,6 +1187,7 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
         "pair_checkpoint_verified": bool(runtime is not None and primary_error is None),
         "pair_probe_eligibility": "known_idle_pair" if runtime is not None else None,
         "idle_page_reclaim_verified": len(page_reclaim_proof) == 2,
+        "tool_access_hotset_verified": bool(hotset_proof),
         "runtime_pid": runtime_pid,
         "runtime_timings": runtime.timings if runtime is not None else [],
         "placements": lifecycle.numa_borrower.placements if lifecycle.numa_borrower else [],
@@ -2269,6 +2300,9 @@ def design_probes(spec, probe, *, artifact_root):
         keys += ('snapshot_scheduling_storage',)
         identity = {key: resources[key] for key in keys}
         identity['snapshot_enabled'] = policy.reclamation.value == 'snapshot_pause'
+        identity['snapshot_page_management'] = (
+            child.execution.snapshot_page_management.model_dump(mode='json')
+            if child.execution.snapshot_page_management is not None else None)
         identity['cpu_qos_policy'] = child.execution.cpu_qos_policy
         identity['cpu_qos_group_idle'] = child.execution.cpu_qos_group_idle
         if child.execution.idle_page_reclaim is not None:

@@ -1001,17 +1001,20 @@ class WatermarkController:
         # overage as irrecoverable.
         external_warm = int(pool["external_warm_bytes"])
         shared_total = shared + snapshot_claim + external_warm
+        if pool.get('shared_accounting_basis') == 'whole_numa_physical':
+            shared_total = int(pool['physical_shared_used_bytes'])
         self.peak_local_bytes = max(self.peak_local_bytes, charged_local)
         self.peak_admission_bytes = max(self.peak_admission_bytes, local)
         self.peak_shared_live_bytes = max(self.peak_shared_live_bytes, shared)
         self.peak_combined_live_bytes = max(self.peak_combined_live_bytes, combined)
         self.peak_shared_total_bytes = max(self.peak_shared_total_bytes, shared_total)
-        if shared_total > int(pool["capacity_bytes"]):
+        shared_limit = int(pool.get('physical_shared_limit_bytes', pool['capacity_bytes']))
+        if shared_total > shared_limit:
             raise RuntimeError(
                 "shared NUMA physical capacity exceeded after spill: "
                 f"live={shared} snapshot_claim={snapshot_claim} "
                 f"external_warm={external_warm} "
-                f"capacity={pool['capacity_bytes']}"
+                f"capacity={shared_limit}"
             )
         self.high_overshoot_byte_seconds += max(0, local - self.high) * elapsed
         self.hard_overshoot_byte_seconds += max(0, local - self.hard) * elapsed
@@ -3094,6 +3097,8 @@ class ExperimentWorker:
                     )
                 page_prefetch = SnapshotPagePrefetchController(
                     arm.execution.snapshot_page_management, emit=events.write, cache=block_cache,
+                    storage_root=arm.resources.cubelet_storage_root,
+                    pool=snapshot_pool, warm_node=arm.resources.warm_numa_node,
                 )
                 events.write({
                     "event": "snapshot_page_management_initialized",
@@ -5249,6 +5254,10 @@ class ExperimentWorker:
                                         else locate_cgroup(route.sandbox_id, Path(arm.resources.local_memory_cgroup))))
                             host_sampler.start()
                             control_marks["sampler_start"] = time.monotonic()
+                            if page_prefetch is not None:
+                                page_prefetch.tool_begin(lifecycle, execution_id,
+                                    priority_domain.leaves[index, 'tool'] if priority_domain is not None
+                                    else locate_cgroup(route.sandbox_id, Path(arm.resources.local_memory_cgroup)))
                             if progress_control:
                                 progress_control.execution_admitted(session_id, execution_id,
                                                                     host_sampler.charge_baseline)
@@ -5264,6 +5273,8 @@ class ExperimentWorker:
                                 if execution_scope == "agent-tool":
                                     lifecycle.claim_first_tool_after_restore(execution_id)
                         except Exception as exc:
+                            if page_prefetch is not None:
+                                page_prefetch.tool_end(lifecycle, execution_id, cancelled=True)
                             progress_event('complete', execution_id)
                             with reservation_lock:
                                 pending_admissions.discard(execution_id)
@@ -5418,6 +5429,8 @@ class ExperimentWorker:
                                 "completion endpoint does not match its admission: "
                                 f"expected={expected_route!r} got={completion_route!r}"
                             )
+                        if page_prefetch is not None:
+                            page_prefetch.tool_end(lifecycle, execution_id)
                         active_reservations.pop(execution_id)
                         admitted_routes.pop(execution_id)
                         host_rss_samplers.pop(execution_id)
@@ -5508,6 +5521,8 @@ class ExperimentWorker:
                             )
                         local_amount, total_amount = reservation
                         host_sampler.stop()
+                        if page_prefetch is not None:
+                            page_prefetch.tool_end(lifecycle, execution_id, cancelled=True)
                         report = lifecycle.complete_first_tool_after_restore(
                             execution_id, tool_seconds=0.0,
                             status="admission_response_lost",

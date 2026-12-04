@@ -204,8 +204,10 @@ def _intersections(
 def discover_virtual_ranges(
     *, cgroup: Path, snapshot: Path, proc_root: Path = Path("/proc"),
     warm_root: Path | None = None, cold_root: Path | None = None,
+    layout=None,
 ) -> tuple[list[_VirtualRange], list[int]]:
-    layout = _lineage_layout(snapshot, warm_root=warm_root, cold_root=cold_root)
+    if layout is None:
+        layout = _lineage_layout(snapshot, warm_root=warm_root, cold_root=cold_root)
     starts_by_inode = {key: [item.file_offset for item in value[3]] for key, value in layout.items()}
     try:
         pids = sorted({int(value) for value in (cgroup / "cgroup.procs").read_text().split()})

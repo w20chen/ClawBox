@@ -1069,7 +1069,7 @@ Fields below are under baseline `execution` except the rows explicitly prefixed
 | `snapshot_page_profile` | `null` | Linux-only, root-only page-idle profiling for explicitly listed `case_ids`; keep disabled in throughput runs. `roles` selects Runtime and/or Tool, `interval_seconds` is the sampling-window width, and `max_windows_per_generation` is at most 65535. The metric is windows in which a present 4 KiB GPA page was referenced, not memory-instruction count. Exact per-page counts are compressed under `page-access/`; aggregate window records remain small. Requires `CONFIG_IDLE_PAGE_TRACKING=y`, readable `/proc/<pid>/pagemap`, incremental-COW lazy restore, and a new run ID; no image rebuild or retraining. |
 | `snapshot_page_profile.force_model_wait_checkpoints` | `false` | Profiling-only control that checkpoints the selected single-session case at real simulator-backed model waits through the ordinary pair lifecycle. `checkpoint_tiers` supplies the finite per-generation `warm`/`cold` sequence; after it is exhausted, only normal policy checkpoints remain. This changes snapshot timing and is not throughput evidence. |
 | `snapshot_checkpoint_gate` | `null` | Evaluation-only matched-mechanism gate. `case_ids` selects workload cases and `checkpoint_tiers` supplies one finite WARM/COLD destination per generation. At each selected case's real model-wait boundary, both Runtime and Tool are checkpointed through the ordinary pair lifecycle. Use the identical value in control and preparation arms so checkpoint/restore populations match; this intentionally changes workload timing and proves only the isolated source of benefit, not production-policy throughput. Requires `serving_sim`, `agent_and_tool` snapshot pause, incremental-CoW, and a new run ID. |
-| `snapshot_page_management` | `null` | Optional COLD snapshot preparation. `mode: gpu_event` preserves event-only submission using `trigger_event` (`queued`, `prefill_start`, default `prefill_start`). `mode: state_driven` latches accepted role boundaries and rechecks after checkpoint commit; each role/request/generation submits at most once. Requires serving_sim, snapshot pause and tiered/COLD incremental-COW storage. Wait/GPU reclaim, either scope, and compressed/uncompressed storage are supported. A new run ID is required; no image rebuild or host apply. |
+| `snapshot_page_management` | `null` | Optional COLD snapshot preparation. `mode: gpu_event` preserves event-only submission using `trigger_event` (`queued`, `prefill_start`, default `prefill_start`). `mode: state_driven` latches accepted role boundaries and rechecks after checkpoint commit; each role/request/generation submits at most once. Requires serving_sim, snapshot pause and tiered/COLD incremental-COW storage. Wait/GPU reclaim and either scope are supported; `tool_access` requires uncompressed storage (see below). A new run ID is required; no image rebuild or host apply. |
 | `snapshot_page_management.runtime_trigger_event`, `.tool_trigger_event` | `prefill_start`, `first_token` | Used only in `state_driven` mode. Both accept `queued`, `prefill_start`, `first_token`; Tool also accepts `disabled`. These are actual phase boundaries, not response ETAs. A boundary remains latched while its model wait is active. Model completion, selected full-VM prewarm and session cleanup cancel preparation; Tool admission also cancels Tool preparation. |
 | `snapshot_page_management.candidate_source` | `shared_lineage` | `shared_lineage` uses authoritative ranges (page-cache backend batches shared waiters per byte). `restore_resident` learns a post-restore present-PTE footprint for each VM lifecycle, reuses it across that VM's generations, and selects authoritative guest blocks from the current generation. Unobserved VMs bootstrap from lineage; unrelated VMs never inherit a GPA footprint merely because they share a template. Presence is a footprint estimate, not access frequency; overwritten ancestor pages are excluded. |
 | `snapshot_page_management.backend` | `page_cache` | `page_cache` performs bounded reads into Linux page cache. `warm_blocks` creates immutable tmpfs block copies and maps them privately during native restore. COLD lineage stays authoritative, including for subsequent dirty checkpoints. Requires explicit COLD checkpoint destination (`checkpoint.storage: disk`), `restore.promotion: off`, a configured 4 KiB-page Linux WARM NUMA tmpfs with `noswap`, and the patched native Shim. Rebuild/install the Shim once; no guest image rebuild or retraining. New run ID required. |
@@ -1080,8 +1080,33 @@ Fields below are under baseline `execution` except the rows explicitly prefixed
 | `snapshot_page_management.prefetch_budget_mib` | required | Arm-wide concurrent preparation budget and upper bound for `max_inflight_mib`. `per_vm_prefetch_mib` defaults to 32 MiB; `max_inflight_mib` to 128 MiB; `io_workers` to 2; `candidate_chunk_kib` to 128 KiB; `batch_window_milliseconds` to 25 ms; `prefetch_bandwidth_mib_s` to 256 MiB/s; `max_ranges_per_vm` to 512; and `signal_max_age_seconds` to 5 seconds. The worker emits one aggregate record per VM/request with batch waiters, authoritative/stale-version bytes, selected/covered bytes, leader-only physical read bytes, expansion time, cancellation, and errors. |
 
 Prefetch `physical_read_bytes` counts deduplicated application reads, including
-page-cache hits; it does not measure SSD block-device traffic. Linux owns cache
-replacement. Include cache charges in the same total memory budget across arms.
+page-cache hits; it does not measure SSD block-device traffic. Linux owns replacement of unpinned pages; `pinned_page_cache` adds bounded retention (see below). Include cache charges in the same total memory budget across arms.
+
+Additional access-history controls under `execution.snapshot_page_management`:
+
+| Field/value | Default | Meaning |
+| --- | --- | --- |
+| `candidate_source: tool_access` | opt-in | Tool-boundary page-idle history in GPA space, retained across generations. Read accesses count independently of dirty bits. Shared aliases and compound-page tails use conservative host-folio attribution; newly faulted/replaced pages are included. Unobserved VMs and Runtime skip preparation. Requires `candidate_chunk_kib: 4`, Linux 4 KiB pages, root pagemap/kpageflags/page-idle access and native file-backed restore. |
+| `access_history_steps` | 3 | Keep the union of the last 1–16 completed Tool windows. Concurrent calls on one Tool form one window; cancelled windows do not train the history. |
+| `backend: pinned_page_cache` | opt-in | Retain the same SSD inode pages using read-only shared mappings and `mlock`; verify shared-NUMA placement. No tmpfs copy, alternate manifest or selective decompression. LRU unpins pages safely even while VMs map them. `warm_cache_mib` bounds pins and is reserved from the existing WARM pool. |
+| `warm_cache_max_mappings` | 4096 | Maximum 1–16384 cache extents; LRU eviction also bounds mapping metadata and VMA use. Mapping creation closes its file descriptor immediately. |
+| `shared_node_limit_mib` | required for `tool_access` | Explicit whole-shared-NUMA physical-use ceiling in MiB, including normal page cache and unrelated occupants. Must fit detected node capacity and current usage plus unused pin allowance. Keep identical across comparison arms. It is separate from the WARM pool's pin reservation; do not add pinned pages again to physical use. |
+
+`tool_access` currently requires `checkpoint.storage: disk`,
+`snapshot_compression: none`, `shared_memory.borrow: off`,
+`base_template_cache: disabled`, `restore.promotion: off`, local storage and an
+explicit shared NUMA budget. It supports `page_cache` or `pinned_page_cache`.
+`prefetch_merge_kib` also works with this source/backend: merge only selected
+contiguous GPAs with contiguous offsets in the same authoritative layer.
+For this source, `page_cache` uses the same placement/preparation as the pinned
+backend but unlocks immediately afterward, providing a retention control.
+Both report `preparation_io_metric: newly_resident_file_cache_bytes`; this is
+not an SSD I/O counter. Retention eviction issues only per-range advisory
+discard, and still-resident pages stay in the physical accounting.
+The existing baseline and copied-block backend are unchanged. Use a new run ID
+and fresh qualification; no image/host binary rebuild or retraining is required
+when the Linux prerequisites already hold. See the guide's
+[access-history walkthrough](guide.md#tool-access-history-without-a-second-page-cache).
 
 Creation retry uses backoff and releases lifecycle slots while waiting. Ambiguous
 HTTP failures use ownership reconciliation rather than blindly creating another

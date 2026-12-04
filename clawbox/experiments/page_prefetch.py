@@ -418,14 +418,46 @@ class SnapshotPagePrefetchController:
     """Arm-wide bounded executor for shared-lineage page preparation."""
 
     def __init__(self, spec: Any, *, emit: Callable[[Mapping[str, Any]], None],
-                 cache: Any = None) -> None:
+                 cache: Any = None, storage_root=None, pool=None, warm_node=None,
+                 access_backend=None) -> None:
         self.spec = spec
         self.emit = emit
         self.cache = cache
+        self.keeper = None
+        self._shared_node = warm_node
+        self._shared_pool = pool
         self.working_set = None
         if spec.candidate_source == "restore_resident":
             from .snapshot_working_set import RestoreWorkingSet
             self.working_set = RestoreWorkingSet(spec, emit)
+        if spec.candidate_source == 'tool_access':
+            from .tool_access import ToolAccessHistory, LinuxAccessBackend
+            if access_backend is None:
+                if storage_root is None:
+                    raise ValueError('tool_access needs the native Cube storage root')
+                access_backend = LinuxAccessBackend(Path(storage_root) / 'xfs')
+            self.working_set = ToolAccessHistory(spec, emit, backend=access_backend)
+            if spec.backend == 'page_cache' and pool is not None:
+                from types import SimpleNamespace
+                try:
+                    pool.enable_physical_shared_cache(SimpleNamespace(used=0), warm_node,
+                        spec.shared_node_limit_mib * MIB)
+                except BaseException:
+                    self.working_set.close()
+                    raise
+        if spec.backend == 'pinned_page_cache':
+            from .pinned_cache import PinnedPageCache
+            try:
+                self.keeper = PinnedPageCache(spec.warm_cache_mib * MIB, warm_node, pool,
+                    max_mappings=spec.warm_cache_max_mappings)
+                pool.enable_physical_shared_cache(self.keeper, warm_node,
+                    spec.shared_node_limit_mib * MIB)
+            except BaseException:
+                if self.keeper is not None:
+                    self.keeper.close()
+                if self.working_set is not None:
+                    self.working_set.close()
+                raise
         self._executor = ThreadPoolExecutor(
             max_workers=spec.io_workers, thread_name_prefix="snapshot-page-prefetch",
         )
@@ -604,9 +636,11 @@ class SnapshotPagePrefetchController:
 
     def prefetch_snapshot(self, snapshot: Path, role: str, cancel: Event, *, vm=None) -> dict[str, Any]:
         del role  # Deliberately independent of task and VM role.
+        filter_profile = (self.spec.prefetch_merge_kib is not None
+                          or self.spec.candidate_source == 'tool_access')
         profile = (self.working_set.profile(vm) if self.working_set is not None
-                   and self.spec.prefetch_merge_kib is not None else {})
-        if self.working_set is not None and self.spec.prefetch_merge_kib is not None and not profile:
+                   and filter_profile else {})
+        if self.working_set is not None and filter_profile and not profile:
             return dict(status='skipped', reason='working_set_unobserved',
                         selected_bytes=0, read_bytes=0, selected_range_count=0,
                         prepared_io_range_count=0, working_set_bootstrap=True,
@@ -691,12 +725,42 @@ class SnapshotPagePrefetchController:
                 break
             if selected_bytes + item.length > self.spec.per_vm_prefetch_mib * MIB:
                 continue
-            if self.cache is not None:
+            if self.keeper is not None:
+                if not self._throttle(item.length, cancelled=cancel.is_set):
+                    break
+                if not self._reserve_io(item.length):
+                    break
+                try:
+                    held = self.keeper.hold(item)
+                finally:
+                    self._release_io(item.length)
+                if held is None:
+                    continue
+                hit_bytes += item.length if held['hit'] else 0
+                # This is newly resident cache data, not a physical SSD I/O count.
+                read_bytes += item.length - held['resident_before_bytes']
+            elif self.cache is not None:
                 entry, hit = self.cache.add(snapshot, item, read)
                 if entry is None:
                     continue
                 entries.append(entry)
                 hit_bytes += item.length if hit else 0
+            elif self.spec.candidate_source == 'tool_access':
+                # Matched unpinned control: same selected bytes, placement and
+                # preparation, but Linux can reclaim them immediately afterward.
+                from .pinned_cache import FileMapping
+                if (self._shared_pool is not None and not self._shared_pool.physical_cache_fits()
+                        or not self._throttle(item.length, cancelled=cancel.is_set)
+                        or not self._reserve_io(item.length)):
+                    break
+                try:
+                    mapping = FileMapping(item.path, item.offset, item.length, self._shared_node)
+                    try:
+                        read_bytes += item.length - mapping.resident_before
+                    finally:
+                        mapping.close(discard=False)
+                finally:
+                    self._release_io(item.length)
             elif read(item) is None:
                 break
             selected_bytes += item.length
@@ -713,11 +777,22 @@ class SnapshotPagePrefetchController:
                 "learned_selected_bytes": learned_bytes,
                 "working_set_scope": "vm_lifecycle" if self.working_set else None,
                 "working_set_bootstrap": not metrics.get('profile_filtered_candidates', False) and not any(scores.values()),
+                "preparation_io_metric": ('newly_resident_file_cache_bytes'
+                    if self.spec.candidate_source == 'tool_access' else 'buffered_read_bytes'),
                 "cancelled_for_demand": cancel.is_set(),
-                **(self.cache.metrics() if self.cache else {})}
+                **(self.cache.metrics() if self.cache else {}),
+                **(self.keeper.metrics() if self.keeper else {})}
+
+    def tool_begin(self, vm, execution_id, cgroup):
+        if self.spec.candidate_source == 'tool_access':
+            self.working_set.begin(vm, execution_id, cgroup)
+
+    def tool_end(self, vm, execution_id, *, cancelled=False):
+        if self.spec.candidate_source == 'tool_access':
+            self.working_set.finish(vm, execution_id, cancelled=cancelled)
 
     def restored(self, vm, cgroup, snapshot):
-        if self.working_set is not None:
+        if self.working_set is not None and self.spec.candidate_source != 'tool_access':
             if cgroup is None or snapshot is None:
                 raise RuntimeError("restore footprint requires verified cgroup and snapshot path")
             self.working_set.schedule(vm, cgroup, snapshot)
@@ -833,7 +908,7 @@ class SnapshotPagePrefetchController:
     def metrics(self) -> dict[str, Any]:
         # Cache admission holds its lock while acquiring the I/O budget. Never
         # invert that order from the periodic metrics thread.
-        cache_metrics = self.cache.metrics() if self.cache else {}
+        cache_metrics = self.cache.metrics() if self.cache else (self.keeper.metrics() if self.keeper else {})
         with self._lock:
             return {
                 "candidate_source": self.spec.candidate_source,
@@ -865,3 +940,5 @@ class SnapshotPagePrefetchController:
             self.working_set.close()
         if wait and self.cache is not None:
             self.cache.close()
+        if wait and self.keeper is not None:
+            self.keeper.close()
