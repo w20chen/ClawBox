@@ -933,7 +933,10 @@ class PressureControlSpec(StrictFrozenModel):
 class ManagedSnapshotSpec(StrictFrozenModel):
     """One direct-I/O block-store policy; capacities are actual DRAM budgets."""
     library: str = '/usr/local/lib/clawbox/libclawbox-snapshot.so'
+    template_cache_root: str | None = None
+    service_workers: int = Field(default=16, ge=1, le=64)
     access_sample_every: int = Field(default=8, ge=1)
+    access_sample_pages: int = Field(default=4096, ge=1)
     hot_prefetch_mib: int = Field(default=64, ge=0)
     local_compressed_mib: int = Field(default=256, ge=0)
     local_root: str = '/dev/shm'

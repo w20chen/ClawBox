@@ -11,7 +11,7 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
-from threading import RLock
+from threading import RLock, local
 import time
 from weakref import WeakKeyDictionary
 
@@ -80,7 +80,7 @@ def scan_pages(ranges, proc_root: Path = Path('/proc')):
 
 
 class LinuxAccessBackend:
-    def __init__(self, storage: Path):
+    def __init__(self, storage: Path, max_pages=None):
         validate_page_idle_host()
         if os.sysconf('SC_PAGE_SIZE') != 4096:
             raise RuntimeError('tool access history currently requires 4 KiB host pages')
@@ -101,14 +101,33 @@ class LinuxAccessBackend:
                 os.close(self.fd)
             self.guard.close()
             raise
-        self.compound_pages = 0
+        self.max_pages = max_pages
+        self.layouts = {}
+        self._stats = local()
+
+    @property
+    def compound_pages(self):
+        return getattr(self._stats, 'compound_pages', 0)
+
+    @property
+    def resident_pages(self):
+        return getattr(self._stats, 'resident_pages', 0)
 
     def scan(self, vm, cgroup):
         snapshot = getattr(vm, '_replica_memory_path', None)
-        layout = None if snapshot else template_layout(self.storage, vm.template)
+        if not snapshot and vm.template not in self.layouts:
+            self.layouts[vm.template] = template_layout(self.storage, vm.template)
+        layout = None if snapshot else self.layouts[vm.template]
         ranges, _ = discover_virtual_ranges(cgroup=Path(cgroup),
             snapshot=Path(snapshot) if snapshot else Path('.'), layout=layout)
         rows = scan_pages(ranges)
+        self._stats.resident_pages = len(rows)
+        if self.max_pages and len(rows) > self.max_pages:
+            # Stable GPA hash sampling: begin/end select the same existing
+            # addresses without arming every physical page of every VM.
+            ranks = (rows[:, 0]//4096)*np.uint64(11400714819323198485)
+            selected = np.argpartition(ranks, self.max_pages-1)[:self.max_pages]
+            rows = rows[np.sort(selected)].copy()
         # page-idle tracks a compound page at its head, not its tail PFNs.
         # Propagate a folio's access to all mapped base pages conservatively.
         pfns = sorted(set(map(int, rows[:, 1])))
@@ -141,7 +160,7 @@ class LinuxAccessBackend:
                 cursor -= 1
             else:
                 raise RuntimeError('compound-page head is unavailable')
-        self.compound_pages = sum(heads[pfn] != pfn for pfn in map(int, rows[:, 1]))
+        self._stats.compound_pages = sum(heads[pfn] != pfn for pfn in map(int, rows[:, 1]))
         rows[:, 1] = [heads[int(pfn)] for pfn in rows[:, 1]]
         return rows
 
@@ -166,7 +185,7 @@ class ToolAccessHistory:
 Armed PFNs are reference-counted across open windows. A second alias never
 re-arms an existing PFN, which would erase the first window's accesses.
 """
-    def __init__(self, spec, emit, *, backend):
+    def __init__(self, spec, emit, *, backend, on_sample=None):
         self.spec, self.emit, self.backend = spec, emit, backend
         self._lock = RLock()
         self._windows = {}
@@ -174,51 +193,61 @@ re-arms an existing PFN, which would erase the first window's accesses.
         self._profiles = WeakKeyDictionary()
         self._references = Counter()
         self._sample_windows = WeakKeyDictionary()
+        self._vm_locks = WeakKeyDictionary()
+        self.on_sample = on_sample
+
+    def _vm_lock(self, vm):
+        with self._lock:
+            return self._vm_locks.setdefault(vm, RLock())
 
     def begin(self, vm, execution_id, cgroup):
         if vm.role != 'tool':
             return
         started, cpu = time.monotonic(), time.thread_time()
-        with self._lock:
-            window = self._windows.get(vm)
-            if window is not None:
-                if execution_id in window['executions']:
-                    raise RuntimeError('duplicate tool access begin')
-                window['executions'].add(execution_id)
-                window['calls'] += 1
-                return
-            generation, count = self._sample_windows.get(vm, (-1, 0))
-            if generation != vm._generation:
-                count = 0
-            self._sample_windows[vm] = (vm._generation, count+1)
-            if count % getattr(self.spec, 'access_sample_every', 1):
-                self._windows[vm] = dict(executions={execution_id}, calls=1, skipped=True)
-                return
+        with self._vm_lock(vm):
+            with self._lock:
+                window = self._windows.get(vm)
+                if window is not None:
+                    if execution_id in window['executions']:
+                        raise RuntimeError('duplicate tool access begin')
+                    window['executions'].add(execution_id)
+                    window['calls'] += 1
+                    return
+                generation, count = self._sample_windows.get(vm, (-1, 0))
+                if generation != vm._generation:
+                    count = 0
+                self._sample_windows[vm] = (vm._generation, count+1)
+                if count % getattr(self.spec, 'access_sample_every', 1):
+                    self._windows[vm] = dict(executions={execution_id}, calls=1, skipped=True)
+                    return
             rows = self.backend.scan(vm, cgroup)
             pfns = set(map(int, rows[:, 1]))
-            fresh = pfns - self._references.keys()
-            self.backend.arm(fresh)
-            self._references.update(pfns)
-            self._windows[vm] = dict(executions={execution_id}, calls=1,
-                rows=rows, pfns=pfns, cgroup=cgroup, generation=vm._generation,
-                started=started, begin_cpu=time.thread_time() - cpu,
-                begin_seconds=time.monotonic() - started)
+            with self._lock:
+                fresh = pfns - self._references.keys()
+                self.backend.arm(fresh)
+                self._references.update(pfns)
+                self._windows[vm] = dict(executions={execution_id}, calls=1,
+                    rows=rows, pfns=pfns, cgroup=cgroup, generation=vm._generation,
+                    started=started, begin_cpu=time.thread_time()-cpu,
+                    begin_seconds=time.monotonic()-started)
 
     def finish(self, vm, execution_id, *, cancelled=False):
         started, cpu = time.monotonic(), time.thread_time()
-        with self._lock:
-            window = self._windows.get(vm)
-            if window is None or execution_id not in window['executions']:
-                if cancelled:
+        with self._vm_lock(vm):
+            with self._lock:
+                window = self._windows.get(vm)
+                if window is None or execution_id not in window['executions']:
+                    if cancelled:
+                        return
+                    raise RuntimeError('tool access completion has no matching begin')
+                window['executions'].remove(execution_id)
+                window['cancelled'] = window.get('cancelled', False) or cancelled
+                if window['executions']:
                     return
-                raise RuntimeError('tool access completion has no matching begin')
-            window['executions'].remove(execution_id)
-            window['cancelled'] = window.get('cancelled', False) or cancelled
-            if window['executions']:
-                return
-            if window.get('skipped'):
-                del self._windows[vm]
-                return
+                if window.get('skipped'):
+                    del self._windows[vm]
+                    return
+            hot = None
             try:
                 if window['cancelled']:
                     return
@@ -226,30 +255,35 @@ re-arms an existing PFN, which would erase the first window's accesses.
                     raise RuntimeError('VM changed during a tool access window')
                 rows = self.backend.scan(vm, window['cgroup'])
                 previous = window['rows']
-                active = self.backend.accessed(set(map(int, rows[:, 1])) | window['pfns'])
-                old = dict((int(gpa), int(pfn)) for gpa, pfn in previous)
-                hot = {int(gpa) for gpa, pfn in rows
-                       if int(pfn) in active or old.get(int(gpa)) != int(pfn)}
-                # Retain evidence for pages evicted since the start as well.
-                hot.update(int(gpa) for gpa, pfn in previous if int(pfn) in active)
-                history = self._history.setdefault(vm, deque(maxlen=self.spec.access_history_steps))
-                history.append(frozenset(hot))
-                self._profiles[vm] = dict(Counter(gpa for step in history for gpa in step))
-                self.emit(dict(event='snapshot_tool_access', role=vm.role,
-                    sandbox_id=vm.sandbox_id, generation=vm._generation,
-                    metric='physical_page_referenced_during_tool_window',
-                    tracking_granularity='host_folio',
-                    compound_base_pages=getattr(self.backend, 'compound_pages', 0),
-                    shared_alias_attribution='conservative', tool_calls=window['calls'],
-                    history_windows=len(history), accessed_pages=len(hot),
-                    hot_pages=len(set().union(*history)), present_pages=len(rows),
-                    pagemap_record_bytes=previous.nbytes + rows.nbytes,
-                    service_seconds=window['begin_seconds'] + time.monotonic() - started,
-                    thread_cpu_seconds=window['begin_cpu'] + time.thread_time() - cpu))
+                with self._lock:
+                    active = self.backend.accessed(set(map(int, rows[:, 1])) | window['pfns'])
+                    old = dict((int(gpa), int(pfn)) for gpa, pfn in previous)
+                    hot = {int(gpa) for gpa, pfn in rows
+                           if int(pfn) in active or old.get(int(gpa)) != int(pfn)}
+                    hot.update(int(gpa) for gpa, pfn in previous if int(pfn) in active)
+                    history = self._history.setdefault(vm, deque(maxlen=self.spec.access_history_steps))
+                    history.append(frozenset(hot))
+                    self._profiles[vm] = dict(Counter(gpa for step in history for gpa in step))
+                    self.emit(dict(event='snapshot_tool_access', role=vm.role,
+                        sandbox_id=vm.sandbox_id, generation=vm._generation,
+                        metric='physical_page_referenced_during_tool_window',
+                        tracking_granularity='sampled_host_folio',
+                        compound_base_pages=getattr(self.backend, 'compound_pages', 0),
+                        shared_alias_attribution='conservative', tool_calls=window['calls'],
+                        history_windows=len(history), accessed_pages=len(hot),
+                        hot_pages=len(set().union(*history)),
+                        present_pages=getattr(self.backend, 'resident_pages', len(rows)),
+                        sampled_present_pages=len(rows),
+                        pagemap_record_bytes=previous.nbytes+rows.nbytes,
+                        service_seconds=window['begin_seconds']+time.monotonic()-started,
+                        thread_cpu_seconds=window['begin_cpu']+time.thread_time()-cpu))
             finally:
-                del self._windows[vm]
-                self._references.subtract(window['pfns'])
-                self._references += Counter()  # remove zero entries
+                with self._lock:
+                    del self._windows[vm]
+                    self._references.subtract(window['pfns'])
+                    self._references += Counter()
+            if self.on_sample is not None and hot is not None:
+                self.on_sample(vm, hot)
 
     def profile(self, vm):
         with self._lock:
@@ -261,19 +295,22 @@ re-arms an existing PFN, which would erase the first window's accesses.
             return sum(profile.get(gpa, 0) for gpa in range(item.gpa, item.gpa + item.length, 4096))
 
     def cancel(self, vm):
-        with self._lock:
-            window = self._windows.get(vm)
-            if window is not None:
-                for execution in tuple(window['executions']):
-                    self.finish(vm, execution, cancelled=True)
+        with self._vm_lock(vm):
+            with self._lock:
+                window = self._windows.get(vm)
+                executions = tuple(window['executions']) if window else ()
+            for execution in executions:
+                self.finish(vm, execution, cancelled=True)
 
     def check(self):
         pass
 
     def close(self):
         with self._lock:
-            for vm in tuple(self._windows):
-                self.cancel(vm)
+            vms = tuple(self._windows)
+        for vm in vms:
+            self.cancel(vm)
+        with self._lock:
             self._history.clear()
             self._profiles.clear()
             self.backend.close()

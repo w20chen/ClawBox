@@ -140,11 +140,19 @@ static int pack_file(const char *source,const char *destination,int compress,int
     struct entry *index=(struct entry *)((char *)metadata+CB_STORE_ALIGN);
     out=direct_fd(destination,O_RDWR|O_CREAT|O_EXCL);if(out<0) goto done;
     uint64_t cursor=h.data_offset;
+    memset(raw,0,CB_STORE_BLOCK);
+    uint64_t zero_hash=checksum(raw,CB_STORE_BLOCK);
+    size_t tail=h.logical_size%CB_STORE_BLOCK;
+    uint64_t tail_zero_hash=tail?checksum(raw,tail):zero_hash;
     for(uint64_t i=0;i<h.blocks;i++) {
         uint64_t start=i*CB_STORE_BLOCK;size_t length=h.logical_size-start<CB_STORE_BLOCK?h.logical_size-start:CB_STORE_BLOCK;
         if(repack) {
             struct entry *e=&old_index[i];
-            if(e->encoding==BLOCK_ZERO)memset(raw,0,length);
+            if(e->encoding==BLOCK_ZERO) {
+                index[i].checksum=length==CB_STORE_BLOCK?zero_hash:tail_zero_hash;
+                if(index[i].checksum!=e->checksum){fail("repack zero checksum mismatch");goto done;}
+                continue;
+            }
             else {
                 if(e->bytes>CB_STORE_BLOCK||!e->bytes||e->offset%CB_STORE_ALIGN
                     ||e->encoding>BLOCK_ZSTD){fail("invalid repack block");goto done;}
@@ -161,11 +169,19 @@ static int pack_file(const char *source,const char *destination,int compress,int
         } else {
             off_t data=lseek(in,start,SEEK_DATA);
             if(data<0 && errno!=ENXIO) {fail("snapshot source requires SEEK_DATA: %s",strerror(errno));goto done;}
-            if(data<0 || (uint64_t)data>=start+length) memset(raw,0,length);
+            if(data<0 || (uint64_t)data>=start+length) {
+                uint64_t stop=data<0?h.blocks:(uint64_t)data/CB_STORE_BLOCK;
+                if(stop>h.blocks)stop=h.blocks;
+                for(;i<stop;i++)index[i].checksum=(i+1==h.blocks)?tail_zero_hash:zero_hash;
+                i--;continue;
+            }
             else if(read_full(in,raw,length,start)) goto done;
         }
+        if(zero_block(raw,length)) {
+            index[i].checksum=length==CB_STORE_BLOCK?zero_hash:tail_zero_hash;
+            continue;
+        }
         index[i].checksum=checksum(raw,length);
-        if(zero_block(raw,length)) continue;
         size_t size=length;void *payload=raw;index[i].encoding=BLOCK_RAW;
         if(compress) {
             size=ZSTD_compress(encoded,aligned(ZSTD_compressBound(CB_STORE_BLOCK)),raw,length,1);
@@ -190,6 +206,25 @@ int cb_store_pack(const char *source,const char *destination,int compress) {
 }
 int cb_store_repack(const char *source,const char *destination,int compress) {
     return pack_file(source,destination,compress,1);
+}
+
+int cb_store_copy(const char *source,const char *destination) {
+    int in=-1,out=-1,rc=-1;void *bytes=buffer(1024*1024);struct stat st;
+    if(!bytes)return fail("copy allocation failed");
+    in=direct_fd(source,O_RDONLY);if(in<0)goto done;
+    if(fstat(in,&st)||st.st_size<=0||st.st_size%CB_STORE_ALIGN){fail("invalid packed file size");goto done;}
+    out=direct_fd(destination,O_WRONLY|O_CREAT|O_EXCL);if(out<0)goto done;
+    for(uint64_t offset=0;offset<(uint64_t)st.st_size;) {
+        size_t n=(uint64_t)st.st_size-offset;if(n>1024*1024)n=1024*1024;
+        if(read_full(in,bytes,n,offset)||write_full(out,bytes,n,offset))goto done;
+        offset+=n;
+    }
+    if(fsync(out)){fail("packed copy commit: %s",strerror(errno));goto done;}
+    rc=0;
+done:
+    if(in>=0)close(in);
+    if(out>=0){close(out);if(rc)unlink(destination);}
+    free(bytes);return rc;
 }
 
 void *cb_store_open(const char *container,const char *cache,int node) {
@@ -255,10 +290,10 @@ void *cb_store_open(const char *container,const char *cache,int node) {
     } else {
         if(st.st_blocks&&!o->direct_mapping){fail("decoded cache has data without a committed identity");goto error;}
         if(ftruncate(o->ready,CB_STORE_ALIGN+o->blocks)||write_full(o->ready,binding,sizeof(binding),0))goto error;
-        if(o->direct_mapping) {
+        {
             unsigned char *bits=calloc(o->blocks,1);
             if(!bits){fail("raw ready allocation failed");goto error;}
-            for(uint64_t i=0;i<o->blocks;i++)bits[i]=o->index[i].encoding!=BLOCK_ZERO;
+            if(o->direct_mapping)for(uint64_t i=0;i<o->blocks;i++)bits[i]=o->index[i].encoding!=BLOCK_ZERO;
             int bad=write_full(o->ready,bits,o->blocks,CB_STORE_ALIGN);free(bits);if(bad)goto error;
         }
     }
@@ -353,6 +388,32 @@ unlocked:pthread_mutex_unlock(&o->lock);
 done:free(raw);free(encoded);return rc;
 }
 int cb_store_fd(void *handle){return ((struct object *)handle)->cache;}
+int cb_store_discard(void *handle,uint64_t offset,uint64_t length) {
+    struct object *o=handle;
+    if(!o||o->direct_mapping||offset%CB_STORE_BLOCK||!length
+       ||offset>o->size||length>o->size-offset
+       ||(length%CB_STORE_BLOCK&&offset+length!=o->size))
+        return fail("discard requires complete decoded blocks and an immutable disk backing");
+    int rc=-1;
+    pthread_mutex_lock(&o->lock);
+    if(flock(o->ready,LOCK_EX)){fail("discard bitmap lock: %s",strerror(errno));goto unlocked;}
+    /* tmpfs hole punching invalidates clean file mappings, retaining anonymous
+     * MAP_PRIVATE CoW pages. Subsequent missing faults refill from the immutable
+     * source. Never truncate/recreate the inode mapped by live VMs. */
+    if(fallocate(o->cache,FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE,offset,length)) {
+        fail("discard decoded blocks: %s",strerror(errno));goto locked;
+    }
+    unsigned char zeros[4096]={0};
+    uint64_t count=(length+CB_STORE_BLOCK-1)/CB_STORE_BLOCK;
+    for(uint64_t i=0;i<count;) {
+        size_t n=count-i;if(n>sizeof(zeros))n=sizeof(zeros);
+        if(write_full(o->ready,zeros,n,CB_STORE_ALIGN+offset/CB_STORE_BLOCK+i))goto locked;
+        i+=n;
+    }
+    rc=0;
+locked:flock(o->ready,LOCK_UN);
+unlocked:pthread_mutex_unlock(&o->lock);return rc;
+}
 uint64_t cb_store_size(void *handle){return ((struct object *)handle)->size;}
 int cb_store_direct_mapping(void *handle){return ((struct object *)handle)->direct_mapping;}
 int cb_store_mapping_fd(void *handle){struct object *o=handle;return o->direct_mapping?o->source:o->cache;}

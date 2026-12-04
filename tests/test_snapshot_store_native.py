@@ -22,6 +22,7 @@ def library():
     lib.cb_store_open.restype = C.c_void_p
     lib.cb_store_fd.argtypes = [C.c_void_p]
     lib.cb_store_fill.argtypes = [C.c_void_p, C.c_uint64, C.c_uint64]
+    lib.cb_store_discard.argtypes = [C.c_void_p, C.c_uint64, C.c_uint64]
     lib.cb_store_close.argtypes = [C.c_void_p]
     lib.cb_store_repack.argtypes = [C.c_char_p, C.c_char_p, C.c_int]
     lib.cb_store_mapping_fd.argtypes = [C.c_void_p]
@@ -182,6 +183,43 @@ def test_raw_zero_holes_fault_into_the_same_shared_representation(library, paths
             assert (ram/'unused.ready').read_bytes()[4096:] == b'\1\1'
             assert not (ram/'unused').exists()
             del ref
+    finally:
+        lib.cb_pager_close(pager)
+        lib.cb_store_close(obj)
+
+
+def test_reclaim_live_shared_blocks_preserves_private_cow_and_refaults(library, paths):
+    """Actual shmem mappings: reclamation must never erase a VM's writes."""
+    from concurrent.futures import ThreadPoolExecutor
+    lib, (ssd, ram) = library, paths
+    data = b'A'*65536 + b'B'*65536
+    target = pack(lib, ssd, data)
+    obj = lib.cb_store_open(os.fsencode(target), os.fsencode(ram/'cache'), -1)
+    pager = lib.cb_pager_create()
+    assert obj and pager
+    try:
+        with mmap.mmap(lib.cb_store_fd(obj), len(data), flags=mmap.MAP_PRIVATE) as first, \
+             mmap.mmap(lib.cb_store_fd(obj), len(data), flags=mmap.MAP_PRIVATE) as second:
+            refs = [C.c_char.from_buffer(first), C.c_char.from_buffer(second)]
+            for ref in refs:
+                assert lib.cb_pager_map(pager, obj, C.addressof(ref), 0, len(data)) == 0
+            assert lib.cb_pager_start(pager) == 0
+            assert first[:] == second[:] == data
+            first[0:4096] = b'Z'*4096
+            assert lib.cb_store_discard(obj, 0, len(data)) == 0, lib.cb_store_error()
+            assert (ram/'cache').stat().st_blocks == 0
+            assert first[:4096] == b'Z'*4096
+            assert second[:] == data and first[4096:] == data[4096:]
+            def reclaim():
+                for _ in range(100):
+                    assert lib.cb_store_discard(obj, 0, len(data)) == 0, lib.cb_store_error()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(reclaim)
+                for _ in range(100):
+                    assert first[:4096] == b'Z'*4096
+                    assert second[:] == data
+                future.result(timeout=30)
+            del ref, refs
     finally:
         lib.cb_pager_close(pager)
         lib.cb_store_close(obj)

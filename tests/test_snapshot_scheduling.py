@@ -176,16 +176,6 @@ def test_interrupted_run_cleanup_removes_only_matching_run_storage(tmp_path: Pat
                for root in roots.values())
 
 
-def test_snapshot_branching_requires_an_absolute_cold_snapshot_root():
-    raw = worker_fixture(
-        ROOT / "tests" / "fixtures" / "experiments" / "snapshot-scheduling-correctness-kunpeng.yaml"
-    ).model_dump(mode="json")
-    raw.update(schema_version=3, design=None)
-    raw["resources"]["cold_snapshot_root"] = None
-    raw["policies"] = [raw["policies"][0]]
-    with pytest.raises(ValueError, match="cold_snapshot_root"):
-        from clawbox.experiments.spec import ExperimentSpec
-        ExperimentSpec.model_validate(raw)
 
 
 def test_public_host_plan_roundtrips_linux_paths_on_any_cli_host(tmp_path: Path):
@@ -198,54 +188,13 @@ def test_public_host_plan_roundtrips_linux_paths_on_any_cli_host(tmp_path: Path)
     assert plan.network.bandwidth_mbit_per_direction == 400000
 
 
-def test_formal_specs_are_fixed_16_by_8_with_two_repetitions():
-    for name, pressure in (
-        ("snapshot-scheduling-compute-kunpeng.yaml", "compute-memory"),
-        ("snapshot-scheduling-disk-kunpeng.yaml", "local-disk"),
-    ):
-        spec = worker_fixture(ROOT / "tests" / "fixtures" / "experiments" / name)
-        arms = expand_matrix(spec)
-        assert len(arms) == 6
-        assert {(arm.policy.name, arm.repetition) for arm in arms} == {
-            (policy, repetition)
-            for policy in ("affinity", "load-aware", "snapshot-aware")
-            for repetition in (0, 1)
-        }
-        for arm in arms:
-            scenario = arm.execution.snapshot_branching
-            assert scenario.pressure == pressure
-            assert len(scenario.parent_nodes) == 16
-            assert scenario.parent_nodes.count("node0") == 12
-            assert scenario.parent_nodes.count("node1") == 4
-            assert scenario.branches_per_parent == 8
-            assert sum(scenario.arrival_batches) == 128
 
 
-def test_branching_manifest_is_hashed_without_replay_parsing():
-    spec = worker_fixture(
-        ROOT / "tests" / "fixtures" / "experiments" / "snapshot-scheduling-correctness-kunpeng.yaml"
-    )
-    for result in (validate_inputs(spec), validate_launch_inputs(spec)):
-        assert len(result["traces"]) == 1
-        assert result["traces"][0]["input_kind"] == "snapshot_branching_manifest"
-        assert len(result["traces"][0]["sha256"]) == 64
 
 
-def test_branching_qualification_is_bounded_but_covers_both_nodes():
-    spec = worker_fixture(
-        ROOT / "tests" / "fixtures" / "experiments" / "snapshot-scheduling-compute-kunpeng.yaml"
-    )
-    qualified = qualification_spec(spec)
-    arms = expand_matrix(qualified)
-    assert len(arms) == 3
-    assert all(arm.concurrency == 4 for arm in arms)
-    assert all(arm.execution.snapshot_branching.parent_nodes == ("node0", "node1") for arm in arms)
-    assert all(arm.execution.snapshot_branching.branches_per_parent == 2 for arm in arms)
-    demand = host_profile_for(spec)["cube_capacity_demand"]
-    assert demand == {
-        "vm_count": 64,
-        "cpu_milli": 128000,
-        "memory_mib": 196608,
-        "max_vm_cpu_milli": 2000,
-        "max_vm_memory_mib": 3072,
-    }
+
+@pytest.mark.parametrize('name', ['snapshot-scheduling-correctness-kunpeng.yaml',
+    'snapshot-scheduling-compute-kunpeng.yaml', 'snapshot-scheduling-disk-kunpeng.yaml'])
+def test_retired_branching_experiments_are_rejected(name):
+    with pytest.raises(ValueError, match='snapshot_branching is incompatible'):
+        worker_fixture(ROOT/'tests/fixtures/experiments'/name)

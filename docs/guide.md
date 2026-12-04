@@ -833,32 +833,43 @@ field requires a new run ID, but no host apply, image rebuild, or retraining.
 
 ### Managed snapshot placement and hot pages
 
-The default backend retains immutable snapshot versions and changes their
-representation independently of the native checkpoint metadata. It prefers raw
-shared DRAM, then compressed shared DRAM, then compressed local DRAM, then SSD.
-The local compressed reservation is subtracted from VM admission budgets.
-Shared snapshots, decoded blocks, codec workspace and live memory borrowing
-share one capacity. An active native mapping prevents its backing from being
-replaced; idle candidates with the latest expected return are reclaimed first.
-The two bandwidth estimates are initial policy estimates, not benchmark results.
+Each immutable snapshot keeps a compressed SSD original. Existing templates
+are converted once into a persistent cache and reused while their source file
+identity and timestamps remain unchanged. The original templates are never
+modified. Preparation finishes before the workload arrival clock starts.
 
-SSD payload reads and checkpoint writes use `O_DIRECT`; Linux's ordinary file
-page cache is bypassed for this data. Decoded pages use one shared tmpfs backing
-per immutable version. Guest writes use private CoW pages. A missing page loads
-only its independent 64 KiB block, including for compressed snapshots. No global
-`drop_caches`, cache-size sysctl or host-wide page-cache restriction is applied.
+VMs map a stable, sparse shared tmpfs file. Faults decode independent 64 KiB
+blocks into this file; guest writes become private CoW pages. Pressure reclaims
+cold decoded blocks even while VMs map the file; private writes survive, and
+subsequent reads reload missing blocks. Owned checkpoints may also keep an
+encoded shared or local DRAM replica. Local compressed capacity is reserved
+from VM admission budgets. Shared decoded/encoded data, indexes, workspace,
+external pool occupancy and live borrowing use one capacity. At 90% pressure,
+reclamation targets 75%, choosing objects by expected return and blocks by
+last fault or sampled access. These bandwidth estimates are policy inputs,
+not measured performance guarantees.
 
-Tool access is sampled on the first window after creation/restore and every
-8 windows thereafter. The union of the last 3 actual samples drives bounded
-prefetch at restore. Private hot pages become local CoW pages before resume;
-shared immutable pages remain on shared NUMA. Shared aliases/large folios give
-conservative access attribution. Runtime restores on demand without Tool heat.
+SSD payload reads and checkpoint writes use `O_DIRECT`, bypassing ordinary
+file page cache. tmpfs is the managed decoded cache, shared between VMs; other
+files retain normal Linux caching. No global cache limit or `drop_caches` is used.
+
+Tool access is sampled after creation/restore and every 8 windows thereafter.
+Each sample tracks at most 4096 resident guest addresses selected by a stable
+hash. The mapping scan still visits the resident address space, but expensive
+physical-page tracking is bounded. Samples refresh block recency; the last
+3 actual samples also drive bounded restore prefetch. This is partial coverage,
+not a complete working-set measurement. Private hot pages become local CoW
+pages before resume; shared pages remain on shared NUMA. Shared aliases and
+large folios give conservative attribution. Runtime restores on demand.
 
 Edit `environment.resources.managed_snapshot`:
 
 ```yaml
 library: /usr/local/lib/clawbox/libclawbox-snapshot.so
+template_cache_root: null  # defaults to cold_snapshot_root
+service_workers: 16
 access_sample_every: 8
+access_sample_pages: 4096
 hot_prefetch_mib: 64
 local_compressed_mib: 256
 local_root: /dev/shm
@@ -876,8 +887,11 @@ they bypass this store or conflict with its access sampling.
 This needs 4 KiB host pages, `CONFIG_IDLE_PAGE_TRACKING`, privileged pagemap and
 userfaultfd access, libnuma, libzstd, and explicit local/shared NUMA placement.
 Policy changes need a new run ID and qualification, without image rebuild or
-retraining. An exhausted pool with no safe idle victim fails admission rather
-than silently using ordinary SSD mappings. Frozen runs remain unchanged.
+retraining. If metadata, external occupancy or borrowing leave insufficient reclaimable
+space, admission fails explicitly. Frozen runs remain unchanged. Persistent
+conversions survive normal run cleanup in `template-blocks-v1` below the selected
+cache root. Old source versions are retained; remove an unused conversion only
+when no experiment uses it. Changing this root does not rebuild guest images.
 
 ## 5. Validate, launch, and inspect
 

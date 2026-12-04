@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import time
 import uuid
 
 from clawbox.cube.client import CubeSandboxClient, OwnedSandboxJournal, Ownership
@@ -20,7 +21,9 @@ def probe(spec, artifact_root, node=None):
     artifact_root.mkdir(parents=True, exist_ok=False)
     probe_id = 'managed-snapshot-'+uuid.uuid4().hex[:12]
     client = CubeSandboxClient(journal=OwnedSandboxJournal(artifact_root/'owned-sandboxes.jsonl'))
-    pool = WarmSnapshotPool(spec.resources.warm_memory_capacity_mib*1024**2)
+    from .base_cache import qualification_warm_bytes
+    pool = WarmSnapshotPool(spec.resources.warm_memory_capacity_mib*1024**2,
+        external_warm_bytes=qualification_warm_bytes(spec.resources))
     events, proofs = [], []
     def emit(event):
         events.append(event)
@@ -90,8 +93,22 @@ time.sleep(600)
                 actual = digest('USR1')
                 if actual != expected:
                     raise RuntimeError(f'{role} generation {generation} RAM digest mismatch')
+                # Exercise eviction while the restored VM still maps the
+                # inode, including private writes made after the first restore.
+                before = len(events)
+                for record in objects:
+                    for attempt in range(100):
+                        if store.transition(record, 'ssd'):
+                            break
+                        time.sleep(.02)
+                    else:
+                        raise RuntimeError('live snapshot reclamation did not make progress')
+                reclaimed = sum(e['released_bytes'] for e in events[before:]
+                    if e['event'] == 'snapshot_blocks_reclaimed')
+                if not reclaimed or digest('USR1') != expected:
+                    raise RuntimeError('live decoded-block reclamation failed the RAM witness')
                 proofs.append(dict(role=role, generation=generation, digest=actual,
-                    shared_bytes=store.used, mappings=mappings))
+                    shared_bytes=store.used, live_reclaimed_bytes=reclaimed, mappings=mappings))
                 if generation == 1:
                     expected = digest('USR2')
             vm.close()
@@ -110,6 +127,7 @@ time.sleep(600)
     result = dict(required=True, passed=failure is None, mechanism='incremental-cow', storage='tiered',
         managed_store_verified=failure is None, incremental_delta_verified=failure is None,
         cold_relocation_verified=failure is None, direct_cold_checkpoint_verified=failure is None,
+        live_decoded_reclaim_verified=failure is None,
         proofs=proofs, failure=str(failure) if failure else None)
     (artifact_root/'result.json').write_text(json.dumps(result, indent=2))
     if failure is not None:

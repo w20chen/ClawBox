@@ -2896,25 +2896,8 @@ class ExperimentWorker:
         offer_offsets = session_offer_offsets(arm)
         measurement_seconds = arm.execution.measurement_window_seconds
         measurement_origin = arm_started_monotonic + min(offer_offsets, default=0.)
-        measurement_cutoff = measurement_origin + measurement_seconds if measurement_seconds is not None else None
+        measurement_cutoff = None  # Open only after template preparation.
         measurement_closed = False
-        if measurement_cutoff is not None:
-            events.write({
-                'event': 'measurement_window_open',
-                'origin_monotonic_s': measurement_origin,
-                'origin_unix_s': arm_started_wall + min(offer_offsets, default=0.),
-                'cutoff_monotonic_s': measurement_cutoff,
-                'measurement_window_seconds': measurement_seconds,
-                'offered_schedule': [
-                    {'session_id': f'{arm.arm_id}-{index:04d}',
-                     'case_id': session_case_for(arm, index).case_id,
-                     'group_index': index // arm.rollouts_per_case if arm.session_assignment is SessionAssignment.GROUPED else None,
-                     'rollout_index': index % arm.rollouts_per_case if arm.session_assignment is SessionAssignment.GROUPED else None,
-                     'scheduled_monotonic_s': arm_started_monotonic + offset,
-                     'scheduled_offset_seconds': offset}
-                    for index, offset in enumerate(offer_offsets)
-                ],
-            })
         def close_measurement(reason):
             nonlocal measurement_closed
             if measurement_cutoff is None or measurement_closed:
@@ -3098,6 +3081,30 @@ class ExperimentWorker:
             managed_store.start()
             events.write(dict(event='managed_snapshot_started', configuration=arm.resources.managed_snapshot.model_dump(),
                               shared_bytes=managed_store.used, ssd_io='direct', compression_block_bytes=65536))
+            preparation_seconds = time.monotonic()-arm_started_monotonic
+            arm_started_wall = time.time()
+            arm_started_monotonic = time.monotonic()
+            measurement_origin = arm_started_monotonic + min(offer_offsets, default=0.)
+            measurement_cutoff = measurement_origin + measurement_seconds if measurement_seconds is not None else None
+            events.write(dict(event='workload_clock_started', origin_unix_s=arm_started_wall,
+                              preparation_seconds=preparation_seconds))
+            if measurement_cutoff is not None:
+                events.write({
+                    'event': 'measurement_window_open',
+                    'origin_monotonic_s': measurement_origin,
+                    'origin_unix_s': arm_started_wall + min(offer_offsets, default=0.),
+                    'cutoff_monotonic_s': measurement_cutoff,
+                    'measurement_window_seconds': measurement_seconds,
+                    'offered_schedule': [
+                        {'session_id': f'{arm.arm_id}-{index:04d}',
+                         'case_id': session_case_for(arm, index).case_id,
+                         'group_index': index // arm.rollouts_per_case if arm.session_assignment is SessionAssignment.GROUPED else None,
+                         'rollout_index': index % arm.rollouts_per_case if arm.session_assignment is SessionAssignment.GROUPED else None,
+                         'scheduled_monotonic_s': arm_started_monotonic + offset,
+                         'scheduled_offset_seconds': offset}
+                        for index, offset in enumerate(offer_offsets)
+                    ],
+                })
             placement = (SessionPlacement(domains,
                 cpu_overcommit=arm.execution.placement_cpu_overcommit,
                 monitor=CpuMonitor({k:d.cpus for k,d in domains.items()},
@@ -6635,4 +6642,12 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # This entry point is a supervised, single-use process. Explicit teardown
+    # and result persistence above have finished; Python's implicit executor
+    # atexit joins must not strand a failed arm behind cancelled request threads.
+    # The supervisor still independently destroys/verifies owned VMs and GPU
+    # services before accepting the result, including on nonzero exits.
+    exit_code = main()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(exit_code)

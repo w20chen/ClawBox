@@ -33,7 +33,7 @@ mechanisms:
   placement: {policy: round_robin, template_affinity: false}
   idle_reclaim: {policy: 'off', scope: tool}
   shared_memory: {borrow: 'off'}
-  checkpoint: {mechanism: incremental-cow, storage: disk, residency: lru}
+  checkpoint: {mechanism: incremental-cow, storage: tiered, residency: next-use}
 comparison:
   recipe: custom
   arms:

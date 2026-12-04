@@ -23,7 +23,7 @@ def store():
             shared_root=ram/'pages', cold_root=disk/'cold', shared_node=-1,
             capacity_bytes=8*1024**2, pool=pool)
         yield service, disk, ram
-        if service.server:
+        if service.shared.exists():
             service.close()
 
 
@@ -36,7 +36,9 @@ def test_owned_commit_tier_transitions_leases_and_collection(store):
     assert path.stat().st_blocks == 0
     assert service.pool.accounted_bytes == service.used
     with service.native.open(record):
-        assert not service.transition(record, 'ssd')
+        # A live mapping no longer pins the whole decoded object. Its immutable
+        # SSD source and decoded inode stay stable across reclamation.
+        assert service.transition(record, 'ssd')
     assert service.transition(record, 'ssd')
     assert record.encoding == 'zstd'
     assert service.pool.accounted_bytes == service.used
@@ -152,3 +154,193 @@ def test_sampled_windows_retain_previous_actual_samples():
     vm._generation += 1
     tracker.begin(vm, 'restore', '/unused'); tracker.finish(vm, 'restore')
     assert backend.calls == 4 and tracker.profile(vm) == {4096: 2}
+
+
+def test_watermarks_include_external_memory_and_reclaim_live_objects(store):
+    service, disk, _ = store
+    service.pool.external_warm_bytes = 3*1024**2
+    events = []
+    service.emit = events.append
+    source = disk/'large'
+    source.write_bytes(b'A'*(4*1024**2))
+    record = service.register(source)
+    with service.native.open(record):
+        for offset in range(0, record.logical_bytes, 65536):
+            service.fault(record.container, record.cache, -1, offset, 4096)
+            assert service.pool.accounted_bytes <= service.capacity
+    assert any(e['event'] == 'snapshot_blocks_reclaimed' for e in events)
+    assert service.pool.accounted_bytes < service.capacity*service.high
+    # The original data is still recoverable after eviction.
+    service.fault(record.container, record.cache, -1, 0, 4096)
+    with open(record.cache,'rb') as stream:
+        assert stream.read(4096) == b'A'*4096
+
+
+def test_unrelated_object_fills_do_not_hold_the_global_lock(store, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    service, disk, _ = store
+    records = []
+    for name in ('a', 'b'):
+        source=disk/name;source.write_bytes(name.encode()*65536)
+        records.append(service.register(source))
+    entered, release = Event(), Event()
+    original = service.native.lib.cb_store_fill
+    def fill(handle, offset, length):
+        if handle == service.handles[records[0].object_id]:
+            entered.set()
+            assert release.wait(5)
+        return original(handle, offset, length)
+    monkeypatch.setattr(service.native.lib, 'cb_store_fill', fill)
+    def fault(record):service.fault(record.container, record.cache, -1, 0, 4096)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first=pool.submit(fault,records[0])
+        try:
+            assert entered.wait(2)
+            pool.submit(fault,records[1]).result(timeout=2)
+        finally:release.set()
+        first.result(timeout=2)
+    assert service.pool.accounted_bytes == service.used and service.pending == 0
+
+
+def test_short_client_disconnect_does_not_poison_page_service(store):
+    from clawbox.cube.managed_snapshot import REQUEST, RESPONSE
+    service,disk,_=store
+    source=disk/'input';source.write_bytes(b'A'*65536)
+    record=service.register(source)
+    service.start(config_path=disk/'config.json')
+    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
+        client.connect(str(service.socket));client.sendall(b'partial')
+    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
+        client.connect(str(service.socket))
+        client.sendall(REQUEST.pack(0,4096,-1,record.container.encode(),record.cache.encode(),0))
+        data=bytearray()
+        while len(data)<RESPONSE.size:data.extend(client.recv(RESPONSE.size-len(data)))
+        assert RESPONSE.unpack(data)[0] == 0
+    service.check()
+
+
+def test_template_conversion_survives_run_cleanup_and_invalidates_on_change(store, monkeypatch):
+    from clawbox.cube.managed_snapshot import SnapshotStore
+    service,disk,ram=store
+    source=disk/'template';source.write_bytes(b'A'*65536)
+    persistent=disk/'templates';persistent.mkdir()
+    service.template_cache=persistent
+    record=service.register(source);canonical=Path(record.container)
+    service.close()
+    assert canonical.exists() and source.read_bytes()==b'A'*65536
+    second=SnapshotStore(library=os.environ['CLAWBOX_STORE_LIB'],root=disk/'second',
+        shared_root=ram/'second',cold_root=disk/'second-cold',shared_node=-1,
+        capacity_bytes=8*1024**2,template_cache=persistent)
+    try:
+        original=second.native.pack
+        monkeypatch.setattr(second.native,'pack',lambda *args:pytest.fail('unchanged template was repacked'))
+        assert second.register(source).container==str(canonical)
+        monkeypatch.setattr(second.native,'pack',original)
+        source.write_bytes(b'B'*65536)
+        changed=second.register(source)
+        assert changed.container != str(canonical)
+        second.fault(changed.container,changed.cache,-1,0,4096)
+        assert Path(changed.cache).read_bytes()[:4096]==b'B'*4096
+    finally:second.close()
+
+
+def test_tool_hot_addresses_refresh_their_actual_cache_blocks(store):
+    from types import SimpleNamespace
+    from clawbox.experiments.page_access import _LineageRange
+    service,disk,_=store
+    source=disk/'input';source.write_bytes(b'A'*131072)
+    record=service.register(source)
+    service.templates['template']=record.object_id
+    service.tracker=SimpleNamespace(backend=SimpleNamespace(layouts={'template':{
+        (0,0):(0,'input','template',[_LineageRange(0,131072,0x40000000)])}}), close=lambda:None)
+    vm=SimpleNamespace(template='template',sandbox_id='vm',_replica_memory_path=None)
+    service.touch_hot(vm,{0x40001000})
+    assert service.recency[record.object_id][0]>0
+    assert service.recency[record.object_id][1]==0
+
+
+def test_collection_waits_until_lineage_ownership_is_committed(store, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    service, disk, _ = store
+    snapshot = disk/'checkpoint'
+    layers = Path(str(snapshot)+'.layers'); layers.mkdir()
+    (layers/'delta').write_bytes(b'A'*65536)
+    Path(str(snapshot)+'.lineage.json').write_text(json.dumps({'layers':[{'name':'delta'}]}))
+    entered, release, collecting = Event(), Event(), Event()
+    original = service.register
+    def register(*args, **kwargs):
+        record = original(*args, **kwargs)
+        entered.set()
+        assert release.wait(5)
+        return record
+    monkeypatch.setattr(service, 'register', register)
+    def collect():
+        collecting.set()
+        service.release_owner('old-owner')
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        pending = executor.submit(service.register_lineage, snapshot, owner='new-owner')
+        try:
+            assert entered.wait(2)
+            cleanup = executor.submit(collect)
+            assert collecting.wait(2)
+            assert not cleanup.done()
+        finally:
+            release.set()
+        record, = pending.result(timeout=3)
+        cleanup.result(timeout=3)
+    assert service.owners['new-owner'] == {record.object_id}
+    service.fault(record.container, record.cache, -1, 0, 4096)
+    assert Path(record.cache).read_bytes()[:4096] == b'A'*4096
+
+
+def test_first_service_failure_is_preserved(store):
+    from clawbox.cube.managed_snapshot import REQUEST, RESPONSE
+    service, disk, _ = store
+    events = []; service.emit = events.append
+    source = disk/'input'; source.write_bytes(b'A'*65536)
+    record = service.register(source)
+    service.start(config_path=disk/'config.json')
+    for offset in (record.logical_bytes, 0):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(5); client.connect(str(service.socket))
+            client.sendall(REQUEST.pack(offset,4096,-1,record.container.encode(),record.cache.encode(),0))
+            data = bytearray()
+            while len(data) < RESPONSE.size:
+                chunk = client.recv(RESPONSE.size-len(data)); assert chunk
+                data.extend(chunk)
+            assert RESPONSE.unpack(data)[0] == 1
+    assert isinstance(service.error, ValueError)
+    failures = [e for e in events if e['event']=='snapshot_service_failed']
+    assert len(failures)==1 and 'outside immutable snapshot' in failures[0]['traceback']
+    with pytest.raises(RuntimeError, match='outside immutable snapshot'):
+        service.close()
+
+
+def test_concurrent_faults_with_only_one_block_of_headroom(store, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    service, disk, _ = store
+    records = []
+    for name in ('a','b'):
+        source=disk/name; source.write_bytes(name.encode()*65536)
+        records.append(service.register(source))
+    service.capacity = service.used+65536
+    entered, release = Event(), Event()
+    original = service.native.lib.cb_store_fill
+    def fill(handle, offset, length):
+        if handle==service.handles[records[0].object_id]:
+            entered.set(); assert release.wait(5)
+        return original(handle,offset,length)
+    monkeypatch.setattr(service.native.lib, 'cb_store_fill', fill)
+    def fault(record): service.fault(record.container, record.cache, -1, 0, 4096)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first=executor.submit(fault,records[0])
+        try:
+            assert entered.wait(2)
+            second=executor.submit(fault,records[1])
+        finally: release.set()
+        first.result(timeout=5);second.result(timeout=5)
+    assert service.pending==0 and service.used<=service.capacity
+    assert not service.protected

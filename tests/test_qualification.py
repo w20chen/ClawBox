@@ -25,6 +25,14 @@ from clawbox.experiments.spec import (
 EXAMPLE = Path("tests/fixtures/experiments/getting-started.yaml")
 
 
+@pytest.fixture(autouse=True)
+def model_binary_identity(monkeypatch):
+    # Receipt-model tests have synthetic template IDs, not installed VM images.
+    # Real path/hash identity is exercised by test_managed_snapshot_store.
+    monkeypatch.setattr(qualification_module, '_managed_snapshot_binary_identity',
+                        lambda spec: {'test-shim': 'a'*64, 'test-library': 'b'*64})
+
+
 def test_warm_restore_receipt_requires_success_for_each_node_and_both_roles():
     import copy
     module = qualification_module
@@ -841,161 +849,27 @@ def test_schema4_qualification_clears_frozen_arrivals_but_keeps_qos():
     assert expand_matrix(restored)[0].execution.cpu_qos_policy == 'idle_core'
 
 
-@pytest.mark.parametrize('pair,eviction', [(False, 'wait_aware_pressure'),
-    (True, 'wait_aware_pressure'), (True, 'gpu_aware_pressure')])
-@pytest.mark.parametrize('storage,scheduling,fail_spill', [('warm-only', 'static', False), ('tiered', 'snapshot_only', False), ('tiered', 'joint', False), ('tiered', 'joint', True)])
-def test_snapshot_roundtrip_uses_configured_mechanism_and_cleans(
-    tmp_path: Path, monkeypatch, storage, scheduling, fail_spill, pair, eviction,
-) -> None:
-    import clawbox.experiments.qualification as module
-    from clawbox.experiments.spec_types import EvictionPolicy
-
+@pytest.mark.skipif(__import__('os').name != 'posix', reason='managed store requires Linux')
+@pytest.mark.parametrize('failure', [False, True])
+def test_snapshot_roundtrip_routes_to_managed_probe(tmp_path, monkeypatch, failure):
+    from clawbox.experiments import managed_snapshot_qualification
     spec = worker_fixture(EXAMPLE)
-    spec = spec.model_copy(update={
-        "policies": (fixture_policy("predicted-wait-snapshot").model_copy(
-            update={"runtime_snapshot": pair, "eviction": EvictionPolicy(eviction)}),),
-        "resources": spec.resources.model_copy(update={
-            "prediction_artifact": "/data/p50.json",
-            "snapshot_storage": storage,
-            "snapshot_compression": "none",  # This fake models raw snapshot spills.
-            "memory_scheduling": scheduling,
-            "pool_transfer_concurrency": 2,
-            "pool_transfer_timeout_seconds": 17,
-            "warm_snapshot_root": "/mnt/warm",
-            "warm_memory_capacity_mib": 8192,
-        }),
-    })
-    calls: list[str] = []
-
-    class CommandResult:
-        exit_code = 0
-        stdout = ""
-
-    class Commands:
-        def run(self, command, timeout):
-            calls.append(command)
-            result = CommandResult()
-            result.stdout = ("4242" if command.startswith("nohup sleep")
-                             else command.removeprefix("printf "))
-            return result
-
-    class Files:
-        value = ""
-
-        def write(self, path, value):
-            assert path == "/tmp/clawbox-qualification-state"
-            self.value = value
-
-        def read(self, path):
-            assert path == "/tmp/clawbox-qualification-state"
-            return self.value
-
-    class Client:
-        def __init__(self, **kwargs):
-            pass
-
-        def kill_owned_sandboxes(self, task_uid):
-            calls.append("cleanup:" + task_uid)
-
-        def list_owned_sandboxes(self, task_uid):
-            return []
-
-    class Lifecycle:
-        def __init__(self, client, **kwargs):
-            assert kwargs["snapshot_mechanism"] == "incremental-cow"
-            assert kwargs["snapshot_storage"] == storage
-            assert kwargs['default_snapshot_tier'].value == 'warm'
-            assert kwargs['snapshot_pool'].transfer_concurrency == 2
-            assert kwargs['snapshot_pool'].transfer_timeout_seconds == 17
-            self.sandbox = type(
-                "Sandbox", (), {"commands": Commands(), "files": Files()},
-            )()
-            self.numa_borrower = kwargs.get("numa_borrower")
-            self.timings = []
-            self.generation = 0
-            self.pool = kwargs['snapshot_pool']
-            self.snapshot_key = None
-            self.role = kwargs['role']
-            self.resident = False
-
-        def start(self):
-            calls.append("start")
-            self.resident = True
-
-        def checkpoint_and_evict(self):
-            from clawbox.experiments.snapshot_pool import SnapshotKey
-            calls.append("checkpoint")
-            self.generation += 1
-            if self.snapshot_key is not None:
-                self.pool.remove(self.snapshot_key)
-            self.snapshot_key = SnapshotKey('qualification', self.role, self.generation)
-            self.pool.reserve(self.snapshot_key, 128)
-            def spill(_manifest):
-                assert self.pool.accounted_bytes == self.pool.capacity_bytes
-                calls.append('spill')
-                if fail_spill:
-                    raise LookupError('external Base unavailable')
-            self.pool.commit(
-                self.snapshot_key, path=f'/warm/g{self.generation}.mem',
-                logical_bytes=4096, allocated_bytes=128,
-                transferred_bytes=128,
-                spiller=spill,
-            )
-            self.timings.append({
-                "operation": "checkpoint", "status": "ok",
-                "snapshot_metrics": {
-                    "full_base": self.generation == 1,
-                    "lineage_layers": self.generation,
-                    "logical_bytes": 4096,
-                    "transferred_bytes": 4096 if self.generation == 1 else 128,
-                },
-            })
-            self.resident = False
-            return .1
-
-        def restore(self):
-            calls.append("restore")
-            self.resident = True
-
-        def close(self):
-            calls.append("close")
-
-    monkeypatch.setattr(module, "CubeSandboxClient", Client)
-    monkeypatch.setattr(module, "CubeSandboxLifecycle", Lifecycle)
-    if fail_spill:
-        with pytest.raises(RuntimeError, match="snapshot qualification failed.*external Base unavailable"):
-            snapshot_roundtrip_test(spec, artifact_root=tmp_path / "probe")
-        receipt = json.loads((tmp_path / "probe/result.json").read_text())
-        assert receipt["passed"] is False and receipt["cleanup_errors"] == []
-        assert calls[-2] == "close" and calls[-1].startswith("cleanup:")
-        return
-    result = snapshot_roundtrip_test(spec, artifact_root=tmp_path / "probe")
-
-    assert result["passed"] is True
-    assert result["incremental_delta_verified"] is True
-    assert result['pair_checkpoint_verified'] is pair
-    assert spec.policies[0].eviction is EvictionPolicy(eviction)
-    assert result['pair_probe_eligibility'] == ('known_idle_pair' if pair else None)
-    if pair:
-        assert calls.count('checkpoint') == 4
-        assert calls.count('restore') == 4
-        assert calls.count('kill -0 4242') == 2
-        assert calls.count('close') == 2
-        assert len(result['runtime_timings']) == 2
-        assert result['cold_relocation_verified'] is (True if storage == 'tiered' else None)
-        return
-    assert calls[0:5] == [
-        "start", "printf qualification-before", "checkpoint", "restore",
-        "checkpoint",
-    ]
-    tail = ["spill", "restore", "close"] if storage == "tiered" else ["restore", "close"]
-    assert calls[5:5 + len(tail)] == tail
-    assert calls[5 + len(tail)].startswith("cleanup:qualification-snapshot-")
-    assert result["cold_relocation_verified"] == (
-        True if storage == "tiered" else None
-    )
+    observed = []
+    def probe(child, artifact_root, node):
+        observed.append((child.resources.snapshot_mechanism, artifact_root, node))
+        if failure:
+            raise RuntimeError('RAM witness mismatch')
+        return {'passed': True, 'live_decoded_reclaim_verified': True}
+    monkeypatch.setattr(managed_snapshot_qualification, 'probe', probe)
+    if failure:
+        with pytest.raises(RuntimeError, match='RAM witness mismatch'):
+            snapshot_roundtrip_test(spec, artifact_root=tmp_path)
+    else:
+        assert snapshot_roundtrip_test(spec, artifact_root=tmp_path)['live_decoded_reclaim_verified']
+    assert observed == [('incremental-cow', tmp_path, None)]
 
 
+@pytest.mark.skipif(__import__('os').name != 'posix', reason='managed store requires Linux')
 @pytest.mark.parametrize('residual', [0, 1])
 @pytest.mark.parametrize('tool_mib', [512, 4096])
 def test_live_borrow_roundtrip_executes_during_and_after_rebind(
@@ -1098,6 +972,11 @@ def test_live_borrow_roundtrip_executes_during_and_after_rebind(
     monkeypatch.setattr(module, "SandboxNumaBorrower", Borrower)
     monkeypatch.setattr(module, '_capture_borrow_residency',
                         lambda *args: {'resident_bytes': {0: 1, 1: 8}})
+
+    from clawbox.cube.managed_snapshot import SnapshotStore
+    from types import SimpleNamespace
+    monkeypatch.setattr(SnapshotStore, 'for_experiment', lambda *args, **kwargs:
+        SimpleNamespace(register_template=lambda *args: None, start=lambda: None, close=lambda: None))
 
     result = live_borrow_roundtrip_test(spec, artifact_root=tmp_path / "borrow")
 

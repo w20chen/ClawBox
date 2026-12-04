@@ -108,6 +108,49 @@ def test_generation_change_fails_and_releases_arming_ownership():
     assert not history._windows and not history._references
 
 
+def test_scan_of_one_vm_does_not_serialize_other_vms():
+    from concurrent.futures import ThreadPoolExecutor
+    history, backend, _ = tracker()
+    a,b=VM(),VM()
+    backend.rows[a]=[(4096,10)];backend.rows[b]=[(4096,11)]
+    entered,release=Event(),Event()
+    original=backend.scan
+    def scan(vm,cgroup):
+        if vm is a:
+            entered.set();assert release.wait(5)
+        return original(vm,cgroup)
+    backend.scan=scan
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first=pool.submit(history.begin,a,'a',None)
+        try:
+            assert entered.wait(2)
+            pool.submit(history.begin,b,'b',None).result(timeout=2)
+        finally:release.set()
+        first.result(timeout=2)
+    history.cancel(a);history.cancel(b)
+
+
+def test_linux_scan_limits_expensive_physical_tracking_with_stable_gpa_selection(monkeypatch):
+    from pathlib import Path
+    from threading import local
+    from clawbox.experiments import tool_access
+    backend=tool_access.LinuxAccessBackend.__new__(tool_access.LinuxAccessBackend)
+    backend.max_pages=32;backend._stats=local();backend.layouts={'template':{}}
+    backend.storage=Path('/unused');backend.flags_fd=-1
+    vm=VM();vm.template='template'
+    rows=np.column_stack((np.arange(10000,dtype=np.uint64)*4096,
+                          np.arange(10000,dtype=np.uint64)+10000))
+    monkeypatch.setattr(tool_access,'discover_virtual_ranges',lambda **kw:([],{}))
+    monkeypatch.setattr(tool_access,'scan_pages',lambda *a:rows.copy())
+    inspected=[]
+    def flags(fd,pfns):
+        inspected.extend(pfns);return dict.fromkeys(pfns,0)
+    monkeypatch.setattr(tool_access._PageIdleSegment,'_read_words',flags)
+    first=backend.scan(vm,'/unused');second=backend.scan(vm,'/unused')
+    assert np.array_equal(first,second)
+    assert len(first)==32 and len(inspected)==64 and backend.resident_pages==10000
+
+
 def test_hotset_prefetch_excludes_cold_and_superseded_pages(tmp_path):
     vm, backend = VM(), Backend()
     spec = SnapshotPageManagementSpec(candidate_source='tool_access', candidate_chunk_kib=4,

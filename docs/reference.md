@@ -568,6 +568,9 @@ Under `environment.resources.managed_snapshot`:
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `library` | `/usr/local/lib/clawbox/libclawbox-snapshot.so` | Native direct-I/O store and missing-page handler |
+| `template_cache_root` | null | Disk-backed parent for persistent `template-blocks-v1`; null uses `cold_snapshot_root`. Source identity and timestamps invalidate conversions. Retained across runs; no automatic deletion of old versions. |
+| `service_workers` | 16 | Concurrent page-service workers, integer 1?64; smaller pools may cap concurrency to fit codec workspace. |
+| `access_sample_pages` | 4096 | Maximum resident guest addresses per Tool sample, positive integer. Stable hash selection bounds physical tracking; pagemap scanning remains proportional to mapped memory. |
 | `access_sample_every` | 8 | Sample first Tool window after creation/restore, then every N windows; retain last 3 actual samples |
 | `hot_prefetch_mib` | 64 | Maximum hot bytes prepared per restore; private pages are materialized on local NUMA |
 | `local_compressed_mib` | 256 | Reserved local compressed capacity per compute node, subtracted from VM admission budgets; 0 disables this tier |
@@ -584,21 +587,31 @@ host service on shared NUMA. SSD data and native checkpoint writes use
 itself remains kernel-managed shared memory. Other files retain normal Linux
 page cache. No global cache limit or `drop_caches` is required.
 
-Immutable page versions are shared once, and guest writes use CoW. Source layers
-remain metadata references after their owned staging payload is released;
-original templates are unchanged. Shared occupancy includes stored data, decoded
-pages, ready maps, a bounded descriptor cache, codec workspace, and live memory
-borrowing. The service retains up to 16 MiB of codec workspace so demotion can
-progress under pressure. Active VMM leases prohibit backing replacement. Idle
-objects are ordered by latest known return, then age; stale/unknown forecasts
-use age and do not claim a guaranteed deadline. If no safe victim fits, admission
-fails. A new native build needs qualification; none of these settings requires a
-guest rebuild or predictor retraining. Use a new run ID after any policy change.
+Immutable page versions are shared once, and guest writes use CoW. Original
+templates remain unchanged; owned staging payload is released only after the
+compressed SSD original commits. Template preparation precedes the workload
+clock. Shared occupancy includes external data, decoded blocks, encoded
+replicas, ready maps, persistent index handles, recency arrays, codec workspace
+and live borrowing. Workspace is up to 16 MiB plus 128 KiB per service worker,
+capped at one quarter of configured capacity.
 
-Only run-owned directories are removed after owned VMs have stopped. Losing
-shared/local DRAM invalidates snapshots which depend on it: SSD staging does not
-make the full lineage durable across a host reboot. This is an experiment memory
-manager, not a crash-recovery store.
+High/low watermarks use this total occupancy. Cold decoded blocks can be
+hole-punched while VMs map their stable inode; private CoW writes survive.
+Objects are ordered by expected return and age, then blocks by last fault or
+sampled access. Encoded replicas can be dropped because SSD originals remain.
+Stale/unknown forecasts do not guarantee deadlines. If pending fills can free
+reserved space, admission waits briefly; an unreclaimable budget fails explicitly.
+
+Access events report total `present_pages` separately from
+`sampled_present_pages`; partial hot sets are not total working-set estimates.
+A native build needs qualification, including a live RAM witness across block
+reclamation and restore. Policy changes need qualification and a new run ID;
+no guest rebuild or predictor retraining is required. Apply the host layout only
+if memory roots, NUMA pools or their capacities change.
+
+Cleanup removes run-owned directories after owned VMs stop and retains the
+persistent conversion cache. SSD RAM objects alone do not provide full VM
+recovery after host reboot; this is not a crash-recovery store.
 
 ## Prediction and evidence
 
