@@ -296,3 +296,63 @@ def test_controller_prepares_same_ranges_and_releases_only_control(tmp_path, mon
     finally:
         controller.close(wait=True)
     assert mapped[0].closed and pool.accounted_bytes == 0
+
+
+def test_background_sampling_never_blocks_execution_and_discards_late_arm():
+    from clawbox.experiments.tool_access import BackgroundAccessHistory
+    history, backend, events = tracker()
+    history.spec.access_max_windows = 1
+    vm, other = VM(), VM()
+    backend.rows[vm] = [(4096, 10)]
+    entered, release = Event(), Event()
+    scan = backend.scan
+    def slow_scan(vm, cgroup):
+        entered.set()
+        assert release.wait(5)
+        return scan(vm, cgroup)
+    backend.scan = slow_scan
+    background = BackgroundAccessHistory(history, events.append)
+    try:
+        background.begin(vm, 'a', None)
+        assert entered.wait(2)
+        background.begin(other, 'b', None)
+        background.finish(vm, 'a')
+        background.finish(other, 'b')
+        assert not history.profile(vm)
+        assert any(e.get('reason') == 'background_capacity' for e in events)
+    finally:
+        release.set();background.close()
+    assert not history._windows and not history._references
+
+
+def test_background_generation_change_discards_sample():
+    from clawbox.experiments.tool_access import BackgroundAccessHistory
+    history, backend, events = tracker()
+    history.spec.access_max_windows = 1
+    vm = VM();backend.rows[vm] = [(4096, 10)]
+    armed = Event();arm = backend.arm
+    def signal_arm(pfns):
+        arm(pfns);armed.set()
+    backend.arm = signal_arm
+    background = BackgroundAccessHistory(history, events.append)
+    background.begin(vm, 'a', None)
+    assert armed.wait(2)
+    vm._generation += 1
+    background.finish(vm, 'a')
+    background.close()
+    assert not any(e.get('event') == 'snapshot_tool_access' for e in events)
+
+
+def test_finish_scan_cannot_publish_into_a_new_generation():
+    history, backend, events = tracker()
+    vm = VM();backend.rows[vm] = [(4096, 10)]
+    history.begin(vm, 'a', None)
+    scan = backend.scan
+    def change_generation(vm, cgroup):
+        vm._generation += 1
+        return scan(vm, cgroup)
+    backend.scan = change_generation
+    history.finish(vm, 'a')
+    assert not history.profile(vm)
+    assert events[-1]['reason'] == 'generation_changed_during_scan'
+    assert not history._references

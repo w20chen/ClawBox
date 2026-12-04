@@ -3075,12 +3075,9 @@ class ExperimentWorker:
             managed_store = SnapshotStore.for_experiment(arm.resources,
                 self.output_root/'snapshot-store'/arm.arm_id, self.run_id,
                 pool=snapshot_pool, emit=events.write)
-            for template in sorted({arm.runtime.template, arm.sandbox.template,
-                    *(resolve_case_sandbox(case, arm.sandbox).template for case in session_cases)}):
-                managed_store.register_template(arm.resources.cubelet_storage_root, template)
             managed_store.start()
             events.write(dict(event='managed_snapshot_started', configuration=arm.resources.managed_snapshot.model_dump(),
-                              shared_bytes=managed_store.used, ssd_io='direct', compression_block_bytes=65536))
+                              shared_bytes=managed_store.used, ssd_io='buffered', compression_block_bytes=65536))
             preparation_seconds = time.monotonic()-arm_started_monotonic
             arm_started_wall = time.time()
             arm_started_monotonic = time.monotonic()

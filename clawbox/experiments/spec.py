@@ -931,15 +931,11 @@ class PressureControlSpec(StrictFrozenModel):
 
 
 class ManagedSnapshotSpec(StrictFrozenModel):
-    """One direct-I/O block-store policy; capacities are actual DRAM budgets."""
+    """Idle snapshot policy; restored pages belong to VM running-memory budgets."""
     library: str = '/usr/local/lib/clawbox/libclawbox-snapshot.so'
-    template_cache_root: str | None = None
-    service_workers: int = Field(default=16, ge=1, le=64)
-    demand_read_ahead_kib: int = Field(default=1024, ge=64, le=4096, multiple_of=64)
-    reclaim_batch_mib: int = Field(default=16, ge=1, le=64)
     access_sample_every: int = Field(default=8, ge=1)
     access_sample_pages: int = Field(default=4096, ge=1)
-    access_max_windows: int = Field(default=8, ge=1, le=64)
+    access_max_windows: int = Field(default=1, ge=1, le=64)
     hot_prefetch_mib: int = Field(default=64, ge=0)
     local_compressed_mib: int = Field(default=256, ge=0)
     local_root: str = '/dev/shm'
@@ -1026,7 +1022,7 @@ class ResourcesSpec(StrictFrozenModel):
         Explicit calibrated action destinations take precedence at the call site.
         """
         # This is the native checkpoint staging location. Managed immutable
-        # objects independently select raw/compressed DRAM or direct-I/O SSD.
+        # objects independently select raw/compressed DRAM or buffered SSD.
         return SnapshotTier.COLD
 
     @model_validator(mode="after")

@@ -2813,6 +2813,15 @@ def test_openclaw_snapshot_pauses_runtime_and_restores_it_before_model_response(
     monkeypatch.setenv("CLAWBOX_MODEL_GATEWAY_HOST", "127.0.0.1")
     monkeypatch.setenv("CLAWBOX_POLICY_PORT", "0")
     monkeypatch.setenv("CLAWBOX_MODEL_GATEWAY_PORT", "0")
+    # This test exercises response-delivery ordering, using a backend double;
+    # native bytes and lineage are covered by the Linux backend/VM tests.
+    from clawbox.cube.managed_snapshot import SnapshotStore
+    tracker = SimpleNamespace(begin=lambda *a, **k: None, finish=lambda *a, **k: None,
+                              cancel=lambda *a: None)
+    store = SimpleNamespace(start=lambda: None, close=lambda: None, check=lambda: None,
+        used=0, tracker=tracker, prefetch=lambda *a: None, update_next_use=lambda *a: None,
+        register_lineage=lambda *a, **k: [], release_owner=lambda *a: None)
+    monkeypatch.setattr(SnapshotStore, 'for_experiment', lambda *a, **k: store)
     spec = ExperimentSpec.model_validate({
         "schema_version": 3, "experiment_id": "openclaw-snapshot-test",
         "workload": {"source": "recorded_trace", "input": str(trace), "cases": [{
@@ -2833,11 +2842,12 @@ def test_openclaw_snapshot_pauses_runtime_and_restores_it_before_model_response(
                        "guest_collector_drain_ms": 0,
                        "stabilization_seconds": 0},
         "resources": {"target_node": "node-a", "pool_memory_budget_mib": 100000,
+                       "managed_snapshot": {"local_compressed_mib": 0},
                        "local_memory_cgroup": str(cg),
                        "emergency_free_memory_mib": 1, "checkpoint_restore_headroom_mib": 1,
                        "static_tool_memory_mib": 1,
                        "small_tool_admission_bypass_mib": 0,
-                           "snapshot_compression": "none",
+                           "snapshot_compression": "block-zstd",
                        "cold_snapshot_root": str(tmp_path / "cold")},
         "policies": [{"name": "snapshot", "admission": "fixed",
                       "runtime_control": "off",
@@ -3306,34 +3316,19 @@ def test_reserved_checkpoint_failure_keeps_unknown_snapshot_charge(tmp_path):
     assert pool.reserved_bytes == 0
 
 
-@pytest.mark.parametrize("pair", [False, True])
-def test_public_snapshot_qualification_exercises_selected_scope(tmp_path, monkeypatch, pair):
-    from clawbox.experiments import qualification as q
-    from clawbox.experiments.spec import load_experiment, PolicySpec
+def test_public_snapshot_qualification_uses_managed_backend(tmp_path, monkeypatch):
+    from clawbox.experiments import qualification as q, managed_snapshot_qualification as managed
     spec = worker_fixture(Path("tests/fixtures/experiments/openclaw-cube-replay-c60-overcommit.yaml"))
-    resources = spec.resources.model_copy(update={
-        "compute_nodes": (), "shared_memory_borrow_limit_mib": None,
-        "snapshot_mechanism": "full-copy", "snapshot_storage": "warm-only",
-            "snapshot_compression": "none",
-        "warm_memory_capacity_mib": 16384, "warm_snapshot_root": str(tmp_path / "warm"),
-        "snapshot_destination": "warm",
-    })
-    policy = PolicySpec(name="wait", admission="off", reclamation="snapshot_pause",
-                        eviction="wait_aware_pressure", restore="reactive", runtime_snapshot=pair)
-    spec = spec.model_copy(update={"schema_version": 3, "resources": resources, "policies": (policy,)})
-    _Sandbox.items = {}
-    def run(self, command, **kwargs):
-        stdout = "qualification-before" if command.startswith("printf") else "4242"
-        return SimpleNamespace(exit_code=0, stdout=stdout, stderr="")
-    monkeypatch.setattr(_Commands, "run", run)
-    monkeypatch.setattr(q, "CubeSandboxClient", lambda **kw: CubeSandboxClient(sandbox_class=_Sandbox, **kw))
-    result = q.snapshot_roundtrip_test(spec, artifact_root=tmp_path / "probe", _template="tpl")
-    assert result["passed"]
-    assert result["pair_checkpoint_verified"] is pair
-    runtime_operations = [t["operation"] for t in result["runtime_timings"]]
-    assert ("checkpoint" in runtime_operations) is pair
-    assert ("restore" in runtime_operations) is pair
-    assert not _Sandbox.items
+    spec = spec.model_copy(update={"schema_version": 3,
+        "resources": spec.resources.model_copy(update={"compute_nodes": ()})})
+    calls = []
+    def probe(selected, root, node):
+        calls.append((selected, root, node))
+        return {"passed": True, "private_restore_verified": True}
+    monkeypatch.setattr(managed, 'probe', probe)
+    result = q.snapshot_roundtrip_test(spec, artifact_root=tmp_path/'probe', _template='tpl')
+    assert result['private_restore_verified']
+    assert calls == [(spec, tmp_path/'probe', None)]
 
 
 def _cold_next_use_lifecycle(tmp_path, monkeypatch, *, capacity=100, compressed=False):

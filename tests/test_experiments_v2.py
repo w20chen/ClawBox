@@ -115,9 +115,9 @@ def test_incremental_snapshot_is_default() -> None:
     assert resources.snapshot_mechanism == "incremental-cow"
     assert resources.snapshot_compression == "block-zstd"
     assert resources.managed_snapshot.library == '/usr/local/lib/clawbox/libclawbox-snapshot.so'
-    assert resources.managed_snapshot.service_workers == 16
+    assert resources.managed_snapshot.access_max_windows == 1
     assert resources.managed_snapshot.access_sample_pages == 4096
-    assert resources.managed_snapshot.template_cache_root is None
+    assert not hasattr(resources.managed_snapshot, "template_cache_root")
 
 
 def test_shared_memory_watermarks_are_ordered_and_use_half_pool() -> None:

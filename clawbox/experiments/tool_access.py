@@ -249,6 +249,7 @@ re-arms an existing PFN, which would erase the first window's accesses.
                         self._sample_windows[vm] = (vm._generation, count+1)
                         self._windows[vm] = dict(executions={execution_id}, calls=1,
                             rows=rows, pfns=pfns, cgroup=cgroup, generation=vm._generation,
+                            sandbox_id=vm.sandbox_id,
                             started=started, begin_scan_seconds=scanned-scan_started,
                             begin_lock_wait_seconds=arm_started-scanned, arm_seconds=armed-arm_started,
                             begin_cpu=time.thread_time()-cpu,
@@ -292,6 +293,11 @@ re-arms an existing PFN, which would erase the first window's accesses.
                 hot = {int(gpa) for gpa, pfn in rows
                        if int(pfn) in active or old.get(int(gpa)) != int(pfn)}
                 hot.update(int(gpa) for gpa, pfn in previous if int(pfn) in active)
+                if (vm._generation != window['generation'] or not vm.resident
+                        or vm.sandbox_id != window['sandbox_id']):
+                    self.emit(dict(event='snapshot_tool_access_skipped', sandbox_id=window['sandbox_id'],
+                                   reason='generation_changed_during_scan'))
+                    return
                 with self._lock:
                     history = self._history.setdefault(vm, deque(maxlen=self.spec.access_history_steps))
                     history.append(frozenset(hot))
@@ -354,3 +360,101 @@ re-arms an existing PFN, which would erase the first window's accesses.
             self._history.clear()
             self._profiles.clear()
             self.backend.close()
+
+
+class BackgroundAccessHistory:
+    """Bounded observations overlap execution; tool calls never wait for scans.
+
+A window completed before arming finishes is discarded. Such a sample cannot
+represent the tool's accesses. Keep the previous valid profile instead.
+"""
+    def __init__(self, tracker, emit):
+        from concurrent.futures import ThreadPoolExecutor
+        self.tracker, self.emit = tracker, emit
+        self._lock = RLock()
+        self._windows = {}
+        self._busy = 0
+        self._limit = tracker.spec.access_max_windows
+        self._closed = False
+        self._executor = ThreadPoolExecutor(max_workers=self._limit, thread_name_prefix='snapshot-observe')
+
+    def begin(self, vm, execution_id, cgroup):
+        from threading import Event
+        if vm.role != 'tool':
+            return
+        with self._lock:
+            if self._closed:
+                return
+            window = self._windows.get(vm)
+            if window:
+                window['executions'].add(execution_id)
+                return
+            if self._busy >= self._limit:
+                self.emit(dict(event='snapshot_tool_access_skipped', sandbox_id=vm.sandbox_id,
+                               reason='background_capacity'))
+                return
+            window = dict(executions={execution_id}, done=Event(), generation=vm._generation,
+                          sandbox_id=vm.sandbox_id, cancelled=False)
+            self._windows[vm] = window
+            self._busy += 1
+            self._executor.submit(self._observe, vm, execution_id, cgroup, window)
+
+    def _observe(self, vm, execution_id, cgroup, window):
+        begun = False
+        try:
+            if window['done'].is_set():
+                self.emit(dict(event='snapshot_tool_access_skipped', sandbox_id=window['sandbox_id'],
+                               reason='tool_finished_before_sample_ready'))
+                return
+            self.tracker.begin(vm, execution_id, cgroup)
+            begun = True
+            if window['done'].is_set():
+                window['cancelled'] = True
+                self.emit(dict(event='snapshot_tool_access_skipped', sandbox_id=window['sandbox_id'],
+                               reason='tool_finished_before_sample_ready'))
+            window['done'].wait()
+            stale = (vm._generation != window['generation'] or
+                     vm.sandbox_id != window['sandbox_id'] or not vm.resident)
+            self.tracker.finish(vm, execution_id, cancelled=window['cancelled'] or stale)
+            begun = False
+        except Exception as exc:
+            self.emit(dict(event='snapshot_tool_access_skipped', sandbox_id=window['sandbox_id'],
+                           reason='observation_failed_or_stale', error=str(exc)))
+        finally:
+            if begun:
+                self.tracker.cancel(vm)
+            with self._lock:
+                if self._windows.get(vm) is window:
+                    del self._windows[vm]
+                self._busy -= 1
+
+    def finish(self, vm, execution_id, *, cancelled=False):
+        with self._lock:
+            window = self._windows.get(vm)
+            if not window:
+                return
+            window['executions'].discard(execution_id)
+            window['cancelled'] |= cancelled
+            if not window['executions']:
+                window['done'].set()
+
+    def cancel(self, vm):
+        with self._lock:
+            window = self._windows.get(vm)
+            if window:
+                window['cancelled'] = True
+                window['done'].set()
+
+    def profile(self, vm):
+        return self.tracker.profile(vm)
+
+    def check(self):
+        self.tracker.check()
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            for vm in list(self._windows):
+                self.cancel(vm)
+        self._executor.shutdown(wait=True)
+        self.tracker.close()

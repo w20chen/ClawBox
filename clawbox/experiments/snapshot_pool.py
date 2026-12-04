@@ -357,7 +357,7 @@ class WarmSnapshotPool:
             raise ValueError("upper_bound_bytes must be positive")
         if self.managed_store_reclaim is not None:
             # Store -> pool is the lock order. Never call back while holding
-            # the pool lock; concurrent demand faults also need that lock.
+            # the pool lock; snapshot publication also needs that lock.
             self.managed_store_reclaim(upper_bound_bytes)
         with self._lock:
             if sandbox_id in self._borrow_reservations:

@@ -45,12 +45,9 @@ def cleanup_managed_stores(artifact_root: Path, *, config_path=Path('/run/clawbo
             if owns_config:
                 guard = stack.enter_context(guard_path.open('a'))
                 fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                socket = Path(config['socket'])
-                if socket != Path(state['socket']):
-                    raise RuntimeError('snapshot service socket differs from its owner manifest')
             # Native handles hold these shared leases, including across CoW
             # mappings. Probe all leases before deleting any directory.
-            for target in targets:
+            for target in [root/'objects', *targets]:
                 for path in target.glob('*.lease'):
                     fd = os.open(path, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
                     lease = stack.enter_context(os.fdopen(fd, 'r+b'))
@@ -59,6 +56,5 @@ def cleanup_managed_stores(artifact_root: Path, *, config_path=Path('/run/clawbo
                 shutil.rmtree(target)
                 removed.append(str(target))
             if owns_config:
-                socket.unlink(missing_ok=True)
                 config_path.unlink()
     return removed

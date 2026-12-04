@@ -198,7 +198,7 @@ class CubeSandboxLifecycle:
             return manifest
         objects = store.register_lineage(path, owner=(self.ownership.session_id, self.role),
             home_node=self.snapshot_home_node, next_use=self._snapshot_next_use_monotonic_s)
-        return {**manifest, 'snapshot_backend': 'managed-block-store',
+        return {**manifest, 'snapshot_backend': 'idle-private-increments-v2',
                 'native_staging_bytes': manifest['allocated_bytes'],
                 'managed_objects': [asdict(record) for record in objects],
                 'managed_shared_bytes': store.used}

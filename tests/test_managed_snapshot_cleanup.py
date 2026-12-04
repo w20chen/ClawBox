@@ -33,7 +33,7 @@ def test_stopped_worker_cleanup_removes_only_owned_replicas_and_is_repeatable(ow
     removed = cleanup_managed_stores(artifact, config_path=config, guard_path=guard)
     assert set(removed) == set(map(str, targets))
     assert all(not p.exists() for p in targets)
-    assert not config.exists() and not socket.exists()
+    assert not config.exists() and socket.exists()
     assert original.read_bytes()==b'preserve' and other.exists() and manifest.exists()
     assert cleanup_managed_stores(artifact, config_path=config, guard_path=guard)==[]
 

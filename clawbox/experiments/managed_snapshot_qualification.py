@@ -33,8 +33,6 @@ def probe(spec, artifact_root, node=None):
     domain = _native_probe_domain(spec, node)
     failure = None
     try:
-        for template in {spec.sandbox.template, spec.runtime.template}:
-            store.register_template(spec.resources.cubelet_storage_root, template)
         store.start()
         for role, sandbox in (('tool', spec.sandbox), ('runtime', spec.runtime)):
             vm = CubeSandboxLifecycle(client, template=sandbox.template, node_name=spec.resources.target_node,
@@ -46,14 +44,10 @@ def probe(spec, artifact_root, node=None):
                 **_native_probe_options(domain, role))
             vm.start()
             cgroup = locate_cgroup(vm.sandbox_id, Path(spec.resources.local_memory_cgroup))
-            mappings = []
-            for pid in (cgroup/'cgroup.procs').read_text().split():
-                maps = Path(f'/proc/{pid}/maps').read_text()
-                if str(store.shared) in maps:
-                    mappings.append(dict(pid=int(pid), executable=str(Path(f'/proc/{pid}/exe').resolve()),
-                        executable_sha256=hashlib.sha256(Path(f'/proc/{pid}/exe').read_bytes()).hexdigest()))
-            if not mappings:
-                raise RuntimeError('VMM is not mapping the managed store; install the versioned Cubelet Shim, then qualify again')
+            # Original template creation must not enter the managed restore path.
+            if any((store.registry/f'vm-{pid}.json').exists()
+                   for pid in (cgroup/'cgroup.procs').read_text().split()):
+                raise RuntimeError('initial template unexpectedly used managed private restore')
             code = """import hashlib,os,signal,time,pathlib
 data=bytearray(os.urandom(8*1024*1024))
 p=pathlib.Path('/tmp/clawbox-managed-witness')
@@ -83,37 +77,37 @@ time.sleep(600)
             expected = digest('USR1')
             if role == 'tool':
                 store.tracker.finish(vm, 'witness')
-            for generation in (1, 2):
+            for generation, tier in enumerate(('shared_raw', 'shared_compressed', 'local_compressed', 'ssd'), 1):
                 vm.checkpoint_and_evict()
                 objects = [store.records[key] for key in store.owners[(role, role)]]
+                if not objects:
+                    raise RuntimeError('checkpoint did not publish private increments')
                 for record in objects:
-                    if not store.transition(record, 'ssd'):
-                        raise RuntimeError('stopped VM still retains an immutable snapshot lease')
+                    if not store.transition(record, tier):
+                        raise RuntimeError(f'idle snapshot cannot enter qualification tier {tier}')
                 vm.restore()
                 actual = digest('USR1')
                 if actual != expected:
                     raise RuntimeError(f'{role} generation {generation} RAM digest mismatch')
-                # Exercise eviction while the restored VM still maps the
-                # inode, including private writes made after the first restore.
-                before = len(events)
+                cgroup = locate_cgroup(vm.sandbox_id, Path(spec.resources.local_memory_cgroup))
+                mappings = [store.registry/f'vm-{pid}.json'
+                    for pid in (cgroup/'cgroup.procs').read_text().split()
+                    if (store.registry/f'vm-{pid}.json').exists()]
+                if not mappings:
+                    raise RuntimeError('native private restore mappings absent; install the matching versioned Shim')
+                before = store.used
+                # A running VM owns its decoded pages. Snapshot storage cannot
+                # be reclaimed out from under its remaining cold reads.
                 for record in objects:
-                    for attempt in range(100):
-                        if store.transition(record, 'ssd'):
-                            break
-                        time.sleep(.02)
-                    else:
-                        raise RuntimeError('live snapshot reclamation did not make progress')
-                reclaimed = sum(e['released_bytes'] for e in events[before:]
-                    if e['event'] == 'snapshot_blocks_reclaimed')
-                if not reclaimed or digest('USR1') != expected:
-                    raise RuntimeError('live decoded-block reclamation failed the RAM witness')
+                    target = 'ssd' if tier != 'ssd' else 'shared_compressed'
+                    if store.transition(record, target):
+                        raise RuntimeError('running VM source lease was not retained')
+                if store.used != before or digest('USR1') != expected:
+                    raise RuntimeError('running-memory isolation failed')
                 proofs.append(dict(role=role, generation=generation, digest=actual,
-                    shared_bytes=store.used, live_reclaimed_bytes=reclaimed, mappings=mappings))
-                if generation == 1:
-                    expected = digest('USR2')
+                    shared_bytes=store.used, tier=tier, private_restore_verified=True))
+                expected = digest('USR2')
             vm.close()
-        if not any(event['event'] == 'snapshot_blocks_loaded' for event in events):
-            raise RuntimeError('no managed demand/preparation loads observed')
     except BaseException as exc:
         failure = exc
     finally:
@@ -127,7 +121,7 @@ time.sleep(600)
     result = dict(required=True, passed=failure is None, mechanism='incremental-cow', storage='tiered',
         managed_store_verified=failure is None, incremental_delta_verified=failure is None,
         cold_relocation_verified=failure is None, direct_cold_checkpoint_verified=failure is None,
-        live_decoded_reclaim_verified=failure is None,
+        private_restore_verified=failure is None, original_template_path_verified=failure is None,
         proofs=proofs, failure=str(failure) if failure else None)
     (artifact_root/'result.json').write_text(json.dumps(result, indent=2))
     if failure is not None:

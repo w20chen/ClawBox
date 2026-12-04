@@ -761,7 +761,6 @@ def live_borrow_roundtrip_test(
     observations = {}
     allocation_mib = min(128, max(1, spec.sandbox.memory_mib // 16))
     try:
-        store.register_template(spec.resources.cubelet_storage_root, spec.sandbox.template)
         store.start()
         lifecycle.start()
         before = lifecycle.sandbox.commands.run("printf local-ready", timeout=30)

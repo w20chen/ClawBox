@@ -833,52 +833,30 @@ field requires a new run ID, but no host apply, image rebuild, or retraining.
 
 ### Managed snapshot placement and hot pages
 
-Each immutable snapshot keeps a compressed SSD original. Existing templates
-are converted once into a persistent cache and reused while their source file
-identity and timestamps remain unchanged. The original templates are never
-modified. Preparation finishes before the workload arrival clock starts.
+Original templates retain their existing mappings and Linux page-cache sharing.
+Only new private checkpoint increments enter the store, using checksummed 64 KiB
+blocks and existing incremental lineage. Idle snapshots use shared raw/compressed
+memory, bounded local compressed memory, or SSD. Pressure moves eligible idle
+snapshots down the tiers; running VM pages are never reclaimed and live readers
+pin their backing.
 
-VMs map a stable, sparse shared tmpfs file. Faults decode independent 64 KiB
-blocks into this file; guest writes become private CoW pages. Each demand
-request also reads up to 1 MiB of adjacent blocks when free cache capacity
-allows, amortizing service calls without changing 64 KiB reclamation granularity. Pressure reclaims
-cold decoded blocks even while VMs map the file; private writes survive, and
-subsequent reads reload missing blocks. Owned checkpoints may also keep an
-encoded shared or local DRAM replica. Local compressed capacity is reserved
-from VM admission budgets. Shared decoded/encoded data, indexes, workspace,
-external pool occupancy and live borrowing use one capacity. At 90% pressure,
-reclamation works toward 75% in bounded batches (16 MiB by default), choosing
-objects by expected return and blocks by
-last fault or sampled access. These bandwidth estimates are policy inputs,
-not measured performance guarantees.
+The VM restores selected hot ranges before execution and handles other misses in
+native code. Restored pages use local running-memory budgets. There is no Python
+page service or shared decoded-page cache. SSD reads remain buffered; Linux can
+cache compressed files and templates. Do not shrink global page cache or clear
+caches. The store adds idle compression, explicit placement and capacity lending;
+performance benefits still require measurement.
 
-SSD payload reads and checkpoint writes use `O_DIRECT`, bypassing ordinary
-file page cache. tmpfs is the managed decoded cache, shared between VMs; other
-files retain normal Linux caching. No global cache limit or `drop_caches` is used.
-
-Tool access is sampled after creation/restore and every 8 windows thereafter.
-At most 8 sampled windows remain open across the run. When all slots are busy,
-the tool runs without sampling and its next window retries; a
-`snapshot_tool_access_skipped` event records this coverage limit. Kernel tracking
-I/O does not hold the metadata lock or block tools whose windows are skipped.
-Each sample tracks at most 4096 resident guest addresses selected by a stable
-hash. The mapping scan still visits the resident address space, but expensive
-physical-page tracking is bounded. Samples refresh block recency; the last
-3 actual samples also drive bounded restore prefetch. This is partial coverage,
-not a complete working-set measurement. Private hot pages become local CoW
-pages before resume; shared pages remain on shared NUMA. Shared aliases and
-large folios give conservative attribution. Runtime restores on demand.
+Bounded background tasks observe Tool accesses. Busy, late and stale samples are
+skipped without delaying commands. The last three valid windows select restore
+hints; coverage is partial and shared-page attribution conservative.
 
 Edit `environment.resources.managed_snapshot`:
 
 ```yaml
 library: /usr/local/lib/clawbox/libclawbox-snapshot.so
-template_cache_root: null  # defaults to cold_snapshot_root
-service_workers: 16
-demand_read_ahead_kib: 1024
-reclaim_batch_mib: 16
 access_sample_every: 8
-access_max_windows: 8
+access_max_windows: 1
 access_sample_pages: 4096
 hot_prefetch_mib: 64
 local_compressed_mib: 256
@@ -889,22 +867,24 @@ reclaim_mib_per_second: 1024
 ssd_restore_mib_per_second: 512
 ```
 
-The shared and local compressed directories must both be tmpfs; the cold root
-must be disk backed. Startup verifies these types. Separate page-idle profiling,
-idle-page-reclaim, branching and peer-storage study controls are rejected because
-they bypass this store or conflict with its access sampling.
+MiB fields are capacities; bandwidths are initial estimates, not measurements.
+Local compressed capacity is reserved per compute node from VM admission budgets.
+Shared snapshots, bounded codec workspace, external occupancy and borrowed VM
+memory use one budget. Admission respects pinned data.
 
-This needs 4 KiB host pages, `CONFIG_IDLE_PAGE_TRACKING`, privileged pagemap and
-userfaultfd access, libnuma, libzstd, and explicit local/shared NUMA placement.
-Policy changes need a new run ID and qualification, without image rebuild or
-retraining. If metadata, external occupancy or borrowing leave insufficient reclaimable
-space, admission fails explicitly. Frozen runs remain unchanged. Persistent
-conversions survive normal run cleanup in `template-blocks-v1` below the selected
-cache root. After interruption, `experiment abort RUN_ID` also removes this
-run's decoded/encoded replicas and stale service configuration after verifying
-its worker and native mappings have stopped. It preserves persistent conversions
-and unrelated runs. Old source versions are retained; remove an unused conversion only
-when no experiment uses it. Changing this root does not rebuild guest images.
+Memory roots must be tmpfs and the cold root disk backed. Requires 4 KiB host
+pages, `CONFIG_IDLE_PAGE_TRACKING`, privileged pagemap/userfaultfd, libnuma/libzstd
+and explicit local/shared NUMA placement. Install the matching host library and
+versioned Shim through the existing build/install workflow, then run
+`experiment qualify` before launch. Guest templates, agents and timeouts remain
+unchanged. Policy changes require qualification and a new run ID, not image
+rebuild or retraining; layout changes require host apply.
+
+After interruption, `experiment abort RUN_ID` cleans this run's increments and
+configuration after owned VMs stop. Old converted-template artifacts and unrelated
+data are preserved but no longer used. Separate page-idle, idle-page-reclaim,
+branching and peer-storage study controls remain rejected because they conflict
+with this backend.
 
 ## 5. Validate, launch, and inspect
 

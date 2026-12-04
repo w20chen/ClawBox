@@ -126,53 +126,51 @@ GPU reclaim and either scope. A valid ETA within the lead requests
 Runtime then Tool restoration through existing memory admission, skipping resident VMs. Tool bridge readiness is checked, but command prediction, growth
 admission and SSH identity checks still occur at the actual command boundary.
 
-Each immutable RAM object has an SSD original encoded in independent 64 KiB
-blocks. Existing templates are converted once and reused before the workload
-clock starts. New incremental snapshots preserve the current page versions
-through their lineage; their temporary raw data is released only after the
-compressed original is committed. Original templates remain unchanged.
+Original templates retain their existing file mappings and Linux page-cache
+sharing. Only private checkpoint increments enter the snapshot store. Each
+increment is immutable, uses independent checksummed 64 KiB blocks, and preserves
+the existing lineage so newer dirty pages override older versions.
 
-VMs map stable sparse tmpfs files. Missing pages are decoded on demand into
-shared clean backing; guest writes become private CoW pages. A demand request
-can read up to 1 MiB of adjacent blocks when free budget permits. Allocation
-uses the shared NUMA policy; placement is queried first and repaired only when
-pages are on the wrong node. SSD payload I/O uses O_DIRECT. Ordinary files keep
-Linux page cache; there is no global cache limit or cache clearing.
+Idle snapshot storage uses shared raw memory for an imminent return when it fits;
+otherwise Zstd-1 compressed shared memory, bounded compressed local memory, or
+SSD. Unknown return times go to SSD. Under pressure, farthest-returning eligible
+objects move down the tiers when estimated transfer plus restore time fits the
+remaining wait. High/low watermarks are 90%/75%. Running readers pin their source
+version until VM destruction; the controller never reclaims running VM pages.
+If pinned data prevents borrowing, ordinary admission waits or fails rather than
+invalidating live pages. One controller codec operation bounds transient memory.
 
-| Location | Contents |
-| --- | --- |
-| Compute-node memory | Running VM pages on the assigned NUMA node |
-| Shared NUMA memory | Decoded snapshot blocks, optional compressed replicas, and borrowed live VM memory |
-| Local tmpfs | Bounded compressed replicas, reserved from compute-node admission capacity |
-| SSD | Immutable compressed originals independent of evictable DRAM replicas |
+On restore, the native VMM resolves the authoritative generation for each range.
+Selected hot ranges decode before execution; a per-VM native userfaultfd worker
+fills other missing ranges on demand. Decoded pages are private anonymous memory
+charged to the VM's compute-node budget. Existing pages are never overwritten by
+a repeated fault. Different VMs have independent workers; Python handles no page
+requests. Template pages retain their existing sharing and CoW behavior.
 
-At the shared high watermark (90%), bounded reclamation batches work toward the
-low watermark (75%). Objects are ordered by expected return and estimated
-restore cost; blocks by last fault or sampled access. The default batch limit
-is 16 MiB, and native hole punching runs outside the global accounting lock.
-Clean blocks may be reclaimed while VMs still map them: subsequent faults
-reload their original bytes and private writes survive. Encoded replicas can
-also be demoted or discarded. Shared decoded/encoded storage, metadata,
-workspace, pending fills, external occupancy and live borrowing share one
-capacity constraint. Borrowing can trigger reclamation before it reserves space.
+Shared snapshot storage, codec workspace (up to 16 MiB), external pool occupancy
+and borrowed VM memory share one capacity reservation. Compressed local capacity
+is deducted from local admission budgets. Snapshot publication completes before
+raw staging pages are released. Stable source leases protect restore, relocation
+and cleanup; cleanup removes only experiment-owned data after VMs stop.
 
-Tool access sampling tracks up to 4096 resident guest addresses per selected
-window. It selects the first window after create/restore, then every eighth;
-at most eight sampled windows are open across the run. Capacity skips are
-recorded and retried on the next window. Kernel page-idle I/O is separate from
-the metadata lock. The last three actual samples refresh block heat and select
-up to 64 MiB of restore prefetch; lineage resolution picks the authoritative
-version. This is partial access coverage, with conservative shared-page
-attribution. Runtime restores on demand. See [the guide](guide.md#managed-snapshot-placement-and-hot-pages)
-and [option reference](reference.md) for editable limits and prerequisites.
+SSD reads and checkpoint writes use ordinary buffered I/O. Linux may cache the
+compressed SSD bytes and original template pages. There is no additional decoded
+shared cache, global page-cache limit, or `drop_caches`. The purpose of the store
+is idle VM compression, explicit NUMA placement and lending shared capacity, not
+claiming faster SSD caching than Linux.
 
-Real-VM qualification checks shared backing, two snapshot generations,
-reclamation under live mappings, preserved private writes, and memory borrowing
-and return. Run cleanup destroys owned VMs before removing owned stores; the
-supervisor can recover their storage after worker death. It preserves
-persistent template conversions and unrelated data. Neither a qualified small
-run nor an SSD backing path proves Full1280 success or a benefit over Linux
-page cache.
+Tool observation runs in bounded background tasks (one by default), tracking at
+most 4096 resident addresses per sample. Busy, late or stale samples are discarded
+and recorded; tools do not wait for scans. The last three valid samples select
+up to 64 MiB of private restore prefetch. This partial, conservative physical-page
+signal is not a complete working-set measurement. Runtime restores on demand.
+See [the guide](guide.md#managed-snapshot-placement-and-hot-pages) and
+[option reference](reference.md) for prerequisites and editable limits.
+
+Qualification checks original-template creation, multi-generation RAM witnesses,
+all snapshot tiers, live source pinning, private writes, and borrowing/return.
+Small qualification alone does not establish Full1280 throughput or superiority
+to Linux page cache.
 
 ## PMU measurements
 

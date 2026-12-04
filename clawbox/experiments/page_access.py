@@ -170,20 +170,9 @@ def _lineage_layout(
 
 def managed_mapping(path, ranges, stat):
     """Translate logical source offsets to the actual managed RAM mapping."""
-    config = Path('/run/clawbox-snapshot-store.json')
-    if not config.exists():
-        return stat, ranges
-    from clawbox.cube.managed_snapshot import source_key
-    settings = json.loads(config.read_text())
-    record = json.loads((Path(settings['registry'])/(source_key(path)+'.json')).read_text())
-    base = 0
-    mapped = Path(record['cache'])
-    if record['tier'] == 'shared_raw':
-        mapped = Path(record['container'])
-        # Header/data alignment is fixed by CBSNAP01. No SSD reads are needed.
-        size = record['logical_bytes']
-        base = 4096 + (((size+65535)//65536*24+4095)//4096*4096)
-    return mapped.stat(), [_LineageRange(r.file_offset+base, r.end_offset+base, r.gpa) for r in ranges]
+    # Managed private increments are anonymous; discover_virtual_ranges uses
+    # the VMM's exact published translations. Original file mappings stay intact.
+    return stat, ranges
 
 
 def _intersections(
@@ -252,6 +241,24 @@ def discover_virtual_ranges(
             if selected:
                 matched = True
                 found.extend(selected)
+        config = Path('/run/clawbox-snapshot-store.json')
+        if config.exists():
+            registry = Path(json.loads(config.read_text())['registry'])
+            mappings = registry/f'vm-{pid}.json'
+            if mappings.exists():
+                for item in json.loads(mappings.read_text()):
+                    stat = Path(item['source']).stat()
+                    layer = layout.get((stat.st_dev, stat.st_ino))
+                    if layer is None:
+                        continue
+                    index, name, tier, ranges = layer
+                    # Reuse file-offset intersection math for native anonymous ranges.
+                    entry = _MapEntry(item['hva'], item['hva']+item['length'],
+                                      item['offset'], stat.st_dev, stat.st_ino, str(item['source']))
+                    selected = list(_intersections(entry, pid=pid, layer_index=index,
+                        layer_name=name, layer_tier=tier, ranges=ranges))
+                    found.extend(selected)
+                    matched |= bool(selected)
         if matched:
             live_pids.append(pid)
     page_size = os.sysconf("SC_PAGE_SIZE")

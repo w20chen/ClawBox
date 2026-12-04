@@ -290,8 +290,6 @@ def runtime_roundtrip_test(spec, *, artifact_root: Path) -> dict:
     store = SnapshotStore.for_experiment(spec.resources, artifact_root, probe_id,
                                         pool=pool, emit=observations.append)
     try:
-        for template in {spec.runtime.template, spec.sandbox.template}:
-            store.register_template(spec.resources.cubelet_storage_root, template)
         store.start()
         domain.start()
         for index in (0,1):

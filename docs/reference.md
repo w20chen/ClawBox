@@ -348,10 +348,10 @@ retraining, or repeated capability qualification.
 
 `checkpoint.residency: next-use` is the single managed-store policy. With
 `serving_sim`, valid forecasts provide each object's earliest expected return
-across its owners. Expired or absent forecasts use recency. Reclamation favors
+across its owners. Expired or absent forecasts favor SSD without a return-time guarantee. Reclamation favors
 idle objects returning later and checks estimated reclaim plus restore time;
-active native mappings are protected. Replay uses recency without inventing
-GPU forecasts. Compression, decoded-block eviction and SSD demotion are managed
+active native mappings are protected. Replay does not invent
+GPU forecasts. Compression and idle-object SSD demotion are managed
 by the same store. Whole-snapshot restore promotion remains off; restore prepares
 only the bounded sampled hot set and loads other blocks on demand.
 
@@ -567,14 +567,10 @@ Under `environment.resources.managed_snapshot`:
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `library` | `/usr/local/lib/clawbox/libclawbox-snapshot.so` | Native direct-I/O store and missing-page handler |
-| `template_cache_root` | null | Disk-backed parent for persistent `template-blocks-v1`; null uses `cold_snapshot_root`. Source identity and timestamps invalidate conversions. Retained across runs; no automatic deletion of old versions. |
-| `service_workers` | 16 | Concurrent page-service workers, integer 1-64; smaller pools may cap concurrency to fit codec workspace. |
-| `demand_read_ahead_kib` | 1024 | Adjacent decoded bytes admitted per demand request, in KiB, multiples of 64 from 64 to 4096. Extra blocks use only free capacity; demanded blocks may trigger reclamation. Compression and reclamation remain 64 KiB. Requires qualification and a new run ID, without native or guest rebuild. |
-| `reclaim_batch_mib` | 16 | Maximum decoded bytes reclaimed per pressure batch, integer 1-64 MiB. Native hole punching runs outside the global accounting lock. Further allocations continue reclamation toward the low watermark; borrowing may require multiple batches. Requires qualification and a new run ID. |
-| `access_max_windows` | 8 | Maximum simultaneously sampled Tool windows across the run, integer 1-64. At capacity, execute without sampling, record `snapshot_tool_access_skipped`, and retry sampling at the next window. Bounds physical tracking work and contention; coverage is partial. Requires qualification and a new run ID; no image rebuild or retraining. |
+| `library` | `/usr/local/lib/clawbox/libclawbox-snapshot.so` | Native codec and per-VM private missing-page handler |
+| `access_max_windows` | 1 | Maximum background Tool observation tasks across the run, integer 1-64. At capacity, execute without sampling, record `snapshot_tool_access_skipped`, and retry sampling at the next window. Bounds physical tracking work and contention; coverage is partial. Requires qualification and a new run ID; no image rebuild or retraining. |
 | `access_sample_pages` | 4096 | Maximum resident guest addresses per Tool sample, positive integer. Stable hash selection bounds physical tracking; pagemap scanning remains proportional to mapped memory. |
-| `access_sample_every` | 8 | Sample first Tool window after creation/restore, then every N windows; retain last 3 actual samples |
+| `access_sample_every` | 8 | Sample first eligible Tool window after creation/restore, then every N eligible windows; retain last 3 valid samples |
 | `hot_prefetch_mib` | 64 | Maximum hot bytes prepared per restore; private pages are materialized on local NUMA |
 | `local_compressed_mib` | 256 | Reserved local compressed capacity per compute node, subtracted from VM admission budgets; 0 disables this tier |
 | `local_root` | `/dev/shm` | tmpfs parent for per-node, experiment-owned compressed objects |
@@ -582,41 +578,30 @@ Under `environment.resources.managed_snapshot`:
 | `reclaim_mib_per_second` | 1024 | Initial reclamation bandwidth estimate for deadline feasibility, not a measured value |
 | `ssd_restore_mib_per_second` | 512 | Conservative restore estimate using logical bytes, not a measured value |
 
-`snapshot_compression` is `block-zstd`: independent 64 KiB Zstd level-1 blocks,
-with raw storage when compression does not save an aligned block and explicit
-zero blocks. Shared raw objects are sparse; zero-page faults are supplied by the
-host service on shared NUMA. SSD data and native checkpoint writes use
-`O_DIRECT`; there is no ordinary SSD page-cache copy of these payloads. tmpfs
-itself remains kernel-managed shared memory. Other files retain normal Linux
-page cache. No global cache limit or `drop_caches` is required.
+`snapshot_compression` is `block-zstd`: independent checksummed 64 KiB Zstd-1
+blocks, raw blocks when compression saves no space, and explicit zero blocks.
+Original templates are never converted. Buffered SSD reads keep Linux page cache;
+there is no global cache tuning or decoded shared cache. Native restore writes
+private anonymous VM pages charged to compute-node running memory.
 
-Immutable page versions are shared once, and guest writes use CoW. Original
-templates remain unchanged; owned staging payload is released only after the
-compressed SSD original commits. Template preparation precedes the workload
-clock. Shared occupancy includes external data, decoded blocks, encoded
-replicas, ready maps, persistent index handles, recency arrays, codec workspace
-and live borrowing. Workspace is up to 16 MiB plus 128 KiB per service worker,
-capped at one quarter of configured capacity.
+Shared snapshots, external occupancy, codec workspace (up to 16 MiB, capped at one
+quarter of capacity), pending allocations and borrowing use one budget. Local
+compressed capacity is reserved per compute node. Running readers pin snapshot
+sources; pressure reclaims only unpinned idle storage, ordered by return forecast
+and transfer/restore feasibility. Unknown forecasts favor SSD. Capacity failures
+propagate; this policy never reclaims executing VM pages.
 
-High/low watermarks use this total occupancy. Cold decoded blocks can be
-hole-punched while VMs map their stable inode; private CoW writes survive.
-Objects are ordered by expected return and age, then blocks by last fault or
-sampled access. Encoded replicas can be dropped because SSD originals remain.
-Stale/unknown forecasts do not guarantee deadlines. If pending fills can free
-reserved space, admission waits briefly; an unreclaimable budget fails explicitly.
+Background sampling never delays tools. Late, stale or failed samples are skipped
+and recorded; the previous valid profile remains. Events distinguish total
+`present_pages` from `sampled_present_pages`. Native code resolves hot ranges
+through lineage and decodes them before resume.
 
-Access events report total `present_pages` separately from
-`sampled_present_pages`; partial hot sets are not total working-set estimates.
-A native build needs qualification, including a live RAM witness across block
-reclamation and restore. Policy changes need qualification and a new run ID;
-no guest rebuild or predictor retraining is required. Apply the host layout only
-if memory roots, NUMA pools or their capacities change.
-
-Cleanup removes run-owned directories after owned VMs stop and retains the
-persistent conversion cache. The supervisor and `experiment abort RUN_ID` read
-per-store ownership manifests to clean replicas/configuration after worker death;
-active workers or native leases prevent deletion. SSD RAM objects alone do not provide full VM
-recovery after host reboot; this is not a crash-recovery store.
+Requires 4 KiB host pages, root page-idle/pagemap access, permitted userfaultfd,
+libnuma/libzstd, explicit NUMA nodes, tmpfs memory roots and a disk cold root.
+Install the matching native library and versioned Shim together, then qualify
+with a new run ID. No guest template rebuild or retraining is required. Layout
+changes need host apply; policy changes need qualification and a new run ID.
+Cleanup follows VM destruction and preserves original templates and past results.
 
 ## Prediction and evidence
 
