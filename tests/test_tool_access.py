@@ -130,6 +130,71 @@ def test_scan_of_one_vm_does_not_serialize_other_vms():
     history.cancel(a);history.cancel(b)
 
 
+def test_busy_sampling_skips_without_scan_then_retries_next_window():
+    history, backend, events = tracker()
+    history.spec.access_max_windows = 1
+    history.spec.access_sample_every = 8
+    a, b = VM(), VM()
+    backend.rows[a] = [(4096, 10)]
+    # No rows for b: a skipped window must not even scan it.
+    history.begin(a, 'a', None)
+    history.begin(b, 'b', None)
+    history.finish(b, 'b')
+    assert events[-1]['reason'] == 'sampling_capacity'
+    assert history._active_samples == 1
+    history.cancel(a)
+    backend.rows[b] = [(4096, 11)]
+    history.begin(b, 'retry', None)
+    backend.idle.remove(11)
+    history.finish(b, 'retry')
+    assert history.profile(b) == {4096: 1}
+    assert history._active_samples == 0 and not history._references
+
+
+@pytest.mark.parametrize('operation', ['arm', 'accessed'])
+def test_kernel_sampling_io_does_not_block_unsampled_tools(operation):
+    from concurrent.futures import ThreadPoolExecutor
+    history, backend, _ = tracker()
+    history.spec.access_max_windows = 1
+    a, b = VM(), VM()
+    backend.rows[a] = [(4096, 10)]
+    entered, release = Event(), Event()
+    original = getattr(backend, operation)
+    def blocked(pfns):
+        entered.set()
+        assert release.wait(5)
+        return original(pfns)
+    if operation == 'accessed':
+        history.begin(a, 'a', None)
+    setattr(backend, operation, blocked)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = (pool.submit(history.begin, a, 'a', None) if operation == 'arm'
+                 else pool.submit(history.finish, a, 'a'))
+        try:
+            assert entered.wait(2)
+            pool.submit(history.begin, b, 'b', None).result(timeout=2)
+            pool.submit(history.finish, b, 'b').result(timeout=2)
+            assert history.profile(b) == {}
+        finally:
+            release.set()
+        first.result(timeout=2)
+    history.cancel(a)
+    assert history._active_samples == 0
+
+
+def test_failed_sampling_releases_capacity_and_propagates_error():
+    history, backend, _ = tracker()
+    history.spec.access_max_windows = 1
+    a = VM()
+    with pytest.raises(KeyError):
+        history.begin(a, 'failed', None)
+    assert not history._windows and history._active_samples == 0
+    backend.rows[a] = [(4096, 10)]
+    history.begin(a, 'retry', None)
+    history.finish(a, 'retry')
+    assert history._active_samples == 0
+
+
 def test_linux_scan_limits_expensive_physical_tracking_with_stable_gpa_selection(monkeypatch):
     from pathlib import Path
     from threading import local

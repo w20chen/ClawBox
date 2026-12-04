@@ -188,6 +188,10 @@ re-arms an existing PFN, which would erase the first window's accesses.
     def __init__(self, spec, emit, *, backend, on_sample=None):
         self.spec, self.emit, self.backend = spec, emit, backend
         self._lock = RLock()
+        # Kernel page-idle I/O must serialize shared-PFN arming and reads, but
+        # must not hold up metadata access or unselected tool executions.
+        self._io_lock = RLock()
+        self._active_samples = 0
         self._windows = {}
         self._history = WeakKeyDictionary()
         self._profiles = WeakKeyDictionary()
@@ -216,26 +220,43 @@ re-arms an existing PFN, which would erase the first window's accesses.
                 generation, count = self._sample_windows.get(vm, (-1, 0))
                 if generation != vm._generation:
                     count = 0
-                self._sample_windows[vm] = (vm._generation, count+1)
                 if count % getattr(self.spec, 'access_sample_every', 1):
+                    self._sample_windows[vm] = (vm._generation, count+1)
                     self._windows[vm] = dict(executions={execution_id}, calls=1, skipped=True)
                     return
-            scan_started = time.monotonic()
-            rows = self.backend.scan(vm, cgroup)
-            scanned = time.monotonic()
-            pfns = set(map(int, rows[:, 1]))
-            with self._lock:
-                arm_started = time.monotonic()
-                fresh = pfns - self._references.keys()
-                self.backend.arm(fresh)
-                armed = time.monotonic()
-                self._references.update(pfns)
-                self._windows[vm] = dict(executions={execution_id}, calls=1,
-                    rows=rows, pfns=pfns, cgroup=cgroup, generation=vm._generation,
-                    started=started, begin_scan_seconds=scanned-scan_started,
-                    begin_lock_wait_seconds=arm_started-scanned, arm_seconds=armed-arm_started,
-                    begin_cpu=time.thread_time()-cpu,
-                    begin_seconds=time.monotonic()-started)
+                if self._active_samples >= getattr(self.spec, 'access_max_windows', 8):
+                    # Do not queue optional observations behind other VMs.
+                    # Keep this VM eligible for its next tool window.
+                    self._windows[vm] = dict(executions={execution_id}, calls=1, skipped=True)
+                    self.emit(dict(event='snapshot_tool_access_skipped', role=vm.role,
+                        sandbox_id=vm.sandbox_id, reason='sampling_capacity',
+                        active_windows=self._active_samples))
+                    return
+                self._active_samples += 1
+            try:
+                scan_started = time.monotonic()
+                rows = self.backend.scan(vm, cgroup)
+                scanned = time.monotonic()
+                pfns = set(map(int, rows[:, 1]))
+                with self._io_lock:
+                    arm_started = time.monotonic()
+                    with self._lock:
+                        fresh = pfns - self._references.keys()
+                    self.backend.arm(fresh)
+                    armed = time.monotonic()
+                    with self._lock:
+                        self._references.update(pfns)
+                        self._sample_windows[vm] = (vm._generation, count+1)
+                        self._windows[vm] = dict(executions={execution_id}, calls=1,
+                            rows=rows, pfns=pfns, cgroup=cgroup, generation=vm._generation,
+                            started=started, begin_scan_seconds=scanned-scan_started,
+                            begin_lock_wait_seconds=arm_started-scanned, arm_seconds=armed-arm_started,
+                            begin_cpu=time.thread_time()-cpu,
+                            begin_seconds=time.monotonic()-started)
+            except BaseException:
+                with self._lock:
+                    self._active_samples -= 1
+                raise
 
     def finish(self, vm, execution_id, *, cancelled=False):
         started, cpu = time.monotonic(), time.thread_time()
@@ -263,14 +284,15 @@ re-arms an existing PFN, which would erase the first window's accesses.
                 rows = self.backend.scan(vm, window['cgroup'])
                 scanned = time.monotonic()
                 previous = window['rows']
-                with self._lock:
+                with self._io_lock:
                     access_started = time.monotonic()
                     active = self.backend.accessed(set(map(int, rows[:, 1])) | window['pfns'])
                     accessed = time.monotonic()
-                    old = dict((int(gpa), int(pfn)) for gpa, pfn in previous)
-                    hot = {int(gpa) for gpa, pfn in rows
-                           if int(pfn) in active or old.get(int(gpa)) != int(pfn)}
-                    hot.update(int(gpa) for gpa, pfn in previous if int(pfn) in active)
+                old = dict((int(gpa), int(pfn)) for gpa, pfn in previous)
+                hot = {int(gpa) for gpa, pfn in rows
+                       if int(pfn) in active or old.get(int(gpa)) != int(pfn)}
+                hot.update(int(gpa) for gpa, pfn in previous if int(pfn) in active)
+                with self._lock:
                     history = self._history.setdefault(vm, deque(maxlen=self.spec.access_history_steps))
                     history.append(frozenset(hot))
                     self._profiles[vm] = dict(Counter(gpa for step in history for gpa in step))
@@ -295,8 +317,11 @@ re-arms an existing PFN, which would erase the first window's accesses.
             finally:
                 with self._lock:
                     del self._windows[vm]
-                    self._references.subtract(window['pfns'])
-                    self._references += Counter()
+                    for pfn in window['pfns']:
+                        self._references[pfn] -= 1
+                        if not self._references[pfn]:
+                            del self._references[pfn]
+                    self._active_samples -= 1
             if self.on_sample is not None and hot is not None:
                 self.on_sample(vm, hot)
 

@@ -857,6 +857,10 @@ file page cache. tmpfs is the managed decoded cache, shared between VMs; other
 files retain normal Linux caching. No global cache limit or `drop_caches` is used.
 
 Tool access is sampled after creation/restore and every 8 windows thereafter.
+At most 8 sampled windows remain open across the run. When all slots are busy,
+the tool runs without sampling and its next window retries; a
+`snapshot_tool_access_skipped` event records this coverage limit. Kernel tracking
+I/O does not hold the metadata lock or block tools whose windows are skipped.
 Each sample tracks at most 4096 resident guest addresses selected by a stable
 hash. The mapping scan still visits the resident address space, but expensive
 physical-page tracking is bounded. Samples refresh block recency; the last
@@ -874,6 +878,7 @@ service_workers: 16
 demand_read_ahead_kib: 1024
 reclaim_batch_mib: 16
 access_sample_every: 8
+access_max_windows: 8
 access_sample_pages: 4096
 hot_prefetch_mib: 64
 local_compressed_mib: 256

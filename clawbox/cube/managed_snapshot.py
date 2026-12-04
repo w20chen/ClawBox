@@ -272,7 +272,8 @@ class SnapshotStore:
             service_workers=settings.service_workers,
             read_ahead_bytes=settings.demand_read_ahead_kib*1024,
             reclaim_batch_bytes=settings.reclaim_batch_mib*1024**2)
-        result.attach_tracker(resources.cubelet_storage_root, settings.access_sample_every, settings.access_sample_pages)
+        result.attach_tracker(resources.cubelet_storage_root, settings.access_sample_every,
+                              settings.access_sample_pages, settings.access_max_windows)
         return result
 
     def __init__(self, *, library, root, shared_root, cold_root, shared_node,
@@ -677,11 +678,11 @@ class SnapshotStore:
         self.emit(dict(event='snapshot_hot_prefetch', sandbox_id=vm.sandbox_id,
                        hot_pages=len(hot), prefetched_bytes=loaded))
 
-    def attach_tracker(self, storage, sample_every=8, sample_pages=4096):
+    def attach_tracker(self, storage, sample_every=8, sample_pages=4096, max_windows=8):
         from types import SimpleNamespace
         from clawbox.experiments.tool_access import ToolAccessHistory, LinuxAccessBackend
         self.tracker = ToolAccessHistory(SimpleNamespace(access_history_steps=3,
-            access_sample_every=sample_every), self.emit,
+            access_sample_every=sample_every, access_max_windows=max_windows), self.emit,
             backend=LinuxAccessBackend(Path(storage)/'xfs', max_pages=sample_pages), on_sample=self.touch_hot)
 
     def touch_hot(self, vm, hot):

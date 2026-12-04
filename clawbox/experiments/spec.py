@@ -939,6 +939,7 @@ class ManagedSnapshotSpec(StrictFrozenModel):
     reclaim_batch_mib: int = Field(default=16, ge=1, le=64)
     access_sample_every: int = Field(default=8, ge=1)
     access_sample_pages: int = Field(default=4096, ge=1)
+    access_max_windows: int = Field(default=8, ge=1, le=64)
     hot_prefetch_mib: int = Field(default=64, ge=0)
     local_compressed_mib: int = Field(default=256, ge=0)
     local_root: str = '/dev/shm'
