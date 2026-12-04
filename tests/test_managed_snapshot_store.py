@@ -70,7 +70,7 @@ def test_rpc_fill_and_borrow_share_capacity(store):
             reply.extend(client.recv(RESPONSE.size-len(reply)))
         status, error = RESPONSE.unpack(reply)
         assert status == 0, error
-    assert Path(record.cache+'.ready').read_bytes()[4096:] == b'\1\0'
+    assert Path(record.cache+'.ready').read_bytes()[4096:] == b'\1\1'
     assert service.pool.accounted_bytes == service.used
     with pytest.raises(WarmCapacityError):
         service.pool.reserve_borrow('vm', service.capacity)
@@ -370,3 +370,20 @@ def test_duplicate_faults_share_the_last_available_block(store, monkeypatch):
         first.result(timeout=5);second.result(timeout=5)
     assert len(calls)==1 and service.pending==0
     assert service.used<=service.capacity and not service.protected
+
+
+def test_demand_read_ahead_is_bounded_and_only_uses_free_capacity(store):
+    service,disk,_=store
+    source=disk/'input';source.write_bytes(b'A'*(2*1024**2))
+    record=service.register(source)
+    service.fault(record.container,record.cache,-1,0,4096,read_ahead=True)
+    assert Path(record.cache).stat().st_blocks*512 == 1024**2
+    assert service.pool.accounted_bytes==service.used
+    service.transition(record,'ssd')
+    service.capacity=service.used+65536
+    service.fault(record.container,record.cache,-1,0,4096,read_ahead=True)
+    assert Path(record.cache).stat().st_blocks*512 == 65536
+    service.fault(record.container,record.cache,-1,65536,4096,read_ahead=True)
+    assert service.used<=service.capacity and service.pending==0
+    with open(record.cache,'rb') as stream:
+        stream.seek(65536);assert stream.read(4096)==b'A'*4096

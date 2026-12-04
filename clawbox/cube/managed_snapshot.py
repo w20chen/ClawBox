@@ -7,6 +7,7 @@ mapped into the VMM. Ownership is by immutable object version, not a filename.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from functools import lru_cache
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from array import array
@@ -59,7 +60,7 @@ def reserve_local_budget(resources):
 
 def allocated(path):
     try:
-        return Path(path).stat().st_blocks * 512
+        return os.stat(path).st_blocks * 512
     except FileNotFoundError:
         return 0
 
@@ -84,13 +85,18 @@ def source_key(path: Path):
     return f'{stat.st_dev:x}-{stat.st_ino:x}-{stat.st_size:x}-{stat.st_mtime_ns//10**9:x}-{stat.st_mtime_ns%10**9:x}'
 
 
+@lru_cache(maxsize=1)
+def _numa_library():
+    return C.CDLL('libnuma.so.1', use_errno=True)
+
+
 @contextmanager
 def bind_memory(node):
     """Per-thread allocation policy; never change a VM's CPU/memory placement."""
     if node is None or node < 0:
         yield
         return
-    lib = C.CDLL('libnuma.so.1', use_errno=True)
+    lib = _numa_library()
     mode = C.c_int()
     mask = (C.c_ulong * 16)()
     if lib.get_mempolicy(C.byref(mode), mask, 1024, None, 0):
@@ -205,7 +211,7 @@ class _Handler(socketserver.BaseRequestHandler):
             return
         try:
             store.fault(container.split(b'\0', 1)[0].decode(),
-                cache.split(b'\0', 1)[0].decode(), node, offset, length)
+                cache.split(b'\0', 1)[0].decode(), node, offset, length, read_ahead=True)
             reply = RESPONSE.pack(0, b'')
         except Exception as exc:
             with store.lock:
@@ -263,7 +269,8 @@ class SnapshotStore:
             reclaim_rate=settings.reclaim_mib_per_second*1024**2,
             restore_rate=settings.ssd_restore_mib_per_second*1024**2,
             template_cache=Path(settings.template_cache_root or resources.cold_snapshot_root)/'template-blocks-v1',
-            service_workers=settings.service_workers)
+            service_workers=settings.service_workers,
+            read_ahead_bytes=settings.demand_read_ahead_kib*1024)
         result.attach_tracker(resources.cubelet_storage_root, settings.access_sample_every, settings.access_sample_pages)
         return result
 
@@ -271,7 +278,7 @@ class SnapshotStore:
                  capacity_bytes, pool=None, emit=lambda _: None, local_roots=None,
                  local_capacity_bytes=0, high=0.9, low=0.75,
                  reclaim_rate=1024*1024**2, restore_rate=512*1024**2,
-                 template_cache=None, service_workers=16):
+                 template_cache=None, service_workers=16, read_ahead_bytes=1024*1024):
         self.native = NativeStore(library)
         self.root, self.shared, self.cold = map(Path, (root, shared_root, cold_root))
         self.registry = self.root / 'objects'
@@ -295,6 +302,7 @@ class SnapshotStore:
         if self.template_cache:
             self.template_cache.mkdir(parents=True, exist_ok=True)
         self.service_workers = service_workers
+        self.read_ahead_bytes = read_ahead_bytes
         self.records: dict[str, ObjectRecord] = {}
         self.handles = OrderedDict()
         self.charges: dict[str, int] = {}
@@ -742,7 +750,7 @@ class SnapshotStore:
             self.forecasts.pop(owner, None)
             self._collect()
 
-    def fault(self, container, cache, node, offset, length):
+    def fault(self, container, cache, node, offset, length, *, read_ahead=False):
         started = time.monotonic()
         with self.lock:
             self.check()
@@ -764,6 +772,16 @@ class SnapshotStore:
         reservation = 0
         try:
             with self.lock:
+                if read_ahead:
+                    # Amortize service/RPC overhead across adjacent blocks.
+                    # Speculation uses only currently free capacity; reclamation
+                    # remains available for the demanded block itself.
+                    ahead = min(self.read_ahead_bytes//BLOCK, self.headroom()//BLOCK)
+                    end = min(record.logical_bytes, max(offset+length, (first+ahead)*BLOCK))
+                    length = end-first*BLOCK
+                    offset = first*BLOCK
+                    last = (end+BLOCK-1)//BLOCK
+                    self.protected[token] = (record.object_id, first, last)
                 bits = os.pread(self.ready_fds[record.object_id], last-first, ALIGN+first)
                 if len(bits) != last-first:
                     raise RuntimeError('short decoded readiness bitmap')

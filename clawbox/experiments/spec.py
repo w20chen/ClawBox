@@ -935,6 +935,7 @@ class ManagedSnapshotSpec(StrictFrozenModel):
     library: str = '/usr/local/lib/clawbox/libclawbox-snapshot.so'
     template_cache_root: str | None = None
     service_workers: int = Field(default=16, ge=1, le=64)
+    demand_read_ahead_kib: int = Field(default=1024, ge=64, le=4096, multiple_of=64)
     access_sample_every: int = Field(default=8, ge=1)
     access_sample_pages: int = Field(default=4096, ge=1)
     hot_prefetch_mib: int = Field(default=64, ge=0)

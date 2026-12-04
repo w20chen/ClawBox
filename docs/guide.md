@@ -839,7 +839,9 @@ identity and timestamps remain unchanged. The original templates are never
 modified. Preparation finishes before the workload arrival clock starts.
 
 VMs map a stable, sparse shared tmpfs file. Faults decode independent 64 KiB
-blocks into this file; guest writes become private CoW pages. Pressure reclaims
+blocks into this file; guest writes become private CoW pages. Each demand
+request also reads up to 1 MiB of adjacent blocks when free cache capacity
+allows, amortizing service calls without changing 64 KiB reclamation granularity. Pressure reclaims
 cold decoded blocks even while VMs map the file; private writes survive, and
 subsequent reads reload missing blocks. Owned checkpoints may also keep an
 encoded shared or local DRAM replica. Local compressed capacity is reserved
@@ -868,6 +870,7 @@ Edit `environment.resources.managed_snapshot`:
 library: /usr/local/lib/clawbox/libclawbox-snapshot.so
 template_cache_root: null  # defaults to cold_snapshot_root
 service_workers: 16
+demand_read_ahead_kib: 1024
 access_sample_every: 8
 access_sample_pages: 4096
 hot_prefetch_mib: 64

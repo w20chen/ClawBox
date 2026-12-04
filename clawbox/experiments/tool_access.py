@@ -220,15 +220,21 @@ re-arms an existing PFN, which would erase the first window's accesses.
                 if count % getattr(self.spec, 'access_sample_every', 1):
                     self._windows[vm] = dict(executions={execution_id}, calls=1, skipped=True)
                     return
+            scan_started = time.monotonic()
             rows = self.backend.scan(vm, cgroup)
+            scanned = time.monotonic()
             pfns = set(map(int, rows[:, 1]))
             with self._lock:
+                arm_started = time.monotonic()
                 fresh = pfns - self._references.keys()
                 self.backend.arm(fresh)
+                armed = time.monotonic()
                 self._references.update(pfns)
                 self._windows[vm] = dict(executions={execution_id}, calls=1,
                     rows=rows, pfns=pfns, cgroup=cgroup, generation=vm._generation,
-                    started=started, begin_cpu=time.thread_time()-cpu,
+                    started=started, begin_scan_seconds=scanned-scan_started,
+                    begin_lock_wait_seconds=arm_started-scanned, arm_seconds=armed-arm_started,
+                    begin_cpu=time.thread_time()-cpu,
                     begin_seconds=time.monotonic()-started)
 
     def finish(self, vm, execution_id, *, cancelled=False):
@@ -253,10 +259,14 @@ re-arms an existing PFN, which would erase the first window's accesses.
                     return
                 if vm._generation != window['generation'] or not vm.resident:
                     raise RuntimeError('VM changed during a tool access window')
+                scan_started = time.monotonic()
                 rows = self.backend.scan(vm, window['cgroup'])
+                scanned = time.monotonic()
                 previous = window['rows']
                 with self._lock:
+                    access_started = time.monotonic()
                     active = self.backend.accessed(set(map(int, rows[:, 1])) | window['pfns'])
+                    accessed = time.monotonic()
                     old = dict((int(gpa), int(pfn)) for gpa, pfn in previous)
                     hot = {int(gpa) for gpa, pfn in rows
                            if int(pfn) in active or old.get(int(gpa)) != int(pfn)}
@@ -275,6 +285,11 @@ re-arms an existing PFN, which would erase the first window's accesses.
                         present_pages=getattr(self.backend, 'resident_pages', len(rows)),
                         sampled_present_pages=len(rows),
                         pagemap_record_bytes=previous.nbytes+rows.nbytes,
+                        begin_scan_seconds=window['begin_scan_seconds'],
+                        begin_lock_wait_seconds=window['begin_lock_wait_seconds'],
+                        arm_seconds=window['arm_seconds'], finish_scan_seconds=scanned-scan_started,
+                        finish_lock_wait_seconds=access_started-scanned,
+                        access_read_seconds=accessed-access_started,
                         service_seconds=window['begin_seconds']+time.monotonic()-started,
                         thread_cpu_seconds=window['begin_cpu']+time.thread_time()-cpu))
             finally:
