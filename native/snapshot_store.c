@@ -50,6 +50,9 @@ struct pager {
     pthread_t thread;
     struct mapping *maps;
     size_t count, capacity;
+    struct object *decoded_object;
+    uint64_t decoded_offset;
+    unsigned char *decoded;
 };
 static _Thread_local char error_text[512];
 const char *cb_store_error(void) { return error_text; }
@@ -96,7 +99,7 @@ static int buffered_fd(const char *path,int flags) {
     if(fd<0) return fail("open %s: %s",path,strerror(errno));
     return fd;
 }
-static int pack_file(const char *source,const char *destination,int compress,int repack) {
+static int pack_file(const char *source,const char *destination,int compress,int repack,uint64_t limit) {
     int in=-1,out=-1,rc=-1; void *raw=NULL,*encoded=NULL,*metadata=NULL;
     struct entry *old_index=NULL; void *old_payload=NULL;
     struct stat stat; struct header h={0};
@@ -121,6 +124,7 @@ static int pack_file(const char *source,const char *destination,int compress,int
     h.blocks=(h.logical_size+CB_STORE_BLOCK-1)/CB_STORE_BLOCK;
     h.reserved[0]=compress?2:1;
     h.index_bytes=aligned(h.blocks*sizeof(struct entry));h.data_offset=CB_STORE_ALIGN+h.index_bytes;
+    if(limit && h.data_offset>limit){rc=1;goto done;}
     metadata=buffer(h.data_offset);raw=buffer(CB_STORE_BLOCK);encoded=buffer(aligned(ZSTD_compressBound(CB_STORE_BLOCK)));
     if(!metadata||!raw||!encoded) {fail("snapshot pack allocation failed");goto done;}
     memset(metadata,0,h.data_offset);memcpy(metadata,&h,sizeof(h));
@@ -177,6 +181,9 @@ static int pack_file(const char *source,const char *destination,int compress,int
             else size=length;
         }
         index[i].offset=compress?cursor:h.data_offset+start;index[i].bytes=size;
+        /* Bound allocated payload, including sparse raw files. No partial
+           object is published when a memory-tier reservation is exhausted. */
+        if(limit && cursor+aligned(size)>limit){rc=1;goto done;}
         if(write_full(out,payload,aligned(size),index[i].offset)) goto done;
         cursor+=aligned(size);
     }
@@ -189,10 +196,13 @@ done:
     free(raw);free(encoded);free(metadata);free(old_index);free(old_payload);return rc;
 }
 int cb_store_pack(const char *source,const char *destination,int compress) {
-    return pack_file(source,destination,compress,0);
+    return pack_file(source,destination,compress,0,0);
+}
+int cb_store_pack_limit(const char *source,const char *destination,int compress,uint64_t limit) {
+    return pack_file(source,destination,compress,0,limit);
 }
 int cb_store_repack(const char *source,const char *destination,int compress) {
-    return pack_file(source,destination,compress,1);
+    return pack_file(source,destination,compress,1,0);
 }
 
 int cb_store_copy(const char *source,const char *destination) {
@@ -276,6 +286,9 @@ int cb_store_read(void *handle,uint64_t offset,uint64_t length,void *destination
 }
 void *cb_pager_create(void) {
     struct pager *p=calloc(1,sizeof(*p));if(!p){fail("pager allocation failed");return NULL;}
+    p->fd=p->stop=-1;
+    p->decoded=buffer(CB_STORE_BLOCK);
+    if(!p->decoded){fail("pager decode allocation failed");goto error;}
     p->stop=-1;p->fd=syscall(SYS_userfaultfd,O_CLOEXEC|O_NONBLOCK);
     if(p->fd<0){fail("userfaultfd requires host permission: %s",strerror(errno));goto error;}
     struct uffdio_api api={.api=UFFD_API,.features=0};
@@ -297,17 +310,26 @@ int cb_pager_map(void *pager,void *object,void *address,uint64_t offset,uint64_t
 }
 /* Fill only the effective lineage range. A 64 KiB decode must never overwrite
  * an adjacent range belonging to a newer delta, or an already modified page. */
-static int populate(struct pager *p,struct mapping *m,uintptr_t address) {
+static int populate(struct pager *p,struct mapping *m,uintptr_t address,uintptr_t end,int exact) {
     uint64_t offset=m->offset+address-m->address;
-    uint64_t first=offset/CB_STORE_BLOCK*CB_STORE_BLOCK;
+    uint64_t block=offset/CB_STORE_BLOCK*CB_STORE_BLOCK;
+    uint64_t first=block;
     uint64_t last=first+CB_STORE_BLOCK;
+    if(exact) {
+        first=offset;
+        uint64_t stop=m->offset+end-m->address;
+        if(last>stop)last=stop;
+    }
     if(first<m->offset)first=m->offset;
     if(last>m->offset+m->length)last=m->offset+m->length;
-    unsigned char raw[CB_STORE_BLOCK] __attribute__((aligned(4096)));
-    if(cb_store_read(m->object,first,last-first,raw))return -1;
+    if(p->decoded_object!=m->object || p->decoded_offset!=block) {
+        uint64_t bytes=m->object->size-block;if(bytes>CB_STORE_BLOCK)bytes=CB_STORE_BLOCK;
+        if(cb_store_read(m->object,block,bytes,p->decoded))return -1;
+        p->decoded_object=m->object;p->decoded_offset=block;
+    }
     for(uint64_t cursor=first;cursor<last;cursor+=4096) {
         struct uffdio_copy copy={.dst=m->address+cursor-m->offset,
-            .src=(uintptr_t)raw+cursor-first,.len=4096};
+            .src=(uintptr_t)p->decoded+cursor-block,.len=4096};
         if(ioctl(p->fd,UFFDIO_COPY,&copy)&&errno!=EEXIST)
             return fail("userfault copy failed: %s",strerror(errno));
     }
@@ -322,7 +344,7 @@ int cb_pager_prefetch(void *handle,void *address,uint64_t length) {
         uintptr_t first=start>m->address?start:m->address;
         uintptr_t last=start+length<m->address+m->length?start+length:m->address+m->length;
         while(first<last) {
-            if(populate(p,m,first))return -1;
+            if(populate(p,m,first,last,1))return -1;
             uint64_t step=CB_STORE_BLOCK-(m->offset+first-m->address)%CB_STORE_BLOCK;
             first+=step;
         }
@@ -342,7 +364,7 @@ static void *pager_main(void *handle) {
         struct mapping *m=NULL;
         for(size_t i=0;i<p->count;i++)if(address>=p->maps[i].address&&address-p->maps[i].address<p->maps[i].length){m=&p->maps[i];break;}
         if(!m){fail("userfault address outside snapshot mappings");goto fatal;}
-        if(populate(p,m,address))goto fatal;
+        if(populate(p,m,address,0,0))goto fatal;
         struct uffdio_range range={.start=address,.len=4096};
         if(ioctl(p->fd,UFFDIO_WAKE,&range)){fail("userfault wake failed: %s",strerror(errno));goto fatal;}
     }
@@ -365,7 +387,7 @@ void cb_pager_close(void *handle) {
     }
     if(p->fd>=0)close(p->fd);
     if(p->stop>=0)close(p->stop);
-    free(p->maps);free(p);
+    free(p->decoded);free(p->maps);free(p);
 }
 
 #ifdef CB_STORE_MAIN

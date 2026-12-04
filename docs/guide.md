@@ -840,6 +840,15 @@ memory, bounded local compressed memory, or SSD. Pressure moves eligible idle
 snapshots down the tiers; running VM pages are never reclaimed and live readers
 pin their backing.
 
+Compression writes directly into a reserved memory tier when it fits. A bounded
+attempt that runs out of space is discarded before trying the next tier. SSD
+fallback remains available when memory cannot hold the object; moving compressed
+objects between tiers copies their encoding without recompression. When a new
+snapshot needs space, earlier return forecasts can displace later idle snapshots
+even below the high watermark. Forecast updates are versioned, expire, and trigger
+background placement checks; they never wait for compression. Live VM borrowing
+can also reclaim eligible snapshot storage before committing its reservation.
+
 The VM restores selected hot ranges before execution and handles other misses in
 native code. Restored pages use local running-memory budgets. There is no Python
 page service or shared decoded-page cache. SSD reads remain buffered; Linux can
@@ -850,6 +859,12 @@ performance benefits still require measurement.
 Bounded background tasks observe Tool accesses. Busy, late and stale samples are
 skipped without delaying commands. The last three valid windows select restore
 hints; coverage is partial and shared-page attribution conservative.
+Each observation ends at Tool completion or after the configured observation
+duration following arming. Long Tools therefore release sampling capacity while
+still executing. This observes a bounded part of execution; short calls that
+finish before arming remain unobserved. Prefetch ranks sampled 4 KiB pages by
+access frequency. Decoding uses 64 KiB blocks but only selected pages are copied
+into VM memory, so the prefetch budget bounds materialized pages.
 
 Edit `environment.resources.managed_snapshot`:
 
@@ -857,7 +872,10 @@ Edit `environment.resources.managed_snapshot`:
 library: /usr/local/lib/clawbox/libclawbox-snapshot.so
 access_sample_every: 8
 access_max_windows: 1
+access_window_seconds: 0.1
 access_sample_pages: 4096
+metrics_interval_seconds: 5
+placement_interval_seconds: 1
 hot_prefetch_mib: 64
 local_compressed_mib: 256
 local_root: /dev/shm
@@ -871,6 +889,22 @@ MiB fields are capacities; bandwidths are initial estimates, not measurements.
 Local compressed capacity is reserved per compute node from VM admission budgets.
 Shared snapshots, bounded codec workspace, external occupancy and borrowed VM
 memory use one budget. Admission respects pinned data.
+Cost estimates use sparse data blocks and actual encoded object sizes, plus
+recent measured operation-queue delay, rather than the full guest address space.
+Placement checks coalesce forecast updates at `placement_interval_seconds`; memory
+promotion stays within HIGH to avoid promoting and immediately evicting the same
+objects on every pass.
+
+Inspect `snapshot_access_coverage` for observed windows, valid samples, capacity
+skips and discarded samples. `snapshot_storage_usage` reports shared/local
+allocated backing, SSD allocated and cached bytes, backing retained by active
+readers, and workspace reservation. SSD cache is sampled with `mincore` without
+reading file contents. These are backing measurements; VM residency is measured
+separately by its cgroup. Do not add SSD allocated bytes to DRAM use, or pinned
+subtotals to the totals they belong to. `peak_shared_total_bytes` includes managed
+shared backing and workspace; it is a ledger/cgroup total, not a measurement of
+every host page on that NUMA node. Unrelated cache and kernel memory remain visible
+in NUMA physical free-memory observations.
 
 Memory roots must be tmpfs and the cold root disk backed. Requires 4 KiB host
 pages, `CONFIG_IDLE_PAGE_TRACKING`, privileged pagemap/userfaultfd, libnuma/libzstd

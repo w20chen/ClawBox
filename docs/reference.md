@@ -569,14 +569,17 @@ Under `environment.resources.managed_snapshot`:
 | --- | --- | --- |
 | `library` | `/usr/local/lib/clawbox/libclawbox-snapshot.so` | Native codec and per-VM private missing-page handler |
 | `access_max_windows` | 1 | Maximum background Tool observation tasks across the run, integer 1-64. At capacity, execute without sampling, record `snapshot_tool_access_skipped`, and retry sampling at the next window. Bounds physical tracking work and contention; coverage is partial. Requires qualification and a new run ID; no image rebuild or retraining. |
+| `access_window_seconds` | 0.1 | Maximum observation duration after arming, in seconds, > 0 and <= 10. Release the slot at Tool completion or this deadline. Long calls are sampled for a bounded interval; late arming is discarded. Requires qualification and a new run ID, no host apply, image rebuild or retraining. |
+| `metrics_interval_seconds` | 5 | Positive interval in seconds between backing-residency observations. Reports allocated and cached bytes and active-reader retention; larger values reduce monitoring work. Requires a new run ID; no host apply, image rebuild or retraining. |
+| `placement_interval_seconds` | 1 | Positive interval in seconds between background placement checks, coalescing forecast updates and expiring stale forecasts. Promotion respects HIGH to avoid repeated promotion/eviction. Requires qualification and a new run ID; no host apply, image rebuild or retraining. |
 | `access_sample_pages` | 4096 | Maximum resident guest addresses per Tool sample, positive integer. Stable hash selection bounds physical tracking; pagemap scanning remains proportional to mapped memory. |
 | `access_sample_every` | 8 | Sample first eligible Tool window after creation/restore, then every N eligible windows; retain last 3 valid samples |
-| `hot_prefetch_mib` | 64 | Maximum hot bytes prepared per restore; private pages are materialized on local NUMA |
+| `hot_prefetch_mib` | 64 | Maximum selected 4 KiB pages materialized per restore, ranked by sampled access frequency; decoding uses 64 KiB blocks and private pages use VM memory |
 | `local_compressed_mib` | 256 | Reserved local compressed capacity per compute node, subtracted from VM admission budgets; 0 disables this tier |
 | `local_root` | `/dev/shm` | tmpfs parent for per-node, experiment-owned compressed objects |
 | `shared_high`, `shared_low` | 0.9, 0.75 | Shared snapshot pressure/reclamation fractions; 0 < LOW < HIGH < 1 |
 | `reclaim_mib_per_second` | 1024 | Initial reclamation bandwidth estimate for deadline feasibility, not a measured value |
-| `ssd_restore_mib_per_second` | 512 | Conservative restore estimate using logical bytes, not a measured value |
+| `ssd_restore_mib_per_second` | 512 | Conservative restore bandwidth prior applied to sparse data-block bytes, not the full address space; not a measured value |
 
 `snapshot_compression` is `block-zstd`: independent checksummed 64 KiB Zstd-1
 blocks, raw blocks when compression saves no space, and explicit zero blocks.
@@ -591,10 +594,30 @@ sources; pressure reclaims only unpinned idle storage, ordered by return forecas
 and transfer/restore feasibility. Unknown forecasts favor SSD. Capacity failures
 propagate; this policy never reclaims executing VM pages.
 
+Publication tries bounded memory output directly. Same-encoding tier moves copy
+compressed bytes. Admission can replace later-use objects below HIGH; forecast
+changes trigger background placement, and expiry removes stale deadline protection.
+Versioned forecasts survive concurrent snapshot commits. Borrow candidates include
+potentially reclaimable backing, with actual leases, deadlines and capacity checked
+again at reservation. Codec operations remain serialized to bound workspace;
+`snapshot_operation_queue.wait_seconds` records the wait and recent contention
+contributes to the feasibility estimate. Native library updates require rebuilding
+and installing the matching library through the host workflow and qualification;
+these changes do not require guest image rebuilds or retraining.
+
 Background sampling never delays tools. Late, stale or failed samples are skipped
 and recorded; the previous valid profile remains. Events distinguish total
 `present_pages` from `sampled_present_pages`. Native code resolves hot ranges
 through lineage and decodes them before resume.
+`snapshot_access_coverage` reports cumulative Tool calls, attempted windows, valid
+samples, interval/capacity skips, time-bounded samples, discards and failures. Sample
+coverage uses windows as its denominator, not overlapping Tool call count.
+`snapshot_storage_usage` separates shared/local allocated backing, SSD allocation,
+SSD page-cache residency, pinned subsets and workspace reservation. Pinned bytes
+are subsets, not additional allocations. VM cgroup residency is separate. The
+shared peak includes managed shared storage and workspace; it does not include
+host cache outside the VM cgroup. Use physical NUMA free-memory samples when
+interpreting total DRAM consumption. Sampling SSD residency does not fault in data.
 
 Requires 4 KiB host pages, root page-idle/pagemap access, permitted userfaultfd,
 libnuma/libzstd, explicit NUMA nodes, tmpfs memory roots and a disk cold root.

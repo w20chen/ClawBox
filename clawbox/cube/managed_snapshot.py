@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from functools import lru_cache
 import ctypes as C
 from dataclasses import dataclass, asdict, replace
-from threading import RLock
+from threading import RLock, Event, Thread, local
 import json
 import os
 from pathlib import Path
@@ -52,6 +52,53 @@ def allocated(path):
         return os.stat(path).st_blocks * 512
     except FileNotFoundError:
         return 0
+
+
+def increment_bytes(path):
+    """Bytes in 64 KiB blocks intersecting sparse data, including a short tail."""
+    import errno
+    size, covered, total = path.stat().st_size, 0, 0
+    with path.open('rb', buffering=0) as stream:
+        offset = 0
+        while offset < size:
+            try:
+                start = os.lseek(stream.fileno(), offset, os.SEEK_DATA)
+            except OSError as exc:
+                if exc.errno == errno.ENXIO:
+                    break
+                raise
+            end = min(size, os.lseek(stream.fileno(), start, os.SEEK_HOLE))
+            first, last = start//BLOCK*BLOCK, min(size, (end+BLOCK-1)//BLOCK*BLOCK)
+            total += max(0, last-max(covered, first))
+            covered, offset = last, end
+    return total
+
+
+def index_bytes(size):
+    return ALIGN+((size+BLOCK-1)//BLOCK*24+ALIGN-1)//ALIGN*ALIGN
+
+
+def file_resident_bytes(path):
+    """Observe cached file pages without reading/faulting their contents."""
+    import mmap
+    size = Path(path).stat().st_size
+    if not size:
+        return 0
+    with open(path, 'rb') as stream, mmap.mmap(stream.fileno(), size,
+            flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ | mmap.PROT_WRITE) as view:
+        # Bound monitoring workspace even for very large SSD objects.
+        chunk = 64*1024**2
+        present = (C.c_ubyte*(chunk//ALIGN))()
+        address = C.addressof(C.c_char.from_buffer(view))
+        lib = C.CDLL(None, use_errno=True)
+        lib.mincore.argtypes = [C.c_void_p, C.c_size_t, C.c_void_p]
+        total = 0
+        for offset in range(0, size, chunk):
+            length = min(chunk, size-offset)
+            if lib.mincore(address+offset, length, present):
+                raise OSError(C.get_errno(), 'snapshot cache residency')
+            total += sum(present[index] & 1 for index in range((length+ALIGN-1)//ALIGN))*ALIGN
+        return total
 
 
 def atomic_json(path: Path, value):
@@ -107,6 +154,13 @@ class NativeStore:
         self.lib = C.CDLL(self.path, use_errno=True)
         self.lib.cb_store_error.restype = C.c_char_p
         self.lib.cb_store_pack.argtypes = [C.c_char_p, C.c_char_p, C.c_int]
+        try:
+            self.lib.cb_store_pack_limit.argtypes = [C.c_char_p, C.c_char_p, C.c_int, C.c_uint64]
+        except AttributeError as exc:
+            raise RuntimeError('snapshot library lacks bounded packing; rebuild with '
+                'bash scripts/build-snapshot-store.sh OUTPUT, install the matching library, '
+                'and run experiment qualify before launch') from exc
+        self.lib.cb_store_copy.argtypes = [C.c_char_p, C.c_char_p]
         self.lib.cb_store_repack.argtypes = [C.c_char_p, C.c_char_p, C.c_int]
         self.lib.cb_store_open.argtypes = [C.c_char_p]
         self.lib.cb_store_open.restype = C.c_void_p
@@ -116,9 +170,17 @@ class NativeStore:
         if result:
             raise RuntimeError(self.lib.cb_store_error().decode())
 
-    def pack(self, source, destination, compress, node=-1):
+    def pack(self, source, destination, compress, node=-1, limit=0):
         with bind_memory(node):
-            self.check(self.lib.cb_store_pack(os.fsencode(source), os.fsencode(destination), compress))
+            result = self.lib.cb_store_pack_limit(os.fsencode(source), os.fsencode(destination), compress, limit)
+            if result == 1:
+                return False
+            self.check(result)
+            return True
+
+    def copy(self, source, destination, node=-1):
+        with bind_memory(node):
+            self.check(self.lib.cb_store_copy(os.fsencode(source), os.fsencode(destination)))
 
     def repack(self, source, destination, compress, node=-1):
         with bind_memory(node):
@@ -135,6 +197,7 @@ class ObjectRecord:
     source: str
     home_node: int | None = None
     next_use: float | None = None
+    data_bytes: int = 0
 
 
 class SnapshotStore:
@@ -171,15 +234,19 @@ class SnapshotStore:
             local_capacity_bytes=settings.local_compressed_mib*1024**2,
             high=settings.shared_high, low=settings.shared_low, pool=pool, emit=emit,
             reclaim_rate=settings.reclaim_mib_per_second*1024**2,
-            restore_rate=settings.ssd_restore_mib_per_second*1024**2)
+            restore_rate=settings.ssd_restore_mib_per_second*1024**2,
+            metrics_interval=settings.metrics_interval_seconds,
+            placement_interval=settings.placement_interval_seconds)
         result.attach_tracker(resources.cubelet_storage_root, settings.access_sample_every,
-                              settings.access_sample_pages, settings.access_max_windows)
+                              settings.access_sample_pages, settings.access_max_windows,
+                              settings.access_window_seconds)
         return result
 
     def __init__(self, *, library, root, shared_root, cold_root, shared_node,
                  capacity_bytes, pool=None, emit=lambda _: None, local_roots=None,
                  local_capacity_bytes=0, high=.9, low=.75,
-                 reclaim_rate=1024*1024**2, restore_rate=512*1024**2):
+                 reclaim_rate=1024*1024**2, restore_rate=512*1024**2, metrics_interval=5.,
+                 placement_interval=1.):
         self.native = NativeStore(library)
         self.root, self.shared, self.cold = map(Path, (root, shared_root, cold_root))
         self.registry = self.root/'objects'
@@ -196,6 +263,13 @@ class SnapshotStore:
         # One low-frequency codec operation at a time bounds temporary memory.
         # No VM fault takes this lock or communicates with this controller.
         self.operations = RLock()
+        self._operation_state = local()
+        self._queue_delay = (0., 0.)
+        self._forecast_revisions = {}
+        self._stop = Event()
+        self._policy_thread, self._policy_error = None, None
+        self._metrics_interval, self._metrics_at = metrics_interval, 0.
+        self._placement_interval = placement_interval
         self.workspace = min(16*1024**2, capacity_bytes//4)
         self.records, self.charges, self.owners, self.forecasts = {}, {}, {}, {}
         self.pending = 0
@@ -208,6 +282,27 @@ class SnapshotStore:
         atomic_json(self.root/'store.json', dict(
             owner=dict(pid=os.getpid(), create_time=psutil.Process().create_time()),
             directories=[str(p.resolve()) for p in (self.shared, self.cold, *self.local_roots.values())]))
+
+    @contextmanager
+    def _operation(self):
+        started = time.monotonic()
+        with self.operations:
+            depth = getattr(self._operation_state, 'depth', 0)
+            self._operation_state.depth = depth+1
+            if not depth:
+                delay = time.monotonic()-started
+                if delay > .001:
+                    self._queue_delay = (delay, time.monotonic())
+                self.emit(dict(event='snapshot_operation_queue', wait_seconds=delay))
+            try:
+                yield
+            finally:
+                self._operation_state.depth = depth
+
+    def _cost(self, stored, data):
+        delay, observed = self._queue_delay
+        return stored/self.reclaim_rate+data/self.restore_rate + (
+            delay if time.monotonic()-observed < 5 else 0)
 
     @property
     def used(self):
@@ -243,15 +338,17 @@ class SnapshotStore:
                 self.pending -= reserve
                 self._account()
 
-    def start(self, config_path=CONFIG_PATH):
+    def start(self, config_path=CONFIG_PATH, *, lock_path=Path('/run/clawbox-snapshot-store.lock')):
         import fcntl
-        self.guard = open('/run/clawbox-snapshot-store.lock', 'a')
+        self.guard = open(lock_path, 'a')
         try:
             fcntl.flock(self.guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if config_path.exists():
                 raise RuntimeError(f'{config_path} already exists; stop owned VMs and clean the previous run')
             atomic_json(config_path, dict(library=self.native.path, registry=str(self.registry.resolve())))
             self.config_path = config_path
+            self._policy_thread = Thread(target=self._policy_loop, name='snapshot-placement', daemon=True)
+            self._policy_thread.start()
         except BaseException:
             self.guard.close(); self.guard = None
             raise
@@ -274,9 +371,15 @@ class SnapshotStore:
                 if r.tier == tier and r.home_node == home_node)
         return tier == 'ssd'
 
+    def _local_headroom(self, home_node):
+        if home_node not in self.local_roots:
+            return 0
+        return max(0, self.local_capacity-sum(allocated(r.container) for r in self.records.values()
+                   if r.tier == 'local_compressed' and r.home_node == home_node))
+
     def register(self, source, *, home_node=None, next_use=None):
         path = Path(source)
-        with self.operations:
+        with self._operation():
             key = source_key(path)
             if key in self.records:
                 return self.records[key]
@@ -289,30 +392,44 @@ class SnapshotStore:
                 raise ValueError('snapshot index exceeds codec workspace; increase shared capacity')
             key = uuid.uuid4().hex
             # Small/soon-returning deltas avoid compression if memory fits.
-            upper = size+ALIGN+((size+BLOCK-1)//BLOCK*24+ALIGN-1)//ALIGN*ALIGN
+            data = increment_bytes(path)
+            upper = data+index_bytes(size)
             remaining = None if next_use is None else max(0., next_use-time.monotonic())
-            raw = remaining is not None and remaining < size/self.reclaim_rate+size/self.restore_rate
-            tier = 'shared_raw' if raw and self._fits('shared_raw', upper, home_node) else 'ssd'
-            target, node = self._destination(key, tier, home_node)
-            with self._allocation(tier, upper):
-                self.native.pack(path, target, tier != 'shared_raw', node)
-                record = ObjectRecord(key, str(target.resolve()), size, tier,
-                                      'raw' if tier == 'shared_raw' else 'zstd', str(path.resolve()), home_node, next_use)
-                # Publish representation before replacing staging data with its tag.
-                (self.registry/(key+'.lease')).touch()
-                atomic_json(self.registry/(key+'.json'), asdict(record))
-                os.setxattr(path, 'user.clawbox.object', key.encode())
-                with self.lock:
-                    self.records[key] = record
+            raw = remaining is not None and remaining < self._cost(data, data)
+            candidates = []
+            if raw and self._fits('shared_raw', upper, home_node):
+                candidates.append(('shared_raw', upper))
+            if next_use is not None:
+                candidates.extend([('shared_compressed', min(upper, self.headroom(),
+                                       max(0, int(self.capacity*self.high)-self.used))),
+                                   ('local_compressed', min(upper, self._local_headroom(home_node)))])
+            candidates.append(('ssd', upper))
+            for tier, limit in candidates:
+                if limit < index_bytes(size):
+                    continue
+                target, node = self._destination(key, tier, home_node)
+                with self._allocation(tier, limit):
+                    if not self.native.pack(path, target, tier != 'shared_raw', node, limit=limit):
+                        continue
+                    record = ObjectRecord(key, str(target.resolve()), size, tier,
+                                          'raw' if tier == 'shared_raw' else 'zstd', str(path.resolve()),
+                                          home_node, next_use, data)
+                    # Publish representation before replacing staging data with its tag.
+                    (self.registry/(key+'.lease')).touch()
+                    atomic_json(self.registry/(key+'.json'), asdict(record))
+                    os.setxattr(path, 'user.clawbox.object', key.encode())
+                    with self.lock:
+                        self.records[key] = record
+                break
+            else:
+                raise RuntimeError('snapshot encoding exceeded sparse data bound')
             lib = C.CDLL(None, use_errno=True)
             lib.fallocate.argtypes = [C.c_int, C.c_int, C.c_longlong, C.c_longlong]
             with path.open('r+b', buffering=0) as stream:
                 if lib.fallocate(stream.fileno(), 3, 0, size):
                     raise OSError(C.get_errno(), 'release committed staging pages')
-            if tier == 'ssd' and next_use is not None:
-                for candidate in ('shared_compressed', 'local_compressed'):
-                    if self.transition(record, candidate):
-                        break
+            if not tier.startswith('shared_') and next_use is not None:
+                self._promote(record, next_use)
             self.emit(dict(event='snapshot_object_committed', **asdict(record), shared_bytes=self.used))
             return record
 
@@ -320,7 +437,7 @@ class SnapshotStore:
         import fcntl
         if tier not in {'ssd', 'shared_raw', 'shared_compressed', 'local_compressed'}:
             raise ValueError('unknown snapshot tier')
-        with self.operations:
+        with self._operation():
             if record.tier == tier:
                 return True
             # Readers keep the lease through VM destruction. No live-page reclaim
@@ -330,13 +447,16 @@ class SnapshotStore:
                     fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     return False
-                estimate = (record.logical_bytes+2*ALIGN+((record.logical_bytes+BLOCK-1)//BLOCK*24)
+                estimate = (record.data_bytes+index_bytes(record.logical_bytes)
                             if tier == 'shared_raw' else allocated(record.container))
                 if not self._fits(tier, estimate, record.home_node):
                     return False
                 target, node = self._destination(record.object_id, tier, record.home_node)
                 with self._allocation(tier, estimate):
-                    self.native.repack(record.container, target, tier != 'shared_raw', node)
+                    if record.encoding == 'zstd' and tier != 'shared_raw':
+                        self.native.copy(record.container, target, node)
+                    else:
+                        self.native.repack(record.container, target, tier != 'shared_raw', node)
                     updated = replace(record, container=str(target.resolve()), tier=tier,
                                       encoding='raw' if tier == 'shared_raw' else 'zstd')
                     atomic_json(self.registry/(record.object_id+'.json'), asdict(updated))
@@ -347,8 +467,13 @@ class SnapshotStore:
                                tier_from=previous_tier, tier_to=tier, shared_bytes=self.used))
                 return True
 
-    def register_lineage(self, snapshot, *, owner=None, **placement):
-        with self.operations:
+    def register_lineage(self, snapshot, *, owner=None, next_use_expires_at=None,
+                         next_use_revision=0, **placement):
+        # Publish before slow I/O. Later forecast revisions must survive commit.
+        if owner is not None:
+            self.update_next_use(owner, placement.get('next_use'), next_use_expires_at,
+                                 revision=next_use_revision)
+        with self._operation():
             document = json.loads(Path(str(snapshot)+'.lineage.json').read_text())
             result = []
             for layer in document['layers']:
@@ -357,6 +482,10 @@ class SnapshotStore:
                 if key in self.records:
                     result.append(self.records[key])
                 elif not layer.get('external_path'):
+                    if owner is not None:
+                        with self.lock:
+                            deadline, expiry = self.forecasts[owner]
+                        placement['next_use'] = deadline if expiry is None or expiry > time.monotonic() else None
                     result.append(self.register(source, **placement))
                 # Untagged external files are original templates, never converted.
                 elif len(key) == 32 and '-' not in key:
@@ -364,43 +493,133 @@ class SnapshotStore:
             if owner is not None:
                 with self.lock:
                     self.owners[owner] = {r.object_id for r in result}
-                    self.forecasts[owner] = (placement.get('next_use'), None)
                 self.collect()
             self.make_room(0)
             return result
 
-    def update_next_use(self, owner, deadline, expires_at):
+    def update_next_use(self, owner, deadline, expires_at, *, revision=None):
         with self.lock:
+            if revision is None:
+                revision = self._forecast_revisions.get(owner, -1)+1
+            if revision < self._forecast_revisions.get(owner, -1):
+                return
+            if revision == self._forecast_revisions.get(owner):
+                return
+            self._forecast_revisions[owner] = revision
             self.forecasts[owner] = (deadline, expires_at)
 
-    def _deadline(self, key):
-        now = time.monotonic()
-        with self.lock:
-            values = [deadline for owner, keys in self.owners.items() if key in keys
-                for deadline, expiry in [self.forecasts.get(owner, (None, None))]
-                if deadline is not None and (expiry is None or expiry > now)]
-        return min(values) if values else None
+    def _policy_loop(self):
+        try:
+            # Coalesce frequent GPU revisions. Periodic passes also expire old
+            # forecasts; a signal burst must not cause repeated full-store scans.
+            while not self._stop.wait(self._placement_interval):
+                self.rebalance()
+                if time.monotonic()-self._metrics_at >= self._metrics_interval:
+                    self.emit(dict(event='snapshot_storage_usage', **self.storage_usage()))
+                    self._metrics_at = time.monotonic()
+        except BaseException as exc:
+            self._policy_error = exc
 
-    def make_room(self, amount):
-        with self.operations:
-            if self.headroom() >= amount and self.used <= self.capacity*self.high:
+    def _promote(self, record, deadline, *, deadlines=None, victims=None, blocked=None):
+        import fcntl
+        amount = allocated(record.container)
+        if amount > int(self.capacity*self.high)-self.workspace:
+            return False
+        # Avoid displacing other snapshots for an object already in use.
+        with (self.registry/(record.object_id+'.lease')).open('r+b') as lease:
+            try:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+        self.make_room(amount, incoming_deadline=deadline, deadlines=deadlines, victims=victims,
+                       blocked=blocked)
+        if self.used+amount > self.capacity*self.high:
+            return False
+        return self.transition(record, 'shared_compressed')
+
+    def rebalance(self):
+        """Earlier valid forecasts may replace later idle backing objects."""
+        with self._operation():
+            deadlines = self._deadlines()
+            victims = sorted((r for r in self.records.values() if r.tier.startswith('shared_')),
+                             key=lambda r: deadlines.get(r.object_id, float('inf')), reverse=True)
+            candidates = [(deadlines.get(r.object_id), r) for r in self.records.values()
+                          if not r.tier.startswith('shared_')]
+            blocked = set()
+            for deadline, record in sorted(candidates, key=lambda item: item[0] or float('inf')):
+                if deadline is not None:
+                    self._promote(record, deadline, deadlines=deadlines, victims=victims, blocked=blocked)
+            self.make_room(0, deadlines=deadlines)
+
+    def storage_usage(self):
+        """Backing-only measurements; VM residency is reported by its cgroup."""
+        import fcntl
+        result = dict(shared_allocated_bytes=0, local_allocated_bytes=0, ssd_allocated_bytes=0,
+                      ssd_cached_bytes=0, pinned_shared_bytes=0, pinned_local_bytes=0,
+                      pinned_ssd_cached_bytes=0, workspace_reserved_bytes=self.workspace)
+        with self._operation():
+            for record in self.records.values():
+                size = allocated(record.container)
+                tier = 'shared' if record.tier.startswith('shared_') else (
+                    'local' if record.tier == 'local_compressed' else 'ssd')
+                result[tier+'_allocated_bytes'] += size
+                cached = file_resident_bytes(record.container) if tier == 'ssd' else 0
+                result['ssd_cached_bytes'] += cached
+                with (self.registry/(record.object_id+'.lease')).open('r+b') as lease:
+                    try:
+                        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        result['pinned_'+tier+('_cached_bytes' if tier == 'ssd' else '_bytes')] += (
+                            cached if tier == 'ssd' else size)
+        return result
+
+    def _deadline(self, key):
+        return self._deadlines().get(key)
+
+    def _deadlines(self):
+        now = time.monotonic()
+        values = {}
+        with self.lock:
+            for owner, keys in self.owners.items():
+                deadline, expiry = self.forecasts.get(owner, (None, None))
+                if deadline is not None and (expiry is None or expiry > now):
+                    for key in keys:
+                        values[key] = min(values.get(key, float('inf')), deadline)
+        return values
+
+    def make_room(self, amount, *, incoming_deadline=None, deadlines=None, victims=None, blocked=None):
+        with self._operation():
+            def over_capacity():
+                return self.pool is not None and self.pool.accounted_bytes > self.pool.capacity_bytes
+            def enough():
+                return (self.headroom() >= amount and not over_capacity()
+                        and (incoming_deadline is None or self.used+amount <= self.capacity*self.high))
+            if enough() and self.used <= self.capacity*self.high:
                 return 0
             before = self.used
-            candidates = sorted(list(self.records.values()),
-                key=lambda r: self._deadline(r.object_id) or float('inf'), reverse=True)
+            if blocked is None:
+                blocked = set()
+            if deadlines is None:
+                deadlines = self._deadlines()
+            candidates = victims if victims is not None else sorted(list(self.records.values()),
+                key=lambda r: deadlines.get(r.object_id, float('inf')), reverse=True)
             for record in candidates:
-                if not record.tier.startswith('shared_'):
+                if record.object_id in blocked or not record.tier.startswith('shared_'):
                     continue
-                deadline = self._deadline(record.object_id)
-                cost = allocated(record.container)/self.reclaim_rate+record.logical_bytes/self.restore_rate
+                deadline = deadlines.get(record.object_id)
+                if incoming_deadline is not None and deadline is not None and deadline <= incoming_deadline:
+                    break  # Remaining candidates have an even earlier deadline.
+                cost = self._cost(allocated(record.container), record.data_bytes)
                 if deadline is not None and deadline-time.monotonic() <= cost:
+                    blocked.add(record.object_id)
                     continue
                 if record.tier == 'shared_raw':
                     self.transition(record, 'shared_compressed')
-                if self.headroom() < amount or self.used > self.capacity*self.low:
+                if not enough() or (incoming_deadline is None and self.used > self.capacity*self.low):
                     if not self.transition(record, 'local_compressed'):
-                        self.transition(record, 'ssd')
-                if self.headroom() >= amount and self.used <= self.capacity*self.low:
+                        if not self.transition(record, 'ssd'):
+                            blocked.add(record.object_id)
+                if enough() and (incoming_deadline is not None or self.used <= self.capacity*self.low):
                     break
             return max(0, before-self.used)
 
@@ -409,7 +628,7 @@ class SnapshotStore:
 
     def collect(self):
         import fcntl
-        with self.operations:
+        with self._operation():
             with self.lock:
                 referenced = set().union(*self.owners.values()) if self.owners else set()
             for key, record in list(self.records.items()):
@@ -429,13 +648,16 @@ class SnapshotStore:
     def release_owner(self, owner):
         with self.lock:
             self.owners.pop(owner, None); self.forecasts.pop(owner, None)
+            self._forecast_revisions.pop(owner, None)
         self.collect()
 
-    def attach_tracker(self, storage, sample_every=8, sample_pages=4096, max_windows=8):
+    def attach_tracker(self, storage, sample_every=8, sample_pages=4096, max_windows=8,
+                       window_seconds=.1):
         from types import SimpleNamespace
         from clawbox.experiments.tool_access import ToolAccessHistory, LinuxAccessBackend, BackgroundAccessHistory
         tracker = ToolAccessHistory(SimpleNamespace(access_history_steps=3,
-            access_sample_every=sample_every, access_max_windows=max_windows), self.emit,
+            access_sample_every=sample_every, access_max_windows=max_windows,
+            access_window_seconds=window_seconds), self.emit,
             backend=LinuxAccessBackend(Path(storage)/'xfs', max_pages=sample_pages))
         self.tracker = BackgroundAccessHistory(tracker, self.emit)
 
@@ -446,26 +668,35 @@ class SnapshotStore:
         if not path:
             return
         from clawbox.experiments.page_prefetch import resolve_lineage_ranges
-        ranges, _ = resolve_lineage_ranges(Path(path), chunk_bytes=BLOCK,
-            candidate_gpas=sorted({gpa//BLOCK*BLOCK for gpa in hot}))
+        # Materialize only selected 4 KiB pages. Native decoding still uses
+        # 64 KiB blocks; grouping hints by block preserves decode locality.
+        ranges, _ = resolve_lineage_ranges(Path(path), chunk_bytes=ALIGN,
+            candidate_gpas=sorted(hot))
+        ranges = sorted(ranges, key=lambda item: (-sum(hot.get(gpa, 0) for gpa in
+                         range(item.gpa, item.gpa+item.length, ALIGN))/item.length, item.gpa))
         selected, loaded = [], 0
         for item in ranges:
             if source_key(item.path) not in self.records:
                 continue
             if loaded+item.length > budget_bytes:
-                break
+                continue
             selected.append((item.gpa, item.length)); loaded += item.length
-        atomic_json(Path(path+'.managed-hot.json'), selected)
+        atomic_json(Path(path+'.managed-hot.json'), sorted(selected))
         self.emit(dict(event='snapshot_hot_prefetch_planned', sandbox_id=vm.sandbox_id,
                        hot_pages=len(hot), planned_bytes=loaded))
 
     def check(self):
+        if self._policy_error is not None:
+            raise RuntimeError('snapshot placement failed') from self._policy_error
         if hasattr(self, 'tracker'):
             self.tracker.check()
 
     def close(self):
         import fcntl, shutil
         from contextlib import ExitStack
+        self._stop.set()
+        if self._policy_thread is not None:
+            self._policy_thread.join()
         if hasattr(self, 'tracker'):
             self.tracker.close()
         with self.operations, ExitStack() as stack:

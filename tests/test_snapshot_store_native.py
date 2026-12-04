@@ -40,6 +40,28 @@ def read(lib,obj,offset,length):
     assert lib.cb_store_read(obj,offset,length,output)==0,lib.cb_store_error()
     return output.raw
 
+
+def test_hot_prefetch_materializes_only_requested_pages(library, root):
+    lib = library
+    path = pack(lib, root, b'A'*65536)
+    obj = lib.cb_store_open(os.fsencode(path)); assert obj
+    view = mmap.mmap(-1, 65536, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    ref = C.c_char.from_buffer(view)
+    pager = lib.cb_pager_create(); assert pager, lib.cb_store_error()
+    try:
+        assert lib.cb_pager_map(pager, obj, C.addressof(ref), 0, 65536) == 0
+        assert lib.cb_pager_prefetch(pager, C.addressof(ref)+4096, 4096) == 0, lib.cb_store_error()
+        libc = C.CDLL(None, use_errno=True)
+        libc.mincore.argtypes = [C.c_void_p, C.c_size_t, C.c_void_p]
+        present = (C.c_ubyte*16)()
+        assert libc.mincore(C.addressof(ref), 65536, present) == 0
+        assert [i for i, value in enumerate(present) if value & 1] == [1]
+        assert view[4096] == ord('A')
+        assert lib.cb_pager_start(pager) == 0
+        assert view[8192] == ord('A')
+    finally:
+        lib.cb_pager_close(pager); del ref; view.close(); lib.cb_store_close(obj)
+
 @pytest.mark.parametrize('compressed',[False,True])
 def test_roundtrip_sparse_tail_repack_and_parallel_reads(library,root,compressed):
     lib=library;data=b'A'*65536+bytes(65536)+os.urandom(65536)+b'tail'*1024

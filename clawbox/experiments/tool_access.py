@@ -223,7 +223,7 @@ re-arms an existing PFN, which would erase the first window's accesses.
                 if count % getattr(self.spec, 'access_sample_every', 1):
                     self._sample_windows[vm] = (vm._generation, count+1)
                     self._windows[vm] = dict(executions={execution_id}, calls=1, skipped=True)
-                    return
+                    return False
                 if self._active_samples >= getattr(self.spec, 'access_max_windows', 8):
                     # Do not queue optional observations behind other VMs.
                     # Keep this VM eligible for its next tool window.
@@ -231,7 +231,7 @@ re-arms an existing PFN, which would erase the first window's accesses.
                     self.emit(dict(event='snapshot_tool_access_skipped', role=vm.role,
                         sandbox_id=vm.sandbox_id, reason='sampling_capacity',
                         active_windows=self._active_samples))
-                    return
+                    return False
                 self._active_samples += 1
             try:
                 scan_started = time.monotonic()
@@ -254,6 +254,7 @@ re-arms an existing PFN, which would erase the first window's accesses.
                             begin_lock_wait_seconds=arm_started-scanned, arm_seconds=armed-arm_started,
                             begin_cpu=time.thread_time()-cpu,
                             begin_seconds=time.monotonic()-started)
+                return True
             except BaseException:
                 with self._lock:
                     self._active_samples -= 1
@@ -330,6 +331,7 @@ re-arms an existing PFN, which would erase the first window's accesses.
                     self._active_samples -= 1
             if self.on_sample is not None and hot is not None:
                 self.on_sample(vm, hot)
+            return hot is not None
 
     def profile(self, vm):
         with self._lock:
@@ -376,6 +378,7 @@ represent the tool's accesses. Keep the previous valid profile instead.
         self._busy = 0
         self._limit = tracker.spec.access_max_windows
         self._closed = False
+        self._coverage = Counter()
         self._executor = ThreadPoolExecutor(max_workers=self._limit, thread_name_prefix='snapshot-observe')
 
     def begin(self, vm, execution_id, cgroup):
@@ -385,11 +388,14 @@ represent the tool's accesses. Keep the previous valid profile instead.
         with self._lock:
             if self._closed:
                 return
+            self._coverage['tool_calls_seen'] += 1
             window = self._windows.get(vm)
             if window:
                 window['executions'].add(execution_id)
                 return
+            self._coverage['windows_seen'] += 1
             if self._busy >= self._limit:
+                self._coverage['capacity_skipped'] += 1
                 self.emit(dict(event='snapshot_tool_access_skipped', sandbox_id=vm.sandbox_id,
                                reason='background_capacity'))
                 return
@@ -403,21 +409,35 @@ represent the tool's accesses. Keep the previous valid profile instead.
         begun = False
         try:
             if window['done'].is_set():
+                with self._lock:
+                    self._coverage['discarded'] += 1
                 self.emit(dict(event='snapshot_tool_access_skipped', sandbox_id=window['sandbox_id'],
                                reason='tool_finished_before_sample_ready'))
                 return
-            self.tracker.begin(vm, execution_id, cgroup)
+            sampled = self.tracker.begin(vm, execution_id, cgroup)
             begun = True
+            if not sampled:
+                self.tracker.finish(vm, execution_id)
+                begun = False
+                with self._lock:
+                    self._coverage['interval_skipped'] += 1
+                return
             if window['done'].is_set():
                 window['cancelled'] = True
                 self.emit(dict(event='snapshot_tool_access_skipped', sandbox_id=window['sandbox_id'],
                                reason='tool_finished_before_sample_ready'))
-            window['done'].wait()
+            completed = window['done'].wait(getattr(self.tracker.spec, 'access_window_seconds', .1))
             stale = (vm._generation != window['generation'] or
                      vm.sandbox_id != window['sandbox_id'] or not vm.resident)
-            self.tracker.finish(vm, execution_id, cancelled=window['cancelled'] or stale)
+            valid = self.tracker.finish(vm, execution_id, cancelled=window['cancelled'] or stale)
             begun = False
+            with self._lock:
+                self._coverage['sampled' if valid else 'discarded'] += 1
+                if not completed:
+                    self._coverage['time_bounded'] += 1
         except Exception as exc:
+            with self._lock:
+                self._coverage['failed'] += 1
             self.emit(dict(event='snapshot_tool_access_skipped', sandbox_id=window['sandbox_id'],
                            reason='observation_failed_or_stale', error=str(exc)))
         finally:
@@ -427,6 +447,7 @@ represent the tool's accesses. Keep the previous valid profile instead.
                 if self._windows.get(vm) is window:
                     del self._windows[vm]
                 self._busy -= 1
+                self.emit(dict(event='snapshot_access_coverage', **self._coverage))
 
     def finish(self, vm, execution_id, *, cancelled=False):
         with self._lock:

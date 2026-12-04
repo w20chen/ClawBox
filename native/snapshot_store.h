@@ -6,6 +6,8 @@
 #define CB_STORE_ALIGN 4096U
 /* Immutable checksummed blocks, buffered SSD I/O, private anonymous restore. */
 int cb_store_pack(const char *, const char *, int);
+/* Returns 1 (and removes partial output) if allocated bytes exceed limit. */
+int cb_store_pack_limit(const char *, const char *, int, uint64_t);
 int cb_store_repack(const char *, const char *, int);
 int cb_store_copy(const char *, const char *);
 void *cb_store_open(const char *);

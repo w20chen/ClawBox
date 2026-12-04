@@ -709,9 +709,11 @@ class WatermarkController:
             return None
         # Ranking reads every candidate's NUMA cgroup. Under pressure this can
         # consume seconds only to choose a VM that reserve_borrow must reject.
-        # Filter by the same configured-footprint budget before those reads;
-        # the eventual reservation rechecks capacity under the pool lock.
+        # Include potentially reclaimable snapshot storage in this bound;
+        # reservation reclaims it and rechecks capacity under the pool lock.
         headroom = self.shared_pool.borrow_headroom_bytes
+        if self.shared_pool.managed_store_reclaim is not None:
+            headroom = self.shared_pool.borrow_reclaim_headroom_bytes
         if headroom == 0:
             self._last_borrow_rejection = 'shared_capacity_unavailable'
             return None
@@ -994,7 +996,8 @@ class WatermarkController:
                     ),
                 })
         pool = self.shared_pool.snapshot()
-        snapshot_claim = int(pool["reserved_bytes"]) + int(pool["committed_bytes"])
+        snapshot_claim = (int(pool["reserved_bytes"]) + int(pool["committed_bytes"])
+                          + int(pool["managed_snapshot_bytes"]))
         # Current shared residency already includes its pre-run cache. Only
         # pre-existing WARM files lie outside this sample and the run ledger.
         # Try the existing asynchronous spill path before treating a measured

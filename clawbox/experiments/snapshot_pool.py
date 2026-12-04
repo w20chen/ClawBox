@@ -344,6 +344,22 @@ class WarmSnapshotPool:
                 self.capacity_bytes - self._usage_locked() - first_borrow_headroom,
             ))
 
+    @property
+    def borrow_reclaim_headroom_bytes(self) -> int:
+        """Candidate bound including managed storage; reservation performs reclaim.
+
+        Leases and deadlines can prevent reclaim, so this is never a grant.
+        Other reservations and the live-borrow limit remain hard constraints.
+        """
+        with self._lock:
+            first = (self.borrow_resident_headroom_bytes
+                     if self.borrow_resident_headroom_bytes is not None
+                     and not self._borrow_reservations else 0)
+            return max(0, min(
+                self.borrow_capacity_bytes - sum(self._borrow_reservations.values()),
+                self.capacity_bytes - self._usage_locked() + self._managed_store_charge - first,
+            ))
+
     def reserve_borrow(self, sandbox_id: str, upper_bound_bytes: int) -> None:
         """Reserve live VM capacity on the shared NUMA node.
 
@@ -358,7 +374,11 @@ class WarmSnapshotPool:
         if self.managed_store_reclaim is not None:
             # Store -> pool is the lock order. Never call back while holding
             # the pool lock; snapshot publication also needs that lock.
-            self.managed_store_reclaim(upper_bound_bytes)
+            with self._lock:
+                headroom = (self.borrow_resident_headroom_bytes
+                            if self.borrow_resident_headroom_bytes is not None
+                            and not self._borrow_reservations else 0)
+            self.managed_store_reclaim(upper_bound_bytes+headroom)
         with self._lock:
             if sandbox_id in self._borrow_reservations:
                 raise RuntimeError(f"duplicate shared-memory borrow: {sandbox_id}")
@@ -788,6 +808,8 @@ class WarmSnapshotPool:
 
     def spill_observed_excess(self) -> tuple[SnapshotManifest, ...]:
         """Restore configured headroom after aggregate shared-live growth."""
+        if self.managed_store_reclaim is not None:
+            self.managed_store_reclaim(0)
         # This is a physical safety action, not a value comparison against a
         # new candidate. Any spillable generation may move to COLD.
         return self.spill_for_admission(

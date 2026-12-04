@@ -196,8 +196,12 @@ class CubeSandboxLifecycle:
         store = self.managed_snapshot_store
         if store is None:
             return manifest
+        with self._snapshot_next_use_lock:
+            forecast = dict(next_use=self._snapshot_next_use_monotonic_s,
+                            next_use_expires_at=self._snapshot_next_use_expires_at,
+                            next_use_revision=self._snapshot_next_use_revision)
         objects = store.register_lineage(path, owner=(self.ownership.session_id, self.role),
-            home_node=self.snapshot_home_node, next_use=self._snapshot_next_use_monotonic_s)
+            home_node=self.snapshot_home_node, **forecast)
         return {**manifest, 'snapshot_backend': 'idle-private-increments-v2',
                 'native_staging_bytes': manifest['allocated_bytes'],
                 'managed_objects': [asdict(record) for record in objects],
@@ -216,7 +220,7 @@ class CubeSandboxLifecycle:
             self._snapshot_next_use_expires_at = expires_at
         if self.managed_snapshot_store is not None:
             self.managed_snapshot_store.update_next_use(
-                (self.ownership.session_id, self.role), deadline, expires_at)
+                (self.ownership.session_id, self.role), deadline, expires_at, revision=revision)
         key = self._snapshot_key
         # Running VMs either have no snapshot or retain a WARM predecessor that
         # cannot be evicted. Their next checkpoint reads the scalar directly,

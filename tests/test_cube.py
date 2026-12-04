@@ -2819,7 +2819,7 @@ def test_openclaw_snapshot_pauses_runtime_and_restores_it_before_model_response(
     tracker = SimpleNamespace(begin=lambda *a, **k: None, finish=lambda *a, **k: None,
                               cancel=lambda *a: None)
     store = SimpleNamespace(start=lambda: None, close=lambda: None, check=lambda: None,
-        used=0, tracker=tracker, prefetch=lambda *a: None, update_next_use=lambda *a: None,
+        used=0, tracker=tracker, prefetch=lambda *a: None, update_next_use=lambda *a, **k: None,
         register_lineage=lambda *a, **k: [], release_owner=lambda *a: None)
     monkeypatch.setattr(SnapshotStore, 'for_experiment', lambda *a, **k: store)
     spec = ExperimentSpec.model_validate({

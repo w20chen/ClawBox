@@ -81,9 +81,9 @@ def test_failed_publication_preserves_raw_staging(store,monkeypatch):
 
 def test_start_has_no_socket_and_does_not_overwrite_another_config(store):
     service,disk,_=store;config=disk/'config.json';config.write_text('previous')
-    with pytest.raises(RuntimeError,match='already exists'):service.start(config)
+    with pytest.raises(RuntimeError,match='already exists'):service.start(config, lock_path=disk/'store.lock')
     assert config.read_text()=='previous'
-    config.unlink();service.start(config)
+    config.unlink();service.start(config, lock_path=disk/'store.lock')
     assert set(json.loads(config.read_text()))=={'library','registry'}
     assert not hasattr(service,'server') and not hasattr(service,'fault')
 
@@ -107,3 +107,168 @@ def test_qualification_binds_actual_versioned_shim_and_library(tmp_path, monkeyp
     assert set(before) == {str(shim), str(library)}
     library.write_bytes(b'library two')
     assert qualification._managed_snapshot_binary_identity(spec) != before
+
+
+def test_compressed_memory_publication_never_writes_ssd_or_repacks(store, monkeypatch):
+    service, disk, _ = store
+    calls = []
+    original = service.native.pack
+    def pack(source, destination, *args, **kwargs):
+        calls.append(Path(destination).parent)
+        return original(source, destination, *args, **kwargs)
+    monkeypatch.setattr(service.native, 'pack', pack)
+    record = register(service, disk, data=b'A'*65536, next_use=time.monotonic()+60)
+    assert record.tier == 'shared_compressed'
+    assert calls == [service.shared]
+    def forbidden(*args, **kwargs):
+        pytest.fail('same-encoding migration must copy compressed bytes')
+    monkeypatch.setattr(service.native, 'repack', forbidden)
+    before = Path(record.container).read_bytes()
+    assert service.transition(record, 'ssd')
+    assert Path(record.container).read_bytes() == before
+    assert service.transition(record, 'shared_compressed')
+    assert Path(record.container).read_bytes() == before
+
+
+def test_bounded_memory_pack_falls_back_without_unaccounted_partial_files(store):
+    service, disk, _ = store
+    service.pool.reserve_borrow('busy', service.capacity-service.workspace-16384)
+    record = register(service, disk, data=os.urandom(65536), next_use=time.monotonic()+60)
+    assert record.tier == 'ssd'
+    assert not list(service.shared.iterdir())
+    assert service.pending == 0 and service.used == service.workspace
+
+
+def test_earlier_snapshot_replaces_later_one_below_high_watermark(store):
+    service, disk, _ = store
+    deadline = time.monotonic()+600
+    old = register(service, disk, 'old', os.urandom(4*1024**2), next_use=deadline)
+    service.owners['old'] = {old.object_id}
+    service.update_next_use('old', deadline, deadline+1, revision=1)
+    assert service.used < service.capacity*service.high
+    new = register(service, disk, 'new', os.urandom(3*1024**2), next_use=time.monotonic()+60)
+    assert old.tier == 'ssd' and new.tier == 'shared_compressed'
+    assert service.pool.accounted_bytes <= service.capacity
+
+
+def test_forecast_commit_preserves_newer_revision_and_expiry(store, monkeypatch):
+    service, disk, _ = store
+    head = disk/'checkpoint'
+    layers = Path(str(head)+'.layers');layers.mkdir()
+    (layers/'delta').write_bytes(b'A'*65536)
+    Path(str(head)+'.lineage.json').write_text(json.dumps({'layers':[{'name':'delta'}]}))
+    original = service.register
+    now = time.monotonic()
+    def register_and_update(*args, **kwargs):
+        value = original(*args, **kwargs)
+        service.update_next_use('vm', now+120, now+5, revision=2)
+        return value
+    monkeypatch.setattr(service, 'register', register_and_update)
+    records = service.register_lineage(head, owner='vm', next_use=now+60,
+        next_use_expires_at=now+3, next_use_revision=1)
+    assert service.forecasts['vm'] == (now+120, now+5)
+    service.update_next_use('vm', now, None, revision=1)
+    assert service.forecasts['vm'] == (now+120, now+5)
+    service.update_next_use('vm', now, now-1, revision=3)
+    assert service._deadline(records[0].object_id) is None
+
+
+def test_updated_forecast_promotes_parked_snapshot(store):
+    service, disk, _ = store
+    record = register(service, disk)
+    assert record.tier == 'ssd'
+    service.owners['vm'] = {record.object_id}
+    service.update_next_use('vm', time.monotonic()+60, time.monotonic()+5, revision=1)
+    service.rebalance()
+    assert record.tier == 'shared_compressed'
+
+
+def test_background_placement_coalesces_nonblocking_updates(store):
+    from threading import Event
+    service, disk, _ = store
+    record = register(service, disk)
+    service.owners['vm'] = {record.object_id}
+    promoted = Event()
+    service.emit = lambda event: promoted.set() if event.get('tier_to') == 'shared_compressed' else None
+    service._placement_interval = .01
+    service.start(disk/'config.json', lock_path=disk/'store.lock')
+    with service.operations:
+        for revision in range(1, 101):
+            service.update_next_use('vm', time.monotonic()+60, time.monotonic()+5, revision=revision)
+        assert record.tier == 'ssd'
+    assert promoted.wait(3)
+    service.check()
+    assert service._forecast_revisions['vm'] == 100
+
+
+def test_placement_does_not_promote_then_evict_on_every_pass(store):
+    service, disk, _ = store
+    now = time.monotonic()
+    records = []
+    for index in range(3):
+        record = register(service, disk, str(index), os.urandom(2*1024**2), next_use=now+60+index)
+        service.owners[index] = {record.object_id}
+        service.update_next_use(index, now+60+index, now+30, revision=1)
+        records.append(record)
+    service.rebalance()
+    events = []; service.emit = events.append
+    for _ in range(3):
+        service.rebalance()
+    assert not [event for event in events if event['event'] == 'snapshot_object_tier_changed']
+    assert records[0].tier == records[1].tier == 'shared_compressed'
+    assert records[2].tier == 'ssd'
+
+
+def test_sparse_increment_cost_and_reservation_use_data_blocks(store):
+    from clawbox.cube.managed_snapshot import increment_bytes
+    service, disk, _ = store
+    path = disk/'sparse'
+    with path.open('wb') as stream:
+        stream.truncate(128*1024**2)
+        stream.seek(64*1024**2);stream.write(b'A'*4096)
+    assert increment_bytes(path) == 65536
+    record = service.register(path, next_use=time.monotonic()+.05)
+    assert record.logical_bytes == 128*1024**2 and record.data_bytes == 65536
+    assert record.tier == 'shared_compressed'
+    assert service.used < service.workspace+128*1024
+
+
+def test_storage_metrics_include_pinned_backing_and_disk_cache(store):
+    service, disk, _ = store
+    record = register(service, disk, next_use=time.monotonic()+60)
+    with (service.registry/(record.object_id+'.lease')).open('r+b') as lease:
+        fcntl.flock(lease, fcntl.LOCK_SH)
+        usage = service.storage_usage()
+        assert usage['pinned_shared_bytes'] == usage['shared_allocated_bytes'] > 0
+    assert service.transition(record, 'ssd')
+    usage = service.storage_usage()
+    assert usage['ssd_cached_bytes'] > 0
+    assert usage['shared_allocated_bytes'] == usage['pinned_shared_bytes'] == 0
+
+
+def test_prefetch_selects_frequent_pages_with_exact_budget(store):
+    from types import SimpleNamespace
+    service, disk, _ = store
+    record = register(service, disk, data=b'A'*(2*65536))
+    snapshot = disk/'head'
+    Path(str(snapshot)+'.lineage.json').write_text(json.dumps(dict(
+        schema_version=1, logical_bytes=2*65536, layers=[dict(
+            name='delta', external_path=record.source,
+            ranges=[dict(gpa=0, offset=0, length=2*65536)])])))
+    service.tracker = SimpleNamespace(profile=lambda _: {0:1, 65536:3, 69632:2}, close=lambda:None)
+    vm = SimpleNamespace(_replica_memory_path=str(snapshot), sandbox_id='vm')
+    service.prefetch(vm, 8192)
+    hints = json.loads(Path(str(snapshot)+'.managed-hot.json').read_text())
+    assert hints == [[65536,4096],[69632,4096]]
+
+
+def test_observed_shared_growth_reclaims_managed_objects(store):
+    service, disk, _ = store
+    record = register(service, disk, data=os.urandom(1024**2), next_use=time.monotonic()+60)
+    # No owner forecast protects this unused object. Physical live growth can
+    # exceed the ledger between observations; reclaim must handle headroom < 0.
+    excess = service.pool.observe_shared_live(service.capacity-service.workspace)
+    assert excess > 0
+    service.pool.spill_observed_excess()
+    assert record.tier == 'ssd'
+    assert service.pool.accounted_bytes <= service.capacity

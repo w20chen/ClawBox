@@ -356,3 +356,29 @@ def test_finish_scan_cannot_publish_into_a_new_generation():
     assert not history.profile(vm)
     assert events[-1]['reason'] == 'generation_changed_during_scan'
     assert not history._references
+
+
+def test_long_tool_releases_observation_capacity_at_time_limit():
+    from clawbox.experiments.tool_access import BackgroundAccessHistory
+    history, backend, events = tracker()
+    history.spec.access_max_windows = 1
+    history.spec.access_window_seconds = .01
+    vm, other = VM(), VM()
+    backend.rows[vm] = [(4096, 10)];backend.rows[other] = [(8192, 20)]
+    sampled = Event()
+    def emit(event):
+        events.append(event)
+        if event.get('event') == 'snapshot_access_coverage':
+            sampled.set()
+    background = BackgroundAccessHistory(history, emit)
+    try:
+        background.begin(vm, 'long', None)
+        assert sampled.wait(2)
+        # The first command is still running; another VM can now be sampled.
+        sampled.clear()
+        background.begin(other, 'another', None)
+        assert sampled.wait(2)
+        assert background._coverage['sampled'] == 2
+        assert background._coverage['time_bounded'] == 2
+    finally:
+        background.close()

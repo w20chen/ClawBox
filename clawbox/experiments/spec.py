@@ -936,6 +936,9 @@ class ManagedSnapshotSpec(StrictFrozenModel):
     access_sample_every: int = Field(default=8, ge=1)
     access_sample_pages: int = Field(default=4096, ge=1)
     access_max_windows: int = Field(default=1, ge=1, le=64)
+    access_window_seconds: float = Field(default=.1, gt=0, le=10, allow_inf_nan=False)
+    metrics_interval_seconds: float = Field(default=5., gt=0, allow_inf_nan=False)
+    placement_interval_seconds: float = Field(default=1., gt=0, allow_inf_nan=False)
     hot_prefetch_mib: int = Field(default=64, ge=0)
     local_compressed_mib: int = Field(default=256, ge=0)
     local_root: str = '/dev/shm'
