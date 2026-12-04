@@ -893,7 +893,10 @@ Policy changes need a new run ID and qualification, without image rebuild or
 retraining. If metadata, external occupancy or borrowing leave insufficient reclaimable
 space, admission fails explicitly. Frozen runs remain unchanged. Persistent
 conversions survive normal run cleanup in `template-blocks-v1` below the selected
-cache root. Old source versions are retained; remove an unused conversion only
+cache root. After interruption, `experiment abort RUN_ID` also removes this
+run's decoded/encoded replicas and stale service configuration after verifying
+its worker and native mappings have stopped. It preserves persistent conversions
+and unrelated runs. Old source versions are retained; remove an unused conversion only
 when no experiment uses it. Changing this root does not rebuild guest images.
 
 ## 5. Validate, launch, and inspect

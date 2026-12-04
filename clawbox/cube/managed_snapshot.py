@@ -332,6 +332,11 @@ class SnapshotStore:
         self.last_report = 0.0
         # Unix socket paths have a small kernel limit; use a unique /run name.
         self.socket = Path('/run') / ('cb-pages-' + uuid.uuid4().hex[:16] + '.sock')
+        import psutil
+        atomic_json(self.root/'store.json', dict(
+            owner=dict(pid=os.getpid(), create_time=psutil.Process().create_time()),
+            socket=str(self.socket), directories=[str(p.resolve()) for p in
+                (self.shared, self.cold, *self.local_roots.values())]))
 
     @property
     def used(self):

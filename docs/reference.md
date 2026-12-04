@@ -611,7 +611,9 @@ no guest rebuild or predictor retraining is required. Apply the host layout only
 if memory roots, NUMA pools or their capacities change.
 
 Cleanup removes run-owned directories after owned VMs stop and retains the
-persistent conversion cache. SSD RAM objects alone do not provide full VM
+persistent conversion cache. The supervisor and `experiment abort RUN_ID` read
+per-store ownership manifests to clean replicas/configuration after worker death;
+active workers or native leases prevent deletion. SSD RAM objects alone do not provide full VM
 recovery after host reboot; this is not a crash-recovery store.
 
 ## Prediction and evidence
