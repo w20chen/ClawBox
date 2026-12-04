@@ -1,5 +1,5 @@
 {
-  "status": "selected-default-requires-new-qualification",
+  "status": "selected-default-qualified-awaiting-full1280",
   "baseline": "baseline.yaml",
   "workload": "workload.yaml",
   "host": "kunpeng",
@@ -30,9 +30,9 @@
   "host_frozen_inputs": "/data/clawbox-e2e-fastpath-20261203/inputs",
   "previous_host_frozen_inputs": "/home/weitianc/.config/clawbox/standards/full1280-main16-20261203",
   "host_template_inventory": "/home/weitianc/.config/clawbox/standards/e2e-final-20261203/template-retention-verification.json",
-  "qualification": "20261205 unified policy: standard CLI qualification passed with the selected 16-engine baseline, current managed snapshot library, real VM tier/restore probes, live borrow/return checks and verified cleanup. The attempted 16-session performance screen was stopped before run-state creation because its repeated qualification did not finish promptly; throughput benefit is not established.",
+  "qualification": "20261205 unified policy at source revision f3ef5be: standard CLI qualification passed with the installed managed snapshot library, real VM tier/restore probes, live borrow/return checks and verified cleanup. This qualifies launch capability only; Full1280 stability and throughput remain to be established.",
   "snapshot_policy": "deadline-tiering-with-eta-prerestore-v1",
   "native_revision": "cc4e78883339e97257089156fe6058dafbc0a2c7",
   "snapshot_library_sha256": "19ad606af5fb674f1904b9990fe1c9fd511ab36136848be3951622891e2370db",
-  "qualification_receipt": "/data/clawbox-unified-policy-20261205/qualification.json"
+  "qualification_receipt": "/data/clawbox-unified-default-20261205/qualification.json"
 }
