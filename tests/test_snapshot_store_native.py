@@ -15,7 +15,11 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture
 def library():
-    lib = C.CDLL(os.environ['CLAWBOX_STORE_LIB'], use_errno=True)
+    return load_library(os.environ['CLAWBOX_STORE_LIB'])
+
+
+def load_library(path):
+    lib = C.CDLL(str(path), use_errno=True)
     lib.cb_store_error.restype = C.c_char_p
     lib.cb_store_pack.argtypes = [C.c_char_p, C.c_char_p, C.c_int]
     lib.cb_store_open.argtypes = [C.c_char_p, C.c_char_p, C.c_int]
@@ -34,6 +38,65 @@ def library():
     lib.cb_pager_start.argtypes = [C.c_void_p]
     lib.cb_pager_close.argtypes = [C.c_void_p]
     return lib
+
+
+@pytest.mark.parametrize('misplaced', [False, True])
+def test_numa_placement_queries_before_migrating_and_repairs_wrong_node(tmp_path, paths, misplaced):
+    import re
+    import subprocess
+    from clawbox.cube.managed_snapshot import bind_memory
+    allowed = re.search(r'^Mems_allowed_list:\s*(.+)$', Path('/proc/self/status').read_text(), re.M)[1]
+    nodes = []
+    for part in allowed.split(','):
+        ends = list(map(int, part.split('-')))
+        nodes.extend(range(ends[0], ends[-1]+1))
+    if misplaced and len(nodes) < 2:
+        pytest.skip('repair check needs two allowed NUMA nodes')
+    target_node = nodes[0]
+    source_node = nodes[1] if misplaced else target_node
+    wrapper = tmp_path/'moves.c'
+    wrapper.write_text('''
+#include <stddef.h>
+long __real_numa_move_pages(int, unsigned long, void **, const int *, int *, int);
+static int queries, moves;
+long __wrap_numa_move_pages(int pid, unsigned long n, void **p, const int *nodes, int *s, int flags) {
+    if(nodes) moves++; else queries++;
+    return __real_numa_move_pages(pid,n,p,nodes,s,flags);
+}
+int test_queries(void) { return queries; }
+int test_moves(void) { return moves; }
+''')
+    compiled = tmp_path/'placement.so'
+    subprocess.run(['gcc', '-O2', '-fPIC', '-shared',
+        str(Path(__file__).resolve().parents[1]/'native/snapshot_store.c'), str(wrapper),
+        '-pthread', '-Wl,--wrap=numa_move_pages', '-Wl,-l:libzstd.so.1', '-Wl,-l:libnuma.so.1',
+        '-o', str(compiled)], check=True, capture_output=True)
+    lib = load_library(compiled)
+    ssd, ram = paths
+    target = pack(lib, ssd, b'A'*65536)
+    obj = lib.cb_store_open(os.fsencode(target), os.fsencode(ram/'cache'), target_node)
+    assert obj, lib.cb_store_error()
+    try:
+        with bind_memory(source_node):
+            assert lib.cb_store_fill(obj, 0, 65536) == 0, lib.cb_store_error()
+        assert lib.test_queries() >= 1
+        assert (lib.test_moves() > 0) is misplaced
+        # Independently inspect all resident pages, not just mocked return codes.
+        with mmap.mmap(lib.cb_store_fd(obj), 65536, flags=mmap.MAP_SHARED) as view:
+            assert view[::4096] == b'A'*16
+            ref = C.c_char.from_buffer(view)
+            addresses = (C.c_void_p*16)(*(C.addressof(ref)+i*4096 for i in range(16)))
+            status = (C.c_int*16)()
+            numa = C.CDLL('libnuma.so.1', use_errno=True)
+            numa.numa_move_pages.argtypes = [C.c_int,C.c_ulong,C.POINTER(C.c_void_p),
+                C.POINTER(C.c_int),C.POINTER(C.c_int),C.c_int]
+            try:
+                assert numa.numa_move_pages(0,16,addresses,None,status,0) == 0
+                assert set(status) == {target_node}
+            finally:
+                del ref
+    finally:
+        lib.cb_store_close(obj)
 
 
 @pytest.fixture

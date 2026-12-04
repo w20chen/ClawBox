@@ -310,14 +310,18 @@ static int place(struct object *o,uint64_t offset,size_t length) {
     if(p==MAP_FAILED)return fail("map decoded block: %s",strerror(errno));
     size_t count=length/4096;void *pages[CB_STORE_BLOCK/4096];int nodes[CB_STORE_BLOCK/4096],status[CB_STORE_BLOCK/4096];
     for(size_t i=0;i<count;i++){pages[i]=(char *)p+i*4096;nodes[i]=o->node;(void)*(volatile unsigned char *)pages[i];}
-    int rc=0;
-    for(int attempt=0;attempt<3;attempt++) {
-        long moved=numa_move_pages(0,count,pages,nodes,status,4);
+    int rc=0;long moved=0;
+    for(int attempt=0;attempt<=3;attempt++) {
+        /* The service allocates under the target NUMA policy. A migration
+         * request, even for correctly placed pages, enters lru_cache_disable
+         * and expedited RCU on Linux. Query first; only repair misplacement. */
         long queried=numa_move_pages(0,count,pages,NULL,status,0);
-        int good=queried==0;for(size_t i=0;i<count;i++)if(status[i]!=o->node)good=0;
+        int good=queried==0;for(size_t i=0;good&&i<count;i++)if(status[i]!=o->node)good=0;
         if(good)break;
-        if(attempt==2||moved<0){rc=fail("decoded block NUMA placement failed: node=%d move=%ld query=%ld",o->node,moved,queried);break;}
-        usleep(1000);
+        if(attempt==3||queried<0){rc=fail("decoded block NUMA placement failed: node=%d move=%ld query=%ld",o->node,moved,queried);break;}
+        moved=numa_move_pages(0,count,pages,nodes,status,4);
+        if(moved<0){rc=fail("decoded block NUMA migration failed: node=%d move=%ld",o->node,moved);break;}
+        if(moved)usleep(1000);
     }
     munmap(p,length);return rc;
 }
