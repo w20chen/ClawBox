@@ -142,6 +142,8 @@ class WarmSnapshotPool:
         self._expansion_reservations: dict[SnapshotKey, int] = {}
         self._borrow_reservations: dict[str, int] = {}
         self._cache_reservations: dict[str, int] = {}
+        self._managed_store_charge = 0
+        self.managed_store_reclaim = None
         self._physical_shared_cache = None
         self._physical_shared_node = None
         self._physical_shared_limit = None
@@ -353,6 +355,10 @@ class WarmSnapshotPool:
             raise ValueError("sandbox_id must be non-empty")
         if upper_bound_bytes <= 0:
             raise ValueError("upper_bound_bytes must be positive")
+        if self.managed_store_reclaim is not None:
+            # Store -> pool is the lock order. Never call back while holding
+            # the pool lock; concurrent demand faults also need that lock.
+            self.managed_store_reclaim(upper_bound_bytes)
         with self._lock:
             if sandbox_id in self._borrow_reservations:
                 raise RuntimeError(f"duplicate shared-memory borrow: {sandbox_id}")
@@ -1004,6 +1010,7 @@ class WarmSnapshotPool:
                 "managed_warm_bytes": self._managed_warm_bytes_locked(),
                 "borrowed_bytes": sum(self._borrow_reservations.values()),
                 "cache_reserved_bytes": sum(self._cache_reservations.values()),
+                "managed_snapshot_bytes": self._managed_store_charge,
                 "borrow_accounted_bytes": self._borrow_charge_locked(),
                 "accounted_bytes": self._usage_locked(),
                 "observed_shared_live_bytes": self._observed_shared_live_bytes,
@@ -1052,6 +1059,7 @@ class WarmSnapshotPool:
                 "unobserved_borrows": sorted(self._unobserved_borrows),
                 "borrow_reservations": dict(sorted(self._borrow_reservations.items())),
                 "cache_reserved_bytes": sum(self._cache_reservations.values()),
+                "managed_snapshot_bytes": self._managed_store_charge,
                 "reservations": {
                     repr(key): value for key, value in self._reservations.items()
                 },
@@ -1087,6 +1095,21 @@ class WarmSnapshotPool:
             if self._usage_locked() + amount > self.capacity_bytes:
                 raise WarmCapacityError("WARM block cache exceeds available shared pool capacity")
             self._cache_reservations[owner] = amount
+
+    def set_managed_store_charge(self, amount: int) -> None:
+        """Atomically budget owned snapshot pages and in-flight codec buffers.
+
+        Host-service allocations are outside the VM cgroup sampled for live
+        borrowing; they are counted here once, by immutable object identity.
+        """
+        with self._changed:
+            if amount < 0:
+                raise ValueError('negative snapshot store charge')
+            if (amount > self._managed_store_charge and
+                    self._usage_locked() - self._managed_store_charge + amount > self.capacity_bytes):
+                raise WarmCapacityError('snapshot store and live borrowing exceed shared capacity')
+            self._managed_store_charge = amount
+            self._changed.notify_all()
 
     def enable_physical_shared_cache(self, cache, node, physical_limit_bytes):
         """One physical-node total includes ordinary SSD cache and pinned pages.
@@ -1136,7 +1159,7 @@ reservation is a maximum pinned working set, not additional resident memory.
             # Pin reservations and the whole-node physical ceiling are separate
             # constraints. Never add page-cache occupancy to itself.
             return sum(self._cache_reservations.values())
-        return self.external_warm_bytes + sum(self._cache_reservations.values()) + self._borrow_charge_locked() + sum(self._reservations.values()) + sum(
+        return self._managed_store_charge + self.external_warm_bytes + sum(self._cache_reservations.values()) + self._borrow_charge_locked() + sum(self._reservations.values()) + sum(
             self._expansion_reservations.values()
         ) + self._committed_bytes_locked() + sum(
             getattr(item, "runtime_reserved_bytes", 0)

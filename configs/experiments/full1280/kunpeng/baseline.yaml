@@ -1,7 +1,7 @@
-# Default Full1280 configuration for main; see manifest.json for validation scope.
+# Default Full1280 configuration with managed snapshots; see manifest.json for validation scope.
 # Python preload and SSH reuse are retained. Native-client/HTTP-pool candidates are absent from this main.
 kind: clawbox-baseline
-name: full1280-main16-default-20261203
+name: full1280-managed16-default-20261204
 environment:
   runtime:
     template_id: tpl-b0a7d998b338482a83717d55
@@ -50,8 +50,15 @@ environment:
     emergency_free_memory_mib: 1024
     local_memory_capacity_mib: 1024000
     warm_memory_capacity_mib: 102400
-    snapshot_compression: zstd-page
-    snapshot_compression_binary: /usr/local/bin/clawbox-zstd-page-snapshot
+    snapshot_compression: block-zstd
+    managed_snapshot:
+      library: /usr/local/lib/clawbox/libclawbox-snapshot.so
+      access_sample_every: 8
+      hot_prefetch_mib: 64
+      local_compressed_mib: 256
+      local_root: /dev/shm
+      shared_high: 0.9
+      shared_low: 0.75
     warm_snapshot_root: /mnt/clawbox-pool
     cold_snapshot_root: /data/clawbox-full1280-activeirq-20261107/cold
     local_numa_node: null
@@ -193,7 +200,7 @@ mechanisms:
     pool_transfer_timeout_seconds: 300.0
     mechanism: incremental-cow
     storage: tiered
-    residency: value
+    residency: next-use
   restore:
     prewarm: 'off'
     prewarm_lead_seconds: 2.0

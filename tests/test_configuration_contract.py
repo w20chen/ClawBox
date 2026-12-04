@@ -266,6 +266,7 @@ def test_host_readiness_rejects_mismatched_sharing_evidence_before_probes(monkey
     b['mechanisms']['placement']['template_affinity'] = True
     b['mechanisms']['placement']['policy'] = 'load_aware'
     b['environment']['resources'].update(local_memory_cgroup='/sys/fs/cgroup/clawbox', pool_memory_budget_mib=12288,
+        local_numa_node=None,
         compute_nodes=[dict(node_id='node0', numa_node=0, cpus='0-3',
                            memory_capacity_mib=16384, low_watermark_mib=8192,
                            high_watermark_mib=12288)])

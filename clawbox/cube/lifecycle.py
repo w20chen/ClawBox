@@ -101,7 +101,17 @@ class CubeSandboxLifecycle:
                  next_use_residency: bool = False,
                  restore_promotion: str = "off",
                  snapshot_page_profiler: Any = None,
+                 managed_snapshot_store: Any = None,
+                 snapshot_home_node: int | None = None,
+                 snapshot_hot_prefetch_bytes: int = 64 * 1024 * 1024,
                  snapshot_page_event: Callable[[Mapping[str, Any]], None] | None = None) -> None:
+        self.managed_snapshot_store = managed_snapshot_store
+        self.snapshot_home_node = snapshot_home_node
+        self.snapshot_hot_prefetch_bytes = snapshot_hot_prefetch_bytes
+        if managed_snapshot_store is not None:
+            snapshot_mechanism, snapshot_compression = 'incremental-cow', 'none'
+            snapshot_storage, lazy_restore = 'tiered', True
+            restore_promotion, default_snapshot_tier = 'off', SnapshotTier.COLD
         if snapshot_storage not in {"tiered", "warm-only"}:
             raise ValueError("invalid snapshot storage")
         self.snapshot_storage = snapshot_storage
@@ -182,6 +192,17 @@ class CubeSandboxLifecycle:
         with self._lock:
             self._snapshot_cold_ready = callback
 
+    def _commit_managed_snapshot(self, manifest, path):
+        store = self.managed_snapshot_store
+        if store is None:
+            return manifest
+        objects = store.register_lineage(path, owner=(self.ownership.session_id, self.role),
+            home_node=self.snapshot_home_node, next_use=self._snapshot_next_use_monotonic_s)
+        return {**manifest, 'snapshot_backend': 'managed-block-store',
+                'native_staging_bytes': manifest['allocated_bytes'],
+                'managed_objects': [asdict(record) for record in objects],
+                'managed_shared_bytes': store.used}
+
     def set_snapshot_next_use(self, deadline: float | None, revision: int = 0, *, expires_at: float | None = None) -> None:
         """Publish the current response forecast and its observation expiry."""
         # GPU queue updates are frequent. Never wait for a checkpoint/restore
@@ -193,6 +214,9 @@ class CubeSandboxLifecycle:
             self._snapshot_next_use_monotonic_s = deadline
             self._snapshot_next_use_revision = revision
             self._snapshot_next_use_expires_at = expires_at
+        if self.managed_snapshot_store is not None:
+            self.managed_snapshot_store.update_next_use(
+                (self.ownership.session_id, self.role), deadline, expires_at)
         key = self._snapshot_key
         # Running VMs either have no snapshot or retain a WARM predecessor that
         # cannot be evicted. Their next checkpoint reads the scalar directly,
@@ -512,7 +536,7 @@ class CubeSandboxLifecycle:
         Failed pair admission therefore releases reservations without pausing a VM.
         """
         with self._lock:
-            target = tier or self.default_snapshot_tier
+            target = SnapshotTier.COLD if self.managed_snapshot_store is not None else (tier or self.default_snapshot_tier)
             if self.snapshot_storage == "warm-only":
                 if target is SnapshotTier.COLD:
                     raise ValueError("COLD snapshots are disabled by warm-only storage")
@@ -597,6 +621,8 @@ class CubeSandboxLifecycle:
                 raise LifecycleError("CubeSandbox is not resident")
             if tier is None:
                 tier = self.default_snapshot_tier
+            if self.managed_snapshot_store is not None:
+                tier = SnapshotTier.COLD  # native staging; page placement is independent
             if self.snapshot_storage == "warm-only":
                 if tier is SnapshotTier.COLD:
                     raise ValueError("COLD snapshots are disabled by warm-only storage")
@@ -710,6 +736,7 @@ class CubeSandboxLifecycle:
                     manifest = self._annotate_snapshot_lineage(
                         manifest, key=key, parent=lineage_parent, tier=tier,
                     )
+                    manifest = self._commit_managed_snapshot(manifest, path)
                     if self.snapshot_compression == "zstd-page":
                         from .snapshot_compression import (
                             apply_compression_accounting,
@@ -862,6 +889,7 @@ class CubeSandboxLifecycle:
                         manifest = self._annotate_snapshot_lineage(
                             manifest, key=key, parent=lineage_parent, tier=tier,
                         )
+                        manifest = self._commit_managed_snapshot(manifest, path)
                         if self.snapshot_compression == "zstd-page":
                             from .snapshot_compression import (
                                 apply_compression_accounting,
@@ -1687,6 +1715,10 @@ class CubeSandboxLifecycle:
                 raise
 
     def restore(self) -> float:
+        if self.managed_snapshot_store is not None:
+            self.managed_snapshot_store.check()
+            if hasattr(self.managed_snapshot_store, 'tracker'):
+                self.managed_snapshot_store.prefetch(self, self.snapshot_hot_prefetch_bytes)
         self._promote_cold_snapshot_if_fit()
         with self._snapshot_access():
             if self.sandbox_id is None or self._state is not SandboxState.SWAPPED:
@@ -2196,6 +2228,10 @@ class CubeSandboxLifecycle:
                     self._pending_snapshot_keys.clear()
                     self.snapshot_pool.refresh_managed_warm_layers()
                 self._snapshot_key = None
+                if self.managed_snapshot_store is not None:
+                    if hasattr(self.managed_snapshot_store, 'tracker'):
+                        self.managed_snapshot_store.tracker.cancel(self)
+                    self.managed_snapshot_store.release_owner((self.ownership.session_id, self.role))
                 self._compression_reuse_manifest = None
                 self.sandbox = None
                 self.sandbox_id = None

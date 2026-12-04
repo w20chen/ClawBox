@@ -46,6 +46,8 @@ def template_layout(storage: Path, template: str):
     stat = path.stat()
     if offset != stat.st_size or not ranges:
         raise RuntimeError('native template memory ranges do not match RAM file')
+    from .page_access import managed_mapping
+    stat, ranges = managed_mapping(path, ranges, stat)
     return {(stat.st_dev, stat.st_ino): (0, path.name, 'template', ranges)}
 
 
@@ -171,6 +173,7 @@ re-arms an existing PFN, which would erase the first window's accesses.
         self._history = WeakKeyDictionary()
         self._profiles = WeakKeyDictionary()
         self._references = Counter()
+        self._sample_windows = WeakKeyDictionary()
 
     def begin(self, vm, execution_id, cgroup):
         if vm.role != 'tool':
@@ -183,6 +186,13 @@ re-arms an existing PFN, which would erase the first window's accesses.
                     raise RuntimeError('duplicate tool access begin')
                 window['executions'].add(execution_id)
                 window['calls'] += 1
+                return
+            generation, count = self._sample_windows.get(vm, (-1, 0))
+            if generation != vm._generation:
+                count = 0
+            self._sample_windows[vm] = (vm._generation, count+1)
+            if count % getattr(self.spec, 'access_sample_every', 1):
+                self._windows[vm] = dict(executions={execution_id}, calls=1, skipped=True)
                 return
             rows = self.backend.scan(vm, cgroup)
             pfns = set(map(int, rows[:, 1]))
@@ -205,6 +215,9 @@ re-arms an existing PFN, which would erase the first window's accesses.
             window['executions'].remove(execution_id)
             window['cancelled'] = window.get('cancelled', False) or cancelled
             if window['executions']:
+                return
+            if window.get('skipped'):
+                del self._windows[vm]
                 return
             try:
                 if window['cancelled']:

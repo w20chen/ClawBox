@@ -152,6 +152,7 @@ def _lineage_layout(
         declared_tier = raw_layer.get("tier")
         tier = (declared_tier if isinstance(declared_tier, str)
                 else _path_tier(path, warm_root=warm_root, cold_root=cold_root))
+        stat, ranges = managed_mapping(path, ranges, stat)
         result[(stat.st_dev, stat.st_ino)] = (index, str(raw_layer["name"]), tier, ranges)
     cache_manifest = Path(str(snapshot) + ".warm-cache.json")
     if cache_manifest.exists():
@@ -165,6 +166,24 @@ def _lineage_layout(
     if not result:
         raise RuntimeError(f"snapshot page profiling found no lineage layers in {sidecar}")
     return result
+
+
+def managed_mapping(path, ranges, stat):
+    """Translate logical source offsets to the actual managed RAM mapping."""
+    config = Path('/run/clawbox-snapshot-store.json')
+    if not config.exists():
+        return stat, ranges
+    from clawbox.cube.managed_snapshot import source_key
+    settings = json.loads(config.read_text())
+    record = json.loads((Path(settings['registry'])/(source_key(path)+'.json')).read_text())
+    base = 0
+    mapped = Path(record['cache'])
+    if record['tier'] == 'shared_raw':
+        mapped = Path(record['container'])
+        # Header/data alignment is fixed by CBSNAP01. No SSD reads are needed.
+        size = record['logical_bytes']
+        base = 4096 + (((size+65535)//65536*24+4095)//4096*4096)
+    return mapped.stat(), [_LineageRange(r.file_offset+base, r.end_offset+base, r.gpa) for r in ranges]
 
 
 def _intersections(

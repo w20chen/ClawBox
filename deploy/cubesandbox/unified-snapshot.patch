@@ -1,0 +1,152 @@
+diff --git a/hypervisor/vmm/src/lib.rs b/hypervisor/vmm/src/lib.rs
+index ccfb510..2f1ffa1 100644
+--- a/hypervisor/vmm/src/lib.rs
++++ b/hypervisor/vmm/src/lib.rs
+@@ -2840,3 +2840,5 @@ mod unit_tests {
+         );
+     }
+ }
++
++mod unified_snapshot;
+diff --git a/hypervisor/vmm/src/memory_manager.rs b/hypervisor/vmm/src/memory_manager.rs
+index f0d1cec..a035f4a 100644
+--- a/hypervisor/vmm/src/memory_manager.rs
++++ b/hypervisor/vmm/src/memory_manager.rs
+@@ -182,6 +182,7 @@ impl MemorySnapshotFile {
+             .read(true)
+             .write(true)
+             .open(&self.path)
++            .and_then(crate::unified_snapshot::direct_snapshot_output)
+             .map_err(|e| MigratableError::MigrateSend(e.into()))
+     }
+ 
+@@ -196,6 +197,7 @@ impl MemorySnapshotFile {
+             .create_new(true)
+             .truncate(true)
+             .open(&self.path)
++            .and_then(crate::unified_snapshot::direct_snapshot_output)
+             .map_err(|e| MigratableError::MigrateSend(e.into()))
+     }
+ }
+@@ -421,6 +423,7 @@ pub struct MemoryManager {
+     dynamic: bool,
+     dirty_log: bool,
+     snapshot_parent: Option<(PathBuf, crate::snapshot_lineage::Lineage)>,
++    unified_snapshot: Option<crate::unified_snapshot::Restore>,
+     snapshot_parent_valid: AtomicBool,
+ 
+     // Keep track of calls to create_userspace_mapping() for guest RAM.
+@@ -1414,6 +1417,7 @@ impl MemoryManager {
+             dynamic,
+             dirty_log: config.dirty_log || std::env::var("CLAWBOX_KVM_DIRTY_TRACKING").as_deref() == Ok("1"),
+             snapshot_parent: None,
++            unified_snapshot: None,
+             snapshot_parent_valid: AtomicBool::new(true),
+             #[cfg(target_arch = "aarch64")]
+             uefi_flash: None,
+@@ -1454,6 +1458,7 @@ impl MemoryManager {
+                 .to_state(MEMORY_MANAGER_SNAPSHOT_ID).map_err(Error::Restore)?;
+             let layout = Self::snapshot_layout(&mem_snapshot.memory_ranges);
+             let target = memory_file_target.path.to_string_lossy().into_owned();
++            let mut unified = crate::unified_snapshot::Restore::load().map_err(Error::SnapshotOpen)?;
+             let lineage_started = Instant::now();
+             let lineage = crate::snapshot_lineage::Lineage::load(
+                 &memory_file_target.path, &layout, host_page_size()).map_err(Error::SnapshotOpen)?;
+@@ -1473,7 +1478,7 @@ impl MemoryManager {
+             // A canonical lineage is a disjoint set of effective ranges, so no
+             // individual layer is necessarily a complete base mapping. Start
+             // with lazy anonymous memory and map every effective range below.
+-            let memory_file = if fast_restore && lineage.is_none() {
++            let memory_file = if fast_restore && lineage.is_none() && unified.is_none() {
+                 Some(crate::base_cache::open(&memory_file_target.path).map_err(Error::SnapshotOpen)?)
+             } else { None };
+ 
+@@ -1481,7 +1486,7 @@ impl MemoryManager {
+             let mm = MemoryManager::new(
+                 vm,
+                 config,
+-                Some(prefault && lineage.is_none()),
++                Some(prefault && lineage.is_none() && unified.is_none()),
+                 phys_bits,
+                 #[cfg(feature = "tdx")]
+                 false,
+@@ -1575,6 +1580,24 @@ impl MemoryManager {
+                 let mut fallback_bytes = 0_u64;
+                 let fallback_started = Instant::now();
+                 for layer in &lineage.layers {
++                    if let Some(store) = unified.as_mut() {
++                        if fallback { return Err(Error::SnapshotOpen(io::Error::new(io::ErrorKind::Other,
++                            "managed snapshot cannot use a whole-RAM copy fallback; increase vm.max_map_count"))); }
++                        let (index, fd, base_offset) = store.open(&layer.file_path(&memory_file_target.path))
++                            .map_err(Error::SnapshotOpen)?;
++                        for range in &layer.ranges {
++                            let memory = manager.guest_memory.memory();
++                            let region = memory.find_region(GuestAddress(range.gpa)).ok_or_else(||
++                                Error::SnapshotOpen(io::Error::new(io::ErrorKind::InvalidData,"managed GPA outside RAM")))?;
++                            let address = unsafe {region.as_ptr().add((range.gpa-region.start_addr().raw_value()) as usize)};
++                            let mapped = unsafe {libc::mmap(address as _,range.length as usize,
++                                libc::PROT_READ|libc::PROT_WRITE,libc::MAP_PRIVATE|libc::MAP_FIXED,
++                                fd,(base_offset+range.offset) as libc::off_t)};
++                            if mapped==libc::MAP_FAILED {return Err(Error::SnapshotOpen(io::Error::last_os_error()));}
++                            store.map(index,address as _,range.offset,range.length).map_err(Error::SnapshotOpen)?;
++                        }
++                        continue;
++                    }
+                     let file = crate::base_cache::open(
+                         &layer.file_path(&memory_file_target.path)
+                     ).map_err(Error::SnapshotOpen)?;
+@@ -1696,6 +1719,30 @@ impl MemoryManager {
+                             "authoritative_parent": "ssd_lineage"}),
+                     );
+                 }
++                if let Some(store) = unified.as_mut() {
++                    store.start().map_err(Error::SnapshotOpen)?;
++                    let hot_path = PathBuf::from(format!("{}.managed-hot.json", memory_file_target.path.display()));
++                    if hot_path.exists() {
++                        let hot: Vec<(u64,u64)> = serde_json::from_reader(File::open(hot_path).map_err(Error::SnapshotOpen)?)
++                            .map_err(|e| Error::SnapshotOpen(io::Error::new(io::ErrorKind::InvalidData,e)))?;
++                        for (gpa,length) in hot {
++                            let memory = manager.guest_memory.memory();
++                            let region = memory.find_region(GuestAddress(gpa)).ok_or_else(||
++                                Error::SnapshotOpen(io::Error::new(io::ErrorKind::InvalidData,"hot GPA outside RAM")))?;
++                            if gpa%4096!=0 || length%4096!=0 || length>region.len()-(gpa-region.start_addr().raw_value()) {
++                                return Err(Error::SnapshotOpen(io::Error::new(io::ErrorKind::InvalidData,"invalid hot page range")));
++                            }
++                            // Identical writes materialize private CoW pages under
++                            // the VMM's local cpuset, without changing guest bytes.
++                            for offset in (0..length).step_by(4096) { unsafe {
++                                let p=region.as_ptr().add((gpa-region.start_addr().raw_value()+offset) as usize);
++                                let byte=std::ptr::read_volatile(p);
++                                std::ptr::write_volatile(p,byte);
++                            }}
++                        }
++                    }
++                }
++                manager.unified_snapshot = unified.take();
+                 manager.snapshot_parent = Some((memory_file_target.path.clone(), lineage));
+             }
+             crate::checkpoint_metrics::record(
+diff --git a/hypervisor/vmm/src/seccomp_filters.rs b/hypervisor/vmm/src/seccomp_filters.rs
+index bb34cba..a3922e1 100644
+--- a/hypervisor/vmm/src/seccomp_filters.rs
++++ b/hypervisor/vmm/src/seccomp_filters.rs
+@@ -258,6 +258,9 @@ fn create_vmm_ioctl_seccomp_rule_common(
+     hypervisor_type: HypervisorType,
+ ) -> Result<Vec<SeccompRule>, BackendError> {
+     let mut common_rules = or![
++        and![Cond::new(1, ArgLen::Dword, Eq, 0xc018aa3f)?], // UFFDIO_API
++        and![Cond::new(1, ArgLen::Dword, Eq, 0xc020aa00)?], // UFFDIO_REGISTER
++        and![Cond::new(1, ArgLen::Dword, Eq, 0x8010aa02)?], // UFFDIO_WAKE
+         and![Cond::new(1, ArgLen::Dword, Eq, BLKSSZGET)?],
+         and![Cond::new(1, ArgLen::Dword, Eq, BLKPBSZGET)?],
+         and![Cond::new(1, ArgLen::Dword, Eq, BLKIOMIN)?],
+@@ -525,6 +528,9 @@ fn vmm_thread_rules(
+         (223, vec![]),
+         #[cfg(not(target_arch = "aarch64"))]
+         (libc::SYS_fadvise64, vec![]),
++            (libc::SYS_userfaultfd, vec![]),
++            (libc::SYS_getxattr, vec![]),
++            (libc::SYS_flock, vec![]),
+         (libc::SYS_fcntl, vec![]),
+         (libc::SYS_fdatasync, vec![]),
+         (libc::SYS_fstat, vec![]),

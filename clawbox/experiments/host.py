@@ -83,7 +83,7 @@ class HostConfig(BaseModel):
     cube_scheduler_vm_count_ratio: dict[str, float] | None = Field(default=None, min_length=1)
     cube_master_log_level: Literal["debug", "info", "warn", "error"] | None = None
     cube_master_db_timeout_seconds: int | None = Field(default=None, ge=5, le=300)
-    snapshot_compression_binary: str = "/usr/local/bin/clawbox-zstd-page-snapshot"
+    snapshot_store_library: str = "/usr/local/lib/clawbox/libclawbox-snapshot.so"
 
     @field_validator("cube_scheduler_vm_count_ratio")
     @classmethod
@@ -131,11 +131,11 @@ class HostConfig(BaseModel):
                 raise ValueError(f"{key}: use an absolute Linux path without spaces or '..'")
             if str(Path(value)) == "/":
                 raise ValueError(f"{key}: root directory is not a dedicated path")
-        if (not re.fullmatch(r"/[A-Za-z0-9_./-]+", self.snapshot_compression_binary)
-                or ".." in Path(self.snapshot_compression_binary).parts
-                or Path(self.snapshot_compression_binary) == Path("/")):
+        if (not re.fullmatch(r"/[A-Za-z0-9_./-]+", self.snapshot_store_library)
+                or ".." in Path(self.snapshot_store_library).parts
+                or Path(self.snapshot_store_library) == Path("/")):
             raise ValueError(
-                "snapshot_compression_binary must be an absolute Linux file path"
+                "snapshot_store_library must be an absolute Linux file path"
             )
         warm = Path(self.warm_root)
         for key in ("cold_root", "cubelet_data_root", "output_root", "cube_source"):
@@ -160,19 +160,13 @@ def _run(*argv: str) -> str:
     return result.stdout.strip()
 
 
-def snapshot_compression_helper(path: str) -> dict[str, object]:
-    helper = Path(path)
-    if not helper.is_file() or not os.access(helper, os.X_OK):
-        raise RuntimeError(f"snapshot compression helper is not executable: {helper}")
-    result = subprocess.run(
-        [str(helper)], capture_output=True, text=True, timeout=5,
-    )
-    output = (result.stderr or result.stdout).strip()
-    if not output.startswith("usage:"):
-        raise RuntimeError(
-            f"snapshot compression helper did not return its usage contract: {helper}"
-        )
-    return {"path": str(helper), "format": "zstd-page-v2"}
+def snapshot_store_library(path: str) -> dict[str, object]:
+    from clawbox.cube.managed_snapshot import NativeStore
+    from .page_access import validate_page_idle_host
+    library = NativeStore(path)
+    validate_page_idle_host()
+    return {"path": library.path, "format": "CBSNAP01", "block_bytes": 65536,
+            "ssd_io": "O_DIRECT", "fault_mode": "userfaultfd-missing-shmem"}
 
 
 def apply_network(config: HostConfig) -> None:
@@ -484,7 +478,7 @@ def init_config(path: Path, profile_path: Path | None = None, *, detect: bool = 
         for target, source in (("node", "node"), ("cube_source", "cube_source"),
                                ("local_node", "local_numa_node"), ("warm_node", "warm_numa_node"),
                                ("warm_root", "warm_root"), ("cold_root", "cold_root"),
-                               ("snapshot_compression_binary", "snapshot_compression_binary")):
+                               ("snapshot_store_library", "snapshot_store_library")):
             if profile.get(source) is not None:
                 values[target] = profile[source]
         for key in ('output_root', 'cubelet_data_root'):
@@ -632,10 +626,10 @@ def check(config: HostConfig) -> dict:
     for name in ("findmnt", "mount", "numactl", "systemctl"):
         probe(name, lambda n=name: shutil.which(n) is not None, "Install host tools from docs/installation.md step 1.")
     probe(
-        "Zstd snapshot helper",
-        lambda: snapshot_compression_helper(config.snapshot_compression_binary),
-        "Run sudo bash scripts/build-zstd-page-snapshot.sh "
-        f"{config.snapshot_compression_binary}, then rerun host check.",
+        "Managed snapshot library",
+        lambda: snapshot_store_library(config.snapshot_store_library),
+        "Run sudo bash scripts/build-snapshot-store.sh "
+        f"{Path(config.snapshot_store_library).parent}, then rerun host check.",
     )
     from clawbox.experiments.host_runtime import SERVICES, CONTAINERS, template_record, sdk, _snapshot_sdk_info
     for unit in SERVICES:

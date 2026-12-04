@@ -34,7 +34,7 @@ The following package names target Ubuntu 24.04 ARM64:
 ```bash
 sudo apt-get update
 sudo apt-get install -y python3.12 python3.12-venv python3-dev git docker.io \
-  docker-buildx build-essential libzstd1 curl jq rsync numactl e2fsprogs util-linux
+  docker-buildx build-essential libzstd1 libnuma1 curl jq rsync numactl e2fsprogs util-linux
 sudo systemctl enable --now docker
 sudo usermod -aG docker "$USER"
 ```
@@ -54,8 +54,7 @@ cd "$HOME/src"
 git clone https://github.com/w20chen/ClawBox.git
 cd ClawBox
 
-sudo bash scripts/build-zstd-page-snapshot.sh \
-  /usr/local/bin/clawbox-zstd-page-snapshot
+sudo bash scripts/build-snapshot-store.sh /usr/local/lib/clawbox
 
 read -r -p 'Source SSH address (user@host): ' ASSET_HOST
 sudo install -d -o "$USER" -g "$(id -gn)" /data/clawbox-transfer
@@ -350,7 +349,7 @@ new run ID; `launch` reuses qualification when its capability inputs still match
 | Change | Required action |
 | --- | --- |
 | ClawBox Python, scheduling, reporting, or CLI | Update the checkout. An editable installation sees the changes in new processes; bootstrap again when dependencies or installed console entry points change. Reinstallation removes obsolete generated commands such as `clawbox-experiment-worker`. No image rebuild. |
-| Zstd snapshot helper source or a host missing the standard helper | Run `sudo bash scripts/build-zstd-page-snapshot.sh /usr/local/bin/clawbox-zstd-page-snapshot`, then rerun `experiment host check`. Use a new run ID; no service restart or VM-image rebuild. |
+| Managed snapshot source | Build `scripts/build-snapshot-store.sh /usr/local/lib/clawbox` as root and rebuild/install the versioned Shim using the guide. Qualify with a new run ID. No guest image rebuild or retraining. |
 | Host-side ClawTune predictor or selected prediction artifact | Update the host source/artifact and experiment evidence path. No Tool-image rebuild. Update Runtime separately if its predictor or seed must also change. |
 | Runtime predictor, seed, prepared cache, or plugin | Rebuild and register **one shared Runtime template**. Start fresh Runtime state and qualify the new template. Reuse all task-specific Tool templates. |
 | Tool collector, Tool Bridge, guest measurement contract, or guest dependencies | Rebuild the affected Tool image layers and register new Tool templates. For a corpus, use the [collector refresh](workloads.md#refresh-tool-collectors) to preserve task dependencies. |
@@ -460,110 +459,13 @@ python -m pip install -e "$CUBE_SOURCE_DIR/sdk/python"
 New workers load the updated SDK. If a patch conflicts, use a newly prepared
 source checkout rather than modifying a running experiment's environment.
 
-## Add two local SSD storage domains
+## Replace the snapshot backend
 
-Complete the standard host installation first. Prepare the two owned local pools
-with the [peer restore walkthrough](guide.md#local-ssd-domains-and-peer-restore).
-Use a new CubeSandbox source directory with the release builder's full patch
-recipe; `peer-local-storage-domain.patch` extends the matching API, Master,
-Cubelet and Python SDK. Keep the current Cube version and verified guest assets.
-This host interface change does not require rebuilding existing guest templates
-or retraining ClawTune.
-
-An existing host with the pinned builder image can build the changed host
-components and Shim without rebuilding guest assets. Both commands use the
-prepared source recipe. The Shim must include the direct-COLD checkpoint
-seccomp permission for `fadvise64`; an older base-cache-capable Shim is not
-sufficient. `--peer-components` does not build the Shim, so run both commands:
-
-```bash
-bash scripts/build-cubesandbox-release.sh --peer-components --source "$CUBE_SOURCE_DIR"
-(
-  cd "$CUBE_SOURCE_DIR"
-  make builder-run BUILDER_CMD='cd /workspace/CubeShim && cargo build --release --locked --bin containerd-shim-cube-rs'
-)
-```
-
-The full release build used for a fresh installation already builds this patched
-Shim. The separate Shim build above is for the existing-host component update.
-
-The guest-agent reconnect correction is also a Shim-only update. On snapshot
-restore, each CONNECT handshake has a 2-second limit within a 30-second total
-reconnect deadline (up to 15 attempts, 200 ms between attempts). This allows a
-guest's 10-second RCU/NMI diagnostic to finish after a snapshot clock jump.
-Healthy guests continue immediately. It does not shorten guest RPC deadlines or change
-cold-boot connection handling. Select the native source using the installed
-Shim's build receipt and verify
-its binary SHA-256. `host.yaml`'s `cube_source` selects the SDK source; it is not
-proof that this checkout produced the installed Shim. Copy frozen experiment
-sources to a new directory, then prepare only this fix before the Shim build:
-
-```bash
-CUBE_SOURCE_DIR="$CUBE_SOURCE_DIR" bash deploy/cubesandbox/prepare-semantic-source.sh --guest-handshake-only
-```
-
-This requires an existing source with the guest reconnect patch and can be
-repeated. It preserves unrelated source edits and the full patch-set stamp;
-record the new source diff and binary identity with the new experiment.
-Install with `--shim-only` below on an idle host, then launch a new run ID with
-`--force-qualify` so an older receipt cannot bypass real VM verification.
-Existing Tool and Runtime templates remain reusable; no image rebuild,
-host-plan apply or predictor retraining is required.
-
-After building, clean up all VMs. For a peer-component update, install the peer
-components **before replacing the Shim** so the complete backup retains the
-original matching components. For only the reconnect fix, skip this peer update
-and continue with the Shim-only installation below:
-
-```bash
-export PEER_CONTROL_SOCKET=/run/clawbox-peer/native.sock
-sudo bash scripts/install-peer-cubesandbox.sh \
-  "$CUBE_SOURCE_DIR" "$PWD" peer-host.yaml \
-  "$PEER_CONTROL_SOCKET" "$PWD/.venv/bin/python"
-```
-
-The installer requires mounted domain pools and an empty VM cgroup. It saves
-the previous binaries, SDK source, and service configuration under
-`/data/clawbox-backend-backups/peer-*`, installs API/Master/Cubelet plus SDK, and
-waits for a successful domain health response matching the configured storage
-roots. It retains the installed Shim; complete the existing-host update below.
-Keep the printed installation receipt and backup directory.
-
-Clean any active base cache, then install the built Shim into the versioned path
-used by the standard release and its templates. The global `/usr/local/bin` Shim
-is not a substitute for this file:
-
-```bash
-bash scripts/clawbox --sudo experiment base-cache cleanup
-bash scripts/clawbox --sudo experiment base-cache cleanup --apply
-sudo bash scripts/install-incremental-cubesandbox.sh --shim-only \
-  "$CUBE_SOURCE_DIR/CubeShim/target/release/containerd-shim-cube-rs" \
-  /data/cubelet/root/component_versions/cube-shim/v0.7.0-clawbox-standalone/bin/containerd-shim-cube-rs
-```
-
-The Shim-only installer refuses live VMs or an active cache, saves its own
-backup, and replaces the binary without restarting services. Cache preparation
-records the Shim identity, so reprepare the cache after this replacement even
-if the template files are unchanged. Continue with template preparation,
-base-cache preparation, and real VM qualification in the walkthrough before
-launching a new run ID. Qualification includes a direct COLD checkpoint after
-WARM checkpoint/restore cycles.
-
-To undo the complete update, clean the experiment VMs and active base cache,
-then use the peer backup captured before the Shim replacement:
-
-```bash
-sudo bash scripts/install-peer-cubesandbox.sh --rollback "$PEER_BACKUP_DIR"
-```
-
-Set `PEER_BACKUP_DIR` to the exact directory printed by the installation being
-reverted. Rollback restores that installation's saved components, including its
-original Shim, and SDK; run host checks and qualify the restored configuration
-before experiments. Stop the
-owned transport helpers and unmount the domain pools with `snapshot-storage
-cleanup ... --apply` only after VM cleanup; results and pool images are retained.
-After a reboot, recover the standard host, reapply the peer host plan, prepare
-the base cache, and renew qualification before use.
+Follow the [managed snapshot installation commands](guide.md#update-the-managed-snapshot-backend)
+on an idle host. Install the shared library and the actual versioned Shim, then
+qualify with a new run ID. Existing templates remain reusable. The retired peer
+storage, whole-snapshot promotion and separate base-cache workflows do not apply
+to the managed snapshot backend.
 
 ## Maintain storage
 

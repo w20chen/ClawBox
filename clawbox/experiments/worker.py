@@ -2284,6 +2284,8 @@ class ExperimentWorker:
             return False
 
     def _run_arm(self, arm: ExperimentArm, result_path: Path, marker_path: Path) -> ResultEnvelope:
+        from clawbox.cube.managed_snapshot import reserve_local_budget
+        arm = arm.model_copy(update={'resources': reserve_local_budget(arm.resources)})
         from .base_cache import check_experiment
         base_cache_receipt = check_experiment(arm.resources)
         started_at = utcnow()
@@ -2403,6 +2405,7 @@ class ExperimentWorker:
             },
         )
         page_prefetch = None
+        managed_store = None
         shared_borrow_mib = arm.resources.shared_memory_borrow_limit_mib
         sampler = (
             NumaCgroupMemorySampler(
@@ -2945,6 +2948,8 @@ class ExperimentWorker:
                     self._runtime_memory.check()
                 if page_prefetch is not None:
                     page_prefetch.check()
+                if managed_store is not None:
+                    managed_store.check()
                 for domain in domains.values():
                     if domain.controller is not None and domain.controller._error is not None:
                         raise domain.controller._error
@@ -3052,6 +3057,7 @@ class ExperimentWorker:
                     telemetry_warmup_pool=telemetry_warmup_pool,
                     dependency_install_gate=dependency_install_gate,
                     page_prefetch=page_prefetch,
+                    managed_store=managed_store,
                     arm_cancel=arm_cancel, session_binding=binding,
                     session_placement=placement, peer_store=peer_store, peer_cpu=peer_cpu,
                     base_cache_receipt=base_cache_receipt)
@@ -3082,29 +3088,16 @@ class ExperimentWorker:
                         raise ArmInfrastructureError(
                             f"placement cleanup incomplete for {session_id}") from exc
         try:
-            if arm.execution.snapshot_page_management is not None:
-                from .page_prefetch import SnapshotPagePrefetchController
-                block_cache = None
-                if arm.execution.snapshot_page_management.backend == "warm_blocks":
-                    from .snapshot_cache import WarmBlockCache, validate_backend
-                    validate_backend(arm.execution.snapshot_page_management,
-                                     Path(arm.resources.warm_snapshot_root),
-                                     arm.resources.warm_numa_node)
-                    block_cache = WarmBlockCache(
-                        Path(arm.resources.warm_snapshot_root) / f".clawbox-blocks-{self.run_id}-{arm.arm_id}",
-                        arm.execution.snapshot_page_management.warm_cache_mib * 1024 * 1024,
-                        snapshot_pool,
-                    )
-                page_prefetch = SnapshotPagePrefetchController(
-                    arm.execution.snapshot_page_management, emit=events.write, cache=block_cache,
-                    storage_root=arm.resources.cubelet_storage_root,
-                    pool=snapshot_pool, warm_node=arm.resources.warm_numa_node,
-                )
-                events.write({
-                    "event": "snapshot_page_management_initialized",
-                    **page_prefetch.metrics(),
-                    "configuration": arm.execution.snapshot_page_management.model_dump(),
-                })
+            from clawbox.cube.managed_snapshot import SnapshotStore
+            managed_store = SnapshotStore.for_experiment(arm.resources,
+                self.output_root/'snapshot-store'/arm.arm_id, self.run_id,
+                pool=snapshot_pool, emit=events.write)
+            for template in sorted({arm.runtime.template, arm.sandbox.template,
+                    *(resolve_case_sandbox(case, arm.sandbox).template for case in session_cases)}):
+                managed_store.register_template(arm.resources.cubelet_storage_root, template)
+            managed_store.start()
+            events.write(dict(event='managed_snapshot_started', configuration=arm.resources.managed_snapshot.model_dump(),
+                              shared_bytes=managed_store.used, ssd_io='direct', compression_block_bytes=65536))
             placement = (SessionPlacement(domains,
                 cpu_overcommit=arm.execution.placement_cpu_overcommit,
                 monitor=CpuMonitor({k:d.cpus for k,d in domains.items()},
@@ -3248,6 +3241,11 @@ class ExperimentWorker:
                     f'{list(active_tool_call_ids)}'
                 )
             if cleanup_error is None:
+                if managed_store is not None:
+                    try:
+                        managed_store.close()
+                    except Exception as exc:
+                        cleanup_error = exc
                 for domain in domains.values():
                     if domain.borrower is not None:
                         for sandbox_id in domain.borrower.borrowed():
@@ -3690,6 +3688,7 @@ class ExperimentWorker:
                       telemetry_warmup_pool: ThreadPoolExecutor | None = None,
                       dependency_install_gate: DependencyInstallGate | None = None,
                      page_prefetch: Any = None,
+                     managed_store: Any = None,
                       arm_cancel: Event | None = None,
                       session_binding: SessionBinding | None = None,
                       session_placement: SessionPlacement | None = None,
@@ -3876,12 +3875,13 @@ class ExperimentWorker:
             role="runtime",
             warm_snapshot_root=arm.resources.warm_snapshot_root,
             snapshot_mechanism=arm.resources.snapshot_mechanism,
-            snapshot_compression=arm.resources.snapshot_compression,
-            snapshot_compression_binary=arm.resources.snapshot_compression_binary,
             snapshot_storage=arm.resources.snapshot_storage,
             lazy_restore=arm.resources.lazy_restore,
             cold_snapshot_root=arm.resources.cold_snapshot_root,
             snapshot_pool=snapshot_pool,
+            managed_snapshot_store=managed_store,
+            snapshot_home_node=arm.resources.local_numa_node,
+            snapshot_hot_prefetch_bytes=arm.resources.managed_snapshot.hot_prefetch_mib*1024**2,
             next_use_residency=arm.policy.snapshot_next_use_residency,
             restore_promotion=arm.policy.snapshot_restore_promotion,
             default_snapshot_tier=arm.resources.default_snapshot_tier,
@@ -3939,12 +3939,13 @@ class ExperimentWorker:
             role="tool",
             warm_snapshot_root=arm.resources.warm_snapshot_root,
             snapshot_mechanism=arm.resources.snapshot_mechanism,
-            snapshot_compression=arm.resources.snapshot_compression,
-            snapshot_compression_binary=arm.resources.snapshot_compression_binary,
             snapshot_storage=arm.resources.snapshot_storage,
             lazy_restore=arm.resources.lazy_restore,
             cold_snapshot_root=arm.resources.cold_snapshot_root,
             snapshot_pool=snapshot_pool,
+            managed_snapshot_store=managed_store,
+            snapshot_home_node=arm.resources.local_numa_node,
+            snapshot_hot_prefetch_bytes=arm.resources.managed_snapshot.hot_prefetch_mib*1024**2,
             next_use_residency=arm.policy.snapshot_next_use_residency,
             restore_promotion=arm.policy.snapshot_restore_promotion,
             default_snapshot_tier=arm.resources.default_snapshot_tier,
@@ -5254,6 +5255,10 @@ class ExperimentWorker:
                                         else locate_cgroup(route.sandbox_id, Path(arm.resources.local_memory_cgroup))))
                             host_sampler.start()
                             control_marks["sampler_start"] = time.monotonic()
+                            if managed_store is not None:
+                                managed_store.tracker.begin(lifecycle, execution_id,
+                                    priority_domain.leaves[index, 'tool'] if priority_domain is not None
+                                    else locate_cgroup(route.sandbox_id, Path(arm.resources.local_memory_cgroup)))
                             if page_prefetch is not None:
                                 page_prefetch.tool_begin(lifecycle, execution_id,
                                     priority_domain.leaves[index, 'tool'] if priority_domain is not None
@@ -5273,6 +5278,8 @@ class ExperimentWorker:
                                 if execution_scope == "agent-tool":
                                     lifecycle.claim_first_tool_after_restore(execution_id)
                         except Exception as exc:
+                            if managed_store is not None:
+                                managed_store.tracker.finish(lifecycle, execution_id, cancelled=True)
                             if page_prefetch is not None:
                                 page_prefetch.tool_end(lifecycle, execution_id, cancelled=True)
                             progress_event('complete', execution_id)
@@ -5429,6 +5436,8 @@ class ExperimentWorker:
                                 "completion endpoint does not match its admission: "
                                 f"expected={expected_route!r} got={completion_route!r}"
                             )
+                        if managed_store is not None:
+                            managed_store.tracker.finish(lifecycle, execution_id)
                         if page_prefetch is not None:
                             page_prefetch.tool_end(lifecycle, execution_id)
                         active_reservations.pop(execution_id)
@@ -5521,6 +5530,8 @@ class ExperimentWorker:
                             )
                         local_amount, total_amount = reservation
                         host_sampler.stop()
+                        if managed_store is not None:
+                            managed_store.tracker.finish(lifecycle, execution_id, cancelled=True)
                         if page_prefetch is not None:
                             page_prefetch.tool_end(lifecycle, execution_id, cancelled=True)
                         report = lifecycle.complete_first_tool_after_restore(
