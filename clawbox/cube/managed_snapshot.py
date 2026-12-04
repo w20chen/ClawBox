@@ -757,20 +757,20 @@ class SnapshotStore:
             # lock. Pending native fills still carry their own reservation.
             token = object()
             self.protected[token] = (record.object_id, first, last)
-            bits = os.pread(self.ready_fds[record.object_id], last-first, ALIGN+first)
-            if len(bits) != last-first:
-                del self.protected[token]
-                raise RuntimeError('short decoded readiness bitmap')
-            reservation = sum(min(BLOCK, record.logical_bytes-i*BLOCK)
-                              for i, bit in zip(range(first, last), bits) if bit != 1)
-            try:
-                self._reserve(reservation, exclude=(record.object_id, first, last))
-            except BaseException:
-                del self.protected[token]
-                raise
             guard = self.object_locks[record.object_id]
+        # Serialize this object's requests before computing missing bytes. A
+        # queued duplicate must observe the preceding fill, not reserve it twice.
         guard.acquire()
+        reservation = 0
         try:
+            with self.lock:
+                bits = os.pread(self.ready_fds[record.object_id], last-first, ALIGN+first)
+                if len(bits) != last-first:
+                    raise RuntimeError('short decoded readiness bitmap')
+                missing = sum(min(BLOCK, record.logical_bytes-i*BLOCK)
+                              for i, bit in zip(range(first, last), bits) if bit != 1)
+                self._reserve(missing, exclude=(record.object_id, first, last))
+                reservation = missing
             before = allocated(record.cache)
             if reservation:
                 with bind_memory(node):
@@ -786,14 +786,13 @@ class SnapshotStore:
                 self.decoded_bytes += decoded
                 self.fault_seconds += now-started
         finally:
-            try:
-                with self.lock:
-                    self.charges[record.object_id] = self._charge(record)
-                    self._release(reservation)
-                    del self.protected[token]
-                    self.report()
-            finally:
+            with self.lock:
+                self.charges[record.object_id] = self._charge(record)
+                del self.protected[token]
+                # Make the object reclaimable before waking budget waiters.
                 guard.release()
+                self._release(reservation)
+                self.report()
 
     def report(self, force=False):
         now = time.monotonic()

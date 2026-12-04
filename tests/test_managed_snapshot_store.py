@@ -344,3 +344,29 @@ def test_concurrent_faults_with_only_one_block_of_headroom(store, monkeypatch):
         first.result(timeout=5);second.result(timeout=5)
     assert service.pending==0 and service.used<=service.capacity
     assert not service.protected
+
+
+def test_duplicate_faults_share_the_last_available_block(store, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    service,disk,_=store
+    source=disk/'input';source.write_bytes(b'A'*65536)
+    record=service.register(source)
+    service.capacity=service.used+65536
+    entered,release=Event(),Event()
+    original=service.native.lib.cb_store_fill
+    calls=[]
+    def fill(*args):
+        calls.append(1);entered.set();assert release.wait(5)
+        return original(*args)
+    monkeypatch.setattr(service.native.lib,'cb_store_fill',fill)
+    def fault():service.fault(record.container,record.cache,-1,0,4096)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first=executor.submit(fault)
+        try:
+            assert entered.wait(2)
+            second=executor.submit(fault)
+        finally:release.set()
+        first.result(timeout=5);second.result(timeout=5)
+    assert len(calls)==1 and service.pending==0
+    assert service.used<=service.capacity and not service.protected
