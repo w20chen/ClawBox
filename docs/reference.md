@@ -589,7 +589,8 @@ to SSD, the controller releases that object's clean write cache with targeted
 remain in Linux page cache and are observed per object. Native restore writes private
 anonymous VM pages charged to compute-node running memory.
 
-Shared snapshots, external occupancy, codec workspace (up to 16 MiB, capped at one
+Shared snapshots, external occupancy, codec workspace (up to 16 MiB per operation
+and 64 MiB for the fixed four-operation controller limit, together capped at one
 quarter of capacity), pending allocations and borrowing use one budget. Local
 compressed capacity is reserved per compute node. Running readers pin snapshot
 sources; pressure reclaims only unpinned idle storage, ordered by return forecast
@@ -604,8 +605,11 @@ compressed bytes. Admission can replace later-use objects below HIGH; forecast
 changes trigger background placement, and expiry removes stale deadline protection.
 Versioned forecasts survive concurrent snapshot commits. Borrow candidates include
 potentially reclaimable backing, with actual leases, deadlines and capacity checked
-again at reservation. Codec operations remain serialized to bound workspace;
-`snapshot_operation_queue.wait_seconds` records the wait and recent contention
+again at reservation. Independent objects use up to four codec/storage operations
+concurrently; the same object remains mutually exclusive, placement decisions are
+serialized, and shutdown waits for in-flight publication. Short metadata locks protect
+ownership and capacity accounting without covering compression or SSD I/O.
+`snapshot_operation_queue.wait_seconds` records codec-slot wait and recent contention
 contributes to the feasibility estimate. Native library updates require rebuilding
 and installing the matching library through the host workflow and qualification;
 these changes do not require guest image rebuilds or retraining.

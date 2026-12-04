@@ -78,6 +78,20 @@ def test_roundtrip_sparse_tail_repack_and_parallel_reads(library,root,compressed
         finally:lib.cb_store_close(other)
     finally:lib.cb_store_close(obj)
 
+
+def test_parallel_pack_has_independent_errors_and_contents(library, root):
+    lib = library
+    values = [os.urandom(2*65536) for _ in range(4)]
+    with ThreadPoolExecutor(4) as pool:
+        paths = list(pool.map(lambda item: pack(
+            lib, root, item[1], True, name=f'parallel-{item[0]}'), enumerate(values)))
+    for path, expected in zip(paths, values):
+        obj = lib.cb_store_open(os.fsencode(path)); assert obj, lib.cb_store_error()
+        try:
+            assert read(lib, obj, 0, len(expected)) == expected
+        finally:
+            lib.cb_store_close(obj)
+
 @pytest.mark.parametrize('compressed',[False,True])
 def test_private_faults_hot_prefetch_and_vm_isolation(library,root,compressed):
     lib=library;data=b'A'*65536+b'B'*65536+os.urandom(65536)

@@ -1,10 +1,12 @@
 """Idle snapshot placement, publication, leases and unified borrowing budget."""
 import ctypes as C
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import time
 import pytest
 pytestmark=pytest.mark.skipif(os.name!='posix' or not os.environ.get('CLAWBOX_STORE_LIB'),
@@ -80,6 +82,122 @@ def test_failed_publication_preserves_raw_staging(store,monkeypatch):
     monkeypatch.setattr(module,'atomic_json',fail)
     with pytest.raises(OSError,match='publication failed'):service.register(source)
     assert source.read_bytes()==b'A'*65536 and not service.records
+    assert not list(service.cold.iterdir()) and not list(service.registry.iterdir())
+    assert service.pending == 0 and service.used == service.workspace
+
+
+def test_four_independent_registers_pack_in_parallel(store, monkeypatch):
+    service, disk, _ = store
+    original = service.native.pack
+    lock = threading.Lock()
+    release = threading.Event()
+    four_active = threading.Event()
+    active = maximum = 0
+
+    def pack(*args, **kwargs):
+        nonlocal active, maximum
+        with lock:
+            active += 1
+            maximum = max(maximum, active)
+            if active == 4:
+                four_active.set()
+        try:
+            assert release.wait(5)
+            return original(*args, **kwargs)
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(service.native, 'pack', pack)
+    paths = []
+    for index in range(4):
+        path = disk/f'parallel-{index}'
+        path.write_bytes(bytes([65+index])*65536)
+        paths.append(path)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(service.register, path) for path in paths]
+        assert four_active.wait(5)
+        release.set()
+        records = [future.result(timeout=5) for future in futures]
+    assert maximum == 4
+    assert len({record.object_id for record in records}) == 4
+
+
+def test_concurrent_registration_of_one_source_publishes_once(store, monkeypatch):
+    service, disk, _ = store
+    source = disk/'same-source'
+    source.write_bytes(b'A'*65536)
+    original = service.native.pack
+    entered = threading.Event()
+    release = threading.Event()
+    calls = 0
+
+    def pack(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        entered.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(service.native, 'pack', pack)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(service.register, source)
+        assert entered.wait(5)
+        second = pool.submit(service.register, source)
+        release.set()
+        one, two = first.result(timeout=5), second.result(timeout=5)
+    assert one is two and calls == 1 and len(service.records) == 1
+
+
+def test_collect_waits_for_object_transition(store, monkeypatch):
+    service, disk, _ = store
+    record = register(service, disk)
+    service.owners['vm'] = {record.object_id}
+    original = service.native.copy
+    entered = threading.Event()
+    release = threading.Event()
+
+    def copy(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(service.native, 'copy', copy)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        moving = pool.submit(service.transition, record, 'shared_compressed')
+        assert entered.wait(5)
+        collecting = pool.submit(service.collect)
+        release.set()
+        assert moving.result(timeout=5)
+        collecting.result(timeout=5)
+    assert service.records[record.object_id] is record
+    assert record.tier == 'shared_compressed'
+
+
+def test_close_waits_for_inflight_registration(store, monkeypatch):
+    service, disk, _ = store
+    source = disk/'closing-source'
+    source.write_bytes(b'A'*65536)
+    original = service.native.pack
+    entered = threading.Event()
+    release = threading.Event()
+
+    def pack(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(service.native, 'pack', pack)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        registering = pool.submit(service.register, source)
+        assert entered.wait(5)
+        closing = pool.submit(service.close)
+        time.sleep(.05)
+        assert not closing.done()
+        release.set()
+        registering.result(timeout=5)
+        closing.result(timeout=5)
+    assert not service.shared.exists() and service._active_operations == 0
 
 def test_start_has_no_socket_and_does_not_overwrite_another_config(store):
     service,disk,_=store;config=disk/'config.json';config.write_text('previous')
@@ -201,10 +319,8 @@ def test_background_placement_coalesces_nonblocking_updates(store):
     service.emit = lambda event: promoted.set() if event.get('tier_to') == 'shared_compressed' else None
     service._placement_interval = .01
     service.start(disk/'config.json', lock_path=disk/'store.lock')
-    with service.operations:
-        for revision in range(1, 101):
-            service.update_next_use('vm', time.monotonic(), time.monotonic()+5, revision=revision)
-        assert record.tier == 'ssd'
+    for revision in range(1, 101):
+        service.update_next_use('vm', time.monotonic(), time.monotonic()+5, revision=revision)
     assert promoted.wait(3)
     service.check()
     assert service._forecast_revisions['vm'] == 100
