@@ -270,7 +270,8 @@ class SnapshotStore:
             restore_rate=settings.ssd_restore_mib_per_second*1024**2,
             template_cache=Path(settings.template_cache_root or resources.cold_snapshot_root)/'template-blocks-v1',
             service_workers=settings.service_workers,
-            read_ahead_bytes=settings.demand_read_ahead_kib*1024)
+            read_ahead_bytes=settings.demand_read_ahead_kib*1024,
+            reclaim_batch_bytes=settings.reclaim_batch_mib*1024**2)
         result.attach_tracker(resources.cubelet_storage_root, settings.access_sample_every, settings.access_sample_pages)
         return result
 
@@ -278,7 +279,8 @@ class SnapshotStore:
                  capacity_bytes, pool=None, emit=lambda _: None, local_roots=None,
                  local_capacity_bytes=0, high=0.9, low=0.75,
                  reclaim_rate=1024*1024**2, restore_rate=512*1024**2,
-                 template_cache=None, service_workers=16, read_ahead_bytes=1024*1024):
+                 template_cache=None, service_workers=16, read_ahead_bytes=1024*1024,
+                 reclaim_batch_bytes=16*1024**2):
         self.native = NativeStore(library)
         self.root, self.shared, self.cold = map(Path, (root, shared_root, cold_root))
         self.registry = self.root / 'objects'
@@ -303,6 +305,10 @@ class SnapshotStore:
             self.template_cache.mkdir(parents=True, exist_ok=True)
         self.service_workers = service_workers
         self.read_ahead_bytes = read_ahead_bytes
+        self.reclaim_batch_bytes = reclaim_batch_bytes
+        self.reclaiming = False
+        self.reclaims_inflight = 0
+        self.decoded_allocations = {}
         self.records: dict[str, ObjectRecord] = {}
         self.handles = OrderedDict()
         self.charges: dict[str, int] = {}
@@ -343,7 +349,9 @@ class SnapshotStore:
         return self.workspace + sum(self.charges.values())
 
     def _charge(self, record):
-        total = allocated(record.cache) + allocated(record.cache + '.ready')
+        decoded = allocated(record.cache)
+        self.decoded_allocations[record.object_id] = decoded
+        total = decoded + allocated(record.cache + '.ready')
         if record.encoded_cache and record.tier == 'shared_compressed':
             total += allocated(record.encoded_cache)
         if record.object_id in self.handles:
@@ -362,20 +370,21 @@ class SnapshotStore:
         if self.pool is not None:
             self.pool.set_managed_store_charge(self.used + self.pending)
 
-    def _reserve(self, amount, *, exclude=None):
+    def _reserve(self, amount):
         deadline = time.monotonic()+60
         while True:
-            self.make_room(amount, exclude=exclude)
-            if self.headroom() >= amount:
-                break
-            if not self.pending or time.monotonic() >= deadline:
-                raise RuntimeError('snapshot cache cannot reclaim enough space; metadata and external occupancy exceed the shared budget')
-            self.changed.wait(timeout=.05)
-        if self.used + self.pending + amount > self.capacity:
-            raise RuntimeError('snapshot page pool exhausted by active mappings; reduce concurrency or increase shared capacity')
-        if self.pool is not None:
-            self.pool.set_managed_store_charge(self.used + self.pending + amount)
-        self.pending += amount
+            progress = self.make_room(amount)
+            with self.lock:
+                if self.headroom() >= amount:
+                    if self.pool is not None:
+                        self.pool.set_managed_store_charge(self.used+self.pending+amount)
+                    self.pending += amount
+                    return
+                if progress:
+                    continue
+                if (not self.pending and not self.reclaims_inflight) or time.monotonic() >= deadline:
+                    raise RuntimeError('snapshot cache cannot reclaim enough space; metadata and external occupancy exceed the shared budget')
+                self.changed.wait(timeout=.05)
 
     def _release(self, amount):
         self.pending -= amount
@@ -451,8 +460,7 @@ class SnapshotStore:
                 self.native.pack(path, target, True, self.shared_node)
             count = (stat.st_size+BLOCK-1)//BLOCK
             reservation = self.metadata_bytes(stat.st_size) + count*8 + ALIGN + ((count+ALIGN-1)//ALIGN)*ALIGN
-            with self.lock:
-                self._reserve(reservation)
+            self._reserve(reservation)
             try:
                 record = ObjectRecord(key, str(target.resolve()), str((self.shared/(key+'.pages')).resolve()),
                     self.shared_node, stat.st_size, 'ssd', 'zstd', str(path.resolve()),
@@ -514,10 +522,15 @@ class SnapshotStore:
             if local_used + size + self.workspace < self.local_capacity:
                 self.transition(record, 'local_compressed')
 
-    def transition(self, record, tier):
+    def transition(self, record, tier, *, discard_decoded=True):
         """Move only expendable encoded replicas; VM backing identity is stable."""
         if tier not in {'ssd', 'shared_raw', 'shared_compressed', 'local_compressed'}:
             raise ValueError('unknown snapshot tier')
+        if tier == 'shared_raw':
+            with self.lock:
+                if record.logical_bytes > self.headroom():
+                    return False
+            self.fault(record.container, record.cache, record.numa_node, 0, record.logical_bytes)
         with self.lock:
             if any(item[0] == record.object_id for item in self.protected.values()):
                 return False
@@ -526,13 +539,7 @@ class SnapshotStore:
                 return False
             try:
                 old_tier = record.tier
-                if tier == 'shared_raw':
-                    # Explicit whole-object warming is only used by small
-                    # mechanism probes. Production warms faulted/hot blocks.
-                    if record.logical_bytes > self.headroom():
-                        return False
-                    self.fault(record.container, record.cache, record.numa_node, 0, record.logical_bytes)
-                elif tier == 'ssd':
+                if tier == 'ssd' and discard_decoded:
                     self._discard(record, 0, record.logical_bytes)
                 if record.encoded_cache:
                     self._replace_handle(record, record.container)
@@ -741,7 +748,7 @@ class SnapshotStore:
                     for path in (record.container, record.cache, record.cache+'.ready', self.registry/(key+'.json'), record.encoded_cache):
                         if path:
                             Path(path).unlink(missing_ok=True)
-                    del self.records[key], self.charges[key], self.recency[key], self.by_cache[record.cache]
+                    del self.records[key], self.charges[key], self.recency[key], self.by_cache[record.cache], self.decoded_allocations[key]
                     os.close(self.ready_fds.pop(key))
                     del self.object_locks[key]
             finally:
@@ -792,8 +799,8 @@ class SnapshotStore:
                     raise RuntimeError('short decoded readiness bitmap')
                 missing = sum(min(BLOCK, record.logical_bytes-i*BLOCK)
                               for i, bit in zip(range(first, last), bits) if bit != 1)
-                self._reserve(missing, exclude=(record.object_id, first, last))
-                reservation = missing
+            self._reserve(missing)
+            reservation = missing
             before = allocated(record.cache)
             if reservation:
                 with bind_memory(node):
@@ -827,62 +834,101 @@ class SnapshotStore:
                 local_compressed_bytes=sum(allocated(r.encoded_cache) for r in self.records.values()
                                            if r.encoded_cache and r.tier == 'local_compressed')))
 
-    def make_room(self, amount, *, exclude=None):
-        """Reclaim clean decoded blocks even from templates mapped by live VMs."""
+    def make_room(self, amount):
+        """One bounded reclaim batch; native hole punching never holds the global lock."""
         import numpy as np
-        available = self.headroom()
-        total = self.capacity-available
-        target = amount
-        if total+amount > self.capacity*self.high:
-            target = max(amount, int(self.capacity*(1-self.low)))
-        if available >= target:
-            return
-        self._refresh_forecasts()
-        now = time.monotonic()
-        ordered = sorted(self.records.values(), key=lambda r:
-            (r.next_use is not None and r.next_use-now < r.logical_bytes/self.restore_rate + allocated(r.cache)/self.reclaim_rate,
-             -(r.next_use or float('inf')), r.last_used))
-        for record in ordered:
-            guard = self.object_locks[record.object_id]
-            if not guard.acquire(blocking=False):
-                continue
-            try:
-                bitmap = np.frombuffer(Path(record.cache+'.ready').read_bytes()[ALIGN:], dtype=np.uint8)
-                candidates = np.flatnonzero(bitmap == 1)
-                for protected in self.protected.values():
-                    if record.object_id == protected[0]:
-                        candidates = candidates[(candidates < protected[1]) | (candidates >= protected[2])]
-                if not len(candidates):
+        selected_record = None
+        with self.lock:
+            available = self.headroom()
+            total = self.capacity-available
+            if total <= self.capacity*self.low:
+                self.reclaiming = False
+            if total+amount > self.capacity*self.high:
+                self.reclaiming = True
+            goal = amount
+            if self.reclaiming:
+                goal = max(goal, available+min(self.reclaim_batch_bytes,
+                    max(0, int(total-self.capacity*self.low))))
+            if available >= goal:
+                return False
+            self._refresh_forecasts()
+            now = time.monotonic()
+            ordered = sorted(self.records.values(), key=lambda r:
+                (r.next_use is not None and r.next_use-now < r.logical_bytes/self.restore_rate
+                    + self.decoded_allocations.get(r.object_id, 0)/self.reclaim_rate,
+                 -(r.next_use or float('inf')), r.last_used))
+            for record in ordered:
+                if not self.decoded_allocations.get(record.object_id, 0):
                     continue
-                times = np.frombuffer(self.recency[record.object_id], dtype=np.float64)
-                count = min(len(candidates), max(1, (target-self.headroom()+BLOCK-1)//BLOCK))
-                # Least recently faulted/accessed blocks within the selected
-                # object; sampled tool reads refresh timestamps as well.
-                selected = np.sort(candidates[np.argsort(times[candidates], kind='stable')[:count]])
-                begin = previous = int(selected[0])
-                for index in [*map(int, selected[1:]), -1]:
-                    if index != previous+1:
-                        stop = min((previous+1)*BLOCK, record.logical_bytes)
-                        self._discard(record, begin*BLOCK, stop-begin*BLOCK)
-                        begin = index
-                    previous = index
-                if self.headroom() >= target:
-                    return
-            finally:
-                guard.release()
-        # Encoded replicas can be removed without invalidating any VM mapping;
-        # their immutable SSD originals remain valid for the next fault.
-        for record in ordered:
-            if record.encoded_cache and record.tier == 'shared_compressed':
-                self.transition(record, 'local_compressed' if record.home_node in self.local_roots else 'ssd')
-                if self.headroom() < target and record.tier == 'shared_compressed':
-                    self.transition(record, 'ssd')
-                if self.headroom() >= target:
-                    return
+                guard = self.object_locks[record.object_id]
+                if not guard.acquire(blocking=False):
+                    continue
+                try:
+                    bitmap = np.frombuffer(os.pread(self.ready_fds[record.object_id],
+                        len(self.recency[record.object_id]), ALIGN), dtype=np.uint8)
+                    candidates = np.flatnonzero(bitmap == 1)
+                    for protected in self.protected.values():
+                        if record.object_id == protected[0]:
+                            candidates = candidates[(candidates < protected[1]) | (candidates >= protected[2])]
+                    if not len(candidates):
+                        continue
+                    times = np.frombuffer(self.recency[record.object_id], dtype=np.float64)
+                    count = min(len(candidates), max(1, min(self.reclaim_batch_bytes,
+                        goal-available)+BLOCK-1)//BLOCK)
+                    chosen = np.sort(candidates[np.argsort(times[candidates], kind='stable')[:count]])
+                    ranges = []
+                    begin = previous = int(chosen[0])
+                    for index in [*map(int, chosen[1:]), -1]:
+                        if index != previous+1:
+                            stop = min((previous+1)*BLOCK, record.logical_bytes)
+                            ranges.append((begin*BLOCK, stop-begin*BLOCK))
+                            begin = index
+                        previous = index
+                    selected_record = record
+                    handle = self.handles[record.object_id]
+                    self.reclaims_inflight += 1
+                    break
+                finally:
+                    if selected_record is None:
+                        guard.release()
+            if selected_record is None:
+                # Encoded replicas are expendable too. This path is only
+                # needed when decoded blocks cannot satisfy the request.
+                before = self.headroom()
+                for record in ordered:
+                    if record.encoded_cache and record.tier == 'shared_compressed':
+                        self.transition(record, 'local_compressed' if record.home_node in self.local_roots else 'ssd', discard_decoded=False)
+                        if record.tier == 'shared_compressed':
+                            self.transition(record, 'ssd', discard_decoded=False)
+                        if self.headroom() > before:
+                            return True
+                return False
+        started = time.monotonic()
+        before = allocated(selected_record.cache)
+        try:
+            for offset, length in ranges:
+                self.native.check(self.native.lib.cb_store_discard(handle, offset, length))
+        finally:
+            with self.lock:
+                try:
+                    self._update(selected_record)
+                    released = before-self.decoded_allocations[selected_record.object_id]
+                finally:
+                    guard.release()
+                    self.reclaims_inflight -= 1
+                    self.changed.notify_all()
+        if released:
+            self.emit(dict(event='snapshot_blocks_reclaimed', object_id=selected_record.object_id,
+                blocks=len(chosen), range_count=len(ranges), released_bytes=released,
+                service_seconds=time.monotonic()-started))
+        return released > 0
 
     def reclaim_for_borrow(self, amount):
-        with self.lock:
-            self.make_room(amount)
+        while True:
+            progress = self.make_room(amount)
+            with self.lock:
+                if self.headroom() >= amount or not progress:
+                    return
 
     def check(self):
         if self.error is not None:
@@ -912,6 +958,7 @@ class SnapshotStore:
         for path in (self.shared, self.cold, *self.local_roots.values()):
             shutil.rmtree(path)
         self.recency.clear()
+        self.decoded_allocations.clear()
         self.charges.clear()
         if self.pool is not None:
             self.pool.set_managed_store_charge(0)

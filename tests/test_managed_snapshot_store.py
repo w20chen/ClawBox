@@ -387,3 +387,46 @@ def test_demand_read_ahead_is_bounded_and_only_uses_free_capacity(store):
     assert service.used<=service.capacity and service.pending==0
     with open(record.cache,'rb') as stream:
         stream.seek(65536);assert stream.read(4096)==b'A'*4096
+
+
+def test_blocked_reclamation_does_not_stop_unrelated_faults(store, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    service,disk,_=store
+    records=[]
+    for name in ('a','b'):
+        source=disk/name;source.write_bytes(name.encode()*(2*1024**2))
+        records.append(service.register(source))
+    service.fault(records[0].container,records[0].cache,-1,0,2*1024**2)
+    entered,release=Event(),Event()
+    original=service.native.lib.cb_store_discard
+    def discard(*args):
+        entered.set();assert release.wait(5)
+        return original(*args)
+    monkeypatch.setattr(service.native.lib,'cb_store_discard',discard)
+    required=service.headroom()+65536
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        reclaim=executor.submit(service.reclaim_for_borrow,required)
+        try:
+            assert entered.wait(2)
+            executor.submit(service.fault,records[1].container,records[1].cache,-1,0,4096).result(timeout=2)
+        finally:release.set()
+        reclaim.result(timeout=3)
+    assert service.headroom()>=required
+    assert service.pool.accounted_bytes==service.used and not service.pending
+
+
+def test_watermark_reclamation_is_split_into_bounded_batches(store):
+    service,disk,_=store
+    source=disk/'input';source.write_bytes(b'A'*(3*1024**2))
+    record=service.register(source)
+    service.fault(record.container,record.cache,-1,0,record.logical_bytes)
+    service.reclaim_batch_bytes=65536
+    events=[];service.emit=events.append
+    service.capacity=service.used+65536
+    before=service.used
+    service.make_room(65536)
+    assert before-service.used==65536
+    assert service.reclaiming
+    assert sum(e['released_bytes'] for e in events)==65536
+    assert events[0]['blocks']==1

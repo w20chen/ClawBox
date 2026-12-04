@@ -571,6 +571,7 @@ Under `environment.resources.managed_snapshot`:
 | `template_cache_root` | null | Disk-backed parent for persistent `template-blocks-v1`; null uses `cold_snapshot_root`. Source identity and timestamps invalidate conversions. Retained across runs; no automatic deletion of old versions. |
 | `service_workers` | 16 | Concurrent page-service workers, integer 1-64; smaller pools may cap concurrency to fit codec workspace. |
 | `demand_read_ahead_kib` | 1024 | Adjacent decoded bytes admitted per demand request, in KiB, multiples of 64 from 64 to 4096. Extra blocks use only free capacity; demanded blocks may trigger reclamation. Compression and reclamation remain 64 KiB. Requires qualification and a new run ID, without native or guest rebuild. |
+| `reclaim_batch_mib` | 16 | Maximum decoded bytes reclaimed per pressure batch, integer 1-64 MiB. Native hole punching runs outside the global accounting lock. Further allocations continue reclamation toward the low watermark; borrowing may require multiple batches. Requires qualification and a new run ID. |
 | `access_sample_pages` | 4096 | Maximum resident guest addresses per Tool sample, positive integer. Stable hash selection bounds physical tracking; pagemap scanning remains proportional to mapped memory. |
 | `access_sample_every` | 8 | Sample first Tool window after creation/restore, then every N windows; retain last 3 actual samples |
 | `hot_prefetch_mib` | 64 | Maximum hot bytes prepared per restore; private pages are materialized on local NUMA |

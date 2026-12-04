@@ -847,7 +847,8 @@ subsequent reads reload missing blocks. Owned checkpoints may also keep an
 encoded shared or local DRAM replica. Local compressed capacity is reserved
 from VM admission budgets. Shared decoded/encoded data, indexes, workspace,
 external pool occupancy and live borrowing use one capacity. At 90% pressure,
-reclamation targets 75%, choosing objects by expected return and blocks by
+reclamation works toward 75% in bounded batches (16 MiB by default), choosing
+objects by expected return and blocks by
 last fault or sampled access. These bandwidth estimates are policy inputs,
 not measured performance guarantees.
 
@@ -871,6 +872,7 @@ library: /usr/local/lib/clawbox/libclawbox-snapshot.so
 template_cache_root: null  # defaults to cold_snapshot_root
 service_workers: 16
 demand_read_ahead_kib: 1024
+reclaim_batch_mib: 16
 access_sample_every: 8
 access_sample_pages: 4096
 hot_prefetch_mib: 64
