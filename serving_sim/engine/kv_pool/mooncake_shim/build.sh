@@ -42,7 +42,7 @@ rm -f /shim/lib/*
 cp /build/libmooncake_sim.so /shim/lib/
 # every shared library it loads except the C/C++ runtime the host has (glibc, libstdc++, libgcc_s)
 ldd /build/libmooncake_sim.so | awk '/=> \// {print \$3}' \
-  | grep -v -E '/(libc|libm|libdl|librt|libpthread|libstdc\+\+|libgcc_s|ld-linux-x86-64)\.so' \
+  | grep -v -E '/(libc|libm|libdl|librt|libpthread|libstdc\+\+|libgcc_s)\.so|/ld-linux-(x86-64|aarch64)\.so' \
   | xargs -r -I{} cp -L {} /shim/lib/
 for f in /shim/lib/*.so*; do patchelf --set-rpath '\$ORIGIN' \"\$f\"; done
 "
