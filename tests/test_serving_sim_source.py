@@ -1,4 +1,3 @@
-from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -18,18 +17,10 @@ def test_missing_bundled_simulator_assets_fail(tmp_path, monkeypatch):
         source.verify_simulator_source()
 
 
-def test_full1280_scheduler_baselines_only_select_the_policy():
+def test_full1280_baseline_explicitly_selects_native_scheduler():
     root = Path(__file__).resolve().parents[1] / 'configs/experiments/full1280/kunpeng'
-    policies = ('native', 'continuum', 'thunderagent')
-    normalized = []
-    for policy in policies:
-        document = read_document(root / f'baseline-scheduler-{policy}.yaml')
-        BaselineConfig.model_validate(document)
-        launch = document['inference']['configuration']['serving_sim_launch']
-        assert launch['scheduling_policy'] == policy
-        assert 'sim_root' not in launch
-        value = deepcopy(document)
-        value['name'] = '<scheduler-arm>'
-        value['inference']['configuration']['serving_sim_launch']['scheduling_policy'] = '<policy>'
-        normalized.append(value)
-    assert normalized[1:] == normalized[:1] * 2
+    document = read_document(root / 'baseline.yaml')
+    BaselineConfig.model_validate(document)
+    launch = document['inference']['configuration']['serving_sim_launch']
+    assert launch['scheduling_policy'] == 'native'
+    assert 'sim_root' not in launch

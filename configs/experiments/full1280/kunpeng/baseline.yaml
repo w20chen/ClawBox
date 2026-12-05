@@ -1,7 +1,7 @@
 # Default Full1280 configuration with managed snapshots; see manifest.json for validation scope.
 # Python preload and SSH reuse are retained. Native-client/HTTP-pool candidates are absent from this main.
 kind: clawbox-baseline
-name: full1280-managed16-unified-snapshot-20261205
+name: full1280-managed16-predictive-snapshot-20261206
 environment:
   runtime:
     template_id: tpl-b0a7d998b338482a83717d55
@@ -99,6 +99,7 @@ inference:
       - 247
       cores: 8
       topology: 8A
+      scheduling_policy: native
       decode_time_scale: null
       tpot_ms: null
       cluster_count: 2

@@ -11,8 +11,10 @@ For the selected kunpeng Full1280 default (retained collector templates,
 [workload](../configs/experiments/full1280/kunpeng/workload.yaml).
 The [manifest](../configs/experiments/full1280/kunpeng/manifest.json) records
 the selected versions and host asset locations. Historical host copies remain
-frozen; use the checked-in inputs for current defaults. The new snapshot backend
-requires renewed qualification; earlier Full1280 performance results do not validate it. The CLI always
+frozen; use the checked-in inputs for current defaults. The selected snapshot
+backend has direct-I/O qualification and a Full1280 mechanism screening recorded
+in the manifest; a new formal run still performs its own qualification. Earlier
+throughput results do not validate it. The CLI always
 uses the explicitly supplied `--baseline` and `--workload`; it does not silently
 replace older experiment inputs.
 
@@ -1624,22 +1626,20 @@ default or existing frozen experiments:
       startup_timeout_seconds: 600
 ```
 
-On kunpeng, the three scheduler-comparison baselines are
-`baseline-scheduler-native.yaml`, `baseline-scheduler-continuum.yaml`, and
-`baseline-scheduler-thunderagent.yaml` under
-`configs/experiments/full1280/kunpeng/`; all use `workload.yaml` in the same
-directory. They differ only in the baseline name and `scheduling_policy`.
-Use one baseline per run, retain the creation standard, and use a new run ID
-for every policy. The older `baseline.yaml` and its manifest are retained as
-historical inputs and still record their external `sim_root`; new runs use the
-bundled baselines. `launch` qualifies the changed inputs before running;
+On kunpeng, `configs/experiments/full1280/kunpeng/baseline.yaml` is the only
+maintained Full1280 baseline and explicitly selects `scheduling_policy: native`.
+For a simulator-policy comparison, make a new experiment input from that file
+and change only `scheduling_policy` to `continuum` or `thunderagent`; do not add
+another project baseline. Retain the creation standard and use a new run ID for
+every policy. `launch` qualifies the changed inputs before running;
 configuration validation alone does not qualify the 16-engine baseline.
 This selects main's retained collector templates and synchronous KB. Python
 preload and authenticated SSH reuse remain enabled. Native-client and HTTP-pool
-candidate implementations are not included in this main. Optional snapshot
-timing, prewarm, page management, partial page reclaim and idle CPU weighting
-are explicitly disabled; Runtime checkpoint remains `always`. Fixed-root
-directory-check reuse and compiled signal validation are enabled explicitly.
+candidate implementations are not included in this main. The selected snapshot
+policy enables cost-aware reclaim, amortized Runtime checkpoints, Tool-category
+hot-page prediction and bounded ETA pre-restoration. Partial running-page reclaim
+and idle CPU weighting remain disabled. Fixed-root directory-check reuse and
+compiled signal validation are enabled explicitly.
 The previous standard and frozen 32-engine performance inputs remain unchanged.
 This selection needs no image rebuild, retraining or host apply; qualify the
 new combination before its first formal run.
