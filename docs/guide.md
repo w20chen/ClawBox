@@ -1872,10 +1872,11 @@ alongside throughput, actual memory and checkpoint/restore service. Fewer snapsh
 alone do not prove a benefit. Explicit profile/qualification checkpoints still
 exercise both VMs.
 
-It also uses `policy: wait` with `order: next_use` in the same `idle_reclaim`
-block. Reclamation starts on the ordinary pressure path, then prefers a candidate
-whose fresh predicted response is furthest away. If none has a usable forecast,
-LRU remains available.
+It also uses `policy: gpu`, `cost_aware: true`, and `order: lru` in the same
+`idle_reclaim` block. Under memory pressure, only sessions with a fresh predicted
+idle interval long enough to repay measured checkpoint and restore work are
+eligible. Among them, the policy selects the largest remaining benefit window;
+LRU breaks ties. Missing or short forecasts do not trigger a checkpoint.
 Inspect checkpoint frequency, restore latency and full-window throughput together.
 
 Before guest RPCs, the native Shim gives snapshot-restored guests up to 30 seconds

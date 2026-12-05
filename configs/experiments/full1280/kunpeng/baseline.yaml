@@ -183,13 +183,13 @@ mechanisms:
     template_affinity: true
   idle_reclaim:
     checkpoint_restore_headroom_mib: 1024
-    policy: wait
+    policy: gpu
     gpu_reclaim_min_remaining_seconds: 1.0
     gpu_signal_max_age_seconds: 5.0
     scope: agent_and_tool
-    cost_aware: false
+    cost_aware: true
     runtime_checkpoint: amortized
-    order: next_use
+    order: lru
   shared_memory:
     shared_memory_resident_headroom_mib: null
     borrow_cooldown_seconds: 0.0
