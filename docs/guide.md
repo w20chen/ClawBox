@@ -870,15 +870,28 @@ performance benefits still require measurement.
 
 Bounded background tasks observe Tool accesses. Busy, late and stale samples are
 skipped without delaying commands. The last three valid windows select restore
-hints; coverage is partial and shared-page attribution conservative.
+hints; coverage is partial and shared-page attribution conservative. Histories
+are separated by a stable Tool category: shell commands use ClawTune's normalized
+first non-`cd` command head (for example `exec:pytest` or `exec:git`), while other
+operations use their operation name. Exact command hashes are not used because
+they make histories too sparse. A restore whose next Tool is not yet known uses
+the VM-wide history.
 Each observation ends at Tool completion or after the configured observation
 duration following arming. Long Tools therefore release sampling capacity while
 still executing. This observes a bounded part of execution; short calls that
 finish before arming remain unobserved. Prefetch ranks sampled 4 KiB pages by
-access frequency. Decoding uses 64 KiB blocks but only selected pages are copied
-into VM memory, so the prefetch budget bounds materialized pages. Guest addresses
+access frequency. Since native storage already reads or decodes 64 KiB blocks,
+the standard policy copies other authoritative private pages from a selected
+block while the same materialization budget permits. Guest addresses
 are selected evenly before pagemap is read, so scan cost is bounded by
 `access_sample_pages` rather than total VM memory.
+
+`snapshot_tool_access` records the normalized category and both same-category
+and adjacent-window page overlap. `snapshot_hot_prefetch_planned` records private
+coverage and spatial expansion; `snapshot_hot_prefetch_observed` reports hits
+only for planned pages present in the bounded address sample, with unobserved
+pages reported separately. These fields support comparison between Tool
+categories without treating partial sampling as whole-VM accuracy.
 
 Edit `environment.resources.managed_snapshot`:
 
@@ -920,6 +933,28 @@ subtotals to the totals they belong to. `peak_shared_total_bytes` includes manag
 shared backing and workspace; it is a ledger/cgroup total, not a measurement of
 every host page on that NUMA node. Unrelated cache and kernel memory remain visible
 in NUMA physical free-memory observations.
+
+The standard hot-page policy groups observations by ClawTune's normalized Tool
+command head, samples the first eligible window of each category, and then uses
+the configured interval. It prefetches authoritative private pages from the same
+64 KiB storage block as a selected hot page while staying within
+`hot_prefetch_mib`. There is no separate mode or model to configure.
+
+After a run, produce the Tool-category evidence table directly from its immutable
+event log:
+
+```bash
+python3 scripts/analyze_snapshot_tool_modeling.py \
+  /path/to/events/ARM_ID.jsonl \
+  --json /path/to/tool-modeling.json \
+  --markdown /path/to/tool-modeling.md
+```
+
+The report compares reuse with the previous occurrence of the same category and
+with an immediately preceding different category, then lists hot-set size,
+private-increment coverage, prefetch expansion and sampled hit rate per Tool.
+Use the reported pair counts and measurement limits in paper tables; the hit
+rate covers only planned pages that were present in the bounded page-idle sample.
 
 Disk-backed encoded private objects require `O_DIRECT` for native packing,
 relocation and restore. When background encoding is skipped, the durable raw

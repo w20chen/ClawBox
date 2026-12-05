@@ -5148,6 +5148,11 @@ class ExperimentWorker:
                     command = request.get("command")
                     managed_command = (execution_scope == "agent-tool"
                                        and request.get("operation") != "filesystem")
+                    tool_access_profile_key = None
+                    if managed_store is not None:
+                        from .tool_access import tool_profile_key
+                        tool_access_profile_key = tool_profile_key(
+                            request.get('operation'), command)
                     prediction = None
                     if managed_command:
                         from .prediction import resolve_command_prediction
@@ -5257,6 +5262,7 @@ class ExperimentWorker:
                                         wait_lock, operation,
                                     )
                                 ),
+                                tool_profile_key=tool_access_profile_key,
                                 on_restored=lambda: prepare_restored_tool(execution_id=execution_id),
                             )
                             reservation_acquired = True
@@ -5352,7 +5358,8 @@ class ExperimentWorker:
                             if managed_store is not None:
                                 managed_store.tracker.begin(lifecycle, execution_id,
                                     priority_domain.leaves[index, 'tool'] if priority_domain is not None
-                                    else locate_cgroup(route.sandbox_id, Path(arm.resources.local_memory_cgroup)))
+                                    else locate_cgroup(route.sandbox_id, Path(arm.resources.local_memory_cgroup)),
+                                    tool_access_profile_key)
                             if page_prefetch is not None:
                                 page_prefetch.tool_begin(lifecycle, execution_id,
                                     priority_domain.leaves[index, 'tool'] if priority_domain is not None
@@ -6356,7 +6363,7 @@ class ExperimentWorker:
     def _restore_with_one_victim(self, arm: ExperimentArm, session_id: str,
                                  lifecycle: CubeSandboxLifecycle,
                                  coordinator: PolicyCoordinator, events: EventWriter,
-                                 *, role: str = "tool") -> float:
+                                 *, role: str = "tool", tool_profile_key=None) -> float:
         resume_started = time.monotonic()
         cost_key = coordinator.snapshot_cost_key(session_id, role) if coordinator.snapshot_costs is not None else None
         binding = getattr(lifecycle, '_session_binding', None)
@@ -6373,7 +6380,8 @@ class ExperimentWorker:
             reservation_mib = peer_result['reservation_mib']
         else:
             elapsed, reservation_wait = coordinator.restore(
-                session_id, reservation_mib, lifecycle.restore,
+                session_id, reservation_mib,
+                lambda: lifecycle.restore(tool_profile_key=tool_profile_key),
                 arm.execution.arm_timeout_seconds,
             )
         if cost_key is not None:
@@ -6401,6 +6409,7 @@ class ExperimentWorker:
         amount_mib: int,
         *,
         wait_for_admission: Callable[[Callable[[], float]], float],
+        tool_profile_key=None,
         on_restored: Callable[[], None] | None = None,
     ) -> tuple[int, int, str, float, bool]:
         """Restore first, then reserve growth in its actual allocation tier."""
@@ -6427,9 +6436,10 @@ class ExperimentWorker:
             with span('prepare.mark_active'):
                 coordinator.set_tool_active(session_id, True)
         if restored_tool:
+            restore_options = ({'tool_profile_key': tool_profile_key}
+                               if tool_profile_key is not None else {})
             self._restore_with_one_victim(
-                arm, session_id, lifecycle, coordinator, events,
-            )
+                arm, session_id, lifecycle, coordinator, events, **restore_options)
             # The reservation wait releases the caller's lifecycle lock. Make
             # the restored bridge ready and invalidate the old SSH route first;
             # otherwise another admission can observe resident=True and reuse

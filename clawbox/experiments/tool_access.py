@@ -24,6 +24,19 @@ from .page_access import (
 )
 
 
+def tool_profile_key(operation, command):
+    """Stable, deliberately coarse Tool identity for access-history reuse."""
+    operation = str(operation or 'exec').strip().lower()
+    if operation != 'exec':
+        return operation
+    from clawbox.tuning.clawtune import shell_command_heads
+    heads = shell_command_heads(command if isinstance(command, str) else None)
+    # Agent commands commonly start with ``cd <repo> &&``.  ClawTune already
+    # normalizes paths and shell syntax; skip only that generic directory hop.
+    head = next((value for value in heads if value != 'cd'), None)
+    return f'exec:{head}' if head else 'exec'
+
+
 def template_layout(storage: Path, template: str):
     """Read native GPA/file offsets, never infer GPA from file length or ISA."""
     if Path(template).name != template or template in {'.', '..'}:
@@ -229,6 +242,10 @@ re-arms an existing PFN, which would erase the first window's accesses.
         self._windows = {}
         self._history = WeakKeyDictionary()
         self._profiles = WeakKeyDictionary()
+        self._key_history = WeakKeyDictionary()
+        self._key_profiles = WeakKeyDictionary()
+        self._last_window = WeakKeyDictionary()
+        self._prefetch_plans = WeakKeyDictionary()
         self._references = Counter()
         self._sample_windows = WeakKeyDictionary()
         self._vm_locks = WeakKeyDictionary()
@@ -238,7 +255,7 @@ re-arms an existing PFN, which would erase the first window's accesses.
         with self._lock:
             return self._vm_locks.setdefault(vm, RLock())
 
-    def begin(self, vm, execution_id, cgroup):
+    def begin(self, vm, execution_id, cgroup, profile_key=None):
         if vm.role != 'tool':
             return
         started, cpu = time.monotonic(), time.thread_time()
@@ -249,14 +266,18 @@ re-arms an existing PFN, which would erase the first window's accesses.
                     if execution_id in window['executions']:
                         raise RuntimeError('duplicate tool access begin')
                     window['executions'].add(execution_id)
+                    if profile_key is not None:
+                        window['profile_keys'].add(profile_key)
                     window['calls'] += 1
                     return
-                generation, count = self._sample_windows.get(vm, (-1, 0))
+                sampling = self._sample_windows.setdefault(vm, {})
+                generation, count = sampling.get(profile_key, (-1, 0))
                 if generation != vm._generation:
                     count = 0
                 if count % getattr(self.spec, 'access_sample_every', 1):
-                    self._sample_windows[vm] = (vm._generation, count+1)
-                    self._windows[vm] = dict(executions={execution_id}, calls=1, skipped=True)
+                    sampling[profile_key] = (vm._generation, count+1)
+                    self._windows[vm] = dict(executions={execution_id}, calls=1, skipped=True,
+                                             profile_keys={profile_key} if profile_key is not None else set())
                     return False
                 if self._active_samples >= getattr(self.spec, 'access_max_windows', 8):
                     # Do not queue optional observations behind other VMs.
@@ -280,10 +301,11 @@ re-arms an existing PFN, which would erase the first window's accesses.
                     armed = time.monotonic()
                     with self._lock:
                         self._references.update(pfns)
-                        self._sample_windows[vm] = (vm._generation, count+1)
+                        sampling[profile_key] = (vm._generation, count+1)
                         self._windows[vm] = dict(executions={execution_id}, calls=1,
                             rows=rows, pfns=pfns, cgroup=cgroup, generation=vm._generation,
                             sandbox_id=vm.sandbox_id,
+                            profile_keys={profile_key} if profile_key is not None else set(),
                             started=started, begin_scan_seconds=scanned-scan_started,
                             begin_lock_wait_seconds=arm_started-scanned, arm_seconds=armed-arm_started,
                             begin_cpu=time.thread_time()-cpu,
@@ -294,7 +316,7 @@ re-arms an existing PFN, which would erase the first window's accesses.
                     self._active_samples -= 1
                 raise
 
-    def finish(self, vm, execution_id, *, cancelled=False):
+    def finish(self, vm, execution_id, *, cancelled=False, profile_keys=None):
         started, cpu = time.monotonic(), time.thread_time()
         with self._vm_lock(vm):
             with self._lock:
@@ -334,11 +356,29 @@ re-arms an existing PFN, which would erase the first window's accesses.
                                    reason='generation_changed_during_scan'))
                     return
                 with self._lock:
+                    keys = set(window['profile_keys'] if profile_keys is None else profile_keys)
+                    profile_key = next(iter(keys)) if len(keys) == 1 else None
+                    previous_window = self._last_window.get(vm)
+                    keyed = self._key_history.setdefault(vm, {})
+                    same_key_history_available = profile_key is not None and profile_key in keyed
+                    previous_same = (keyed[profile_key][-1]
+                                     if same_key_history_available else frozenset())
+                    previous_any = previous_window[1] if previous_window is not None else frozenset()
+                    same_overlap = len(set(hot) & set(previous_same))
+                    adjacent_overlap = len(set(hot) & set(previous_any))
                     history = self._history.setdefault(vm, deque(maxlen=self.spec.access_history_steps))
                     history.append(frozenset(hot))
                     self._profiles[vm] = dict(Counter(gpa for step in history for gpa in step))
+                    if profile_key is not None:
+                        key_history = keyed.setdefault(
+                            profile_key, deque(maxlen=self.spec.access_history_steps))
+                        key_history.append(frozenset(hot))
+                        self._key_profiles.setdefault(vm, {})[profile_key] = dict(
+                            Counter(gpa for step in key_history for gpa in step))
+                    self._last_window[vm] = (profile_key, frozenset(hot))
                     self.emit(dict(event='snapshot_tool_access', role=vm.role,
                         sandbox_id=vm.sandbox_id, generation=vm._generation,
+                        tool_profile_key=profile_key, profile_key_count=len(keys),
                         metric='physical_page_referenced_during_tool_window',
                         tracking_granularity='sampled_host_folio',
                         compound_base_pages=getattr(self.backend, 'compound_pages', 0),
@@ -350,6 +390,18 @@ re-arms an existing PFN, which would erase the first window's accesses.
                         sampled_address_pages=getattr(
                             self.backend, 'sampled_address_pages', len(rows)),
                         sampled_present_pages=len(rows),
+                        same_key_history_available=same_key_history_available,
+                        previous_same_key_pages=len(previous_same),
+                        same_key_reused_pages=same_overlap,
+                        same_key_current_coverage=(same_overlap/len(hot) if hot else None),
+                        previous_window_pages=len(previous_any),
+                        previous_window_available=previous_window is not None,
+                        previous_window_profile_key=(previous_window[0] if previous_window else None),
+                        previous_window_same_key=(previous_window is not None
+                                                  and previous_window[0] == profile_key
+                                                  and profile_key is not None),
+                        previous_window_reused_pages=adjacent_overlap,
+                        previous_window_current_coverage=(adjacent_overlap/len(hot) if hot else None),
                         pagemap_record_bytes=previous.nbytes+rows.nbytes,
                         begin_scan_seconds=window['begin_scan_seconds'],
                         begin_lock_wait_seconds=window['begin_lock_wait_seconds'],
@@ -358,6 +410,21 @@ re-arms an existing PFN, which would erase the first window's accesses.
                         access_read_seconds=accessed-access_started,
                         service_seconds=window['begin_seconds']+time.monotonic()-started,
                         thread_cpu_seconds=window['begin_cpu']+time.thread_time()-cpu))
+                    plan = self._prefetch_plans.pop(vm, None)
+                    if plan is not None and plan['generation'] == vm._generation:
+                        sampled = set(map(int, previous[:, 0])) | set(map(int, rows[:, 0]))
+                        tracked = plan['pages'] & sampled
+                        hits = tracked & set(hot)
+                        self.emit(dict(event='snapshot_hot_prefetch_observed', role=vm.role,
+                            sandbox_id=vm.sandbox_id, generation=vm._generation,
+                            planned_profile_key=plan['profile_key'],
+                            actual_tool_profile_key=profile_key,
+                            profile_source=plan['profile_source'],
+                            planned_pages=len(plan['pages']), sampled_planned_pages=len(tracked),
+                            unobserved_planned_pages=len(plan['pages']-sampled),
+                            used_prefetched_pages=len(hits),
+                            unused_sampled_prefetched_pages=len(tracked-hits),
+                            sampled_prefetch_hit_rate=(len(hits)/len(tracked) if tracked else None)))
             finally:
                 with self._lock:
                     del self._windows[vm]
@@ -370,9 +437,26 @@ re-arms an existing PFN, which would erase the first window's accesses.
                 self.on_sample(vm, hot)
             return hot is not None
 
-    def profile(self, vm):
+    def profile(self, vm, profile_key=None):
         with self._lock:
+            profiles = self._key_profiles.get(vm, {})
+            if profile_key is not None and profile_key in profiles:
+                return dict(profiles[profile_key])
             return dict(self._profiles.get(vm, {}))
+
+    def profile_source(self, vm, profile_key=None):
+        with self._lock:
+            if profile_key is not None and profile_key in self._key_profiles.get(vm, {}):
+                return 'tool_key'
+            return 'vm_history'
+
+    def register_prefetch(self, vm, pages, *, profile_key=None, profile_source='vm_history'):
+        if vm.role != 'tool':
+            return
+        with self._lock:
+            self._prefetch_plans[vm] = dict(
+                generation=vm._generation, pages=frozenset(map(int, pages)),
+                profile_key=profile_key, profile_source=profile_source)
 
     def score(self, vm, item):
         with self._lock:
@@ -398,6 +482,10 @@ re-arms an existing PFN, which would erase the first window's accesses.
         with self._lock:
             self._history.clear()
             self._profiles.clear()
+            self._key_history.clear()
+            self._key_profiles.clear()
+            self._last_window.clear()
+            self._prefetch_plans.clear()
             self.backend.close()
 
 
@@ -418,7 +506,7 @@ represent the tool's accesses. Keep the previous valid profile instead.
         self._coverage = Counter()
         self._executor = ThreadPoolExecutor(max_workers=self._limit, thread_name_prefix='snapshot-observe')
 
-    def begin(self, vm, execution_id, cgroup):
+    def begin(self, vm, execution_id, cgroup, profile_key=None):
         from threading import Event
         if vm.role != 'tool':
             return
@@ -429,6 +517,8 @@ represent the tool's accesses. Keep the previous valid profile instead.
             window = self._windows.get(vm)
             if window:
                 window['executions'].add(execution_id)
+                if profile_key is not None:
+                    window['profile_keys'].add(profile_key)
                 return
             self._coverage['windows_seen'] += 1
             if self._busy >= self._limit:
@@ -437,12 +527,13 @@ represent the tool's accesses. Keep the previous valid profile instead.
                                reason='background_capacity'))
                 return
             window = dict(executions={execution_id}, done=Event(), generation=vm._generation,
-                          sandbox_id=vm.sandbox_id, cancelled=False)
+                          sandbox_id=vm.sandbox_id, cancelled=False,
+                          profile_keys={profile_key} if profile_key is not None else set())
             self._windows[vm] = window
             self._busy += 1
-            self._executor.submit(self._observe, vm, execution_id, cgroup, window)
+            self._executor.submit(self._observe, vm, execution_id, cgroup, profile_key, window)
 
-    def _observe(self, vm, execution_id, cgroup, window):
+    def _observe(self, vm, execution_id, cgroup, profile_key, window):
         begun = False
         try:
             if window['done'].is_set():
@@ -451,7 +542,7 @@ represent the tool's accesses. Keep the previous valid profile instead.
                 self.emit(dict(event='snapshot_tool_access_skipped', sandbox_id=window['sandbox_id'],
                                reason='tool_finished_before_sample_ready'))
                 return
-            sampled = self.tracker.begin(vm, execution_id, cgroup)
+            sampled = self.tracker.begin(vm, execution_id, cgroup, profile_key)
             begun = True
             if not sampled:
                 self.tracker.finish(vm, execution_id)
@@ -466,7 +557,10 @@ represent the tool's accesses. Keep the previous valid profile instead.
             completed = window['done'].wait(getattr(self.tracker.spec, 'access_window_seconds', .1))
             stale = (vm._generation != window['generation'] or
                      vm.sandbox_id != window['sandbox_id'] or not vm.resident)
-            valid = self.tracker.finish(vm, execution_id, cancelled=window['cancelled'] or stale)
+            with self._lock:
+                profile_keys = set(window['profile_keys'])
+            valid = self.tracker.finish(vm, execution_id,
+                cancelled=window['cancelled'] or stale, profile_keys=profile_keys)
             begun = False
             with self._lock:
                 self._coverage['sampled' if valid else 'discarded'] += 1
@@ -503,8 +597,15 @@ represent the tool's accesses. Keep the previous valid profile instead.
                 window['cancelled'] = True
                 window['done'].set()
 
-    def profile(self, vm):
-        return self.tracker.profile(vm)
+    def profile(self, vm, profile_key=None):
+        return self.tracker.profile(vm, profile_key)
+
+    def profile_source(self, vm, profile_key=None):
+        return self.tracker.profile_source(vm, profile_key)
+
+    def register_prefetch(self, vm, pages, *, profile_key=None, profile_source='vm_history'):
+        self.tracker.register_prefetch(vm, pages, profile_key=profile_key,
+                                       profile_source=profile_source)
 
     def check(self):
         self.tracker.check()

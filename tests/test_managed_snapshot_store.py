@@ -532,11 +532,14 @@ def test_prefetch_selects_frequent_pages_with_exact_budget(store):
         schema_version=1, logical_bytes=2*65536, layers=[dict(
             name='delta', external_path=record.source,
             ranges=[dict(gpa=0, offset=0, length=2*65536)])])))
-    service.tracker = SimpleNamespace(profile=lambda _: {0:1, 65536:3, 69632:2}, close=lambda:None)
+    service.tracker = SimpleNamespace(
+        profile=lambda _, key=None: {0:1, 65536:3, 69632:2},
+        profile_source=lambda *_: 'vm_history', register_prefetch=lambda *a, **k: None,
+        close=lambda:None)
     vm = SimpleNamespace(_replica_memory_path=str(snapshot), sandbox_id='vm')
     service.prefetch(vm, 8192)
     hints = json.loads(Path(str(snapshot)+'.managed-hot.json').read_text())
-    assert hints == [[65536,4096],[69632,4096]]
+    assert hints == [[65536,8192]]
     service.clear_prefetch(vm)
     assert not Path(str(snapshot)+'.managed-hot.json').exists()
 
@@ -556,10 +559,36 @@ def test_prefetch_includes_unencoded_private_increment_but_not_template(store):
             dict(name='000001.mem',
                  ranges=[dict(gpa=4096, offset=4096, length=4096)]),
         ])))
-    service.tracker = SimpleNamespace(profile=lambda _: {0: 2, 4096: 3}, close=lambda: None)
+    service.tracker = SimpleNamespace(
+        profile=lambda _, key=None: {0: 2, 4096: 3},
+        profile_source=lambda *_: 'vm_history', register_prefetch=lambda *a, **k: None,
+        close=lambda: None)
     vm = SimpleNamespace(_replica_memory_path=str(snapshot), sandbox_id='raw-vm')
     service.prefetch(vm, 8192)
     assert json.loads(Path(str(snapshot)+'.managed-hot.json').read_text()) == [[4096, 4096]]
+
+
+def test_prefetch_expands_one_hot_page_within_the_same_storage_block(store):
+    from types import SimpleNamespace
+    service, disk, _ = store
+    record = register(service, disk, data=b'A'*65536)
+    snapshot = disk/'expanded-head'
+    Path(str(snapshot)+'.lineage.json').write_text(json.dumps(dict(
+        schema_version=1, logical_bytes=65536, layers=[dict(
+            name='delta', external_path=record.source,
+            ranges=[dict(gpa=0, offset=0, length=65536)])])))
+    plans = []
+    service.emit = plans.append
+    service.tracker = SimpleNamespace(
+        profile=lambda _, key=None: {4096: 2},
+        profile_source=lambda *_: 'tool_key', register_prefetch=lambda *a, **k: None,
+        close=lambda: None)
+    vm = SimpleNamespace(_replica_memory_path=str(snapshot), sandbox_id='expanded-vm')
+    service.prefetch(vm, 65536, 'exec:pytest')
+    assert json.loads(Path(str(snapshot)+'.managed-hot.json').read_text()) == [[0, 65536]]
+    assert plans[-1]['planned_pages'] == 16
+    assert plans[-1]['spatial_prefetch_pages'] == 15
+    assert plans[-1]['fully_selected_storage_blocks'] == 1
 
 
 def test_observed_shared_growth_reclaims_managed_objects(store):

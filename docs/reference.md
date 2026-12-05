@@ -573,8 +573,8 @@ Under `environment.resources.managed_snapshot`:
 | `metrics_interval_seconds` | 5 | Positive interval in seconds between backing-residency observations. Reports allocated and cached bytes and active-reader retention; larger values reduce monitoring work. Requires a new run ID; no host apply, image rebuild or retraining. |
 | `placement_interval_seconds` | 1 | Positive interval in seconds between background placement checks, coalescing forecast updates and expiring stale forecasts. Promotion respects HIGH to avoid repeated promotion/eviction. Requires qualification and a new run ID; no host apply, image rebuild or retraining. |
 | `access_sample_pages` | 4096 | Maximum guest addresses per Tool sample, positive integer. Stable, evenly spaced addresses are selected before pagemap reads, so pagemap and physical-page tracking work are both bounded by this value. |
-| `access_sample_every` | 8 | Sample first eligible Tool window after creation/restore, then every N eligible windows; retain last 3 valid samples |
-| `hot_prefetch_mib` | 64 | Maximum selected 4 KiB pages materialized per restore, ranked by sampled access frequency; decoding uses 64 KiB blocks and private pages use VM memory |
+| `access_sample_every` | 8 | For each normalized Tool category, sample its first eligible window after creation/restore and then every N eligible windows; retain the last 3 valid samples per category plus a VM-wide fallback |
+| `hot_prefetch_mib` | 64 | Maximum private pages materialized per restore. A hot 4 KiB page selects authoritative private pages in its 64 KiB storage block while budget remains, avoiding another storage read/decode; private pages use VM memory. |
 | `local_compressed_mib` | 256 | Reserved local compressed capacity per compute node, subtracted from VM admission budgets; 0 disables this tier |
 | `local_root` | `/dev/shm` | tmpfs parent for per-node, experiment-owned compressed objects |
 | `shared_high`, `shared_low` | 0.9, 0.75 | Shared snapshot pressure/reclamation fractions; 0 < LOW < HIGH < 1 |

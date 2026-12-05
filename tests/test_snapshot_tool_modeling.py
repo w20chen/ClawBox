@@ -1,0 +1,39 @@
+import json
+
+from scripts.analyze_snapshot_tool_modeling import markdown, summarize
+
+
+def test_tool_modeling_summary_separates_same_and_cross_key_reuse(tmp_path):
+    rows = [
+        dict(event='snapshot_tool_access', run_id='run', tool_profile_key='exec:pytest',
+             accessed_pages=2, same_key_history_available=False,
+             previous_window_available=False, previous_window_same_key=False),
+        dict(event='snapshot_tool_access', run_id='run', tool_profile_key='exec:git',
+             accessed_pages=2, same_key_history_available=False,
+             previous_window_available=True, previous_window_profile_key='exec:pytest',
+             previous_window_same_key=False, previous_window_reused_pages=1),
+        dict(event='snapshot_tool_access', run_id='run', tool_profile_key='exec:pytest',
+             accessed_pages=2, same_key_history_available=True, same_key_reused_pages=2,
+             previous_window_available=True, previous_window_profile_key='exec:git',
+             previous_window_same_key=False, previous_window_reused_pages=0),
+        dict(event='snapshot_hot_prefetch_planned', run_id='run',
+             tool_profile_key='exec:pytest', hot_pages=2, private_hot_pages=1,
+             planned_pages=16, planned_bytes=65536),
+        dict(event='snapshot_hot_prefetch_observed', run_id='run',
+             actual_tool_profile_key='exec:pytest', sampled_planned_pages=2,
+             used_prefetched_pages=1),
+    ]
+    source = tmp_path/'events.jsonl'
+    source.write_text('\n'.join(json.dumps(row) for row in rows)+'\n')
+    result = summarize(source, min_samples=1)
+    assert result['modeling_evidence']['same_key_previous_occurrence'] == {
+        'pairs': 1, 'weighted_current_page_coverage': 1.0}
+    assert result['modeling_evidence']['adjacent_different_key'] == {
+        'pairs': 2, 'weighted_current_page_coverage': .25}
+    pytest = result['tools']['exec:pytest']
+    assert pytest['private_hot_page_fraction'] == .5
+    assert pytest['spatial_expansion_factor'] == 16
+    assert pytest['sampled_prefetch_hit_rate'] == .5
+    report = markdown(result)
+    assert 'same-category coverage' in report
+    assert 'exec:pytest' in report

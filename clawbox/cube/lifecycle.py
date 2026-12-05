@@ -1744,7 +1744,7 @@ class CubeSandboxLifecycle:
                 )
                 raise
 
-    def restore(self) -> float:
+    def restore(self, *, tool_profile_key=None) -> float:
         if self.managed_snapshot_store is not None:
             if hasattr(self.managed_snapshot_store, 'wait_lineage'):
                 self.managed_snapshot_store.wait_lineage(
@@ -1752,7 +1752,8 @@ class CubeSandboxLifecycle:
                 )
             self.managed_snapshot_store.check()
             if hasattr(self.managed_snapshot_store, 'tracker'):
-                self.managed_snapshot_store.prefetch(self, self.snapshot_hot_prefetch_bytes)
+                self.managed_snapshot_store.prefetch(
+                    self, self.snapshot_hot_prefetch_bytes, tool_profile_key)
         self._promote_cold_snapshot_if_fit()
         with self._snapshot_access():
             if self.sandbox_id is None or self._state is not SandboxState.SWAPPED:

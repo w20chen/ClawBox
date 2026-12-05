@@ -1018,39 +1018,89 @@ class SnapshotStore:
             backend=LinuxAccessBackend(Path(storage)/'xfs', max_pages=sample_pages))
         self.tracker = BackgroundAccessHistory(tracker, self.emit)
 
-    def prefetch(self, vm, budget_bytes):
+    def prefetch(self, vm, budget_bytes, profile_key=None):
         # Publish GPA hints only; native code batches decode before vCPUs resume.
-        hot = self.tracker.profile(vm)
+        hot = self.tracker.profile(vm, profile_key)
+        profile_source = self.tracker.profile_source(vm, profile_key)
         path = vm._replica_memory_path
         if not path:
             return
         from clawbox.experiments.page_prefetch import resolve_lineage_ranges
-        # Materialize only selected 4 KiB pages. Native decoding still uses
-        # 64 KiB blocks; grouping hints by block preserves decode locality.
+        # Demand restore already reads/decodes a full 64 KiB object block. Once
+        # one historically hot 4 KiB page selects that block, materialize the
+        # other authoritative private pages from the same block while budget
+        # remains; this adds no storage read or decode operation.
         snapshot = Path(path)
-        ranges, _ = resolve_lineage_ranges(snapshot, chunk_bytes=ALIGN,
+        hot_ranges, _ = resolve_lineage_ranges(snapshot, chunk_bytes=ALIGN,
             candidate_gpas=sorted(hot))
         document = json.loads(Path(str(snapshot)+'.lineage.json').read_text())
         private_layers = {
             index for index, layer in enumerate(document['layers'])
             if not layer.get('external_path') or layer.get('managed')
         }
-        ranges = sorted(ranges, key=lambda item: (-sum(hot.get(gpa, 0) for gpa in
-                         range(item.gpa, item.gpa+item.length, ALIGN))/item.length, item.gpa))
-        selected, loaded = [], 0
-        for item in ranges:
+        def private(item):
             # Encoded objects are tagged. An unencoded private increment has
             # no tag, but the native raw backend can prefetch it through the
             # same direct-I/O pager. Original template layers stay excluded.
-            if (source_key(item.path) not in self.records
-                    and item.layer_index not in private_layers):
-                continue
-            if loaded+item.length > budget_bytes:
-                continue
-            selected.append((item.gpa, item.length)); loaded += item.length
-        atomic_json(Path(path+'.managed-hot.json'), sorted(selected))
+            return (source_key(item.path) in self.records
+                    or item.layer_index in private_layers)
+
+        hot_ranges = tuple(item for item in hot_ranges if private(item))
+        hot_blocks = {(item.path, item.offset // BLOCK) for item in hot_ranges}
+        expanded_gpas = set()
+        for item in hot_ranges:
+            first = item.gpa - item.offset % BLOCK
+            expanded_gpas.update(range(max(0, first), first + BLOCK, ALIGN))
+        expanded, _ = resolve_lineage_ranges(snapshot, chunk_bytes=ALIGN,
+            candidate_gpas=sorted(expanded_gpas))
+        blocks = {}
+        for item in expanded:
+            key = item.path, item.offset // BLOCK
+            if key in hot_blocks and private(item):
+                blocks.setdefault(key, []).append(item)
+        ranked = sorted(blocks.values(), key=lambda items: (
+            -sum(hot.get(gpa, 0) for item in items
+                 for gpa in range(item.gpa, item.gpa+item.length, ALIGN))
+             / sum(item.length for item in items),
+            min(item.gpa for item in items)))
+        selected_pages = set()
+        selected_blocks = 0
+        loaded = 0
+        for items in ranked:
+            pages = sorted({gpa for item in items
+                            for gpa in range(item.gpa, item.gpa+item.length, ALIGN)})
+            remaining = budget_bytes-loaded
+            if len(pages)*ALIGN <= remaining:
+                chosen = pages
+                selected_blocks += 1
+            else:
+                # Tiny experimental budgets still retain the old exact-page
+                # behavior instead of producing an empty plan.
+                chosen = sorted(pages, key=lambda gpa: (-hot.get(gpa, 0), gpa))[
+                    :remaining//ALIGN]
+            selected_pages.update(chosen)
+            loaded += len(chosen)*ALIGN
+            if loaded >= budget_bytes:
+                break
+        selected = []
+        for gpa in sorted(selected_pages):
+            if selected and selected[-1][0]+selected[-1][1] == gpa:
+                selected[-1] = (selected[-1][0], selected[-1][1]+ALIGN)
+            else:
+                selected.append((gpa, ALIGN))
+        atomic_json(Path(path+'.managed-hot.json'), selected)
+        self.tracker.register_prefetch(vm, selected_pages, profile_key=profile_key,
+                                       profile_source=profile_source)
+        private_hot_pages = {gpa for item in hot_ranges
+                             for gpa in range(item.gpa, item.gpa+item.length, ALIGN)}
         self.emit(dict(event='snapshot_hot_prefetch_planned', sandbox_id=vm.sandbox_id,
-                       hot_pages=len(hot), planned_bytes=loaded))
+                       tool_profile_key=profile_key, profile_source=profile_source,
+                       hot_pages=len(hot), private_hot_pages=len(private_hot_pages),
+                       candidate_storage_blocks=len(blocks),
+                       fully_selected_storage_blocks=selected_blocks,
+                       planned_pages=len(selected_pages),
+                       spatial_prefetch_pages=len(selected_pages-private_hot_pages),
+                       planned_bytes=loaded, budget_bytes=budget_bytes))
 
     def clear_prefetch(self, vm):
         path = vm._replica_memory_path

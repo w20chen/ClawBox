@@ -5,7 +5,7 @@ import json
 import numpy as np
 import pytest
 
-from clawbox.experiments.tool_access import ToolAccessHistory
+from clawbox.experiments.tool_access import ToolAccessHistory, tool_profile_key
 from clawbox.experiments.spec import SnapshotPageManagementSpec
 from clawbox.experiments.page_prefetch import SnapshotPagePrefetchController
 
@@ -64,6 +64,67 @@ def test_cow_and_new_faults_are_conservatively_hot_and_history_expires():
         history.begin(vm, name, None)
         history.finish(vm, name)
     assert history.profile(vm) == {}
+
+
+def test_tool_keys_keep_distinct_histories_and_publish_comparable_reuse():
+    history, backend, events = tracker(steps=3)
+    vm = VM()
+    backend.rows[vm] = [(4096, 10), (8192, 11)]
+    history.begin(vm, 'pytest-1', None, 'exec:pytest')
+    backend.idle.remove(10)
+    history.finish(vm, 'pytest-1')
+    history.begin(vm, 'git', None, 'exec:git')
+    backend.idle.remove(11)
+    history.finish(vm, 'git')
+    history.begin(vm, 'pytest-2', None, 'exec:pytest')
+    backend.idle.remove(10)
+    history.finish(vm, 'pytest-2')
+    assert history.profile(vm, 'exec:pytest') == {4096: 2}
+    assert history.profile(vm, 'exec:git') == {8192: 1}
+    row = [event for event in events if event.get('event') == 'snapshot_tool_access'][-1]
+    assert row['tool_profile_key'] == 'exec:pytest'
+    assert row['same_key_current_coverage'] == 1
+    assert row['previous_window_same_key'] is False
+    assert row['previous_window_current_coverage'] == 0
+
+
+def test_each_tool_key_is_sampled_once_before_its_interval():
+    history, backend, _ = tracker()
+    history.spec.access_sample_every = 8
+    vm = VM()
+    backend.rows[vm] = [(4096, 10)]
+    assert history.begin(vm, 'pytest-1', None, 'exec:pytest') is True
+    history.finish(vm, 'pytest-1')
+    assert history.begin(vm, 'pytest-2', None, 'exec:pytest') is False
+    history.finish(vm, 'pytest-2')
+    assert history.begin(vm, 'git-1', None, 'exec:git') is True
+    history.finish(vm, 'git-1')
+
+
+def test_prefetch_hit_event_reports_only_pages_covered_by_the_sample():
+    history, backend, events = tracker()
+    vm = VM()
+    backend.rows[vm] = [(4096, 10), (8192, 11)]
+    history.register_prefetch(vm, {4096, 8192, 12288},
+                              profile_key='exec:pytest', profile_source='tool_key')
+    history.begin(vm, 'pytest', None, 'exec:pytest')
+    backend.idle.remove(10)
+    history.finish(vm, 'pytest')
+    row = [event for event in events
+           if event.get('event') == 'snapshot_hot_prefetch_observed'][-1]
+    assert row['planned_pages'] == 3
+    assert row['sampled_planned_pages'] == 2
+    assert row['unobserved_planned_pages'] == 1
+    assert row['used_prefetched_pages'] == 1
+    assert row['sampled_prefetch_hit_rate'] == .5
+
+
+def test_tool_profile_key_uses_clawtune_normalized_command_heads(monkeypatch):
+    monkeypatch.setattr('clawbox.tuning.clawtune.shell_command_heads',
+                        lambda command: ['cd', 'pytest'] if command else [])
+    assert tool_profile_key('exec', 'cd /repo && /usr/bin/pytest -q') == 'exec:pytest'
+    assert tool_profile_key('filesystem', None) == 'filesystem'
+    assert tool_profile_key('exec', None) == 'exec'
 
 
 def test_shared_alias_begin_does_not_erase_another_vms_read():
