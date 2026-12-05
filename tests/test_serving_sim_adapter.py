@@ -156,7 +156,9 @@ def app():
     result.state.service = NS(feed=feed, cfg={'topology': {'cards': []},
         'scheduling_policy': 'native', 'policy': {'name': 'native'}},
         clawbox_forecast={}, running=True, driver=NS(done=lambda: False), registry=NS(requests={}),
-        refs=NS(traces={'trace': ()}), clock=NS(v0=0., k=1.), epoch0=100., trace_prompts=None)
+        refs=NS(traces={'trace': ()}),
+        clock=NS(v0=0., k=1., virtual=lambda now: 7.), sim=NS(t=6.),
+        epoch0=100., trace_prompts=None)
     return attach_management(result, input_digest='catalog')
 
 
@@ -173,6 +175,7 @@ def test_adapter_auth_readiness_and_original_routes(monkeypatch):
             data = response.json()
             assert data['adapter'] == 'clawbox' and data['accepted_requests'] == 0
             assert data['catalog_digest'] == 'catalog' and data['clock']['k'] == 1
+            assert data['server_virtual_time'] == 7.
             assert data['prompt_source'] == 'actual'
             assert 'cpu_refill' not in data
             assert data['decode_time'] == data['non_physical'] == {}

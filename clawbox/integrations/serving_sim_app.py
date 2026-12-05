@@ -236,6 +236,10 @@ def attach_management(app, *, input_digest: str):
         service = getattr(app.state, 'service', None)
         if service is None:
             return JSONResponse(dict(ready=False, error='simulator initialization is incomplete'), status_code=503)
+        server_monotonic = time.monotonic()
+        server_virtual_time = max(
+            service.clock.virtual(server_monotonic), service.sim.t,
+        )
         topology = json.dumps(service.cfg['topology'], sort_keys=True, separators=(',', ':'))
         result = dict(schema_version=1, adapter='clawbox', adapter_protocol=ADAPTER_PROTOCOL,
                       service_id=service.feed.epoch,
@@ -243,6 +247,7 @@ def attach_management(app, *, input_digest: str):
                       simulator_upstream_revision=SERVING_SIM_UPSTREAM_REVISION,
                       ready=service.running and not service.driver.done(),
                       accepted_requests=len(service.registry.requests), server_wall_time=time.time(),
+                      server_virtual_time=server_virtual_time,
                       clock=dict(v0=service.clock.v0, k=service.clock.k, wall_epoch0=service.epoch0),
                       prompt_source='actual' if service.trace_prompts is None else 'trace',
                       catalog_digest=input_digest, trace_ids=sorted(service.refs.traces),

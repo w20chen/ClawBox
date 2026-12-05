@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import json
+import math
 import threading
 import time
 from pathlib import Path
@@ -91,6 +92,8 @@ class ServingSimClient(ModelHTTPTransport):
         self.infos = []
         self.clock_offsets_s = []
         self.clock_uncertainties_s = []
+        self.clock_monotonic_anchors_s = []
+        self.clock_virtual_lower_bounds_s = []
         expected_topology = self.configuration.get("serving_sim_topology_digest")
         launch = ServingSimLaunchSpec.model_validate(
             self.configuration["serving_sim_launch"]
@@ -100,6 +103,7 @@ class ServingSimClient(ModelHTTPTransport):
             response = await self.client.get(
                 base + "/v1/clawbox/simulator/info", timeout=20,
             )
+            received_monotonic = time.monotonic()
             received = time.time()
             response.raise_for_status()
             info = response.json()
@@ -138,6 +142,15 @@ class ServingSimClient(ModelHTTPTransport):
                 raise ValueError(
                     f"serving_sim cluster {cluster_id} requires a ready k=1 service"
                 )
+            server_virtual_time = info.get("server_virtual_time")
+            if (isinstance(server_virtual_time, bool)
+                    or not isinstance(server_virtual_time, (int, float))
+                    or not math.isfinite(server_virtual_time)
+                    or server_virtual_time < 0):
+                raise ValueError(
+                    f"serving_sim cluster {cluster_id} lacks a valid server_virtual_time; "
+                    "restart it with the current ClawBox serve command"
+                )
             if info.get('prompt_source') != 'actual':
                 raise ValueError(
                     f'serving_sim cluster {cluster_id} requires actual Agent prompts'
@@ -166,6 +179,12 @@ class ServingSimClient(ModelHTTPTransport):
             self.infos.append(info)
             self.clock_offsets_s.append(offset)
             self.clock_uncertainties_s.append(uncertainty)
+            # The info value was sampled before this response reached us, so
+            # pairing it with receipt monotonic time is a conservative lower
+            # bound on the service clock.  Advancing this pair with monotonic
+            # time is immune to NTP or administrator wall-clock corrections.
+            self.clock_monotonic_anchors_s.append(received_monotonic)
+            self.clock_virtual_lower_bounds_s.append(float(server_virtual_time))
         self.info = self.infos[0]
         self.clock_offset_s = self.clock_offsets_s[0]
         self.clock_uncertainty_s = self.clock_uncertainties_s[0]
@@ -379,14 +398,8 @@ class ServingSimClient(ModelHTTPTransport):
             async with lock:
                 revision = self.scheduler_revisions.get(key, 0) + 1
                 clock = self.infos[cluster_id]['clock']
-                # The midpoint alignment is an estimate, not an exact clock
-                # conversion.  Use its conservative lower bound so a fast
-                # signal cannot appear a few milliseconds ahead of the
-                # simulator and be rejected as a future observation.
-                server_wall = (time.time() - self.clock_offsets_s[cluster_id]
-                               - self.clock_uncertainties_s[cluster_id])
-                observed_at = float(clock['v0']) + max(
-                    0., server_wall - float(clock['wall_epoch0']),
+                observed_at = self.clock_virtual_lower_bounds_s[cluster_id] + max(
+                    0., time.monotonic()-self.clock_monotonic_anchors_s[cluster_id],
                 ) * float(clock['k'])
                 body: dict[str, Any] = dict(
                     protocol=1, event=event, program_id=program_id,

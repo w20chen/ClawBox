@@ -73,6 +73,13 @@ def summarize(path, *, min_samples=3):
         if isinstance(key, str):
             observed_by_key[key].append(row)
 
+    planned_pages = sum(int(row.get('planned_pages') or 0) for row in plans)
+    private_hot_pages = sum(int(row.get('private_hot_pages') or 0) for row in plans)
+    spatial_pages = sum(int(row.get('spatial_prefetch_pages') or 0) for row in plans)
+    sampled_pages = sum(int(row.get('sampled_planned_pages') or 0) for row in observed)
+    used_pages = sum(int(row.get('used_prefetched_pages') or 0) for row in observed)
+    unobserved_pages = sum(int(row.get('unobserved_planned_pages') or 0) for row in observed)
+
     same_previous = [row for row in access if row.get('same_key_history_available')]
     adjacent_same = [row for row in access if row.get('previous_window_same_key')]
     adjacent_different = [row for row in access
@@ -114,7 +121,11 @@ def summarize(path, *, min_samples=3):
             'sampled_prefetch_hit_rate': sampled_hit_rate(key_observed),
         }
 
-    run_ids = sorted({str(row['run_id']) for row in events if row.get('run_id')})
+    # Other event families may use run_id for an Agent-internal execution.  The
+    # snapshot evidence rows use it for the experiment and are authoritative
+    # for this report.
+    run_ids = sorted({str(row['run_id']) for row in (*access, *plans, *observed)
+                      if row.get('run_id')})
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     return {
         'schema_version': 1,
@@ -125,6 +136,8 @@ def summarize(path, *, min_samples=3):
             'reported_keys': len(keys),
             'minimum_samples_per_reported_key': min_samples,
             'prefetch_plans': len(plans),
+            'nonempty_prefetch_plans': sum(
+                int(row.get('planned_pages') or 0) > 0 for row in plans),
             'prefetch_observations': len(observed),
         },
         'modeling_evidence': {
@@ -144,11 +157,24 @@ def summarize(path, *, min_samples=3):
                     adjacent_different, 'previous_window_reused_pages'),
             },
         },
+        'prefetch_evidence': {
+            'sampled_planned_pages': sampled_pages,
+            'used_prefetched_pages': used_pages,
+            'sampled_prefetch_hit_rate': ratio(used_pages, sampled_pages),
+            'unobserved_planned_pages': unobserved_pages,
+            'planned_pages': planned_pages,
+            'private_hot_pages': private_hot_pages,
+            'spatial_prefetch_pages': spatial_pages,
+            'spatial_page_fraction': ratio(spatial_pages, planned_pages),
+            'spatial_expansion_factor': ratio(planned_pages, private_hot_pages),
+            'spatial_hit_attribution_available': False,
+        },
         'tools': keys,
         'measurement_limits': [
             'Page access is measured on the bounded page-idle address sample, not every guest page.',
             'Prefetch hit rate covers planned pages present in that sample; unobserved planned pages are reported separately.',
             'Same-key previous occurrence may be separated by other tools; adjacent same/different rows provide the equal-distance comparison.',
+            'The current event schema measures hits across the complete expanded plan; it cannot attribute a hit specifically to an added spatial page.',
         ],
     }
 
@@ -166,6 +192,7 @@ def markdown(summary):
     previous = evidence['same_key_previous_occurrence']
     same = evidence['adjacent_same_key']
     different = evidence['adjacent_different_key']
+    prefetch = summary['prefetch_evidence']
     lines = [
         '# Tool-specific snapshot access evidence', '',
         f"Access samples: {summary['scope']['access_samples']}; "
@@ -177,6 +204,11 @@ def markdown(summary):
         f"same-category coverage is {percent(same['weighted_current_page_coverage'])} "
         f"({same['pairs']} pairs), versus {percent(different['weighted_current_page_coverage'])} "
         f"after a category change ({different['pairs']} pairs).", '',
+        f"Across {summary['scope']['prefetch_observations']} restore observations, "
+        f"{prefetch['used_prefetched_pages']} of {prefetch['sampled_planned_pages']} "
+        f"sampled planned pages were accessed ({percent(prefetch['sampled_prefetch_hit_rate'])}). "
+        f"64 KiB block expansion added {prefetch['spatial_prefetch_pages']} pages "
+        f"({percent(prefetch['spatial_page_fraction'])} of the plan).", '',
         '| Tool category | samples | accessed pages p50/p90 | same-key pairs | same-key coverage | cross-key pairs | cross-key coverage | private fraction | planned KiB p50 | sampled prefetch hit |',
         '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
     ]

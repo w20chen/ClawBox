@@ -18,10 +18,13 @@ def test_tool_modeling_summary_separates_same_and_cross_key_reuse(tmp_path):
              previous_window_same_key=False, previous_window_reused_pages=0),
         dict(event='snapshot_hot_prefetch_planned', run_id='run',
              tool_profile_key='exec:pytest', hot_pages=2, private_hot_pages=1,
-             planned_pages=16, planned_bytes=65536),
+             planned_pages=16, spatial_prefetch_pages=15, planned_bytes=65536),
         dict(event='snapshot_hot_prefetch_observed', run_id='run',
              actual_tool_profile_key='exec:pytest', sampled_planned_pages=2,
-             used_prefetched_pages=1),
+             unobserved_planned_pages=14, used_prefetched_pages=1),
+        # run_id has a different meaning in unrelated Agent event families and
+        # must not leak into the experiment identity reported here.
+        dict(event='model_response_timing', run_id='agent-internal'),
     ]
     source = tmp_path/'events.jsonl'
     source.write_text('\n'.join(json.dumps(row) for row in rows)+'\n')
@@ -30,6 +33,19 @@ def test_tool_modeling_summary_separates_same_and_cross_key_reuse(tmp_path):
         'pairs': 1, 'weighted_current_page_coverage': 1.0}
     assert result['modeling_evidence']['adjacent_different_key'] == {
         'pairs': 2, 'weighted_current_page_coverage': .25}
+    assert result['source']['run_ids'] == ['run']
+    assert result['prefetch_evidence'] == {
+        'sampled_planned_pages': 2,
+        'used_prefetched_pages': 1,
+        'sampled_prefetch_hit_rate': .5,
+        'unobserved_planned_pages': 14,
+        'planned_pages': 16,
+        'private_hot_pages': 1,
+        'spatial_prefetch_pages': 15,
+        'spatial_page_fraction': 15/16,
+        'spatial_expansion_factor': 16,
+        'spatial_hit_attribution_available': False,
+    }
     pytest = result['tools']['exec:pytest']
     assert pytest['private_hot_page_fraction'] == .5
     assert pytest['spatial_expansion_factor'] == 16
@@ -37,3 +53,4 @@ def test_tool_modeling_summary_separates_same_and_cross_key_reuse(tmp_path):
     report = markdown(result)
     assert 'same-category coverage' in report
     assert 'exec:pytest' in report
+    assert '1 of 2 sampled planned pages' in report

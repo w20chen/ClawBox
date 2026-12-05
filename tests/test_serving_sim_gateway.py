@@ -67,6 +67,7 @@ def simulator(mode="success", *, clock_offset_s=0., info_override=None):
                         "missing_reasoning_calls": int(state.mode == "no_reasoning")}},
                     "accepted_requests": 0, "catalog_digest": "catalog",
                     "service_id": "epoch", "server_wall_time": now,
+                    "server_virtual_time": 0.0,
                     "signals": {"head": "epoch:0"},
                     **(info_override or {})}).encode()
                 self.send_headers("application/json", len(body))
@@ -233,15 +234,31 @@ def test_scheduler_collaboration_signals_are_ordered_and_routed(client_factory):
 
 def test_scheduler_signal_uses_conservative_clock_alignment(client_factory):
     with simulator() as server, client_factory(server) as client:
-        now = time.time()
-        client.infos[0]['clock'] = {'v0': 0., 'k': 1., 'wall_epoch0': now - 10.}
-        client.clock_offsets_s[0] = 0.
-        client.clock_uncertainties_s[0] = .25
+        client.clock_monotonic_anchors_s[0] = time.monotonic()
+        client.clock_virtual_lower_bounds_s[0] = 10.
         client.scheduler_signal(
             trace_id='trace', program_id='session', event='turn.started', turn_id=1,
         )
     observed = server.scheduler_signals[0]['observed_at']
-    assert 9.5 <= observed <= 9.9
+    assert 10. <= observed <= 10.1
+
+
+def test_scheduler_signal_clock_alignment_ignores_wall_clock_jump(
+        client_factory, monkeypatch):
+    with simulator() as server, client_factory(server) as client:
+        client.clock_monotonic_anchors_s[0] = time.monotonic()
+        client.clock_virtual_lower_bounds_s[0] = 10.
+        jumped_wall_time = time.time() + 3600.
+        monkeypatch.setattr(
+            'clawbox.experiments.serving_sim_client.time.time',
+            lambda: jumped_wall_time,
+        )
+        client.scheduler_signal(
+            trace_id='trace', program_id='session', event='program.cancelled',
+            completed=False,
+        )
+    observed = server.scheduler_signals[0]['observed_at']
+    assert 10. <= observed <= 10.1
 
 
 @pytest.mark.parametrize("count", [None, True, 1])
