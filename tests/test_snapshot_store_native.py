@@ -1,0 +1,304 @@
+"""Native private restore correctness; isolated Linux files only."""
+from pathlib import Path
+import ctypes as C
+import mmap
+import os
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+import pytest
+pytestmark = pytest.mark.skipif(os.name != 'posix' or not os.environ.get('CLAWBOX_STORE_LIB'),
+                              reason='requires Linux native snapshot library')
+
+@pytest.fixture
+def library():
+    lib=C.CDLL(os.environ['CLAWBOX_STORE_LIB'],use_errno=True)
+    lib.cb_store_error.restype=C.c_char_p
+    for name in ('cb_store_pack','cb_store_repack'):
+        getattr(lib,name).argtypes=[C.c_char_p,C.c_char_p,C.c_int]
+    lib.cb_store_copy.argtypes=[C.c_char_p,C.c_char_p]
+    lib.cb_store_open.argtypes=[C.c_char_p];lib.cb_store_open.restype=C.c_void_p
+    lib.cb_store_open_raw.argtypes=[C.c_char_p];lib.cb_store_open_raw.restype=C.c_void_p
+    lib.cb_store_read.argtypes=[C.c_void_p,C.c_uint64,C.c_uint64,C.c_void_p]
+    lib.cb_store_close.argtypes=[C.c_void_p]
+    lib.cb_pager_create.restype=C.c_void_p
+    lib.cb_pager_map.argtypes=[C.c_void_p,C.c_void_p,C.c_void_p,C.c_uint64,C.c_uint64]
+    lib.cb_pager_prefetch.argtypes=[C.c_void_p,C.c_void_p,C.c_uint64]
+    lib.cb_pager_start.argtypes=[C.c_void_p]
+    lib.cb_pager_close.argtypes=[C.c_void_p]
+    return lib
+
+@pytest.fixture
+def root():
+    with tempfile.TemporaryDirectory(dir=os.environ['CLAWBOX_STORE_TEST_SSD']) as path:
+        yield Path(path)
+
+@pytest.fixture
+def tmpfs_root():
+    root = Path(os.environ.get('CLAWBOX_STORE_TEST_TMPFS', '/dev/shm'))
+    if not root.is_dir():
+        pytest.skip('requires a tmpfs test directory')
+    with tempfile.TemporaryDirectory(dir=root) as path:
+        yield Path(path)
+
+def pack(lib,root,data,compressed=True,name='snapshot'):
+    source,target=root/(name+'.raw'),root/(name+'.pack');source.write_bytes(data)
+    assert lib.cb_store_pack(os.fsencode(source),os.fsencode(target),compressed)==0,lib.cb_store_error()
+    return target
+
+def read(lib,obj,offset,length):
+    output=C.create_string_buffer(length)
+    assert lib.cb_store_read(obj,offset,length,output)==0,lib.cb_store_error()
+    return output.raw
+
+
+@pytest.mark.parametrize('compressed', [False, True])
+def test_disk_pack_copy_and_restore_bypass_page_cache(library, root, compressed):
+    from clawbox.cube.managed_snapshot import file_resident_bytes
+    lib = library
+    data = b'A'*65536 + bytes(65536) + os.urandom(65536) + b'tail'*1024
+    path = pack(lib, root, data, compressed)
+    assert file_resident_bytes(path) == 0
+    obj = lib.cb_store_open(os.fsencode(path)); assert obj, lib.cb_store_error()
+    try:
+        assert read(lib, obj, 0, len(data)) == data
+    finally:
+        lib.cb_store_close(obj)
+    assert file_resident_bytes(path) == 0
+
+    copied = root/'copied.pack'
+    assert lib.cb_store_copy(os.fsencode(path), os.fsencode(copied)) == 0, lib.cb_store_error()
+    assert file_resident_bytes(path) == file_resident_bytes(copied) == 0
+    other = lib.cb_store_open(os.fsencode(copied)); assert other, lib.cb_store_error()
+    try:
+        assert read(lib, other, 4096, len(data)-4096) == data[4096:]
+    finally:
+        lib.cb_store_close(other)
+    assert file_resident_bytes(copied) == 0
+
+
+def test_tmpfs_pack_and_restore_remains_memory_backed(library, tmpfs_root):
+    from clawbox.cube.managed_snapshot import file_resident_bytes
+    lib = library
+    data = os.urandom(65536)
+    path = pack(lib, tmpfs_root, data, compressed=False)
+    assert file_resident_bytes(path) > 0
+    obj = lib.cb_store_open(os.fsencode(path)); assert obj, lib.cb_store_error()
+    try:
+        assert read(lib, obj, 0, len(data)) == data
+    finally:
+        lib.cb_store_close(obj)
+
+
+def test_raw_sparse_disk_restore_uses_direct_io_pager_without_page_cache(library, root):
+    from clawbox.cube.managed_snapshot import file_resident_bytes, release_file_cache
+    lib = library
+    size = 3*65536
+    path = root/'raw-private.mem'
+    with path.open('w+b', buffering=0) as stream:
+        stream.truncate(size)
+        os.pwrite(stream.fileno(), b'A'*4096, 0)
+        os.pwrite(stream.fileno(), b'Z'*4096, 2*65536+4096)
+        os.fsync(stream.fileno())
+    release_file_cache(path)
+    assert file_resident_bytes(path) == 0
+    obj = lib.cb_store_open_raw(os.fsencode(path)); assert obj, lib.cb_store_error()
+    view = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    ref = C.c_char.from_buffer(view)
+    pager = lib.cb_pager_create(); assert pager, lib.cb_store_error()
+    try:
+        assert lib.cb_pager_map(pager, obj, C.addressof(ref), 0, size) == 0
+        assert lib.cb_pager_prefetch(pager, C.addressof(ref), 4096) == 0
+        assert lib.cb_pager_start(pager) == 0
+        assert view[:4096] == b'A'*4096
+        assert view[65536:65536+4096] == bytes(4096)
+        assert view[2*65536+4096:2*65536+8192] == b'Z'*4096
+        assert file_resident_bytes(path) == 0
+    finally:
+        lib.cb_pager_close(pager); del ref; view.close(); lib.cb_store_close(obj)
+
+
+def test_hot_prefetch_materializes_only_requested_pages(library, root):
+    lib = library
+    path = pack(lib, root, b'A'*65536)
+    obj = lib.cb_store_open(os.fsencode(path)); assert obj
+    view = mmap.mmap(-1, 65536, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    ref = C.c_char.from_buffer(view)
+    pager = lib.cb_pager_create(); assert pager, lib.cb_store_error()
+    try:
+        assert lib.cb_pager_map(pager, obj, C.addressof(ref), 0, 65536) == 0
+        assert lib.cb_pager_prefetch(pager, C.addressof(ref)+4096, 4096) == 0, lib.cb_store_error()
+        libc = C.CDLL(None, use_errno=True)
+        libc.mincore.argtypes = [C.c_void_p, C.c_size_t, C.c_void_p]
+        present = (C.c_ubyte*16)()
+        assert libc.mincore(C.addressof(ref), 65536, present) == 0
+        assert [i for i, value in enumerate(present) if value & 1] == [1]
+        assert view[4096] == ord('A')
+        assert lib.cb_pager_start(pager) == 0
+        assert view[8192] == ord('A')
+    finally:
+        lib.cb_pager_close(pager); del ref; view.close(); lib.cb_store_close(obj)
+
+@pytest.mark.parametrize('compressed',[False,True])
+def test_roundtrip_sparse_tail_repack_and_parallel_reads(library,root,compressed):
+    lib=library;data=b'A'*65536+bytes(65536)+os.urandom(65536)+b'tail'*1024
+    path=pack(lib,root,data,compressed)
+    obj=lib.cb_store_open(os.fsencode(path));assert obj,lib.cb_store_error()
+    try:
+        with ThreadPoolExecutor(16) as pool:
+            values=list(pool.map(lambda _:read(lib,obj,4096,len(data)-4096),range(64)))
+        assert all(value==data[4096:] for value in values)
+        target=root/'repacked'
+        assert lib.cb_store_repack(os.fsencode(path),os.fsencode(target),not compressed)==0
+        other=lib.cb_store_open(os.fsencode(target));assert other
+        try:assert read(lib,other,0,len(data))==data
+        finally:lib.cb_store_close(other)
+    finally:lib.cb_store_close(obj)
+
+
+def test_parallel_pack_has_independent_errors_and_contents(library, root):
+    lib = library
+    values = [os.urandom(2*65536) for _ in range(4)]
+    with ThreadPoolExecutor(4) as pool:
+        paths = list(pool.map(lambda item: pack(
+            lib, root, item[1], True, name=f'parallel-{item[0]}'), enumerate(values)))
+    for path, expected in zip(paths, values):
+        obj = lib.cb_store_open(os.fsencode(path)); assert obj, lib.cb_store_error()
+        try:
+            assert read(lib, obj, 0, len(expected)) == expected
+        finally:
+            lib.cb_store_close(obj)
+
+
+def test_foreground_checkpoint_holds_background_pack(library, root):
+    lib = library
+    lib.cb_store_foreground_begin.argtypes = []
+    lib.cb_store_foreground_end.argtypes = []
+    source, target = root/'priority.raw', root/'priority.pack'
+    source.write_bytes(os.urandom(8*65536))
+    finished = threading.Event()
+    result = []
+
+    assert lib.cb_store_foreground_begin() == 0
+    thread = threading.Thread(target=lambda: (
+        result.append(lib.cb_store_pack(os.fsencode(source), os.fsencode(target), True)),
+        finished.set(),
+    ))
+    thread.start()
+    try:
+        time.sleep(.05)
+        assert not finished.is_set()
+    finally:
+        assert lib.cb_store_foreground_end() == 0
+    thread.join(5)
+    assert not thread.is_alive() and result == [0] and target.exists()
+
+@pytest.mark.parametrize('compressed',[False,True])
+def test_private_faults_hot_prefetch_and_vm_isolation(library,root,compressed):
+    lib=library;data=b'A'*65536+b'B'*65536+os.urandom(65536)
+    path=pack(lib,root,data,compressed);obj=lib.cb_store_open(os.fsencode(path));assert obj
+    pagers=[];views=[];refs=[]
+    try:
+        for _ in range(2):
+            view=mmap.mmap(-1,len(data),flags=mmap.MAP_PRIVATE|mmap.MAP_ANONYMOUS)
+            ref=C.c_char.from_buffer(view);pager=lib.cb_pager_create();assert pager,lib.cb_store_error()
+            views.append(view);refs.append(ref);pagers.append(pager)
+            assert lib.cb_pager_map(pager,obj,C.addressof(ref),0,len(data))==0
+            assert lib.cb_pager_prefetch(pager,C.addressof(ref),65536)==0,lib.cb_store_error()
+            assert lib.cb_pager_start(pager)==0
+        # Overlapping reads exercise duplicate fault events; only missing pages
+        # are copied. Restored writes must survive later faults in the same block.
+        views[0][0]=ord('X')
+        with ThreadPoolExecutor(16) as pool:
+            actual=list(pool.map(lambda i:views[i%2][65536:],range(64)))
+        assert all(value==data[65536:] for value in actual)
+        assert views[0][0]==ord('X') and views[1][0]==ord('A')
+        assert read(lib,obj,0,len(data))==data
+    finally:
+        for pager in pagers:lib.cb_pager_close(pager)
+        refs.clear();del ref
+        for view in views:view.close()
+        lib.cb_store_close(obj)
+
+def test_disjoint_incremental_ranges_preserve_newer_dirty_pages(library,root):
+    lib=library
+    old=lib.cb_store_open(os.fsencode(pack(lib,root,b'A'*65536,name='old')))
+    new=lib.cb_store_open(os.fsencode(pack(lib,root,b'B'*65536,name='new')))
+    pager=lib.cb_pager_create();assert pager
+    view=mmap.mmap(-1,65536,flags=mmap.MAP_PRIVATE|mmap.MAP_ANONYMOUS)
+    ref=C.c_char.from_buffer(view);address=C.addressof(ref)
+    try:
+        for obj,start,length in [(old,0,4096),(new,4096,4096),(old,8192,57344)]:
+            assert lib.cb_pager_map(pager,obj,address+start,start,length)==0,lib.cb_store_error()
+        assert lib.cb_pager_start(pager)==0
+        view[4096]=ord('Z')
+        assert view[8192:]==b'A'*57344
+        assert view[0:4096]==b'A'*4096
+        assert view[4096:8192]==b'Z'+b'B'*4095
+    finally:
+        lib.cb_pager_close(pager);del ref;view.close();lib.cb_store_close(old);lib.cb_store_close(new)
+
+def test_open_fd_survives_source_rename_and_unlink(library,root):
+    lib=library;path=pack(lib,root,b'C'*65536);obj=lib.cb_store_open(os.fsencode(path));assert obj
+    path.unlink()
+    try:assert read(lib,obj,0,65536)==b'C'*65536
+    finally:lib.cb_store_close(obj)
+
+def test_corruption_and_invalid_range_fail(library,root):
+    lib=library;path=pack(lib,root,os.urandom(65536),False)
+    with path.open('r+b') as stream:stream.seek(8192);stream.write(b'broken')
+    obj=lib.cb_store_open(os.fsencode(path));assert obj
+    try:
+        output=C.create_string_buffer(65536)
+        assert lib.cb_store_read(obj,0,65536,output)==-1
+        assert b'checksum' in lib.cb_store_error()
+        assert lib.cb_store_read(obj,65536,1,output)==-1
+    finally:lib.cb_store_close(obj)
+
+
+def test_real_page_idle_background_sampling_learns_native_restored_pages(library, root, monkeypatch):
+    import threading
+    import time
+    from types import SimpleNamespace
+    from clawbox.experiments import tool_access
+    from clawbox.experiments.page_access import _VirtualRange
+    lib=library;size=4*1024**2
+    obj=lib.cb_store_open(os.fsencode(pack(lib,root,b'A'*size)))
+    pager=lib.cb_pager_create();assert pager
+    view=mmap.mmap(-1,size,flags=mmap.MAP_PRIVATE|mmap.MAP_ANONYMOUS)
+    ref=C.c_char.from_buffer(view);address=C.addressof(ref)
+    tracker=None
+    try:
+        assert lib.cb_pager_map(pager,obj,address,0,size)==0
+        assert lib.cb_pager_prefetch(pager,address,size)==0
+        assert lib.cb_pager_start(pager)==0
+        backend=tool_access.LinuxAccessBackend(root,max_pages=1024)
+        backend.layouts['test']={}
+        monkeypatch.setattr(tool_access,'discover_virtual_ranges',lambda **kwargs:
+            ([_VirtualRange(os.getpid(),address,0x40000000,size,'anonymous',0,0,'delta','local')],[os.getpid()]))
+        class VM:
+            role='tool';sandbox_id='native-sampling';_generation=1;resident=True;template='test'
+        vm=VM();armed=threading.Event();learned=threading.Event();events=[]
+        original_arm=backend.arm
+        def arm(pfns):
+            original_arm(pfns);armed.set()
+        backend.arm=arm
+        def emit(event):
+            events.append(event)
+            if event.get('event')=='snapshot_tool_access':learned.set()
+        core=tool_access.ToolAccessHistory(SimpleNamespace(access_history_steps=3,
+            access_sample_every=1,access_max_windows=1),emit,backend=backend)
+        tracker=tool_access.BackgroundAccessHistory(core,emit)
+        tracker.begin(vm,'read',root)
+        assert armed.wait(10),events
+        # Read a hot subset after arming; leave other resident pages untouched.
+        for i in range(0,size//2,4096):assert view[i]==65
+        tracker.finish(vm,'read')
+        assert learned.wait(10),events
+        profile=tracker.profile(vm)
+        assert profile and any(0x40000000 <= gpa < 0x40200000 for gpa in profile)
+        assert len(profile)<size//4096
+    finally:
+        if tracker:tracker.close()
+        lib.cb_pager_close(pager);del ref;view.close();lib.cb_store_close(obj)

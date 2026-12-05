@@ -770,19 +770,21 @@ def test_consumer_failure_releases_pin_without_retiring_snapshot() -> None:
     assert pool.snapshot()["manifests"][0]["pinned"] == 0
 
 
-def test_snapshot_limit_leaves_total_lifecycle_capacity_for_create() -> None:
+def test_snapshot_limit_leaves_total_lifecycle_capacity_for_create_and_restore() -> None:
     pool = WarmSnapshotPool(
         100, transfer_concurrency=2, snapshot_transfer_concurrency=1,
         transfer_timeout_seconds=.01,
     )
     with pool.transfer("checkpoint"):
-        # The independent total slot remains available for Cube create.
+        # Demand create and restore use the independent total lifecycle budget.
         with pool.transfer("create"):
             pass
+        with pool.transfer("restore"):
+            pass
         with pytest.raises(TimeoutError, match="snapshot slot timed out"):
-            with pool.transfer("restore"):
+            with pool.transfer("checkpoint"):
                 pass
-    with pool.transfer("restore"):
+    with pool.transfer("checkpoint"):
         pass
     assert pool.snapshot()["snapshot_transfer_concurrency"] == 1
 

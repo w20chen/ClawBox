@@ -286,7 +286,11 @@ def runtime_roundtrip_test(spec, *, artifact_root: Path) -> dict:
         transfer_concurrency=spec.resources.pool_transfer_concurrency,
         snapshot_transfer_concurrency=spec.resources.snapshot_transfer_concurrency,
         transfer_timeout_seconds=spec.resources.pool_transfer_timeout_seconds) if spec.resources.warm_memory_capacity_mib else None
+    from clawbox.cube.managed_snapshot import SnapshotStore
+    store = SnapshotStore.for_experiment(spec.resources, artifact_root, probe_id,
+                                        pool=pool, emit=observations.append)
     try:
+        store.start()
         domain.start()
         for index in (0,1):
             for role in ('runtime','tool'):
@@ -305,8 +309,7 @@ def runtime_roundtrip_test(spec, *, artifact_root: Path) -> dict:
                     warm_snapshot_root=spec.resources.warm_snapshot_root,
                     cold_snapshot_root=cold_root,
                     snapshot_mechanism=spec.resources.snapshot_mechanism,
-                    snapshot_compression=spec.resources.snapshot_compression,
-                    snapshot_compression_binary=spec.resources.snapshot_compression_binary,
+                    managed_snapshot_store=store, snapshot_home_node=local_node,
                     lazy_restore=spec.resources.lazy_restore,
                     snapshot_storage=spec.resources.snapshot_storage, snapshot_pool=pool,
                     default_snapshot_tier=spec.resources.default_snapshot_tier,
@@ -342,6 +345,7 @@ def runtime_roundtrip_test(spec, *, artifact_root: Path) -> dict:
             client.kill_owned_sandboxes(probe_id)
             if client.list_owned_sandboxes(probe_id):
                 raise RuntimeError('priority probe left owned VMs')
+            store.close()
         except Exception as exc:
             cleanup.append(str(exc))
         try:

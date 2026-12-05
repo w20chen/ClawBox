@@ -709,9 +709,11 @@ class WatermarkController:
             return None
         # Ranking reads every candidate's NUMA cgroup. Under pressure this can
         # consume seconds only to choose a VM that reserve_borrow must reject.
-        # Filter by the same configured-footprint budget before those reads;
-        # the eventual reservation rechecks capacity under the pool lock.
+        # Include potentially reclaimable snapshot storage in this bound;
+        # reservation reclaims it and rechecks capacity under the pool lock.
         headroom = self.shared_pool.borrow_headroom_bytes
+        if self.shared_pool.managed_store_reclaim is not None:
+            headroom = self.shared_pool.borrow_reclaim_headroom_bytes
         if headroom == 0:
             self._last_borrow_rejection = 'shared_capacity_unavailable'
             return None
@@ -994,24 +996,28 @@ class WatermarkController:
                     ),
                 })
         pool = self.shared_pool.snapshot()
-        snapshot_claim = int(pool["reserved_bytes"]) + int(pool["committed_bytes"])
+        snapshot_claim = (int(pool["reserved_bytes"]) + int(pool["committed_bytes"])
+                          + int(pool["managed_snapshot_bytes"]))
         # Current shared residency already includes its pre-run cache. Only
         # pre-existing WARM files lie outside this sample and the run ledger.
         # Try the existing asynchronous spill path before treating a measured
         # overage as irrecoverable.
         external_warm = int(pool["external_warm_bytes"])
         shared_total = shared + snapshot_claim + external_warm
+        if pool.get('shared_accounting_basis') == 'whole_numa_physical':
+            shared_total = int(pool['physical_shared_used_bytes'])
         self.peak_local_bytes = max(self.peak_local_bytes, charged_local)
         self.peak_admission_bytes = max(self.peak_admission_bytes, local)
         self.peak_shared_live_bytes = max(self.peak_shared_live_bytes, shared)
         self.peak_combined_live_bytes = max(self.peak_combined_live_bytes, combined)
         self.peak_shared_total_bytes = max(self.peak_shared_total_bytes, shared_total)
-        if shared_total > int(pool["capacity_bytes"]):
+        shared_limit = int(pool.get('physical_shared_limit_bytes', pool['capacity_bytes']))
+        if shared_total > shared_limit:
             raise RuntimeError(
                 "shared NUMA physical capacity exceeded after spill: "
                 f"live={shared} snapshot_claim={snapshot_claim} "
                 f"external_warm={external_warm} "
-                f"capacity={pool['capacity_bytes']}"
+                f"capacity={shared_limit}"
             )
         self.high_overshoot_byte_seconds += max(0, local - self.high) * elapsed
         self.hard_overshoot_byte_seconds += max(0, local - self.hard) * elapsed
@@ -2281,6 +2287,8 @@ class ExperimentWorker:
             return False
 
     def _run_arm(self, arm: ExperimentArm, result_path: Path, marker_path: Path) -> ResultEnvelope:
+        from clawbox.cube.managed_snapshot import reserve_local_budget
+        arm = arm.model_copy(update={'resources': reserve_local_budget(arm.resources)})
         from .base_cache import check_experiment
         base_cache_receipt = check_experiment(arm.resources)
         started_at = utcnow()
@@ -2400,6 +2408,7 @@ class ExperimentWorker:
             },
         )
         page_prefetch = None
+        managed_store = None
         shared_borrow_mib = arm.resources.shared_memory_borrow_limit_mib
         sampler = (
             NumaCgroupMemorySampler(
@@ -2890,25 +2899,8 @@ class ExperimentWorker:
         offer_offsets = session_offer_offsets(arm)
         measurement_seconds = arm.execution.measurement_window_seconds
         measurement_origin = arm_started_monotonic + min(offer_offsets, default=0.)
-        measurement_cutoff = measurement_origin + measurement_seconds if measurement_seconds is not None else None
+        measurement_cutoff = None  # Open only after template preparation.
         measurement_closed = False
-        if measurement_cutoff is not None:
-            events.write({
-                'event': 'measurement_window_open',
-                'origin_monotonic_s': measurement_origin,
-                'origin_unix_s': arm_started_wall + min(offer_offsets, default=0.),
-                'cutoff_monotonic_s': measurement_cutoff,
-                'measurement_window_seconds': measurement_seconds,
-                'offered_schedule': [
-                    {'session_id': f'{arm.arm_id}-{index:04d}',
-                     'case_id': session_case_for(arm, index).case_id,
-                     'group_index': index // arm.rollouts_per_case if arm.session_assignment is SessionAssignment.GROUPED else None,
-                     'rollout_index': index % arm.rollouts_per_case if arm.session_assignment is SessionAssignment.GROUPED else None,
-                     'scheduled_monotonic_s': arm_started_monotonic + offset,
-                     'scheduled_offset_seconds': offset}
-                    for index, offset in enumerate(offer_offsets)
-                ],
-            })
         def close_measurement(reason):
             nonlocal measurement_closed
             if measurement_cutoff is None or measurement_closed:
@@ -2942,6 +2934,8 @@ class ExperimentWorker:
                     self._runtime_memory.check()
                 if page_prefetch is not None:
                     page_prefetch.check()
+                if managed_store is not None:
+                    managed_store.check()
                 for domain in domains.values():
                     if domain.controller is not None and domain.controller._error is not None:
                         raise domain.controller._error
@@ -3049,6 +3043,7 @@ class ExperimentWorker:
                     telemetry_warmup_pool=telemetry_warmup_pool,
                     dependency_install_gate=dependency_install_gate,
                     page_prefetch=page_prefetch,
+                    managed_store=managed_store,
                     arm_cancel=arm_cancel, session_binding=binding,
                     session_placement=placement, peer_store=peer_store, peer_cpu=peer_cpu,
                     base_cache_receipt=base_cache_receipt)
@@ -3079,26 +3074,36 @@ class ExperimentWorker:
                         raise ArmInfrastructureError(
                             f"placement cleanup incomplete for {session_id}") from exc
         try:
-            if arm.execution.snapshot_page_management is not None:
-                from .page_prefetch import SnapshotPagePrefetchController
-                block_cache = None
-                if arm.execution.snapshot_page_management.backend == "warm_blocks":
-                    from .snapshot_cache import WarmBlockCache, validate_backend
-                    validate_backend(arm.execution.snapshot_page_management,
-                                     Path(arm.resources.warm_snapshot_root),
-                                     arm.resources.warm_numa_node)
-                    block_cache = WarmBlockCache(
-                        Path(arm.resources.warm_snapshot_root) / f".clawbox-blocks-{self.run_id}-{arm.arm_id}",
-                        arm.execution.snapshot_page_management.warm_cache_mib * 1024 * 1024,
-                        snapshot_pool,
-                    )
-                page_prefetch = SnapshotPagePrefetchController(
-                    arm.execution.snapshot_page_management, emit=events.write, cache=block_cache,
-                )
+            from clawbox.cube.managed_snapshot import SnapshotStore
+            managed_store = SnapshotStore.for_experiment(arm.resources,
+                self.output_root/'snapshot-store'/arm.arm_id, self.run_id,
+                pool=snapshot_pool, emit=events.write)
+            managed_store.start()
+            events.write(dict(event='managed_snapshot_started', configuration=arm.resources.managed_snapshot.model_dump(),
+                              shared_bytes=managed_store.used, ssd_io='O_DIRECT', compression_block_bytes=65536))
+            preparation_seconds = time.monotonic()-arm_started_monotonic
+            arm_started_wall = time.time()
+            arm_started_monotonic = time.monotonic()
+            measurement_origin = arm_started_monotonic + min(offer_offsets, default=0.)
+            measurement_cutoff = measurement_origin + measurement_seconds if measurement_seconds is not None else None
+            events.write(dict(event='workload_clock_started', origin_unix_s=arm_started_wall,
+                              preparation_seconds=preparation_seconds))
+            if measurement_cutoff is not None:
                 events.write({
-                    "event": "snapshot_page_management_initialized",
-                    **page_prefetch.metrics(),
-                    "configuration": arm.execution.snapshot_page_management.model_dump(),
+                    'event': 'measurement_window_open',
+                    'origin_monotonic_s': measurement_origin,
+                    'origin_unix_s': arm_started_wall + min(offer_offsets, default=0.),
+                    'cutoff_monotonic_s': measurement_cutoff,
+                    'measurement_window_seconds': measurement_seconds,
+                    'offered_schedule': [
+                        {'session_id': f'{arm.arm_id}-{index:04d}',
+                         'case_id': session_case_for(arm, index).case_id,
+                         'group_index': index // arm.rollouts_per_case if arm.session_assignment is SessionAssignment.GROUPED else None,
+                         'rollout_index': index % arm.rollouts_per_case if arm.session_assignment is SessionAssignment.GROUPED else None,
+                         'scheduled_monotonic_s': arm_started_monotonic + offset,
+                         'scheduled_offset_seconds': offset}
+                        for index, offset in enumerate(offer_offsets)
+                    ],
                 })
             placement = (SessionPlacement(domains,
                 cpu_overcommit=arm.execution.placement_cpu_overcommit,
@@ -3243,6 +3248,11 @@ class ExperimentWorker:
                     f'{list(active_tool_call_ids)}'
                 )
             if cleanup_error is None:
+                if managed_store is not None:
+                    try:
+                        managed_store.close()
+                    except Exception as exc:
+                        cleanup_error = exc
                 for domain in domains.values():
                     if domain.borrower is not None:
                         for sandbox_id in domain.borrower.borrowed():
@@ -3685,6 +3695,7 @@ class ExperimentWorker:
                       telemetry_warmup_pool: ThreadPoolExecutor | None = None,
                       dependency_install_gate: DependencyInstallGate | None = None,
                      page_prefetch: Any = None,
+                     managed_store: Any = None,
                       arm_cancel: Event | None = None,
                       session_binding: SessionBinding | None = None,
                       session_placement: SessionPlacement | None = None,
@@ -3871,12 +3882,13 @@ class ExperimentWorker:
             role="runtime",
             warm_snapshot_root=arm.resources.warm_snapshot_root,
             snapshot_mechanism=arm.resources.snapshot_mechanism,
-            snapshot_compression=arm.resources.snapshot_compression,
-            snapshot_compression_binary=arm.resources.snapshot_compression_binary,
             snapshot_storage=arm.resources.snapshot_storage,
             lazy_restore=arm.resources.lazy_restore,
             cold_snapshot_root=arm.resources.cold_snapshot_root,
             snapshot_pool=snapshot_pool,
+            managed_snapshot_store=managed_store,
+            snapshot_home_node=arm.resources.local_numa_node,
+            snapshot_hot_prefetch_bytes=arm.resources.managed_snapshot.hot_prefetch_mib*1024**2,
             next_use_residency=arm.policy.snapshot_next_use_residency,
             restore_promotion=arm.policy.snapshot_restore_promotion,
             default_snapshot_tier=arm.resources.default_snapshot_tier,
@@ -3934,12 +3946,13 @@ class ExperimentWorker:
             role="tool",
             warm_snapshot_root=arm.resources.warm_snapshot_root,
             snapshot_mechanism=arm.resources.snapshot_mechanism,
-            snapshot_compression=arm.resources.snapshot_compression,
-            snapshot_compression_binary=arm.resources.snapshot_compression_binary,
             snapshot_storage=arm.resources.snapshot_storage,
             lazy_restore=arm.resources.lazy_restore,
             cold_snapshot_root=arm.resources.cold_snapshot_root,
             snapshot_pool=snapshot_pool,
+            managed_snapshot_store=managed_store,
+            snapshot_home_node=arm.resources.local_numa_node,
+            snapshot_hot_prefetch_bytes=arm.resources.managed_snapshot.hot_prefetch_mib*1024**2,
             next_use_residency=arm.policy.snapshot_next_use_residency,
             restore_promotion=arm.policy.snapshot_restore_promotion,
             default_snapshot_tier=arm.resources.default_snapshot_tier,
@@ -5249,6 +5262,14 @@ class ExperimentWorker:
                                         else locate_cgroup(route.sandbox_id, Path(arm.resources.local_memory_cgroup))))
                             host_sampler.start()
                             control_marks["sampler_start"] = time.monotonic()
+                            if managed_store is not None:
+                                managed_store.tracker.begin(lifecycle, execution_id,
+                                    priority_domain.leaves[index, 'tool'] if priority_domain is not None
+                                    else locate_cgroup(route.sandbox_id, Path(arm.resources.local_memory_cgroup)))
+                            if page_prefetch is not None:
+                                page_prefetch.tool_begin(lifecycle, execution_id,
+                                    priority_domain.leaves[index, 'tool'] if priority_domain is not None
+                                    else locate_cgroup(route.sandbox_id, Path(arm.resources.local_memory_cgroup)))
                             if progress_control:
                                 progress_control.execution_admitted(session_id, execution_id,
                                                                     host_sampler.charge_baseline)
@@ -5264,6 +5285,10 @@ class ExperimentWorker:
                                 if execution_scope == "agent-tool":
                                     lifecycle.claim_first_tool_after_restore(execution_id)
                         except Exception as exc:
+                            if managed_store is not None:
+                                managed_store.tracker.finish(lifecycle, execution_id, cancelled=True)
+                            if page_prefetch is not None:
+                                page_prefetch.tool_end(lifecycle, execution_id, cancelled=True)
                             progress_event('complete', execution_id)
                             with reservation_lock:
                                 pending_admissions.discard(execution_id)
@@ -5418,6 +5443,10 @@ class ExperimentWorker:
                                 "completion endpoint does not match its admission: "
                                 f"expected={expected_route!r} got={completion_route!r}"
                             )
+                        if managed_store is not None:
+                            managed_store.tracker.finish(lifecycle, execution_id)
+                        if page_prefetch is not None:
+                            page_prefetch.tool_end(lifecycle, execution_id)
                         active_reservations.pop(execution_id)
                         admitted_routes.pop(execution_id)
                         host_rss_samplers.pop(execution_id)
@@ -5508,6 +5537,10 @@ class ExperimentWorker:
                             )
                         local_amount, total_amount = reservation
                         host_sampler.stop()
+                        if managed_store is not None:
+                            managed_store.tracker.finish(lifecycle, execution_id, cancelled=True)
+                        if page_prefetch is not None:
+                            page_prefetch.tool_end(lifecycle, execution_id, cancelled=True)
                         report = lifecycle.complete_first_tool_after_restore(
                             execution_id, tool_seconds=0.0,
                             status="admission_response_lost",
@@ -6609,4 +6642,12 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # This entry point is a supervised, single-use process. Explicit teardown
+    # and result persistence above have finished; Python's implicit executor
+    # atexit joins must not strand a failed arm behind cancelled request threads.
+    # The supervisor still independently destroys/verifies owned VMs and GPU
+    # services before accepting the result, including on nonzero exits.
+    exit_code = main()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(exit_code)

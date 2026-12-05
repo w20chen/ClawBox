@@ -65,20 +65,9 @@ they rewrite result artifacts.
 | `host apply FILE [--profile PROFILE]` | Apply a reviewed plan on an idle host; default profile is `~/.config/clawbox/host.json`. |
 | `host recover FILE --profile PROFILE [--apply] [--timeout-seconds 1200]` | Preview reboot recovery; explicit apply starts CubeAPI/CubeMaster dependencies and Cubelet/egress in dependency order, waits for heartbeat, then runs host apply and its VM probe. Timeout is a positive integer in seconds for service readiness, separate from host apply. Refuses occupied/leased VM domains. |
 | `host clean [--apply]` | Preview or remove recognized crash dumps; `--root`, `--older-than-hours` (24), `--min-size-mib` (100). |
-| `snapshot-storage init FILE` | Write a schema-2 peer-local-ssd host plan with explicit disk identities; never overwrite. |
-| `snapshot-storage check FILE` | Show the reviewed storage/network plan and verify root, tools, space, and NUMA prerequisites. |
-| `snapshot-storage inspect-backing --backing-device DEVICE` | Read XFS allocation-group free space and linear device mapping; does not reserve space. |
-| `snapshot-storage reserve-image --image FILE --capacity-mib N --backing-device DEVICE --physical-device SSD --allocation-group N [--allocation-group-end N] [--chunk-mib 16384] [--resume-receipt FILE]` | Reserve a new owned image and prove every payload extent resides on the selected SSD. A group range initializes and assembles bounded chunks; output includes the required allocation receipt. |
-| `snapshot-storage apply FILE` | Create or recover the plan on an idle VM host. Reuse saved pools; allow reviewed rate/latency/MTU changes. Storage identity/capacity changes require a new pool. |
-| `snapshot-storage cleanup FILE [--apply]` | Preview by default; explicit apply removes only recorded mounts/network state and preserves loop images. |
-| `snapshot-storage prepare FILE --template ID ... --control-socket PATH --receipt FILE [--workers N]` | Import complete verified templates into both applied native domains; receipt filename must be new. `N` is a positive number of concurrent template preparations, default `1`; shared immutable objects are copied once per SSD. Preparation occurs outside replay and does not cap sessions. |
-| `snapshot-storage qualify-network FILE --output FILE [--size-mib 128]` | Verify two concurrent transfers share the aggregate directional limit; restore the configured qdisc afterwards. |
-| `snapshot-storage cleanup-replicas FILE --run-id ID --control-socket PATH [--apply]` | Preview by default; release native references and remove only this run's unreferenced replicas. Requires no active VMs or peer transfers. |
-| `snapshot-storage reset-cache FILE [--apply]` | Preview SSD file residency by default. On an idle Linux host with applied owned mounts, sync unique regular inodes inside the two local SSD roots, then their exact owned backing images, and request `POSIX_FADV_DONTNEED`; preserve WARM and all other external files. Inner files and backing images have separate requested-byte and actual before/after `mincore` page counts. Advice is not guaranteed, including with direct-I/O loops. Use after qualification/replica cleanup and before each matched formal arm; no host apply or image rebuild required. |
 | `setup` | Direct single-compute-node setup using template/node and LOCAL/WARM options; the editable `host` workflow is preferred. |
 | `images [--role runtime\|sandbox]` | Build/register integration images using an existing profile. Repeat `--role` or omit it for both. |
 | `resolve SPEC --output FILE` | Freeze effective settings without starting VMs; refuses existing outputs. |
-| `base-cache init FILE --baseline B --workload W --template ID --capacity-mib N` | Resolve cache inputs using the same configuration pair; prepare/status/cleanup manage the prepared host cache. |
 | `import-trace SOURCE --output FILE` | Convert a recording to replay schema 6; workspace mapping and `--python` are optional. |
 | `import-corpus SOURCE --output DIRECTORY` | Import unique tasks; optional `--count`, repeated `--prefer`, workspace mapping, and `--python`. |
 | `prepare-serving-sim SPEC --output DIRECTORY` | Prepare a new GPU catalog and CPU binding manifest from selected replay cases. Optional `--source-map FILE` maps case IDs to original format-5 paths; relative paths use that JSON file's directory. Existing output directories are rejected. |
@@ -192,129 +181,12 @@ Linux logical CPU IDs; vCPU counts do not reserve physical cores.
 | `execution` | Timeouts, creation/installation limits and diagnostics |
 | `measurement` | Sampling and stabilization; final validation is workload `validation` |
 
-### Peer-local-SSD restore
+### Managed snapshot compatibility
 
-Ordinary replay uses `environment.resources.snapshot_scheduling_storage` without
-`execution.snapshot_branching`. Its fields are:
-
-| Field | Default / unit | Meaning |
-| --- | --- | --- |
-| `topology`, `transport` | explicitly `peer-local-ssd`, `peer-network` | Two local XFS domains, no shared SSD/NFS fallback. |
-| `local_roots` | required node-to-path map | Native domain roots matching the applied host receipt. |
-| `local_capacity_mib_by_node` | required MiB per node, at least 512 | Must match applied loop pools; actual use and headroom are checked independently. |
-| `transfer_endpoints` | required node-to-endpoint map | Each endpoint has `netns`, `address`, and TCP `port`. |
-| `warm_root`, `warm_capacity_mib` | explicit path and MiB | Existing shared DRAM, bounded by applied capacity. |
-| `host_receipt`, `native_control_socket` | required absolute paths | Applied topology evidence and installed native control endpoint. |
-| `transfer_timeout_seconds` | 300 s | Timeout for a peer object transfer; positive seconds. |
-| `restore_costs` | required for cost-aware | `provenance`, measured `effective_transfer_mib_per_second`, `import_seconds`, `native_restore_seconds`, `resource_wait_seconds`. Unknown costs cannot be represented as measured zeros. |
-
-`mechanisms.placement.resume_policy` defaults to `home`; `load-aware` ranks
-resource readiness, and `cost-aware` includes missing objects and active transfer
-competition. `migration_threshold_seconds` defaults to 0.25 s and is nonnegative.
-Resource readiness includes admission queue precedence and cumulative progress
-batch charges, using the existing admission rules. A blocked creation request
-can still be bypassed; a nonempty queue alone does not imply that restore waits.
-Decision events include `restore_admission_queue` evidence. Predictions remain
-estimates; compare them with observed admission waits in the phase report.
-Initial `placement.policy` remains a separate decision. Non-home resume requires
-managed compute nodes, pair snapshot reclamation and no fixed session CPU slots.
-Cold snapshots use each node's local domain. Existing compression, lazy restore,
-base cache, admission, CPU policies and memory borrowing retain their own controls.
-Tiered peer qualification requires both WARM-to-COLD relocation and a direct
-native COLD checkpoint. Requalify after changing the installed native build.
-
-`submission.measurement_window_seconds` defaults to unset. Set positive seconds
-for a fixed window starting at the first planned arrival; completion throughput
-uses this full denominator and retains unfinished sessions. Early completion
-does not shorten it. `arm_timeout_seconds` remains the overall execution bound;
-allow setup time beyond the measurement horizon. Resource averages use the
-actual observation interval rather than assuming idle samples after early exit.
-At the configured cutoff, the general runner can retain `failed`/`TimeoutError`
-because some sessions remain unfinished. For the peer comparison, require
-`measurement_window_closed.reason: cutoff`, `cutoff_reached: true`, and
-`peer-summary.json`'s `fixed_window_observed: true`, plus verified VM cleanup.
-An earlier failure is not a completed observation window. Use the peer report's
-completed/failed/unfinished counts and fixed-window rates for this comparison.
-The peer report's agent-tool SSH operations include `exec` and filesystem bridge
-operations, excluding backend-maintenance. This count is not the number of
-LLM tool calls; one model-level call can perform several bridge operations.
-Peer VM CPU accounting establishes an observed `cpu.stat` baseline for each
-newly tracked cgroup, excluding cumulative usage from previous pool leases.
-CPU before that observation is not measured. Missing, malformed or reset
-counters increment `unobserved_counter_intervals` in `peer_cpu_sample` events
-and `memory_sample.peer_cpu`; affected intervals are
-unknown and must not be interpreted as zero. Audit older per-node CPU totals
-that lack this baseline. Updating the recorder requires a new run ID and
-qualification, but no host apply, image rebuild or retraining.
-
-The host plan uses `schema_version: 2`, `topology: peer-local-ssd`, `state_root`,
-`receipt`, and exactly two `nodes`. Each node explicitly supplies `numa_node`,
-`cpus`, `backing_mount`, `filesystem_uuid`, `image_path`, `local_mount`,
-`capacity_mib`, `netns`, `node_veth`, and `transfer_address` (IPv4 CIDR).
-`backing_headroom_mib` defaults to 4096; `transfer_port` defaults to 19191.
-TCP source helpers and target receivers use that node's `cpus` and a strict
-`numa_node` memory policy through `numactl`. Receiver settings come from the
-verified host receipt. Changing these fields requires idle host apply and a new
-run ID; transfer buffers and newly allocated SSD cache pages use the compute
-node's budget. Existing resident cache pages are not relocated by this policy.
-`direct_io` defaults to `false`. Set it to `true` for SSD experiments to bypass
-the outer backing-image page cache. Apply checks the actual loop device's DIO
-flag; fully allocated, aligned files are required. This is separate from inner
-filesystem page-cache residency and its reset command. Changing DIO requires a
-new pool plan and a new run ID; old correctness-only pools can remain buffered.
-For a linear LVM backing filesystem, configure both optional fields
-`physical_device` and `image_allocation_receipt` from a successful
-`reserve-image` result. Every extent must belong to that SSD, and the two nodes
-must use different physical SSDs. The receipt binds image inode, capacity,
-filesystem UUID and SSD serial. `apply` formats this owned blank reservation
-with discard disabled and verifies placement again. It preserves existing XFS
-contents. Filesystem metadata/log sharing remains a limitation of this topology.
-`network.bandwidth_mbit_per_direction` is required, in decimal Mbit/s shared by
-all transfers in that direction. `latency_ms_one_way` defaults to zero and
-`mtu` to 1500. `shared_dram` supplies the existing `root`, `numa_node` (default 2),
-`capacity_mib` and saved host-profile `receipt`. Host changes require apply;
-capacity changes select a new image, preserving old data. Any experiment change
-requires a new run ID. No field here requires prediction retraining or guest
-image rebuild; native API changes require matching components and qualification.
-
-`reserve-image` requires root, mounted XFS with reflink, `xfs_db`, `dd`, `lsblk`,
-`blkid`, and `dmsetup` for linear LVM. Capacity is MiB and must be at least 512.
-Allocation group numbers are inclusive and come from `inspect-backing`; choose
-groups mapped wholly to the intended SSD. Without an end group, a single
-allocation is attempted. With an end group, chunks start at `--chunk-mib`
-(default 16384 MiB), shrinking to 1 MiB near fragmentation. Chunk assembly
-writes zeroes outside experiment measurement and can take minutes. An existing
-image is never replaced. A failed one-shot allocation removes only its recorded
-new inode; a failed chunk assembly preserves owned partial files and receipts
-for inspection. Repeat the same range command with `--resume-receipt FILE` to
-verify the recorded inode, completed size and physical extents before continuing
-the partial reservation. The image lock prevents concurrent reservation writers.
-Free-space inspection alone is not proof of capacity: only a
-`status: verified` receipt and subsequent host check qualify the reservation.
-
-`snapshot-storage qualify-network` requires applied pools/helpers and a new
-`--output` filename. `--size-mib` is per temporary object: default 128, range
-16–1024 MiB. Two distinct objects run concurrently at the configured rate, then
-at a temporary rate derived from measured throughput. The test also checks
-same-object deduplication. It restores the configured network and removes its
-fixtures even when qualification fails. These measurements describe transport
-qualification, not VM throughput or physical SSD I/O.
-
-`snapshot-storage cleanup-replicas` must run before unmounting the host pools.
-`--run-id` names the completed/aborted run; `--control-socket` must expose the
-matching native domain roots. Without `--apply`, it only previews. Apply first
-requires native confirmation that VM references are released, then removes that
-run's packages and collects only their unreferenced objects. Prepared templates,
-other runs, results and the shared base cache remain. This command does not reset
-the WARM inventory for a comparison; configure and record that inventory separately.
-
-Base-cache plans accept `aliases: {TEMPLATE: [SSD_RAM_PATH, ...]}` (default empty).
-Preparation verifies aliases byte-for-byte; local inode identities remain checked
-on use. Aliases share one WARM file and one allocation charge. Changing aliases
-requires idle-host cache preparation and fresh experiment qualification.
-
-Historical `snapshot_branching` source and reports remain available for interpreting
-simulated results; the old NFS storage plan is not a deployment path.
+The default uses one managed block store. Peer storage, branching, separate
+page-idle profiling and idle-page reclaim study settings are rejected. Old
+snapshot codecs and whole-snapshot promotion are no longer public choices.
+Use `environment.resources.managed_snapshot` below.
 
 ## Host plan
 
@@ -442,8 +314,8 @@ validation checks their dependencies.
 | `placement` | `policy: round_robin` (`os_default`, `round_robin`, `explicit`, `load_aware`); `template_affinity: false`; `placement_cpu_overcommit: 1024.0`; `template_balance_slack: 0.10`; `session_compute_nodes: []`; Tool-call CPU fields below |
 | `idle_reclaim` | `policy: off` (`off`, `wait`, `gpu`); `scope: tool` (`tool`, `agent_and_tool`); `checkpoint_restore_headroom_mib: 1024`; `gpu_reclaim_min_remaining_seconds: 1.0`; `gpu_signal_max_age_seconds: 5.0`. GPU policy requires `serving_sim`; scope is independent; see the inference options below. |
 | `shared_memory` | `borrow: off` (`off`, `hard`, `pressure`); `borrow_cooldown_seconds: 5`; `return_cooldown_seconds: 5`; `shared_memory_resident_headroom_mib: null` |
-| `checkpoint` | `mechanism: incremental-cow` (`full-copy`, `incremental-cow`); `storage: disk` (`disk`, `warm-only`, `tiered`); `residency: lru` (`lru`, `value`, `next-use`); transfer limits below |
-| `restore` | `prewarm: off` (`off`, `eta`), `prewarm_lead_seconds: 2.0` (positive seconds, restore budget including margin). Requires snapshot reclaim and serving_sim; independent of victim selection and scope. `promotion: off` (`off`, `if_fit`) independently controls whole-lineage COLD-to-WARM relocation before restore. |
+| `checkpoint` | `mechanism: incremental-cow`; `storage: tiered`; `residency: next-use`; transfer limits below |
+| `restore` | `prewarm: off` (`off`, `eta`), `prewarm_lead_seconds: 2.0` (positive seconds, restore budget including margin). Requires snapshot reclaim and serving_sim; independent of victim selection and scope. `promotion: off` is fixed; the managed store controls per-version residency. |
 | `deployment` | `mode: managed` (`managed`, `os-default`); `resident_capacity_accounting: false`; `lifecycle_reservation_scale: 1.0` |
 | `coordination` | `action_selection: context-first` |
 
@@ -458,25 +330,6 @@ The below-LOW routing shortcut is automatic for resident Tools whose sampled
 LOCAL use, nominal claims, new reservation, and headroom fit below LOW. It skips
 pressure routing but retains admission accounting unless the small-call bypass
 also applies.
-
-`execution.idle_page_reclaim` is an optional experimental private-RAM reclaim
-step (`null` disables it). Its fields are `max_mib: 256` (positive MiB written
-per VM), `min_run_kib: 4` (positive 4 KiB-aligned contiguous range), and
-`min_reclaimed_mib: 32` (minimum observed net bytes released by the pair).
-It requires idle reclaim with `agent_and_tool`, incremental-cow, local COLD
-storage and physical memory accounting. `max_mib` must fit the existing
-`checkpoint_restore_headroom_mib`; one page writeback runs across all domains
-at a time. Shared Runtime activity still prevents Runtime reclaim.
-Selection favors the largest contiguous private ranges and packs their backing
-data densely. The available VMA mapping budget bounds the number of ranges;
-an exhausted budget yields no page reclaim and falls through to checkpoint.
-Each idle wait gets at most one attempt; insufficient relief falls through to
-whole-VM checkpoint, and continued pressure can checkpoint an already-reclaimed
-pair. Native failures propagate. No page-heat prediction or read-ahead is implied.
-Rebuild/install the `private-page-reclaim.patch` Shim on an idle host, run
-`clawbox experiment qualify`, and use a new run ID. No guest image rebuild or
-retraining is needed. Qualification checks random/zero RAM, retained VM identity,
-measured relief and subsequent incremental checkpoint/restore.
 
 `mechanisms.shared_memory.shared_memory_resident_headroom_mib` enables
 aggregate-resident WARM accounting. `null` keeps the default conservative rule
@@ -493,31 +346,14 @@ so eligible WARM snapshots can spill to COLD when live growth consumes the
 reserve. Changing it requires a new run ID, but no host apply, image rebuild,
 retraining, or repeated capability qualification.
 
-`checkpoint.residency: next-use` is active only with tiered storage,
-idle reclaim (`wait` or `gpu`, either scope), and
-`inference.backend: serving_sim`. Each valid `response_forecast.remaining_s`
-is reduced by transport age and converted to an absolute monotonic deadline for
-both Runtime and Tool. The deadline carries an independent observation expiry;
-expired predictions cannot rank either a candidate or a victim. With concurrent
-requests, all waits must have valid forecasts; the earliest deadline is used.
-
-If the new checkpoint already fits, WARM admission does not require an
-estimate. Otherwise, only unpinned, non-retained WARM generations with known
-deadlines strictly later than the candidate (`ti > t0`) are eligible. They are
-relocated latest-deadline first until their actual reclaimable allocated bytes
-cover the deficit. Equal, earlier, or missing victim deadlines are never
-guessed; if eligible bytes are insufficient, the candidate is written directly
-to COLD. Physical-safety and restore-expansion spills bypass this comparison.
-Restore promotion is independent of next-use ranking and defaults to `off`.
-With `mechanisms.restore.promotion: if_fit`, the pool makes a no-spill reservation
-for the complete VM snapshot upper bound. Success relocates the complete lineage
-to WARM before Cube connects the VM; failure leaves the mixed/COLD lineage
-unchanged. `if_fit` requires snapshot pause, tiered storage, WARM capacity, both
-roots and qualified native relocation. To reproduce the former next-use restore
-behavior, explicitly select `if_fit`; frozen historical results are not changed.
-Changing either setting
-requires a new run ID, but no retraining or guest-image rebuild; host apply is
-needed only when storage paths/capacity or installed native components change.
+`checkpoint.residency: next-use` is the single managed-store policy. With
+`serving_sim`, valid forecasts provide each object's earliest expected return
+across its owners. Expired or absent forecasts favor SSD without a return-time guarantee. Reclamation favors
+idle objects returning later and checks estimated reclaim plus restore time;
+active native mappings are protected. Replay does not invent
+GPU forecasts. Compression and idle-object SSD demotion are managed
+by the same store. Whole-snapshot restore promotion remains off; restore prepares
+only the bounded sampled hot set and loads other blocks on demand.
 
 `coordination.action_selection: context-first` does not compare borrowing and
 checkpointing with a common cost score. For active Tool admission/progress it
@@ -712,226 +548,114 @@ bin. These are finite-batch metrics, not a maximum sustainable throughput
 estimate. Analysis changes require no new run, host apply, image rebuild, or
 retraining.
 
-### Fixed shared-DRAM base cache
-
-`environment.resources.base_template_cache` is `disabled` by default; `required`
-requires an active, validated cache and incremental-CoW lazy restore. A host/spec
-mismatch fails before VM arrivals. The worker records the prepared cache receipt
-in `shared_memory_pool_initialized`; it does not copy or hash bases per VM.
-
-`experiment base-cache init PLAN.yaml --baseline BASELINE.yaml --workload WORKLOAD.yaml --capacity-mib N
---template ID [--template ID ...]` resolves RAM paths from native XFS catalogs.
-It refuses to overwrite a plan. The Shim is resolved from each template's
-recorded component version; `--vmm-binary` is for nonstandard component roots.
-The global `/usr/local/bin` Shim may differ from the version used by templates.
-`experiment base-cache prepare PLAN.yaml` previews; `--apply` prepares/activates.
-`status` verifies identities; `status --verify-bytes` also checks SHA-256.
-`cleanup` previews owned cache removal; `cleanup --apply` removes it on an idle
-host. Original templates and COLD snapshots are retained.
-`cleanup --config PLAN.yaml` also finds interrupted preparations owned by that
-exact plan; preview before adding `--apply`.
-
-| Plan field | Meaning |
-| --- | --- |
-| `warm_root` | Existing tmpfs root with `noswap` and `mpol=bind:<numa_node>`; run host apply first |
-| `numa_node` | Shared DRAM NUMA node ID |
-| `capacity_mib` | Positive maximum cache data allocation in MiB; part of, not additional to, the experiment WARM budget. Selected RAM files are fully materialized, including zero pages, before arrivals |
-| `vmm_binary` | Actual installed patched Shim file; preparation checks its cache capability and records its identity |
-| `templates` | Explicit template identity to immutable SSD RAM-file path mapping; same-inode aliases share one cached copy |
-
-The native registry is `/run/clawbox/base-cache.json`; cache data is under
-`warm_root/.clawbox-base-cache/`. Both are prepared state, not template storage.
-The cache changes mappings host-wide for selected bases. Select/configure it
-before qualification and keep it fixed until all VMs are gone. Original SSD
-identities remain in lineage, including after WARM checkpoint or COLD spill.
-Source or cache identity changes fail rather than silently weakening the policy.
-Reboot clears the registry; restore the WARM mount and repeat preparation.
-The native update needs a release rebuild/install and a new run ID, but no guest
-image rebuild, predictor retraining, or kernel change.
-For a tested Shim-only change, `sudo bash scripts/install-incremental-cubesandbox.sh
---shim-only BUILT_SHIM INSTALLED_SHIM` atomically replaces the versioned binary
-identified by the plan, preserves a backup and prints the rollback command.
-It refuses live VMs or an active cache and does not restart unrelated services.
-Remove the active cache with `experiment base-cache cleanup` followed by
-`experiment base-cache cleanup --apply` before installation, then repeat
-`experiment base-cache prepare PLAN.yaml --apply` before qualification.
-
-The native guest-agent reconnect fix bounds each restored-VM CONNECT handshake
-to 2 seconds within a 30-second overall retry deadline, with up to 15 attempts
-and 200 ms between attempts. A snapshot clock jump can trigger a 10-second
-guest RCU/NMI diagnostic; the previous 10-second limit could kill a recovering
-guest. Healthy guests continue immediately. Ordinary boot retains its single
-attempt and 10-second deadline; guest RPC deadlines are unchanged. This requires preparing/building
-and installing the host Shim, followed by `launch --force-qualify` and a new run ID;
-it does not require Tool or Runtime template rebuilds, host-plan apply or
-retraining. See [installation](installation.md) for the Shim-only commands.
-`CUBE_SOURCE_DIR=DIR bash deploy/cubesandbox/prepare-semantic-source.sh
---guest-handshake-only` applies only this fix to an existing source that already
-has the guest reconnect patch. Repeat execution is safe; unrelated patches and
-the previous full patch-set stamp are retained. Record the scoped source change
-and installed binary identity separately from the frozen creation baseline.
-
-`build-cubesandbox-release.sh --lifecycle-components --source DIR [--jobs N]`
-builds Cubelet, Shim and cube-runtime using an existing builder image. `N` is
-the positive compiler parallelism, default `1`; this mode needs no guest asset
-bundle. `install-incremental-cubesandbox.sh --lifecycle-components CUBE_SOURCE
-CLAWBOX_DIR WARM_ROOT COLD_ROOT` installs those components and builds/installs
-the Zstd helper on an idle standalone host. It preserves backups and restores
-the previous binaries if installation fails. Finish qualification after startup
-before launching a new run ID; changing these host binaries requires no guest
-image rebuild or predictor retraining.
-An already active Cubelet is kept running when its binary and drop-in settings
-are identical, so a Shim/runtime/helper update does not rebuild the TAP pool.
-
-This mode enables `CLAWBOX_CROSS_TIER_LINEAGE=1` in a Cubelet systemd drop-in,
-retains lazy private mappings and sets the explicit WARM/COLD roots. COLD-to-WARM
-successors reuse managed SSD layers; exclusively owned delta files remain
-compressed. WARM-to-COLD also shares ancestors in place, including managed
-tmpfs layers. Dirty pages supersede inherited ranges, including zero-value
-updates. A COLD successor can therefore depend on WARM and is not protected
-against loss of those tmpfs files.
-Crash rollback remains a separate opt-in with matching API/Master
-and database prerequisites.
-
-`CLAWBOX_CHECKPOINT_LOG` selects aggregate native phase JSONL (default for this
-installer: `/data/log/clawbox-checkpoint-phases.jsonl`); changing it requires a
-Cubelet restart. Per-range logging remains disabled. Compression/decompression
-metrics include `phase_seconds.read`, `codec`, `write` and `sync`, in wall-clock
-seconds. `write` includes sparse-page scanning; `sync` includes final index
-publication for compression. Missing helper timings are `null`. These durations
-are nested within the lifecycle stage, not additional overhead to add again.
-`snapshot_metrics.checkpoint_api_timing` records `pause_rpc` and
-`snapshot_metadata` with Unix/monotonic start and finish timestamps, wall time
-and caller-thread CPU time. Native pause completion is synchronous; the client
-validates the resulting lineage without a second status-poll request.
-Incremental checkpoint/spill lifecycle records also expose
-`lineage_snapshot_id`, `lineage_parent_snapshot_id`, and a compact
-`lineage_layer_map`. Each layer entry carries its backing identity, managed
-layer ID when present, declared range count/bytes, path kind and actual
-`warm`/`cold`/`template`/`external` tier. This reads native metadata only; it
-does not scan RAM or add a per-checkpoint sidecar/fsync.
-For an incremental successor, `transferred_bytes` and `dirty_bytes` count
-newly dirty bytes. Shared ancestor layers on either tier do not count as
-transferred. A missing parent or invalidated dirty history still requires a
-full base.
-
-For peer local-SSD restore, `build-cubesandbox-release.sh --peer-components`
-builds API/Master/Cubelet, but does not build or install the required Shim.
-The matching Shim must permit `fadvise64` in its VMM seccomp filter for direct
-COLD checkpoints. Build it from the same prepared source with:
-
-```bash
-(
-  cd "$CUBE_SOURCE_DIR"
-  make builder-run BUILDER_CMD='cd /workspace/CubeShim && cargo build --release --locked --bin containerd-shim-cube-rs'
-)
-```
-
-Then install peer components before the Shim-only replacement so the peer
-backup contains the original complete component set. The built Shim is
-`$CUBE_SOURCE_DIR/CubeShim/target/release/containerd-shim-cube-rs`; the standard
-release's installed path is
-`/data/cubelet/root/component_versions/cube-shim/v0.7.0-clawbox-standalone/bin/containerd-shim-cube-rs`.
-The [installation sequence](installation.md#add-two-local-ssd-storage-domains)
-provides the ordered commands and full rollback. A full fresh release build
-already includes this Shim. These host changes require renewed qualification
-and a new run ID, not guest-template rebuilding or predictor retraining.
-
 ### Snapshot and lifecycle limits
 
-Fields are under `mechanisms.checkpoint`:
+`mechanisms.checkpoint` supports one policy: `mechanism: incremental-cow`,
+`storage: tiered`, `residency: next-use`. `restore.promotion` is `off`;
+placement belongs to the managed store. Native checkpoint paths are SSD staging
+metadata and do not describe all ancestor placements. Object events report the
+actual raw/compressed DRAM or SSD representation. Old whole-layer codecs and
+`execution.snapshot_page_management` are no longer supported.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `pool_transfer_concurrency` | 1 | Shared limit on concurrent Cube lifecycle operations |
-| `snapshot_transfer_concurrency` | `null` | Optional smaller checkpoint/restore/spill limit; defaults to the shared limit and cannot exceed it |
-| `pool_transfer_timeout_seconds` | 120 | Seconds to acquire an operation slot |
+| `pool_transfer_concurrency` | 1 | Shared limit on Cube lifecycle operations |
+| `snapshot_transfer_concurrency` | null | Smaller checkpoint/spill limit; demand restore uses only the shared lifecycle limit, and this value cannot exceed it |
+| `pool_transfer_timeout_seconds` | 120 | Operation-slot timeout in seconds |
 
-WARM and live borrowing share one capacity. Pre-existing shared-node occupancy
-is measured and withheld from new reservations. `warm-only` has no disk fallback;
-`tiered` can use COLD or spill eligible WARM snapshots. Incremental CoW uses lazy
-restore. These snapshot choices take effect when idle reclaim is enabled.
-
-With the current native build and `CLAWBOX_CROSS_TIER_LINEAGE=1` (enabled by the
-lifecycle installer), incremental inheritance shares ancestor layers in both
-directions. A COLD successor retains references to needed WARM ancestors; it
-does not copy them to SSD for durability. Its tier names the new snapshot's
-destination, not the placement or persistence of its complete dependency chain.
-Losing WARM data invalidates every dependent snapshot, including COLD ones.
-`managed_warm_bytes` reports WARM ancestor allocation not already charged through
-a WARM generation, deduplicated by device/inode. It remains in `committed_bytes`
-until native GC releases pages or removes the files; ordinary pool observations
-refresh physical allocation at most once per second. Such ancestors cannot be evicted
-independently by the generation-level spill policy.
-To use this behavior, rebuild/install the lifecycle components using the guide,
-update ClawBox, and use a new run ID with fresh qualification. No guest image
-rebuild, kernel change, or predictor retraining is required.
-
-Checkpoint cleanup computes the union of referenced page ranges across both
-tiers, including retained rollback records and the source checkpoint of a live
-restored VM. It punches holes only in unreferenced pages of shared raw files;
-when a managed file has no references, it removes that file. Immutable templates
-are excluded. Pending publications and unknown hardlinks retain data until their
-ownership is resolved. The filesystem must support `SEEK_DATA`/`SEEK_HOLE` and
-hole punching (the supported tmpfs and XFS storage paths do).
-
-Cleanup is the trigger: there is no background timer or per-write reference
-counter. The default collection grace is zero. The existing Cubelet environment
-variable `CLAWBOX_MANAGED_LAYER_GC_GRACE_SECONDS` accepts nonnegative seconds and
-delays whole-file deletion only, not reclamation inside retained files; changing
-it requires a Cubelet restart. A failed explicit cleanup returns an error;
-automatic predecessor cleanup remains best-effort and may defer reclamation to
-a later cleanup. Publishing checkpoint references and collecting pages use the
-same ordered filesystem locks. Scanning all checkpoint metadata while holding
-those locks can delay publication as checkpoint/range counts grow. Reclamation
-skips already sparse holes and never copies retained page contents. Compression
-container reuse is invalidated when the decoded raw file changes.
-
-Page-local snapshot compression is configured under `environment.resources`,
-because it is fixed for every arm in one run:
+Under `environment.resources.managed_snapshot`:
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `snapshot_compression` | `zstd-page` | Skips 1 MiB chunks reported entirely as holes by the filesystem and stores every remaining chunk as an independent Zstd level 1 frame, including allocated all-zero data; `none` explicitly selects an uncompressed baseline |
-| `snapshot_compression_binary` | `/usr/local/bin/clawbox-zstd-page-snapshot` | Absolute path of the native helper installed by the host setup instructions |
+| `library` | `/usr/local/lib/clawbox/libclawbox-snapshot.so` | Native codec and per-VM private missing-page handler |
+| `access_max_windows` | 1 | Maximum background Tool observation tasks across the run, integer 1-64. At capacity, execute without sampling, record `snapshot_tool_access_skipped`, and retry sampling at the next window. Bounds physical tracking work and contention; coverage is partial. Requires qualification and a new run ID; no image rebuild or retraining. |
+| `access_window_seconds` | 0.1 | Maximum observation duration after arming, in seconds, > 0 and <= 10. Release the slot at Tool completion or this deadline. Long calls are sampled for a bounded interval; late arming is discarded. Requires qualification and a new run ID, no host apply, image rebuild or retraining. |
+| `metrics_interval_seconds` | 5 | Positive interval in seconds between backing-residency observations. Reports allocated and cached bytes and active-reader retention; larger values reduce monitoring work. Requires a new run ID; no host apply, image rebuild or retraining. |
+| `placement_interval_seconds` | 1 | Positive interval in seconds between background placement checks, coalescing forecast updates and expiring stale forecasts. Promotion respects HIGH to avoid repeated promotion/eviction. Requires qualification and a new run ID; no host apply, image rebuild or retraining. |
+| `access_sample_pages` | 4096 | Maximum guest addresses per Tool sample, positive integer. Stable, evenly spaced addresses are selected before pagemap reads, so pagemap and physical-page tracking work are both bounded by this value. |
+| `access_sample_every` | 8 | Sample first eligible Tool window after creation/restore, then every N eligible windows; retain last 3 valid samples |
+| `hot_prefetch_mib` | 64 | Maximum selected 4 KiB pages materialized per restore, ranked by sampled access frequency; decoding uses 64 KiB blocks and private pages use VM memory |
+| `local_compressed_mib` | 256 | Reserved local compressed capacity per compute node, subtracted from VM admission budgets; 0 disables this tier |
+| `local_root` | `/dev/shm` | tmpfs parent for per-node, experiment-owned compressed objects |
+| `shared_high`, `shared_low` | 0.9, 0.75 | Shared snapshot pressure/reclamation fractions; 0 < LOW < HIGH < 1 |
+| `reclaim_mib_per_second` | 1024 | Initial reclamation bandwidth estimate for deadline feasibility, not a measured value |
+| `ssd_restore_mib_per_second` | 512 | Conservative restore bandwidth prior applied to sparse data-block bytes, not the full address space; not a measured value |
 
-Build the standard helper once per installed ClawBox native-helper revision on
-a host that provides `libzstd.so.1`:
+`snapshot_compression` is `block-zstd`: independent checksummed 64 KiB Zstd-1
+blocks, raw blocks when compression saves no space, and explicit zero blocks.
+Original templates are never converted. Disk-backed private objects require
+aligned `O_DIRECT` for packing, copying and restore; tmpfs tiers use ordinary
+memory-file I/O. After durable SSD publication the controller additionally issues
+targeted `POSIX_FADV_DONTNEED`, without changing global cache limits. Qualification
+checks COLD residency with `mincore` before and after restore. Native restore writes
+private anonymous VM pages charged to compute-node running memory.
 
-```bash
-sudo bash scripts/build-zstd-page-snapshot.sh /usr/local/bin/clawbox-zstd-page-snapshot
-```
+Checkpoint completes at durable native-lineage publication. Managed block encoding
+uses one background worker only when a fresh next-use forecast leaves enough time
+for the initial 180-second service estimate or the recent successful p90, and the
+worker is idle. Unknown, stale, near-use and busy cases record
+`snapshot_lineage_encode_skipped` and retain the durable raw SSD increment instead
+of queueing work. Restore waits only when accepted encoding is already running.
+The native codec controller still allows four independent foreground or placement
+operations. The source layer is tagged and its redundant raw blocks released only
+after the managed object is complete.
 
-WARM and COLD use the same format and parameters. ClawBox restores Cube's native
-sparse files before resume. WARM-to-COLD relocation decodes owned layers directly
-on COLD and publishes them through the native catalog before retiring WARM;
-it needs no WARM expansion reservation. Install the matching Cubelet with
-`scripts/install-incremental-cubesandbox.sh` on an idle host before running this
-version. The configured compression helper path is saved in each snapshot and
-must be executable by Cubelet. ClawBox does not compress external template
-layers or an inode with references outside the snapshot. Compression changes need
-a new run ID and fresh qualification, but no VM image rebuild or KB retraining.
-Allocated all-zero chunks count as `zstd_chunks`; `hole_chunks` counts skipped
-filesystem holes. Decompression still omits zero-page writes to retain sparsity.
-WARM allocated-byte savings are released tmpfs DRAM while parked;
-COLD allocated-byte savings are disk savings only. Pool admission reserves the
-conservative native allocation, then charges committed compressed allocation;
-WARM restore separately reserves the additional raw expansion space.
-For `checkpoint.storage: tiered`, reservation first spills eligible WARM victims;
-if that cannot provide space, the still-paused target moves to COLD and restores
-the relocated raw layers without recompressing them. Its WARM charge is removed
-only after successful native relocation and
-file-removal verification. Relocation errors remain failures. `warm-only`, or
-a lifecycle without a configured COLD root, retains the bounded WARM capacity
-wait instead. The restore timing records `snapshot_restore_spill_s` and
-`storage_observations.warm_expansion_fallback` when this path is used. Updating
-this host logic needs fresh qualification and a new run ID; it does not require
-host apply, a guest template rebuild or retraining when the matching native
-relocation support above is already installed.
-Qualification receipts must contain successful demand-fallback evidence for
-every tested template and compute node; an older background-spill-only receipt
-does not cover this path. Optional peer-storage and page-preparation studies
-retain their dedicated qualification probes.
+Shared snapshots, external occupancy, codec workspace (up to 16 MiB per operation
+and 64 MiB for the fixed four-operation controller limit, together capped at one
+quarter of capacity), pending allocations and borrowing use one budget. Local
+compressed capacity is reserved per compute node. Running readers pin snapshot
+sources; pressure reclaims only unpinned idle storage, ordered by return forecast
+and transfer/restore feasibility. Unknown and distant returns favor SSD. An SSD
+object becomes eligible for memory only when its promotion-plus-restore estimate
+reaches the return deadline. Promotion is skipped when its uncached SSD read time
+is no greater than the full-object copy time. Capacity failures propagate; this
+policy never reclaims executing VM pages.
+
+Publication tries bounded memory output directly. Same-encoding tier moves copy
+compressed bytes. Admission can replace later-use objects below HIGH; forecast
+changes trigger background placement, and expiry removes stale deadline protection.
+Versioned forecasts survive concurrent snapshot commits. Borrow candidates include
+potentially reclaimable backing, with actual leases, deadlines and capacity checked
+again at reservation. Explicit placement operations use up to four codec/storage
+slots, while accepted new lineages use one background encoder. Native checkpoint
+writes preempt that encoder at 64 KiB block boundaries; it resumes after all active
+checkpoint calls finish. The same object remains mutually exclusive, placement
+decisions are serialized, and shutdown waits for in-flight publication. Short
+metadata locks protect ownership and capacity accounting without covering
+compression or SSD I/O.
+`snapshot_operation_queue.wait_seconds` records codec-slot wait and recent contention
+contributes to the feasibility estimate. `snapshot_lineage_encode_ready` separates
+startup `queue_seconds`, actual encoding `service_seconds`, and total `total_seconds`.
+`snapshot_lineage_encode_skipped` records why raw staging was retained;
+`snapshot_lineage_encode_wait.wait_seconds` measures accepted work that was not
+hidden before restore or cleanup. Native library updates require rebuilding
+and installing the matching library through the host workflow and qualification;
+these changes do not require guest image rebuilds or retraining.
+
+Background sampling never delays tools. Late, stale or failed samples are skipped
+and recorded; the previous valid profile remains. `candidate_pages` is the mapped
+guest-page population, `sampled_address_pages` is the preselected address count,
+and `sampled_present_pages` is the resident subset observed in pagemap. Native code
+resolves hot ranges through lineage and fills them before resume. Encoded
+increments are decoded; unencoded private increments use the same direct-I/O
+userfaultfd pager without a compression step. Original template mappings remain
+on the normal shared file path.
+`snapshot_access_coverage` reports cumulative Tool calls, attempted windows, valid
+samples, interval/capacity skips, time-bounded samples, discards and failures. Sample
+coverage uses windows as its denominator, not overlapping Tool call count.
+`snapshot_storage_usage` separates shared/local allocated backing, SSD allocation,
+unexpected SSD page-cache residency, pinned subsets and workspace reservation. Pinned bytes
+are subsets, not additional allocations. VM cgroup residency is separate. The
+shared peak includes managed shared storage and workspace; it does not include
+host cache outside the VM cgroup. Use physical NUMA free-memory samples when
+interpreting total DRAM consumption. Sampling SSD residency does not fault in data.
+
+Requires 4 KiB host pages, root page-idle/pagemap access, permitted userfaultfd,
+libnuma/libzstd, explicit NUMA nodes, tmpfs memory roots and a disk cold root.
+Install the matching native library and versioned Shim together, then qualify
+with a new run ID. No guest template rebuild or retraining is required. Layout
+changes need host apply; policy changes need qualification and a new run ID.
+Cleanup follows VM destruction and preserves original templates and past results.
 
 ## Prediction and evidence
 
@@ -1066,22 +790,9 @@ Fields below are under baseline `execution` except the rows explicitly prefixed
 | `prediction_record_detail` | `compact` | `compact` retains prediction point values, source/fallback, reservation, actual/error/coverage, telemetry validity, identities, and hashes of the omitted full model structures. `all` retains repeated backend models and Runtime metadata. |
 | `memory_log_interval_seconds` | 10 | Interval for writing host resource/queue trend snapshots to the event stream. It does not change the 0.2-second internal sampler, peak calculation, or admission/watermark control. |
 | `model_request_content_retention` | `failures` | `failures` keeps compact successful Model Gateway records and exact request/response content only for incomplete, errored, non-200, or undelivered requests. `all` retains exact content for every request for a full-audit run. The setting changes result retention only; use a new run ID. It requires no host apply, image rebuild, or retraining. |
-| `snapshot_page_profile` | `null` | Linux-only, root-only page-idle profiling for explicitly listed `case_ids`; keep disabled in throughput runs. `roles` selects Runtime and/or Tool, `interval_seconds` is the sampling-window width, and `max_windows_per_generation` is at most 65535. The metric is windows in which a present 4 KiB GPA page was referenced, not memory-instruction count. Exact per-page counts are compressed under `page-access/`; aggregate window records remain small. Requires `CONFIG_IDLE_PAGE_TRACKING=y`, readable `/proc/<pid>/pagemap`, incremental-COW lazy restore, and a new run ID; no image rebuild or retraining. |
-| `snapshot_page_profile.force_model_wait_checkpoints` | `false` | Profiling-only control that checkpoints the selected single-session case at real simulator-backed model waits through the ordinary pair lifecycle. `checkpoint_tiers` supplies the finite per-generation `warm`/`cold` sequence; after it is exhausted, only normal policy checkpoints remain. This changes snapshot timing and is not throughput evidence. |
-| `snapshot_checkpoint_gate` | `null` | Evaluation-only matched-mechanism gate. `case_ids` selects workload cases and `checkpoint_tiers` supplies one finite WARM/COLD destination per generation. At each selected case's real model-wait boundary, both Runtime and Tool are checkpointed through the ordinary pair lifecycle. Use the identical value in control and preparation arms so checkpoint/restore populations match; this intentionally changes workload timing and proves only the isolated source of benefit, not production-policy throughput. Requires `serving_sim`, `agent_and_tool` snapshot pause, incremental-CoW, and a new run ID. |
-| `snapshot_page_management` | `null` | Optional COLD snapshot preparation. `mode: gpu_event` preserves event-only submission using `trigger_event` (`queued`, `prefill_start`, default `prefill_start`). `mode: state_driven` latches accepted role boundaries and rechecks after checkpoint commit; each role/request/generation submits at most once. Requires serving_sim, snapshot pause and tiered/COLD incremental-COW storage. Wait/GPU reclaim, either scope, and compressed/uncompressed storage are supported. A new run ID is required; no image rebuild or host apply. |
-| `snapshot_page_management.runtime_trigger_event`, `.tool_trigger_event` | `prefill_start`, `first_token` | Used only in `state_driven` mode. Both accept `queued`, `prefill_start`, `first_token`; Tool also accepts `disabled`. These are actual phase boundaries, not response ETAs. A boundary remains latched while its model wait is active. Model completion, selected full-VM prewarm and session cleanup cancel preparation; Tool admission also cancels Tool preparation. |
-| `snapshot_page_management.candidate_source` | `shared_lineage` | `shared_lineage` uses authoritative ranges (page-cache backend batches shared waiters per byte). `restore_resident` learns a post-restore present-PTE footprint for each VM lifecycle, reuses it across that VM's generations, and selects authoritative guest blocks from the current generation. Unobserved VMs bootstrap from lineage; unrelated VMs never inherit a GPA footprint merely because they share a template. Presence is a footprint estimate, not access frequency; overwritten ancestor pages are excluded. |
-| `snapshot_page_management.backend` | `page_cache` | `page_cache` performs bounded reads into Linux page cache. `warm_blocks` creates immutable tmpfs block copies and maps them privately during native restore. COLD lineage stays authoritative, including for subsequent dirty checkpoints. Requires explicit COLD checkpoint destination (`checkpoint.storage: disk`), `restore.promotion: off`, a configured 4 KiB-page Linux WARM NUMA tmpfs with `noswap`, and the patched native Shim. Rebuild/install the Shim once; no guest image rebuild or retraining. New run ID required. |
-| `snapshot_page_management.warm_cache_mib`, `.warm_cache_vmm_binary` | 1024 MiB, `null` | `warm_blocks` requires the explicit installed Shim path with capability `CLAWBOX_WARM_BLOCKS_V1`. Cache capacity is reserved from the existing shared pool, including preexisting occupancy; it reduces borrowing headroom. Actual copied bytes are bounded by this capacity. Copies are shared by immutable source identity/offset and use LRU when unpinned. Prepared/running VM copies remain pinned until checkpoint destroys the mappings or VM cleanup succeeds. A full pinned cache skips preparation; it does not discard authoritative state. |
-| `snapshot_page_management.observe_after_seconds` | 1 second | With `restore_resident`, schedule one pagemap observation after native restore. Records actual delay, present pages, pagemap bytes and thread CPU time. Copy-mode restore has no file-backed footprint and is explicitly reported as skipped. This is not continuous page-idle profiling. |
-| `snapshot_page_management.prefetch_merge_kib` | `null` (disabled) | For `page_cache` + `restore_resident`, intersect the observed GPA footprint with current authoritative ownership before generating candidates, then merge selected contiguous ranges into reads up to this KiB limit. Without a VM footprint, skip speculative reads (`working_set_unobserved`) and learn after demand restore. Observed VMs do not fill spare budget with unobserved addresses. Adds no unselected pages. Must be a multiple of 4, at least `candidate_chunk_kib`, at most 4096 KiB and within `max_inflight_mib`. Never crosses backing ownership, file-offset or GPA gaps. `max_ranges_per_vm` still limits the selected candidates before merging; `prepared_io_range_count` reports completed preparation ranges after merging, not physical SSD requests. Needs a new run ID and qualification; no host apply, image rebuild or retraining. |
-| `snapshot_page_management.expansion_budget_mib` | 1024 | Arm-wide allowance for newly prepared expanded files, using compressed-manifest `decompression_allocated_bytes`, held until demand/cancellation or model-wait end. Insufficient allowance skips preparation without waiting under the snapshot lock. This is separate from bounded prefetch reads and is not a hard Linux page-cache residency limit. Whole-layer decompression remains non-preemptible; no page-selective decompression is implemented. |
-| `snapshot_page_management.prefetch_budget_mib` | required | Arm-wide concurrent preparation budget and upper bound for `max_inflight_mib`. `per_vm_prefetch_mib` defaults to 32 MiB; `max_inflight_mib` to 128 MiB; `io_workers` to 2; `candidate_chunk_kib` to 128 KiB; `batch_window_milliseconds` to 25 ms; `prefetch_bandwidth_mib_s` to 256 MiB/s; `max_ranges_per_vm` to 512; and `signal_max_age_seconds` to 5 seconds. The worker emits one aggregate record per VM/request with batch waiters, authoritative/stale-version bytes, selected/covered bytes, leader-only physical read bytes, expansion time, cancellation, and errors. |
 
-Prefetch `physical_read_bytes` counts deduplicated application reads, including
-page-cache hits; it does not measure SSD block-device traffic. Linux owns cache
-replacement. Include cache charges in the same total memory budget across arms.
+Snapshot hot-page preparation is controlled by
+`environment.resources.managed_snapshot`; see the snapshot limits above.
 
 Creation retry uses backoff and releases lifecycle slots while waiting. Ambiguous
 HTTP failures use ownership reconciliation rather than blindly creating another

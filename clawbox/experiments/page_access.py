@@ -152,6 +152,7 @@ def _lineage_layout(
         declared_tier = raw_layer.get("tier")
         tier = (declared_tier if isinstance(declared_tier, str)
                 else _path_tier(path, warm_root=warm_root, cold_root=cold_root))
+        stat, ranges = managed_mapping(path, ranges, stat)
         result[(stat.st_dev, stat.st_ino)] = (index, str(raw_layer["name"]), tier, ranges)
     cache_manifest = Path(str(snapshot) + ".warm-cache.json")
     if cache_manifest.exists():
@@ -165,6 +166,13 @@ def _lineage_layout(
     if not result:
         raise RuntimeError(f"snapshot page profiling found no lineage layers in {sidecar}")
     return result
+
+
+def managed_mapping(path, ranges, stat):
+    """Translate logical source offsets to the actual managed RAM mapping."""
+    # Managed private increments are anonymous; discover_virtual_ranges uses
+    # the VMM's exact published translations. Original file mappings stay intact.
+    return stat, ranges
 
 
 def _intersections(
@@ -204,8 +212,10 @@ def _intersections(
 def discover_virtual_ranges(
     *, cgroup: Path, snapshot: Path, proc_root: Path = Path("/proc"),
     warm_root: Path | None = None, cold_root: Path | None = None,
+    layout=None,
 ) -> tuple[list[_VirtualRange], list[int]]:
-    layout = _lineage_layout(snapshot, warm_root=warm_root, cold_root=cold_root)
+    if layout is None:
+        layout = _lineage_layout(snapshot, warm_root=warm_root, cold_root=cold_root)
     starts_by_inode = {key: [item.file_offset for item in value[3]] for key, value in layout.items()}
     try:
         pids = sorted({int(value) for value in (cgroup / "cgroup.procs").read_text().split()})
@@ -231,6 +241,24 @@ def discover_virtual_ranges(
             if selected:
                 matched = True
                 found.extend(selected)
+        config = Path('/run/clawbox-snapshot-store.json')
+        if config.exists():
+            registry = Path(json.loads(config.read_text())['registry'])
+            mappings = registry/f'vm-{pid}.json'
+            if mappings.exists():
+                for item in json.loads(mappings.read_text()):
+                    stat = Path(item['source']).stat()
+                    layer = layout.get((stat.st_dev, stat.st_ino))
+                    if layer is None:
+                        continue
+                    index, name, tier, ranges = layer
+                    # Reuse file-offset intersection math for native anonymous ranges.
+                    entry = _MapEntry(item['hva'], item['hva']+item['length'],
+                                      item['offset'], stat.st_dev, stat.st_ino, str(item['source']))
+                    selected = list(_intersections(entry, pid=pid, layer_index=index,
+                        layer_name=name, layer_tier=tier, ranges=ranges))
+                    found.extend(selected)
+                    matched |= bool(selected)
         if matched:
             live_pids.append(pid)
     page_size = os.sysconf("SC_PAGE_SIZE")

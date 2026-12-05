@@ -113,11 +113,11 @@ def test_incremental_snapshot_is_default() -> None:
     resources = ResourcesSpec(target_node="node-a", pool_memory_budget_mib=8192,
                               emergency_free_memory_mib=512)
     assert resources.snapshot_mechanism == "incremental-cow"
-    assert resources.snapshot_compression == "zstd-page"
-    assert resources.snapshot_compression_binary == (
-        "/usr/local/bin/clawbox-zstd-page-snapshot"
-    )
-    assert resources.model_copy(update={"snapshot_mechanism": "full-copy"}).snapshot_mechanism == "full-copy"
+    assert resources.snapshot_compression == "block-zstd"
+    assert resources.managed_snapshot.library == '/usr/local/lib/clawbox/libclawbox-snapshot.so'
+    assert resources.managed_snapshot.access_max_windows == 1
+    assert resources.managed_snapshot.access_sample_pages == 4096
+    assert not hasattr(resources.managed_snapshot, "template_cache_root")
 
 
 def test_shared_memory_watermarks_are_ordered_and_use_half_pool() -> None:
@@ -152,7 +152,7 @@ def test_shared_memory_watermarks_are_ordered_and_use_half_pool() -> None:
         resources.__class__.model_validate(
             resources.model_dump() | {"shared_memory_borrow_limit_mib": 131073}
         )
-    with pytest.raises(ValidationError, match="not warm-only"):
+    with pytest.raises(ValidationError, match="tiered"):
         resources.__class__.model_validate(
             resources.model_dump() | {
                 "snapshot_storage": "warm-only",
@@ -368,7 +368,8 @@ def test_incremental_reclamation_requires_cold_destination(root) -> None:
     with pytest.raises(ValidationError, match="incremental-cow reclamation requires"):
         ExperimentSpec.model_validate(raw)
     raw["resources"]["snapshot_mechanism"] = "full-copy"
-    assert ExperimentSpec.model_validate(raw).resources.snapshot_mechanism == "full-copy"
+    with pytest.raises(ValidationError, match="incremental-cow"):
+        ExperimentSpec.model_validate(raw)
 
 
 def test_policy_drain_reports_already_completed_failure() -> None:

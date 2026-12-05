@@ -81,16 +81,16 @@ IdleReclaim = subset('IdleReclaim', ResourcesSpec, RESOURCE_FIELDS['idle_reclaim
 SharedMemory = subset('SharedMemory', ResourcesSpec, RESOURCE_FIELDS['shared_memory'],
                       borrow=(Literal['off', 'hard', 'pressure'], 'off'))
 Checkpoint = subset('Checkpoint', ResourcesSpec, RESOURCE_FIELDS['checkpoint'],
-                    mechanism=(Literal['full-copy', 'incremental-cow'], 'incremental-cow'),
-                    storage=(Literal['disk', 'warm-only', 'tiered'], 'disk'),
-                    residency=(Literal['lru', 'value', 'next-use'], 'lru'))
+                    mechanism=(Literal['incremental-cow'], 'incremental-cow'),
+                    storage=(Literal['tiered'], 'tiered'),
+                    residency=(Literal['next-use'], 'next-use'))
 
 
 class Restore(StrictFrozenModel):
     prewarm: Literal['off', 'eta'] = 'off'
     prewarm_lead_seconds: float = Field(default=2., gt=0, allow_inf_nan=False)
     timing: SnapshotTimingSpec | None = None
-    promotion: Literal['off', 'if_fit'] = 'off'
+    promotion: Literal['off'] = 'off'
 
 
 class Deployment(StrictFrozenModel):
@@ -240,11 +240,6 @@ def lower_arm(design, name, m):
         raise ValueError(
             f"{name}: {ck['residency']} residency requires idle reclaim and tiered storage"
         )
-    if snapshots and ck['residency'] == 'next-use' and (
-            design.inference.backend.value != 'serving_sim'):
-        raise ValueError(
-            f'{name}: next-use residency requires serving_sim signals and idle reclaim'
-        )
     if snapshots and ck['storage'] != 'disk' and (not r['warm_memory_capacity_mib'] or not r['warm_snapshot_root']):
         raise ValueError(f'{name}: WARM storage requires configured pool capacity and path')
     peer_storage = (r.get('snapshot_scheduling_storage') or {}).get('topology') == 'peer-local-ssd'
@@ -266,12 +261,8 @@ def lower_arm(design, name, m):
     r['snapshot_mechanism'] = ck['mechanism']
     # This internal flag retains WARM accounting; it is not a backend loading switch.
     r['lazy_restore'] = True
-    r['snapshot_storage'] = 'warm-only' if ck['storage'] == 'warm-only' else 'tiered'
-    r['snapshot_destination'] = 'cold' if ck['storage'] == 'disk' else 'warm'
-    if not snapshots:
-        # Preserve declared checkpoint settings in mechanisms, but do not let
-        # unused storage/encoding prerequisites constrain a resident control.
-        r.update(snapshot_storage='tiered', snapshot_destination='cold')
+    r['snapshot_storage'] = 'tiered'
+    r['snapshot_destination'] = 'auto'
     # Inactive operations do not remove the common physical shared-pool
     # boundary. Existing charged shared-node pages can outlive a prior VM;
     # treating the pool as zero makes a resident arm fail on those pages.
@@ -307,10 +298,10 @@ def lower_arm(design, name, m):
              runtime_checkpoint=idle['runtime_checkpoint'],
              snapshot_victim_order=idle['order'],
              snapshot_timing=m['restore']['timing'],
-             gpu_signals=design.execution.snapshot_page_management is not None,
+             gpu_signals=False,
              template_aware_placement=pl['template_affinity'],
              snapshot_aware_residency=snapshots and ck['residency'] == 'value',
-             snapshot_next_use_residency=snapshots and ck['residency'] == 'next-use',
+             snapshot_next_use_residency=snapshots and design.inference.backend == 'serving_sim',
              snapshot_restore_promotion=m['restore']['promotion'],
              mechanisms=m, resource_overrides=r,
              execution_overrides={key: x[key] for key in (*PLACEMENT_FIELDS, 'placement_policy')})
@@ -319,6 +310,11 @@ def lower_arm(design, name, m):
 
 def compile_design(raw):
     d = Design.model_validate(raw)
+    for name in ('snapshot_branching', 'snapshot_page_profile', 'snapshot_checkpoint_gate', 'idle_page_reclaim'):
+        if getattr(d.execution, name) is not None:
+            raise ValueError(f'{name} is incompatible with managed snapshots; remove the old study setting')
+    if d.environment.resources.snapshot_scheduling_storage is not None:
+        raise ValueError('snapshot_scheduling_storage is incompatible with managed snapshots; use warm_snapshot_root and cold_snapshot_root')
     # Validate the physical environment before any arm disables borrowing or
     # removes NUMA placement. Also fill aggregate capacities from compute_nodes
     # before calculating the common physical cgroup limit.

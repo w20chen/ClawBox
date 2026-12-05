@@ -1,0 +1,1114 @@
+"""Idle snapshot placement. Python never handles VM page faults.
+
+Only private checkpoint increments are managed. Original template pages remain
+on the native mapping path. Restores allocate private local VM memory in C.
+"""
+from __future__ import annotations
+
+from collections import deque
+from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
+import ctypes as C
+from dataclasses import dataclass, asdict, replace
+from threading import BoundedSemaphore, Condition, RLock, Event, Thread, local
+import json
+import os
+from pathlib import Path
+import subprocess
+import time
+import uuid
+
+BLOCK = 65536
+ALIGN = 4096
+CODEC_CONCURRENCY = 4
+# Native checkpoint writes are foreground work.  One background lineage
+# encoder preserves profitable compaction without letting a checkpoint wave
+# compete with four simultaneous full-memory scans and SSD writers. Work is
+# skipped instead of queued when the encoder or predicted idle window is short.
+BACKGROUND_ENCODE_CONCURRENCY = 1
+INITIAL_BACKGROUND_ENCODE_SECONDS = 180.0
+CONFIG_PATH = Path('/run/clawbox-snapshot-store.json')
+
+
+def reserve_local_budget(resources):
+    """Carve out host-owned compressed memory from VM admission budgets."""
+    reserve = resources.managed_snapshot.local_compressed_mib
+    nodes = resources.compute_nodes
+    total = reserve * max(1, len(nodes))
+    updates = {}
+    for name in ('pool_memory_budget_mib', 'local_memory_capacity_mib',
+                 'local_memory_low_watermark_mib', 'local_memory_high_watermark_mib'):
+        value = getattr(resources, name)
+        if value is not None:
+            if value <= total:
+                raise ValueError('local_compressed_mib leaves no VM admission capacity')
+            updates[name] = value-total
+    if nodes:
+        updated = []
+        for node in nodes:
+            fields = {name: getattr(node, name)-reserve for name in
+                      ('memory_capacity_mib', 'low_watermark_mib', 'high_watermark_mib')}
+            if min(fields.values()) <= 0:
+                raise ValueError('local_compressed_mib exceeds a compute node budget')
+            updated.append(node.model_copy(update=fields))
+        updates['compute_nodes'] = tuple(updated)
+    return resources.model_copy(update=updates)
+
+
+def allocated(path):
+    try:
+        return os.stat(path).st_blocks * 512
+    except FileNotFoundError:
+        return 0
+
+
+def increment_bytes(path):
+    """Bytes in 64 KiB blocks intersecting sparse data, including a short tail."""
+    import errno
+    size, covered, total = path.stat().st_size, 0, 0
+    with path.open('rb', buffering=0) as stream:
+        offset = 0
+        while offset < size:
+            try:
+                start = os.lseek(stream.fileno(), offset, os.SEEK_DATA)
+            except OSError as exc:
+                if exc.errno == errno.ENXIO:
+                    break
+                raise
+            end = min(size, os.lseek(stream.fileno(), start, os.SEEK_HOLE))
+            first, last = start//BLOCK*BLOCK, min(size, (end+BLOCK-1)//BLOCK*BLOCK)
+            total += max(0, last-max(covered, first))
+            covered, offset = last, end
+    return total
+
+
+def index_bytes(size):
+    return ALIGN+((size+BLOCK-1)//BLOCK*24+ALIGN-1)//ALIGN*ALIGN
+
+
+def file_resident_bytes(path):
+    """Observe cached file pages without reading/faulting their contents."""
+    import mmap
+    size = Path(path).stat().st_size
+    if not size:
+        return 0
+    with open(path, 'rb') as stream, mmap.mmap(stream.fileno(), size,
+            flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ | mmap.PROT_WRITE) as view:
+        # Bound monitoring workspace even for very large SSD objects.
+        chunk = 64*1024**2
+        present = (C.c_ubyte*(chunk//ALIGN))()
+        address = C.addressof(C.c_char.from_buffer(view))
+        lib = C.CDLL(None, use_errno=True)
+        lib.mincore.argtypes = [C.c_void_p, C.c_size_t, C.c_void_p]
+        total = 0
+        for offset in range(0, size, chunk):
+            length = min(chunk, size-offset)
+            if lib.mincore(address+offset, length, present):
+                raise OSError(C.get_errno(), 'snapshot cache residency')
+            total += sum(present[index] & 1 for index in range((length+ALIGN-1)//ALIGN))*ALIGN
+        return total
+
+
+def release_file_cache(path):
+    """Release clean cache for one owned SSD object after durable publication."""
+    if not hasattr(os, 'posix_fadvise'):
+        return
+    with open(path, 'rb', buffering=0) as stream:
+        os.fsync(stream.fileno())
+        os.posix_fadvise(stream.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+
+
+def atomic_json(path: Path, value):
+    temporary = path.with_name(path.name + '.pending')
+    with temporary.open('w', encoding='utf-8') as stream:
+        json.dump(value, stream, sort_keys=True)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+
+
+def source_key(path: Path):
+    try:
+        return os.getxattr(path, 'user.clawbox.object').decode('ascii')
+    except OSError as exc:
+        import errno
+        if exc.errno != errno.ENODATA:
+            raise
+    stat = path.stat()
+    return f'{stat.st_dev:x}-{stat.st_ino:x}-{stat.st_size:x}-{stat.st_mtime_ns//10**9:x}-{stat.st_mtime_ns%10**9:x}'
+
+
+@lru_cache(maxsize=1)
+def _numa_library():
+    return C.CDLL('libnuma.so.1', use_errno=True)
+
+
+@contextmanager
+def bind_memory(node):
+    """Per-thread allocation policy; never change a VM's CPU/memory placement."""
+    if node is None or node < 0:
+        yield
+        return
+    lib = _numa_library()
+    mode = C.c_int()
+    mask = (C.c_ulong * 16)()
+    if lib.get_mempolicy(C.byref(mode), mask, 1024, None, 0):
+        raise OSError(C.get_errno(), 'get_mempolicy')
+    target = (C.c_ulong * 16)()
+    target[node // 64] = 1 << (node % 64)
+    if lib.set_mempolicy(2, target, 1024):
+        raise OSError(C.get_errno(), f'cannot allocate snapshot memory on NUMA {node}')
+    try:
+        yield
+    finally:
+        if lib.set_mempolicy(mode, mask if mode.value else None, 1024 if mode.value else 0):
+            raise OSError(C.get_errno(), 'restore allocation policy')
+
+
+class NativeStore:
+    def __init__(self, library):
+        self.path = str(Path(library).resolve(strict=True))
+        self.lib = C.CDLL(self.path, use_errno=True)
+        self.lib.cb_store_error.restype = C.c_char_p
+        self.lib.cb_store_pack.argtypes = [C.c_char_p, C.c_char_p, C.c_int]
+        try:
+            self.lib.cb_store_pack_limit.argtypes = [C.c_char_p, C.c_char_p, C.c_int, C.c_uint64]
+        except AttributeError as exc:
+            raise RuntimeError('snapshot library lacks bounded packing; rebuild with '
+                'bash scripts/build-snapshot-store.sh OUTPUT, install the matching library, '
+                'and run experiment qualify before launch') from exc
+        self.lib.cb_store_copy.argtypes = [C.c_char_p, C.c_char_p]
+        self.lib.cb_store_repack.argtypes = [C.c_char_p, C.c_char_p, C.c_int]
+        try:
+            self.lib.cb_store_foreground_begin.argtypes = []
+            self.lib.cb_store_foreground_end.argtypes = []
+        except AttributeError as exc:
+            raise RuntimeError('snapshot library lacks foreground checkpoint priority; '
+                'rebuild with bash scripts/build-snapshot-store.sh OUTPUT, install the '
+                'matching library, and run experiment qualify before launch') from exc
+        self.lib.cb_store_open.argtypes = [C.c_char_p]
+        self.lib.cb_store_open.restype = C.c_void_p
+        self.lib.cb_store_close.argtypes = [C.c_void_p]
+
+    def check(self, result):
+        if result:
+            raise RuntimeError(self.lib.cb_store_error().decode())
+
+    def pack(self, source, destination, compress, node=-1, limit=0):
+        with bind_memory(node):
+            result = self.lib.cb_store_pack_limit(os.fsencode(source), os.fsencode(destination), compress, limit)
+            if result == 1:
+                return False
+            self.check(result)
+            return True
+
+    def copy(self, source, destination, node=-1):
+        with bind_memory(node):
+            self.check(self.lib.cb_store_copy(os.fsencode(source), os.fsencode(destination)))
+
+    def repack(self, source, destination, compress, node=-1):
+        with bind_memory(node):
+            self.check(self.lib.cb_store_repack(os.fsencode(source), os.fsencode(destination), compress))
+
+    @contextmanager
+    def foreground_checkpoint(self):
+        self.check(self.lib.cb_store_foreground_begin())
+        try:
+            yield
+        finally:
+            self.check(self.lib.cb_store_foreground_end())
+
+
+@dataclass
+class ObjectRecord:
+    object_id: str
+    container: str
+    logical_bytes: int
+    tier: str
+    encoding: str
+    source: str
+    home_node: int | None = None
+    next_use: float | None = None
+    data_bytes: int = 0
+
+
+class SnapshotStore:
+    @classmethod
+    def for_experiment(cls, resources, artifact_root, run_id, *, pool, emit):
+        settings = resources.managed_snapshot
+        if not (resources.warm_snapshot_root and resources.cold_snapshot_root
+                and resources.warm_numa_node is not None and resources.warm_memory_capacity_mib >= 4):
+            raise ValueError('snapshots require tmpfs warm_snapshot_root, disk cold_snapshot_root, '
+                             'warm_numa_node and warm_memory_capacity_mib >= 4; apply the host layout')
+        nodes = [n.numa_node for n in resources.compute_nodes] or [resources.local_numa_node]
+        if None in nodes:
+            raise ValueError('snapshots require explicit local NUMA placement')
+        roots = [resources.warm_snapshot_root]
+        if settings.local_compressed_mib:
+            roots.append(settings.local_root)
+        for root in roots:
+            kind = subprocess.check_output(['findmnt', '-n', '-o', 'FSTYPE', '--target',
+                str(Path(root).resolve(strict=True))], text=True).strip()
+            if kind != 'tmpfs':
+                raise ValueError(f'{root} must be tmpfs; apply the host memory layout')
+        kind = subprocess.check_output(['findmnt', '-n', '-o', 'FSTYPE', '--target',
+            str(Path(resources.cold_snapshot_root).resolve(strict=True))], text=True).strip()
+        if kind in {'tmpfs', 'ramfs'}:
+            raise ValueError('cold_snapshot_root must be disk backed')
+        suffix = 'clawbox-pages-'+uuid.uuid4().hex
+        result = cls(library=settings.library, root=Path(artifact_root)/suffix,
+            shared_root=Path(resources.warm_snapshot_root)/suffix,
+            cold_root=Path(resources.cold_snapshot_root)/suffix,
+            shared_node=resources.warm_numa_node,
+            capacity_bytes=resources.warm_memory_capacity_mib*1024**2,
+            local_roots={node: Path(settings.local_root)/(suffix+'-node'+str(node)) for node in nodes}
+                if settings.local_compressed_mib else {},
+            local_capacity_bytes=settings.local_compressed_mib*1024**2,
+            high=settings.shared_high, low=settings.shared_low, pool=pool, emit=emit,
+            reclaim_rate=settings.reclaim_mib_per_second*1024**2,
+            restore_rate=settings.ssd_restore_mib_per_second*1024**2,
+            metrics_interval=settings.metrics_interval_seconds,
+            placement_interval=settings.placement_interval_seconds)
+        result.attach_tracker(resources.cubelet_storage_root, settings.access_sample_every,
+                              settings.access_sample_pages, settings.access_max_windows,
+                              settings.access_window_seconds)
+        return result
+
+    def __init__(self, *, library, root, shared_root, cold_root, shared_node,
+                 capacity_bytes, pool=None, emit=lambda _: None, local_roots=None,
+                 local_capacity_bytes=0, high=.9, low=.75,
+                 reclaim_rate=1024*1024**2, restore_rate=512*1024**2, metrics_interval=5.,
+                 placement_interval=1.):
+        self.native = NativeStore(library)
+        self.root, self.shared, self.cold = map(Path, (root, shared_root, cold_root))
+        self.registry = self.root/'objects'
+        self.local_roots = {int(n): Path(p) for n, p in (local_roots or {}).items()}
+        for path in (self.registry, self.shared, self.cold, *self.local_roots.values()):
+            path.mkdir(parents=True, exist_ok=False)
+        self.shared_node, self.capacity, self.pool = shared_node, capacity_bytes, pool
+        self.local_capacity = local_capacity_bytes
+        self.high, self.low = high, low
+        if not 0 < low < high < 1:
+            raise ValueError('snapshot watermarks require 0 < low < high < 1')
+        self.reclaim_rate, self.restore_rate = reclaim_rate, restore_rate
+        self.emit, self.lock = emit, RLock()
+        # Packing and tier migration are independent across snapshot objects.
+        # Keep a small fixed bound so a checkpoint wave does not become a
+        # single-file queue, while retaining a deterministic memory ceiling.
+        self._codec_slots = BoundedSemaphore(CODEC_CONCURRENCY)
+        self._lifecycle = Condition(RLock())
+        self._active_operations = 0
+        self._closing = False
+        self._operation_state = local()
+        self._queue_delay = (0., 0.)
+        self._object_locks = {}
+        # Native pause has already published a complete raw incremental
+        # lineage on SSD.  Compact those private layers away from the
+        # checkpoint caller, then fence restore/cleanup on the owner-specific
+        # future.  The fixed worker count is also the codec memory bound.
+        self._lineage_pool = ThreadPoolExecutor(
+            max_workers=BACKGROUND_ENCODE_CONCURRENCY,
+            thread_name_prefix='snapshot-encode',
+        )
+        self._pending_lineages = {}
+        self._lineage_active_owner = None
+        self._lineage_service_seconds = deque(maxlen=32)
+        self._lineage_accepting = True
+        self._lineage_error = None
+        self._lineage_pins = {}
+        self._placement_lock = RLock()
+        self._forecast_revisions = {}
+        self._stop = Event()
+        self._policy_thread, self._policy_error = None, None
+        self._metrics_interval, self._metrics_at = metrics_interval, 0.
+        self._placement_interval = placement_interval
+        self.codec_workspace = min(16*1024**2,
+                                   capacity_bytes//(4*CODEC_CONCURRENCY))
+        self.workspace = self.codec_workspace*CODEC_CONCURRENCY
+        self.records, self.charges, self.owners, self.forecasts = {}, {}, {}, {}
+        self.pending = 0
+        self.local_pending = {node: 0 for node in self.local_roots}
+        self.guard = None
+        self.config_path = None
+        if pool is not None:
+            pool.set_managed_store_charge(self.workspace)
+            pool.managed_store_reclaim = self.reclaim_for_borrow
+        import psutil
+        atomic_json(self.root/'store.json', dict(
+            owner=dict(pid=os.getpid(), create_time=psutil.Process().create_time()),
+            directories=[str(p.resolve()) for p in (self.shared, self.cold, *self.local_roots.values())]))
+
+    @contextmanager
+    def _operation(self):
+        depth = getattr(self._operation_state, 'depth', 0)
+        if not depth:
+            with self._lifecycle:
+                if self._closing:
+                    raise RuntimeError('snapshot storage is closing')
+                self._active_operations += 1
+        self._operation_state.depth = depth+1
+        try:
+            yield
+        finally:
+            self._operation_state.depth = depth
+            if not depth:
+                with self._lifecycle:
+                    self._active_operations -= 1
+                    if not self._active_operations:
+                        self._lifecycle.notify_all()
+
+    def foreground_checkpoint(self):
+        """Let native checkpoint writes preempt background packing I/O."""
+        return self.native.foreground_checkpoint()
+
+    @contextmanager
+    def _codec(self):
+        started = time.monotonic()
+        self._codec_slots.acquire()
+        try:
+            delay = time.monotonic()-started
+            with self.lock:
+                if delay > .001:
+                    self._queue_delay = (delay, time.monotonic())
+            self.emit(dict(event='snapshot_operation_queue', wait_seconds=delay,
+                           concurrency=CODEC_CONCURRENCY))
+            yield
+        finally:
+            self._codec_slots.release()
+
+    def _object_lock(self, key):
+        with self.lock:
+            return self._object_locks.setdefault(key, RLock())
+
+    def _pin_existing(self, key, token):
+        """Return a published object while keeping collection from removing it."""
+        with self._object_lock(key):
+            with self.lock:
+                record = self.records.get(key)
+                if record is not None and token is not None:
+                    self._lineage_pins.setdefault(token, set()).add(key)
+                return record
+
+    def _cost(self, stored, data):
+        with self.lock:
+            delay, observed = self._queue_delay
+        return stored/self.reclaim_rate+data/self.restore_rate + (
+            delay if time.monotonic()-observed < 5 else 0)
+
+    def _promotion_estimate(self, record):
+        """Return transfer bytes and seconds for explicit tier promotion."""
+        stored = allocated(record.container)
+        return dict(stored=stored, copy_seconds=stored/self.reclaim_rate,
+                    saved_seconds=stored/self.restore_rate)
+
+    def _promotion_due(self, record, deadline):
+        estimate = self._promotion_estimate(record)
+        return deadline-time.monotonic() <= self._cost(estimate['stored'], record.data_bytes)
+
+    @property
+    def used(self):
+        with self.lock:
+            return self.workspace+sum(self.charges.values())
+
+    def _account(self):
+        with self.lock:
+            self.charges = {k: allocated(r.container) if r.tier.startswith('shared_') else 0
+                            for k, r in self.records.items()}
+            if self.pool is not None:
+                self.pool.set_managed_store_charge(self.used+self.pending)
+
+    def headroom(self):
+        with self.lock:
+            available = self.capacity-self.used-self.pending
+            if self.pool is not None:
+                available = min(available, self.pool.capacity_bytes-self.pool.accounted_bytes)
+            return max(0, available)
+
+    @contextmanager
+    def _allocation(self, tier, amount, home_node=None):
+        reserve = amount if tier.startswith('shared_') else 0
+        local_reserve = amount if tier == 'local_compressed' else 0
+        with self.lock:
+            if reserve > self.headroom():
+                raise RuntimeError('shared snapshot reservation no longer fits')
+            if local_reserve > self._local_headroom(home_node):
+                raise RuntimeError('local snapshot reservation no longer fits')
+            if self.pool is not None:
+                self.pool.set_managed_store_charge(self.used+self.pending+reserve)
+            self.pending += reserve
+            if local_reserve:
+                self.local_pending[home_node] += local_reserve
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.pending -= reserve
+                if local_reserve:
+                    self.local_pending[home_node] -= local_reserve
+                self._account()
+
+    def start(self, config_path=CONFIG_PATH, *, lock_path=Path('/run/clawbox-snapshot-store.lock')):
+        import fcntl
+        self.guard = open(lock_path, 'a')
+        try:
+            fcntl.flock(self.guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if config_path.exists():
+                raise RuntimeError(f'{config_path} already exists; stop owned VMs and clean the previous run')
+            atomic_json(config_path, dict(library=self.native.path, registry=str(self.registry.resolve())))
+            self.config_path = config_path
+            self._policy_thread = Thread(target=self._policy_loop, name='snapshot-placement', daemon=True)
+            self._policy_thread.start()
+        except BaseException:
+            self.guard.close(); self.guard = None
+            raise
+
+    def _destination(self, key, tier, home_node):
+        if tier.startswith('shared_'):
+            return self.shared/(key+'-'+uuid.uuid4().hex+'.pack'), self.shared_node
+        if tier == 'local_compressed':
+            return self.local_roots[home_node]/(key+'-'+uuid.uuid4().hex+'.pack'), home_node
+        if tier == 'ssd':
+            return self.cold/(key+'-'+uuid.uuid4().hex+'.pack'), -1
+        raise ValueError('unknown snapshot tier')
+
+    def _fits(self, tier, size, home_node):
+        if tier.startswith('shared_'):
+            return size <= self.headroom()
+        if tier == 'local_compressed':
+            return size <= self._local_headroom(home_node)
+        return tier == 'ssd'
+
+    def _local_headroom(self, home_node):
+        with self.lock:
+            if home_node not in self.local_roots:
+                return 0
+            used = sum(allocated(r.container) for r in self.records.values()
+                       if r.tier == 'local_compressed' and r.home_node == home_node)
+            return max(0, self.local_capacity-used-self.local_pending[home_node])
+
+    def register(self, source, *, home_node=None, next_use=None, _pin=None):
+        path = Path(source)
+        with self._operation():
+            source_identity = source_key(path)
+            with self._object_lock(source_identity):
+                existing_key = source_key(path)
+                with self.lock:
+                    existing = self.records.get(existing_key)
+                    if existing is not None:
+                        if _pin is not None:
+                            self._lineage_pins.setdefault(_pin, set()).add(existing_key)
+                        return existing
+                if len(existing_key) == 32 and '-' not in existing_key:
+                    raise RuntimeError('unknown managed snapshot generation')
+                size = path.stat().st_size
+                if not size or size % ALIGN:
+                    raise ValueError('RAM increment must be nonempty and 4 KiB aligned')
+                required = 2*index_bytes(size)+3*BLOCK
+                if required > self.codec_workspace:
+                    raise ValueError('snapshot index exceeds codec workspace; increase shared capacity')
+                key = uuid.uuid4().hex
+                # Unknown or safely distant returns use SSD. Memory is reserved for
+                # objects whose cold round trip no longer fits before their return.
+                data = increment_bytes(path)
+                upper = data+index_bytes(size)
+                remaining = None if next_use is None else max(0., next_use-time.monotonic())
+                raw = remaining is not None and remaining < self._cost(data, data)
+                candidates = []
+                cold_is_safe = remaining is None or remaining > self._cost(upper, data)
+                if cold_is_safe:
+                    candidates.append(('ssd', upper))
+                else:
+                    if raw and self._fits('shared_raw', upper, home_node):
+                        candidates.append(('shared_raw', upper))
+                    candidates.extend([('shared_compressed', min(upper, self.headroom(),
+                                           max(0, int(self.capacity*self.high)-self.used))),
+                                       ('local_compressed', min(upper, self._local_headroom(home_node))),
+                                       ('ssd', upper)])
+                record = None
+                for tier, limit in candidates:
+                    if limit < index_bytes(size):
+                        continue
+                    target, node = self._destination(key, tier, home_node)
+                    lease_path = self.registry/(key+'.lease')
+                    metadata_path = self.registry/(key+'.json')
+                    tagged = False
+                    publication_lock = None
+                    try:
+                        with self._allocation(tier, limit, home_node):
+                            with self._codec():
+                                packed = self.native.pack(
+                                    path, target, tier != 'shared_raw', node, limit=limit)
+                            if not packed:
+                                target.unlink(missing_ok=True)
+                                continue
+                            record = ObjectRecord(
+                                key, str(target.resolve()), size, tier,
+                                'raw' if tier == 'shared_raw' else 'zstd',
+                                str(path.resolve()), home_node, next_use, data)
+                            if tier == 'ssd':
+                                release_file_cache(target)
+                            publication_lock = self._object_lock(key)
+                            publication_lock.acquire()
+                            lease_path.touch()
+                            atomic_json(metadata_path, asdict(record))
+                            os.setxattr(path, 'user.clawbox.object', key.encode())
+                            tagged = True
+                            lib = C.CDLL(None, use_errno=True)
+                            lib.fallocate.argtypes = [C.c_int, C.c_int, C.c_longlong,
+                                                     C.c_longlong]
+                            with path.open('r+b', buffering=0) as stream:
+                                if lib.fallocate(stream.fileno(), 3, 0, size):
+                                    raise OSError(C.get_errno(),
+                                                  'release committed staging pages')
+                            # Make the object visible only after its representation,
+                            # metadata, source tag and staging release are complete.
+                            with self.lock:
+                                self.records[key] = record
+                                if _pin is not None:
+                                    self._lineage_pins.setdefault(_pin, set()).add(key)
+                            publication_lock.release()
+                            publication_lock = None
+                        break
+                    except BaseException:
+                        try:
+                            with self.lock:
+                                if key in self.records and self.records[key] is record:
+                                    del self.records[key]
+                                self.charges.pop(key, None)
+                            if tagged:
+                                try:
+                                    if os.getxattr(path, 'user.clawbox.object') == key.encode():
+                                        os.removexattr(path, 'user.clawbox.object')
+                                except OSError:
+                                    pass
+                            metadata_path.unlink(missing_ok=True)
+                            lease_path.unlink(missing_ok=True)
+                            target.unlink(missing_ok=True)
+                        finally:
+                            if publication_lock is not None:
+                                publication_lock.release()
+                        raise
+                if record is None:
+                    raise RuntimeError('snapshot encoding exceeded sparse data bound')
+                if (not tier.startswith('shared_') and next_use is not None
+                        and self._promotion_due(record, next_use)):
+                    self._promote(record, next_use)
+                self.emit(dict(event='snapshot_object_committed', **asdict(record),
+                               shared_bytes=self.used))
+                return record
+
+    def transition(self, record, tier):
+        import fcntl
+        if tier not in {'ssd', 'shared_raw', 'shared_compressed', 'local_compressed'}:
+            raise ValueError('unknown snapshot tier')
+        with self._operation():
+            with self._object_lock(record.object_id):
+                with self.lock:
+                    if self.records.get(record.object_id) is not record:
+                        return False
+                if record.tier == tier:
+                    return True
+                # Readers keep the lease through VM destruction. No live-page reclaim
+                # or backing unlink can charge hidden pinned memory after relocation.
+                with (self.registry/(record.object_id+'.lease')).open('r+b') as lease:
+                    try:
+                        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        return False
+                    estimate = (record.data_bytes+index_bytes(record.logical_bytes)
+                                if tier == 'shared_raw' else allocated(record.container))
+                    if not self._fits(tier, estimate, record.home_node):
+                        return False
+                    target, node = self._destination(record.object_id, tier, record.home_node)
+                    published = False
+                    try:
+                        with self._allocation(tier, estimate, record.home_node):
+                            with self._codec():
+                                if record.encoding == 'zstd' and tier != 'shared_raw':
+                                    self.native.copy(record.container, target, node)
+                                else:
+                                    self.native.repack(record.container, target,
+                                                       tier != 'shared_raw', node)
+                            if tier == 'ssd':
+                                release_file_cache(target)
+                            updated = replace(record, container=str(target.resolve()), tier=tier,
+                                              encoding='raw' if tier == 'shared_raw' else 'zstd')
+                            atomic_json(self.registry/(record.object_id+'.json'), asdict(updated))
+                            previous, previous_tier = Path(record.container), record.tier
+                            record.__dict__.update(updated.__dict__)
+                            published = True
+                            previous.unlink()
+                    except BaseException:
+                        if not published:
+                            target.unlink(missing_ok=True)
+                        raise
+                    self.emit(dict(event='snapshot_object_tier_changed',
+                                   object_id=record.object_id, tier_from=previous_tier,
+                                   tier_to=tier, shared_bytes=self.used))
+                    return True
+
+    def register_lineage(self, snapshot, *, owner=None, next_use_expires_at=None,
+                         next_use_revision=0, **placement):
+        with self._operation():
+            # Publish before slow I/O. Later forecast revisions must survive commit.
+            if owner is not None:
+                self.update_next_use(owner, placement.get('next_use'), next_use_expires_at,
+                                     revision=next_use_revision)
+            token = object()
+            with self.lock:
+                self._lineage_pins[token] = set()
+            try:
+                document = json.loads(Path(str(snapshot)+'.lineage.json').read_text())
+                result = []
+                for layer in document['layers']:
+                    source = (Path(layer['external_path']) if layer.get('external_path')
+                              else Path(str(snapshot)+'.layers')/layer['name'])
+                    key = source_key(source)
+                    existing = self._pin_existing(key, token)
+                    if existing is not None:
+                        result.append(existing)
+                    elif not layer.get('external_path'):
+                        if owner is not None:
+                            with self.lock:
+                                deadline, expiry = self.forecasts[owner]
+                            placement['next_use'] = (deadline if expiry is None
+                                                     or expiry > time.monotonic() else None)
+                        result.append(self.register(source, _pin=token, **placement))
+                    # Untagged external files are original templates, never converted.
+                    elif len(key) == 32 and '-' not in key:
+                        raise RuntimeError(
+                            'snapshot lineage references an unknown managed generation')
+                with self.lock:
+                    if owner is not None:
+                        self.owners[owner] = {r.object_id for r in result}
+                    self._lineage_pins.pop(token, None)
+                if owner is not None:
+                    self.collect()
+                self.make_room(0)
+                return result
+            except BaseException:
+                with self.lock:
+                    self._lineage_pins.pop(token, None)
+                self.collect()
+                raise
+
+    def register_lineage_async(self, snapshot, *, owner, **placement):
+        """Compact a durable native lineage without extending checkpoint time.
+
+        Until publication completes the native files remain authoritative and
+        unmodified; successful registration atomically tags each source before
+        releasing its redundant staging blocks. Work is accepted only when the
+        encoder is idle and a fresh forecast leaves enough time to finish.
+        """
+        if owner is None:
+            raise ValueError('asynchronous lineage registration requires an owner')
+        submitted = time.monotonic()
+        with self.lock:
+            if not self._lineage_accepting:
+                raise RuntimeError('snapshot storage is closing')
+            previous = self._pending_lineages.get(owner)
+            if previous is not None:
+                raise RuntimeError('snapshot owner already has pending encoding')
+            samples = sorted(self._lineage_service_seconds)
+            estimate = (samples[max(0, (9*len(samples)+9)//10-1)]
+                        if samples else INITIAL_BACKGROUND_ENCODE_SECONDS)
+            deadline = placement.get('next_use')
+            expiry = placement.get('next_use_expires_at')
+            remaining = None if deadline is None else deadline-submitted
+            if deadline is None:
+                reason = 'next_use_unknown'
+            elif expiry is not None and expiry <= submitted:
+                reason = 'next_use_stale'
+            elif remaining < estimate:
+                reason = 'idle_window_too_short'
+            elif self._lineage_active_owner is not None:
+                reason = 'encoder_busy'
+            else:
+                reason = None
+            if reason is not None:
+                event = dict(event='snapshot_lineage_encode_skipped', owner=repr(owner),
+                    snapshot=str(snapshot), reason=reason,
+                    estimated_service_seconds=estimate,
+                    next_use_remaining_seconds=max(0., remaining) if remaining is not None else None,
+                    forecast_expires_in_seconds=(max(0., expiry-submitted)
+                        if expiry is not None else None),
+                    active_owner=(repr(self._lineage_active_owner)
+                        if self._lineage_active_owner is not None else None))
+                self.emit(event)
+                return False
+            self._lineage_active_owner = owner
+            timing = {}
+
+            def encode():
+                timing['started'] = time.monotonic()
+                return self.register_lineage(snapshot, owner=owner, **placement)
+
+            try:
+                future = self._lineage_pool.submit(encode)
+            except BaseException:
+                self._lineage_active_owner = None
+                raise
+            pending = dict(future=future, submitted=submitted,
+                           snapshot=str(snapshot), timing=timing)
+            self._pending_lineages[owner] = pending
+
+        def completed(done):
+            completed_at = time.monotonic()
+            elapsed = completed_at-submitted
+            started = timing.get('started')
+            queue_seconds = max(0., (started or completed_at)-submitted)
+            service_seconds = (max(0., completed_at-started)
+                               if started is not None else 0.)
+            with self.lock:
+                if self._lineage_active_owner == owner:
+                    self._lineage_active_owner = None
+            if done.cancelled():
+                self.emit(dict(event='snapshot_lineage_encode_cancelled',
+                               owner=repr(owner), snapshot=str(snapshot),
+                               queue_seconds=queue_seconds,
+                               service_seconds=0., total_seconds=elapsed))
+                return
+            error = done.exception()
+            if error is not None:
+                with self.lock:
+                    if self._lineage_error is None:
+                        self._lineage_error = error
+                self.emit(dict(event='snapshot_lineage_encode_failed', owner=repr(owner),
+                               snapshot=str(snapshot), queue_seconds=queue_seconds,
+                               service_seconds=service_seconds, total_seconds=elapsed,
+                               error_type=type(error).__name__, error=str(error)))
+                return
+            records = done.result()
+            with self.lock:
+                self._lineage_service_seconds.append(service_seconds)
+            self.emit(dict(event='snapshot_lineage_encode_ready', owner=repr(owner),
+                           snapshot=str(snapshot), queue_seconds=queue_seconds,
+                           service_seconds=service_seconds, total_seconds=elapsed,
+                           object_count=len(records)))
+
+        future.add_done_callback(completed)
+        self.emit(dict(event='snapshot_lineage_encode_submitted', owner=repr(owner),
+                       snapshot=str(snapshot),
+                       concurrency=BACKGROUND_ENCODE_CONCURRENCY,
+                       estimated_service_seconds=estimate,
+                       next_use_remaining_seconds=max(0., remaining)))
+        return True
+
+    def wait_lineage(self, owner, *, cancel_if_queued=False):
+        """Fence publication, or retain raw backing when restore beats encoding."""
+        with self.lock:
+            pending = self._pending_lineages.get(owner)
+        if pending is None:
+            return []
+        started = time.monotonic()
+        status = 'ok'
+        try:
+            if cancel_if_queued and pending['future'].cancel():
+                status = 'cancelled'
+                return []
+            return pending['future'].result()
+        except BaseException:
+            status = 'error'
+            raise
+        finally:
+            with self.lock:
+                if self._pending_lineages.get(owner) is pending:
+                    self._pending_lineages.pop(owner, None)
+            self.emit(dict(event='snapshot_lineage_encode_wait', owner=repr(owner),
+                           wait_seconds=time.monotonic()-started, status=status))
+
+    def update_next_use(self, owner, deadline, expires_at, *, revision=None):
+        with self.lock:
+            if revision is None:
+                revision = self._forecast_revisions.get(owner, -1)+1
+            if revision < self._forecast_revisions.get(owner, -1):
+                return
+            if revision == self._forecast_revisions.get(owner):
+                return
+            self._forecast_revisions[owner] = revision
+            self.forecasts[owner] = (deadline, expires_at)
+
+    def _policy_loop(self):
+        try:
+            # Coalesce frequent GPU revisions. Periodic passes also expire old
+            # forecasts; a signal burst must not cause repeated full-store scans.
+            while not self._stop.wait(self._placement_interval):
+                self.rebalance()
+                if time.monotonic()-self._metrics_at >= self._metrics_interval:
+                    self.emit(dict(event='snapshot_storage_usage', **self.storage_usage()))
+                    self._metrics_at = time.monotonic()
+        except BaseException as exc:
+            self._policy_error = exc
+
+    def _promote(self, record, deadline, *, deadlines=None, victims=None, blocked=None):
+        import fcntl
+        with self._object_lock(record.object_id):
+            with self.lock:
+                if self.records.get(record.object_id) is not record:
+                    return False
+            estimate = self._promotion_estimate(record)
+            amount = estimate['stored']
+            if amount > int(self.capacity*self.high)-self.workspace:
+                return False
+            if deadline-time.monotonic() > self._cost(amount, record.data_bytes):
+                return False
+            # Avoid displacing other snapshots for an object already in use.
+            with (self.registry/(record.object_id+'.lease')).open('r+b') as lease:
+                try:
+                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return False
+        self.make_room(amount, incoming_deadline=deadline, deadlines=deadlines, victims=victims,
+                       blocked=blocked)
+        if self.used+amount > self.capacity*self.high:
+            return False
+        return self.transition(record, 'shared_compressed')
+
+    def rebalance(self):
+        """Earlier valid forecasts may replace later idle backing objects."""
+        with self._operation(), self._placement_lock:
+            deadlines = self._deadlines()
+            with self.lock:
+                records = list(self.records.values())
+            victims = sorted((r for r in records if r.tier.startswith('shared_')),
+                             key=lambda r: deadlines.get(r.object_id, float('inf')), reverse=True)
+            candidates = [(deadlines.get(r.object_id), r) for r in records
+                          if not r.tier.startswith('shared_')]
+            blocked = set()
+            for deadline, record in sorted(candidates,
+                    key=lambda item: item[0] if item[0] is not None else float('inf')):
+                if deadline is not None:
+                    self._promote(record, deadline, deadlines=deadlines, victims=victims, blocked=blocked)
+            self.make_room(0, deadlines=deadlines)
+
+    def storage_usage(self):
+        """Backing-only measurements; VM residency is reported by its cgroup."""
+        import fcntl
+        result = dict(shared_allocated_bytes=0, local_allocated_bytes=0, ssd_allocated_bytes=0,
+                      ssd_cached_bytes=0, pinned_shared_bytes=0, pinned_local_bytes=0,
+                      pinned_ssd_cached_bytes=0, workspace_reserved_bytes=self.workspace)
+        with self._operation():
+            with self.lock:
+                records = list(self.records.values())
+            for record in records:
+                with self._object_lock(record.object_id):
+                    with self.lock:
+                        if self.records.get(record.object_id) is not record:
+                            continue
+                    size = allocated(record.container)
+                    tier = 'shared' if record.tier.startswith('shared_') else (
+                        'local' if record.tier == 'local_compressed' else 'ssd')
+                    result[tier+'_allocated_bytes'] += size
+                    cached = file_resident_bytes(record.container) if tier == 'ssd' else 0
+                    result['ssd_cached_bytes'] += cached
+                    with (self.registry/(record.object_id+'.lease')).open('r+b') as lease:
+                        try:
+                            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            result['pinned_'+tier+(
+                                '_cached_bytes' if tier == 'ssd' else '_bytes')] += (
+                                cached if tier == 'ssd' else size)
+        return result
+
+    def _deadline(self, key):
+        return self._deadlines().get(key)
+
+    def _deadlines(self):
+        now = time.monotonic()
+        values = {}
+        with self.lock:
+            for owner, keys in self.owners.items():
+                deadline, expiry = self.forecasts.get(owner, (None, None))
+                if deadline is not None and (expiry is None or expiry > now):
+                    for key in keys:
+                        values[key] = min(values.get(key, float('inf')), deadline)
+        return values
+
+    def make_room(self, amount, *, incoming_deadline=None, deadlines=None, victims=None, blocked=None):
+        with self._operation(), self._placement_lock:
+            def over_capacity():
+                return self.pool is not None and self.pool.accounted_bytes > self.pool.capacity_bytes
+            def enough():
+                return (self.headroom() >= amount and not over_capacity()
+                        and (incoming_deadline is None or self.used+amount <= self.capacity*self.high))
+            if enough() and self.used <= self.capacity*self.high:
+                return 0
+            before = self.used
+            if blocked is None:
+                blocked = set()
+            if deadlines is None:
+                deadlines = self._deadlines()
+            if victims is not None:
+                candidates = victims
+            else:
+                with self.lock:
+                    records = list(self.records.values())
+                candidates = sorted(records,
+                    key=lambda r: deadlines.get(r.object_id, float('inf')), reverse=True)
+            for record in candidates:
+                if record.object_id in blocked or not record.tier.startswith('shared_'):
+                    continue
+                deadline = deadlines.get(record.object_id)
+                if incoming_deadline is not None and deadline is not None and deadline <= incoming_deadline:
+                    break  # Remaining candidates have an even earlier deadline.
+                cost = self._cost(allocated(record.container), record.data_bytes)
+                if deadline is not None and deadline-time.monotonic() <= cost:
+                    blocked.add(record.object_id)
+                    continue
+                if record.tier == 'shared_raw':
+                    self.transition(record, 'shared_compressed')
+                if not enough() or (incoming_deadline is None and self.used > self.capacity*self.low):
+                    if not self.transition(record, 'local_compressed'):
+                        if not self.transition(record, 'ssd'):
+                            blocked.add(record.object_id)
+                if enough() and (incoming_deadline is not None or self.used <= self.capacity*self.low):
+                    break
+            return max(0, before-self.used)
+
+    def reclaim_for_borrow(self, amount):
+        return self.make_room(amount)
+
+    def collect(self):
+        import fcntl
+        with self._operation():
+            with self.lock:
+                candidates = list(self.records.items())
+            for key, record in candidates:
+                with self._object_lock(key):
+                    with self.lock:
+                        if self.records.get(key) is not record:
+                            continue
+                        referenced = set().union(*self.owners.values()) if self.owners else set()
+                        if self._lineage_pins:
+                            referenced.update(*self._lineage_pins.values())
+                    if key in referenced:
+                        continue
+                    with (self.registry/(key+'.lease')).open('r+b') as lease:
+                        try:
+                            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            continue
+                        Path(record.container).unlink()
+                        (self.registry/(key+'.json')).unlink()
+                        with self.lock:
+                            if self.records.get(key) is record:
+                                del self.records[key]
+            self._account()
+
+    def release_owner(self, owner):
+        try:
+            # Releasing an owner removes its snapshot immediately afterwards;
+            # packing work that has not started has no value.
+            self.wait_lineage(owner, cancel_if_queued=True)
+        finally:
+            with self._operation():
+                with self.lock:
+                    self.owners.pop(owner, None); self.forecasts.pop(owner, None)
+                    self._forecast_revisions.pop(owner, None)
+                self.collect()
+
+    def attach_tracker(self, storage, sample_every=8, sample_pages=4096, max_windows=8,
+                       window_seconds=.1):
+        from types import SimpleNamespace
+        from clawbox.experiments.tool_access import ToolAccessHistory, LinuxAccessBackend, BackgroundAccessHistory
+        tracker = ToolAccessHistory(SimpleNamespace(access_history_steps=3,
+            access_sample_every=sample_every, access_max_windows=max_windows,
+            access_window_seconds=window_seconds), self.emit,
+            backend=LinuxAccessBackend(Path(storage)/'xfs', max_pages=sample_pages))
+        self.tracker = BackgroundAccessHistory(tracker, self.emit)
+
+    def prefetch(self, vm, budget_bytes):
+        # Publish GPA hints only; native code batches decode before vCPUs resume.
+        hot = self.tracker.profile(vm)
+        path = vm._replica_memory_path
+        if not path:
+            return
+        from clawbox.experiments.page_prefetch import resolve_lineage_ranges
+        # Materialize only selected 4 KiB pages. Native decoding still uses
+        # 64 KiB blocks; grouping hints by block preserves decode locality.
+        snapshot = Path(path)
+        ranges, _ = resolve_lineage_ranges(snapshot, chunk_bytes=ALIGN,
+            candidate_gpas=sorted(hot))
+        document = json.loads(Path(str(snapshot)+'.lineage.json').read_text())
+        private_layers = {
+            index for index, layer in enumerate(document['layers'])
+            if not layer.get('external_path') or layer.get('managed')
+        }
+        ranges = sorted(ranges, key=lambda item: (-sum(hot.get(gpa, 0) for gpa in
+                         range(item.gpa, item.gpa+item.length, ALIGN))/item.length, item.gpa))
+        selected, loaded = [], 0
+        for item in ranges:
+            # Encoded objects are tagged. An unencoded private increment has
+            # no tag, but the native raw backend can prefetch it through the
+            # same direct-I/O pager. Original template layers stay excluded.
+            if (source_key(item.path) not in self.records
+                    and item.layer_index not in private_layers):
+                continue
+            if loaded+item.length > budget_bytes:
+                continue
+            selected.append((item.gpa, item.length)); loaded += item.length
+        atomic_json(Path(path+'.managed-hot.json'), sorted(selected))
+        self.emit(dict(event='snapshot_hot_prefetch_planned', sandbox_id=vm.sandbox_id,
+                       hot_pages=len(hot), planned_bytes=loaded))
+
+    def clear_prefetch(self, vm):
+        path = vm._replica_memory_path
+        if path:
+            Path(path+'.managed-hot.json').unlink(missing_ok=True)
+
+    def check(self):
+        if self._lineage_error is not None:
+            raise RuntimeError('snapshot lineage encoding failed') from self._lineage_error
+        if self._policy_error is not None:
+            raise RuntimeError('snapshot placement failed') from self._policy_error
+        if hasattr(self, 'tracker'):
+            self.tracker.check()
+
+    def close(self):
+        import fcntl, shutil
+        from contextlib import ExitStack
+        with self.lock:
+            self._lineage_accepting = False
+            pending = list(self._pending_lineages.values())
+        lineage_error = None
+        for item in pending:
+            if item['future'].cancel():
+                continue
+            try:
+                item['future'].result()
+            except BaseException as exc:
+                lineage_error = lineage_error or exc
+        self._lineage_pool.shutdown(wait=True)
+        with self.lock:
+            self._pending_lineages.clear()
+        self._stop.set()
+        with self._lifecycle:
+            self._closing = True
+            while self._active_operations:
+                self._lifecycle.wait()
+        if self._policy_thread is not None:
+            self._policy_thread.join()
+        if hasattr(self, 'tracker'):
+            self.tracker.close()
+        with ExitStack() as stack:
+            for path in self.registry.glob('*.lease'):
+                lease = stack.enter_context(path.open('r+b'))
+                try:
+                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    with self._lifecycle:
+                        self._closing = False
+                    raise RuntimeError('stop owned VMs before closing snapshot storage') from exc
+            if self.config_path:
+                self.config_path.unlink(missing_ok=True)
+            for path in (self.shared, self.cold, *self.local_roots.values()):
+                shutil.rmtree(path)
+            self.records.clear(); self.charges.clear(); self._lineage_pins.clear()
+            self._object_locks.clear()
+            if self.pool is not None:
+                self.pool.set_managed_store_charge(0); self.pool.managed_store_reclaim = None
+            if self.guard:
+                self.guard.close(); self.guard = None
+        if lineage_error is not None:
+            raise RuntimeError('snapshot lineage encoding failed during shutdown') from lineage_error

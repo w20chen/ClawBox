@@ -38,7 +38,7 @@ from .supervisor import ExperimentSupervisor, process_is_alive, process_identity
 from .worker import atomic_json, session_case_for, session_worker_count
 
 
-QUALIFICATION_SCHEMA_VERSION = 28
+QUALIFICATION_SCHEMA_VERSION = 30
 _TEMPLATE_PROBE_TRANSIENT_RETRY_LIMIT = 2
 _DEFAULT_QUALIFICATION_CASE_LIMIT = 16
 _DEFAULT_QUALIFICATION_SIMULATOR_CLUSTER_COUNT = 1
@@ -125,7 +125,7 @@ def qualification_input_manifest(
         **serving_sim_input_identity(spec),
         **_peer_qualification_inputs(spec),
         **qualification_input(spec.resources),
-        "snapshot_warm_cache_binary": _warm_cache_binary_identity(spec),
+        "managed_snapshot_binaries": _managed_snapshot_binary_identity(spec),
         "traces": [
             {
                 "case_id": item["case_id"],
@@ -151,12 +151,23 @@ def qualification_input_manifest(
     }
 
 
-def _warm_cache_binary_identity(spec):
-    pages = spec.execution.snapshot_page_management
-    if pages is None or pages.backend != 'warm_blocks':
-        return None
-    path = Path(pages.warm_cache_vmm_binary)
-    return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+def _managed_snapshot_binary_identity(spec):
+    storage = Path(spec.resources.cubelet_storage_root)
+    templates = {spec.runtime.template, spec.sandbox.template,
+                 *(resolve_case_sandbox(case, spec.sandbox).template
+                   for case in load_workload_cases(spec.workload))}
+    files = {Path(spec.resources.managed_snapshot.library)}
+    for template in templates:
+        catalog = storage/'xfs/snapshots'/template/'metadata/catalog.json'
+        version = json.loads(catalog.read_text())['component_versions']['cube-shim']
+        if Path(version).name != version or version in {'', '.', '..'}:
+            raise ValueError(f'invalid cube-shim version in {catalog}')
+        files.add(storage.parent/'root/component_versions/cube-shim'/version/'bin/containerd-shim-cube-rs')
+    result = {}
+    for path in sorted(files):
+        with path.open('rb') as stream:
+            result[str(path)] = hashlib.file_digest(stream, 'sha256').hexdigest()
+    return result
 
 
 def current_qualification_input_manifest(spec: ExperimentSpec) -> dict[str, Any]:
@@ -223,7 +234,7 @@ def current_qualification_input_manifest(spec: ExperimentSpec) -> dict[str, Any]
         **serving_sim_input_identity(spec),
         **_peer_qualification_inputs(spec),
         **qualification_input(spec.resources),
-        "snapshot_warm_cache_binary": _warm_cache_binary_identity(spec),
+        "managed_snapshot_binaries": _managed_snapshot_binary_identity(spec),
         "traces": traces,
         "prediction_files": prediction_files,
         "template_base_sharing_artifact": (
@@ -644,525 +655,8 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
                   and spec.resources.warm_memory_capacity_mib > 0 else None}
         atomic_json(artifact_root / "result.json", result)
         return result
-    required = any(
-        policy.reclamation is ReclamationPolicy.SNAPSHOT_PAUSE
-        for policy in spec.policies
-    )
-    if not required:
-        return {"required": False, "passed": True}
-    probe_id = "qualification-snapshot-" + uuid.uuid4().hex[:12]
-    artifact_root.mkdir(parents=True, exist_ok=False)
-    journal = OwnedSandboxJournal(artifact_root / "owned-sandboxes.jsonl")
-    client = CubeSandboxClient(journal=journal)
-    ownership = Ownership(
-        run_id=probe_id,
-        attempt_id="snapshot-roundtrip",
-        task_uid=probe_id,
-        experiment_id=spec.experiment_id,
-        session_id=probe_id,
-        policy_name="qualification-snapshot-roundtrip",
-    )
-    native_domain = _native_probe_domain(spec, _node)
-    from .base_cache import qualification_warm_bytes
-    pool = (
-        WarmSnapshotPool(spec.resources.warm_memory_capacity_mib * 1024 * 1024,
-                         external_warm_bytes=qualification_warm_bytes(spec.resources),
-                         transfer_concurrency=spec.resources.pool_transfer_concurrency,
-                         snapshot_transfer_concurrency=spec.resources.snapshot_transfer_concurrency,
-                         transfer_timeout_seconds=spec.resources.pool_transfer_timeout_seconds)
-        if spec.resources.warm_memory_capacity_mib > 0 else None
-    )
-    def make_lifecycle(sandbox, role):
-        return CubeSandboxLifecycle(
-            client,
-            template=sandbox.template,
-            node_name=spec.resources.target_node,
-            ownership=ownership,
-            allow_internet_access=sandbox.allow_internet_access,
-            role=role,
-            warm_snapshot_root=spec.resources.warm_snapshot_root,
-            cold_snapshot_root=spec.resources.cold_snapshot_root,
-            snapshot_pool=pool,
-            default_snapshot_tier=spec.resources.default_snapshot_tier,
-            snapshot_reservation_bytes=(sandbox.memory_mib + 256) * 1024 * 1024,
-            snapshot_mechanism=spec.resources.snapshot_mechanism,
-            snapshot_compression=spec.resources.snapshot_compression,
-            snapshot_compression_binary=spec.resources.snapshot_compression_binary,
-            snapshot_storage=spec.resources.snapshot_storage,
-            lazy_restore=spec.resources.lazy_restore,
-            **_peer_probe_options(spec, _node),
-            numa_borrower=SandboxNumaBorrower(
-                Path(spec.resources.local_memory_cgroup), local_node=spec.resources.local_numa_node,
-                shared_node=spec.resources.warm_numa_node, shared_pool=pool,
-                cpus=_node.cpus if _node else None, node_id=_node.node_id if _node else None,
-                cleanup_timeout_seconds=spec.resources.pool_transfer_timeout_seconds,
-            ) if spec.resources.shared_memory_borrow_limit_mib is not None else None,
-            **_native_probe_options(native_domain, role),
-        )
-    lifecycle = make_lifecycle(spec.sandbox, "tool")
-    pair_policy = next((policy for policy in spec.policies
-                       if policy.reclamation is ReclamationPolicy.SNAPSHOT_PAUSE
-                       and policy.runtime_snapshot), None)
-    runtime = make_lifecycle(spec.runtime, "runtime") if pair_policy else None
-    coordinator = None
-    runtime_pid = None
-    runtime_ram_digest = None
-    primary_error: BaseException | None = None
-    incremental_delta_verified = False
-    cold_relocation_verified: bool | None = None
-    direct_cold_checkpoint_verified: bool | None = None
-    peer_transitions = []
-    page_controller = None
-    cache_proof = []
-    merged_prefetch_proof = []
-    page_reclaim_proof = []
-    try:
-        page_spec = spec.execution.snapshot_page_management
-        cache_required = page_spec is not None and page_spec.backend == 'warm_blocks'
-        merge_required = page_spec is not None and page_spec.prefetch_merge_kib is not None
-        reclaim_spec = spec.execution.idle_page_reclaim
-        ram_witness_required = bool(_peer_nodes or cache_required or merge_required or reclaim_spec is not None)
-        if cache_required:
-            from .snapshot_cache import WarmBlockCache, validate_backend
-            from .page_prefetch import SnapshotPagePrefetchController
-            validate_backend(page_spec, Path(spec.resources.warm_snapshot_root), spec.resources.warm_numa_node)
-            usage = os.statvfs(spec.resources.warm_snapshot_root)
-            pool.external_warm_bytes = max(pool.external_warm_bytes,
-                (usage.f_blocks - usage.f_bfree) * usage.f_frsize)
-            cache = WarmBlockCache(Path(spec.resources.warm_snapshot_root) / ('.clawbox-blocks-' + probe_id),
-                                   page_spec.warm_cache_mib * 1024 * 1024, pool)
-            page_controller = SnapshotPagePrefetchController(page_spec, emit=cache_proof.append, cache=cache)
-            for vm in (lifecycle, runtime):
-                if vm is not None:
-                    vm.snapshot_page_controller = page_controller
-        elif merge_required:
-            from .page_prefetch import SnapshotPagePrefetchController
-            page_controller = SnapshotPagePrefetchController(page_spec, emit=merged_prefetch_proof.append)
-            for vm in (lifecycle, runtime):
-                if vm is not None:
-                    vm.snapshot_page_controller = page_controller
-        lifecycle.start()
-        before = lifecycle.sandbox.commands.run("printf qualification-before", timeout=30)
-        if before.exit_code or before.stdout != "qualification-before":
-            raise RuntimeError("snapshot probe could not execute before checkpoint")
-        if runtime is not None:
-            from .policy import PolicyCoordinator
-            runtime.start()
-            witness = (
-                "import os,hashlib,signal,time,pathlib; "
-                "data=bytearray(os.urandom(8*1024*1024)); "
-                "p=pathlib.Path('/tmp/clawbox-ram-witness'); "
-                "signal.signal(signal.SIGUSR1,lambda *_:p.write_text(hashlib.sha256(data).hexdigest())); "
-                "signal.signal(signal.SIGUSR2,lambda *_:(data.__setitem__(slice(0,4*1024*1024),bytes(4*1024*1024)),p.write_text(hashlib.sha256(data).hexdigest()))); "
-                "p.write_text(hashlib.sha256(data).hexdigest()); time.sleep(1200)"
-            )
-            if reclaim_spec is not None:
-                # A known idle data region separates physical reclaim from the
-                # interpreter's hot startup pages and per-CPU accounting noise.
-                witness = witness.replace('8*1024*1024', '128*1024*1024').replace(
-                    '4*1024*1024', '64*1024*1024')
-            witness_command = (
-                f"nohup python3 -c {shlex.quote(witness)} >/tmp/clawbox-ram-witness.log 2>&1 & echo $!; "
-                "for i in $(seq 1 100); do test -s /tmp/clawbox-ram-witness && exit 0; sleep 0.05; done; exit 1"
-            ) if ram_witness_required else 'nohup sleep 600 >/dev/null 2>&1 & echo $!'
-            process = runtime.sandbox.commands.run(witness_command, timeout=30)
-            runtime_pid = process.stdout.strip()
-            if process.exit_code or not runtime_pid.isdigit():
-                raise RuntimeError("Runtime snapshot probe could not start PID witness")
-            if ram_witness_required:
-                runtime_ram_digest = runtime.sandbox.files.read('/tmp/clawbox-ram-witness').strip()
-            # This isolated capability probe has no model request or GPU feed.
-            # Select its known idle pair without inventing a GPU observation;
-            # keep the configured snapshot scope/mechanism and pair reservation.
-            probe_policy = pair_policy.model_copy(update={
-                "eviction": EvictionPolicy.WAIT_AWARE_PRESSURE,
-            }) if pair_policy.eviction is EvictionPolicy.GPU_AWARE_PRESSURE else pair_policy
-            coordinator = PolicyCoordinator(probe_policy,
-                budget_mib=spec.resources.pool_memory_budget_mib,
-                emergency_free_mib=0, operation_headroom_mib=0)
-            coordinator.register(probe_id, lifecycle)
-            coordinator.register_runtime(probe_id, runtime)
-        def restore_probe(vm, generation):
-            # Exercise demand restore under full WARM accounting, in addition
-            # to the existing final-generation background spill probe. Pins
-            # model the other snapshots being unavailable as spill victims.
-            pressure = generation == 1 and pool is not None and _requires_warm_restore_probe(spec)
-            if not pressure:
-                return vm.restore()
-            from .snapshot_pool import SnapshotKey
-            pressure_key = SnapshotKey(probe_id, "qualification-restore-pressure", generation)
-            with ExitStack() as pins:
-                for sibling in (runtime, lifecycle):
-                    if sibling is not None and sibling is not vm and not sibling.resident:
-                        pins.enter_context(pool.consume_guard(sibling._snapshot_key))
-                free_bytes = pool.capacity_bytes - pool.accounted_bytes
-                if free_bytes:
-                    pool.reserve(pressure_key, free_bytes)
-                try:
-                    elapsed = vm.restore()
-                    observation = vm.timings[-1].get("storage_observations", {})
-                    if observation.get("warm_expansion_fallback", {}).get("tier") != "cold":
-                        raise RuntimeError("full WARM restore did not verify COLD fallback")
-                    return elapsed
-                finally:
-                    pool.abort(pressure_key)
-
-        generations = 2 if spec.resources.snapshot_mechanism == "incremental-cow" else 1
-        for generation in range(1, generations + 1):
-            if (cache_required or merge_required or reclaim_spec is not None) and runtime is not None and generation == 2:
-                mutation = runtime.sandbox.commands.run(
-                    f'rm /tmp/clawbox-ram-witness; kill -USR2 {runtime_pid}; '
-                    'for i in $(seq 1 100); do test -s /tmp/clawbox-ram-witness && cat /tmp/clawbox-ram-witness && exit 0; sleep 0.05; done; exit 1', timeout=30)
-                if mutation.exit_code or mutation.stdout.strip() == runtime_ram_digest:
-                    raise RuntimeError('cache qualification could not mutate Runtime RAM to zeros')
-                runtime_ram_digest = mutation.stdout.strip()
-            if reclaim_spec is not None:
-                if runtime is None:
-                    raise RuntimeError('page reclaim qualification requires agent_and_tool scope')
-                # Cover every private Runtime page, including the random/zero
-                # witness, rather than assuming it lies in a bounded prefix.
-                probe_spec = reclaim_spec.model_copy(update={'max_mib': spec.runtime.memory_mib,
-                                                            'min_run_kib': 4})
-                proof = runtime.reclaim_idle_pages(probe_spec)
-                page_reclaim_proof.append(dict(generation=generation, **proof))
-                if (proof['native']['rebased_bytes'] <= 0
-                        or proof['native']['rebased_bytes'] != proof['native']['private_candidate_bytes']
-                        or proof['observed_reclaimed_bytes'] <= 0):
-                    raise RuntimeError('page reclaim probe did not release all private Runtime RAM with measured net relief')
-                witness_check = runtime.sandbox.commands.run(
-                    f'rm /tmp/clawbox-ram-witness; kill -USR1 {runtime_pid}; '
-                    'for i in $(seq 1 100); do test -s /tmp/clawbox-ram-witness && cat /tmp/clawbox-ram-witness && exit 0; sleep 0.05; done; exit 1', timeout=30)
-                if witness_check.exit_code or witness_check.stdout.strip() != runtime_ram_digest:
-                    raise RuntimeError('Runtime RAM changed during private page reclaim')
-            marker = f"qualification-state-{generation}"
-            lifecycle.sandbox.files.write("/tmp/clawbox-qualification-state", marker)
-            if coordinator is not None:
-                coordinator.begin_model_wait(probe_id, str(generation))
-                if not coordinator.evict_one_for_watermark():
-                    raise RuntimeError("snapshot probe cannot reserve capacity for the configured VM pair")
-                if lifecycle.resident or runtime.resident:
-                    raise RuntimeError("pair checkpoint left a VM resident")
-            else:
-                lifecycle.checkpoint_and_evict()
-            if (
-                generation == generations
-                and spec.resources.snapshot_storage == "tiered"
-                and pool is not None
-                and spec.resources.snapshot_destination != 'cold'
-            ):
-                committed = int(pool.snapshot()["committed_bytes"])
-                if committed <= 0 or committed > pool.capacity_bytes:
-                    raise RuntimeError("WARM snapshot pool has invalid committed usage")
-                # Force the authoritative final WARM generation through the
-                # production spill callback. This specifically proves that an
-                # external template RAM base is retained in self-contained COLD
-                # lineage before WARM files are removed. Fixed base cache pages
-                # are already charged and are not spillable snapshot victims.
-                # Consume the probe's remaining accounting headroom without
-                # allocating RAM. A compressed victim must spill even when
-                # WARM cannot accommodate an intermediate raw representation.
-                from .snapshot_pool import SnapshotKey
-                pressure_key = SnapshotKey(probe_id, "qualification-pressure", generation)
-                free_bytes = pool.capacity_bytes - pool.accounted_bytes
-                if free_bytes:
-                    pool.reserve(pressure_key, free_bytes)
-                try:
-                    pool.spill_for_admission(1, enforce_admission_policy=False)
-                finally:
-                    pool.abort(pressure_key)
-                cold_relocation_verified = True
-            if _peer_nodes:
-                if runtime is None or lifecycle.resident or runtime.resident:
-                    raise RuntimeError('peer qualification requires a fully SWAPPED Runtime/Tool pair')
-                from .peer_transport import PeerReplicaStore
-                storage = spec.resources.snapshot_scheduling_storage
-                target = next(node for node in _peer_nodes if node.node_id != lifecycle.storage_domain)
-                store = PeerReplicaStore(storage, run_id=probe_id,
-                    emit=lambda event: None)
-                source_domain = lifecycle.storage_domain
-                with ExitStack() as pins:
-                    for vm in (runtime, lifecycle):
-                        if vm._snapshot_key is not None and pool is not None:
-                            pins.enter_context(pool.consume_guard(vm._snapshot_key))
-                    manifests = {vm.role: vm.export_paused_generation() for vm in (runtime, lifecycle)}
-                    replicas = {role: store.stage_replica(manifest, target.node_id)
-                                for role, manifest in manifests.items()}
-                    missing_target_proof = None
-                    if generation == 1:
-                        from clawbox.cube.peer_replica import assert_missing_target_rejected
-                        missing_target_proof = assert_missing_target_rejected(
-                            storage.native_control_socket, replicas['tool'],
-                            storage.local_roots[target.node_id])
-                    imported = {}
-                    for vm in (runtime, lifecycle):
-                        import_started = time.monotonic()
-                        imported[vm.role] = {'result': vm.bind_replica(replicas[vm.role]),
-                            'start_monotonic_s': import_started, 'end_monotonic_s': time.monotonic()}
-                        vm.cold_snapshot_root = str(Path(storage.local_roots[target.node_id]) / 'cold')
-                        if vm.numa_borrower is not None:
-                            vm.numa_borrower = SandboxNumaBorrower(
-                                Path(spec.resources.local_memory_cgroup), local_node=target.numa_node,
-                                shared_node=spec.resources.warm_numa_node, shared_pool=pool,
-                                cpus=target.cpus, node_id=target.node_id,
-                                cleanup_timeout_seconds=spec.resources.pool_transfer_timeout_seconds)
-                native_domain.handoff_swapped_placement(0, target.cpus, target.numa_node,
-                                                        tool=lifecycle, runtime=runtime)
-                peer_transitions.append({'generation': generation, 'source': source_domain,
-                    'target': target.node_id, 'manifests': manifests, 'replicas': replicas,
-                    'imports': imported, 'missing_target_rejection': missing_target_proof})
-            isolation = nullcontext({})
-            if merge_required:
-                from threading import Event
-                for vm in (lifecycle, runtime):
-                    if vm is None:
-                        continue
-                    preparation = vm.prepare_snapshot_pages(controller=page_controller, cancel=Event(),
-                        context={'request_id': probe_id, 'expected_generation': vm._generation})
-                    merged_prefetch_proof.append({'role': vm.role, 'generation': generation,
-                                                   'preparation': preparation})
-                    if generation == 1 and preparation.get('reason') != 'working_set_unobserved':
-                        raise RuntimeError('merged prefetch qualification did not defer an unobserved VM')
-                    if generation > 1 and preparation.get('read_bytes', 0) <= 0:
-                        raise RuntimeError('merged prefetch qualification read zero bytes; use COLD snapshots')
-                    if generation > 1 and preparation.get('learned_selected_bytes', 0) <= 0:
-                        raise RuntimeError('merged prefetch qualification did not reuse the VM footprint')
-            if cache_required:
-                if generation == 1:
-                    from threading import Event
-                    for vm in (lifecycle, runtime):
-                        if vm is not None:
-                            preparation = vm.prepare_snapshot_pages(controller=page_controller, cancel=Event(),
-                                context={'request_id': probe_id, 'expected_generation': vm._generation})
-                            cache_proof.append({'role': vm.role, 'preparation': preparation})
-                            if preparation.get('cache_published_bytes', 0) <= 0:
-                                raise RuntimeError('cache qualification prepared zero WARM bytes')
-                else:
-                    freed = page_controller.cache.evict_unpinned()
-                    cache_proof.append({'evicted_before_ssd_restore_bytes': freed})
-                    if not freed or page_controller.cache.metrics()['cache_used_bytes']:
-                        raise RuntimeError('cache qualification failed to evict all copies after checkpoint')
-            if _peer_nodes:
-                from clawbox.cube.peer_replica import source_domain_unavailable
-                isolation = source_domain_unavailable(storage.native_control_socket, source_domain)
-            with isolation as isolation_receipt:
-                if coordinator is not None:
-                    coordinator.complete_model_wait(probe_id, str(generation))
-                    restore_probe(runtime, generation)
-                    alive = runtime.sandbox.commands.run(f"kill -0 {runtime_pid}", timeout=30)
-                    if alive.exit_code:
-                        raise RuntimeError("Runtime PID did not survive pair checkpoint/restore")
-                    if ram_witness_required:
-                        witness_check = runtime.sandbox.commands.run(
-                            f"rm /tmp/clawbox-ram-witness; kill -USR1 {runtime_pid}; "
-                            "for i in $(seq 1 100); do test -s /tmp/clawbox-ram-witness && cat /tmp/clawbox-ram-witness && exit 0; sleep 0.05; done; exit 1",
-                            timeout=30)
-                        if witness_check.exit_code or witness_check.stdout.strip() != runtime_ram_digest:
-                            raise RuntimeError('Runtime random RAM contents did not survive checkpoint/restore')
-                    if lifecycle.resident:
-                        raise RuntimeError("Runtime response restore unexpectedly restored Tool")
-                restore_probe(lifecycle, generation)
-                if lifecycle.sandbox.files.read("/tmp/clawbox-qualification-state") != marker:
-                    raise RuntimeError(f"snapshot probe lost guest state after generation {generation}")
-                if cache_required and generation == 1:
-                    for vm in (lifecycle, runtime):
-                        if vm is None:
-                            continue
-                        mapped = []
-                        for pid in _sandbox_pids(vm.sandbox_id):
-                            mapped.extend(line for line in Path(f'/proc/{pid}/maps').read_text().splitlines()
-                                          if str(page_controller.cache.root) + '/' in line)
-                        if not mapped:
-                            raise RuntimeError('cache qualification found no actual WARM VM mapping')
-                        cache_proof.append({'role': vm.role, 'warm_mappings': mapped})
-                if _peer_nodes:
-                    proof = {}
-                    for vm in (runtime, lifecycle):
-                        mappings = []
-                        source_views = []
-                        for pid in _sandbox_pids(vm.sandbox_id):
-                            view = Path(f'/proc/{pid}/root') / storage.local_roots[source_domain].lstrip('/')
-                            if not view.is_dir() or any(view.iterdir()):
-                                raise RuntimeError('target host process still sees source SSD payload')
-                            source_views.append({'pid': pid, 'path': str(view), 'empty': True})
-                            for line in Path(f'/proc/{pid}/maps').read_text().splitlines():
-                                fields = line.split(maxsplit=5)
-                                if len(fields) == 6 and fields[5].startswith('/'):
-                                    mappings.append({'pid': pid, 'path': fields[5]})
-                            for fd in Path(f'/proc/{pid}/fd').iterdir():
-                                try:
-                                    mappings.append({'pid': pid, 'fd': fd.name, 'path': os.readlink(fd)})
-                                except FileNotFoundError:
-                                    pass
-                        target_root = storage.local_roots[vm.storage_domain]
-                        if not any(row['path'].startswith(target_root + '/') for row in mappings):
-                            raise RuntimeError('target VMM did not open imported target-domain backing')
-                        forbidden = [root for node, root in storage.local_roots.items() if node != vm.storage_domain]
-                        if any(row['path'].startswith(root + '/') for row in mappings for root in forbidden):
-                            raise RuntimeError('target VMM opened another node SSD backing')
-                        proof[vm.role] = {'sandbox_id': vm.sandbox_id, 'domain': vm.storage_domain,
-                                          'opened': mappings, 'source_view': source_views}
-                    peer_transitions[-1].update(actual_backing=proof, source_isolation=isolation_receipt,
-                        runtime_ram_sha256=runtime_ram_digest, runtime_pid=runtime_pid)
-            if _peer_nodes:
-                atomic_json(artifact_root / f'peer-generation-{generation}.json', peer_transitions[-1])
-            if merge_required and generation < generations:
-                deadline = time.monotonic() + page_spec.observe_after_seconds + 30
-                roles = {vm.role for vm in (lifecycle, runtime) if vm is not None}
-                while True:
-                    page_controller.check()
-                    observed = {event['role'] for event in merged_prefetch_proof
-                                if event.get('event') == 'snapshot_working_set_observation'
-                                and event.get('generation') == generation
-                                and event.get('selected_blocks', 0) > 0}
-                    if roles <= observed:
-                        break
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError('merged prefetch qualification did not observe the restored VM footprint')
-                    time.sleep(.05)
-        if spec.resources.snapshot_mechanism == "incremental-cow":
-            checkpoints = [
-                item for item in lifecycle.timings
-                if item.get("operation") == "checkpoint"
-                and item.get("status") == "ok"
-            ]
-            if len(checkpoints) != 2:
-                raise RuntimeError("incremental snapshot probe did not publish two generations")
-            metrics = checkpoints[-1].get("snapshot_metrics") or {}
-            logical = metrics.get("logical_bytes")
-            transferred = metrics.get("transferred_bytes")
-            incremental_delta_verified = (
-                metrics.get("full_base") is False
-                and int(metrics.get("lineage_layers", 0)) >= 2
-                and type(logical) is int and logical > 0
-                and type(transferred) is int and 0 <= transferred < logical
-            )
-            if not incremental_delta_verified:
-                raise RuntimeError(
-                    "second checkpoint was not a smaller incremental RAM delta"
-                )
-        if _peer_nodes and spec.resources.snapshot_storage == 'tiered':
-            # A WARM snapshot subsequently spilled to COLD never exercises the
-            # VMM's direct-COLD syscall path. The 1280-session calibration
-            # exposed a missing fadvise64 seccomp permission on generation3.
-            marker = 'qualification-direct-cold-state'
-            lifecycle.sandbox.files.write('/tmp/clawbox-qualification-state', marker)
-            direct = {}
-            for vm in (lifecycle, runtime):
-                vm.checkpoint_and_evict(tier=SnapshotTier.COLD)
-                checkpoint = next(item for item in reversed(vm.timings)
-                                  if item.get('operation') == 'checkpoint')
-                if (checkpoint.get('status') != 'ok'
-                        or checkpoint.get('tier_to') != SnapshotTier.COLD.value
-                        or checkpoint.get('snapshot_generation') != generations + 1):
-                    raise RuntimeError('direct COLD checkpoint did not publish the requested generation')
-                direct[vm.role] = checkpoint
-            if lifecycle.resident or runtime.resident:
-                raise RuntimeError('direct COLD pair checkpoint left a VM resident')
-            runtime.restore()
-            witness_check = runtime.sandbox.commands.run(
-                f'rm /tmp/clawbox-ram-witness; kill -USR1 {runtime_pid}; '
-                'for i in $(seq 1 100); do test -s /tmp/clawbox-ram-witness && cat /tmp/clawbox-ram-witness && exit 0; sleep 0.05; done; exit 1',
-                timeout=30)
-            if witness_check.exit_code or witness_check.stdout.strip() != runtime_ram_digest:
-                raise RuntimeError('Runtime RAM/PID witness failed after direct COLD checkpoint')
-            if lifecycle.resident:
-                raise RuntimeError('direct COLD Runtime restore unexpectedly restored Tool')
-            lifecycle.restore()
-            if lifecycle.sandbox.files.read('/tmp/clawbox-qualification-state') != marker:
-                raise RuntimeError('Tool private rootfs state failed after direct COLD checkpoint')
-            direct_cold_checkpoint_verified = True
-            atomic_json(artifact_root/'direct-cold-generation.json', {
-                'passed': True, 'generation': generations + 1, 'checkpoints': direct,
-                'runtime_pid': runtime_pid, 'runtime_ram_sha256': runtime_ram_digest,
-                'storage_domain': lifecycle.storage_domain,
-                'scope': 'Actual native checkpoint directly into COLD, then Runtime-first/Tool restore; not WARM spill.',
-            })
-    except BaseException as exc:
-        primary_error = exc
-    cleanup_errors: list[str] = []
-    for vm in (runtime, lifecycle):
-        if vm is not None:
-            try:
-                vm.close()
-            except Exception as exc:
-                cleanup_errors.append(f"{vm.role} lifecycle close: {type(exc).__name__}: {exc}")
-    if page_controller is not None:
-        try:
-            page_controller.close(wait=True, cancel=True)
-        except Exception as exc:
-            cleanup_errors.append(f'WARM block cache cleanup: {type(exc).__name__}: {exc}')
-    atomic_json(artifact_root / 'warm-cache-proof.json', cache_proof)
-    atomic_json(artifact_root / 'merged-prefetch-proof.json', merged_prefetch_proof)
-    atomic_json(artifact_root / 'page-reclaim-proof.json', page_reclaim_proof)
-    try:
-        client.kill_owned_sandboxes(probe_id)
-    except Exception as exc:
-        cleanup_errors.append(f"owned cleanup: {type(exc).__name__}: {exc}")
-    if native_domain is not None:
-        try:
-            native_domain.close()
-        except Exception as exc:
-            cleanup_errors.append(f"native placement cleanup: {type(exc).__name__}: {exc}")
-    remaining = client.list_owned_sandboxes(probe_id)
-    if remaining:
-        cleanup_errors.append(f"owned sandboxes remain: {len(remaining)}")
-    atomic_json(artifact_root / "result.json", {
-        "required": True,
-        "passed": primary_error is None and not cleanup_errors,
-        "mechanism": spec.resources.snapshot_mechanism,
-        "storage": spec.resources.snapshot_storage,
-        "incremental_delta_verified": incremental_delta_verified,
-        "cold_relocation_verified": cold_relocation_verified,
-        "direct_cold_checkpoint_verified": direct_cold_checkpoint_verified,
-        "peer_bidirectional_restore_verified": bool(peer_transitions and len(peer_transitions) == 2 and primary_error is None),
-        "timings": lifecycle.timings,
-        "pair_checkpoint_verified": bool(runtime is not None and primary_error is None),
-        "pair_probe_eligibility": "known_idle_pair" if runtime is not None else None,
-        "idle_page_reclaim_verified": bool(len(page_reclaim_proof) == 2 and primary_error is None),
-        "runtime_pid": runtime_pid,
-        "runtime_timings": runtime.timings if runtime is not None else [],
-        "placements": lifecycle.numa_borrower.placements if lifecycle.numa_borrower else [],
-        "cpu_qos_observations": _native_qos_observations(native_domain),
-        "failure": (
-            f"{type(primary_error).__name__}: {primary_error}"
-            if primary_error is not None else None
-        ),
-        "cleanup_errors": cleanup_errors,
-    })
-    if primary_error is not None:
-        if cleanup_errors:
-            primary_error.add_note("snapshot probe cleanup: " + "; ".join(cleanup_errors))
-        if isinstance(primary_error, Exception):
-            raise RuntimeError(
-                f"snapshot qualification failed: {primary_error}. "
-                f"Inspect {artifact_root / 'result.json'} and its cleanup_errors. "
-                "Verify snapshot paths/capacity and the installed CubeSandbox patch set "
-                "(docs/installation.md), then rerun experiment qualify. "
-                "An external-Base WARM-to-COLD failure requires a backend that "
-                "materializes the template Base; do not bypass qualification."
-            ) from primary_error
-        raise primary_error
-    if cleanup_errors:
-        raise RuntimeError("snapshot probe cleanup failed: " + "; ".join(cleanup_errors))
-    return {
-        "required": True,
-        "passed": True,
-        "mechanism": spec.resources.snapshot_mechanism,
-        "storage": spec.resources.snapshot_storage,
-        "incremental_delta_verified": incremental_delta_verified,
-        "cold_relocation_verified": cold_relocation_verified,
-        "direct_cold_checkpoint_verified": direct_cold_checkpoint_verified,
-        "peer_bidirectional_restore_verified": bool(peer_transitions and len(peer_transitions) == 2),
-        "timings": lifecycle.timings,
-        "pair_checkpoint_verified": bool(runtime is not None and primary_error is None),
-        "pair_probe_eligibility": "known_idle_pair" if runtime is not None else None,
-        "idle_page_reclaim_verified": len(page_reclaim_proof) == 2,
-        "runtime_pid": runtime_pid,
-        "runtime_timings": runtime.timings if runtime is not None else [],
-        "placements": lifecycle.numa_borrower.placements if lifecycle.numa_borrower else [],
-        "cpu_qos_observations": _native_qos_observations(native_domain),
-        "artifact_root": str(artifact_root),
-    }
+    from .managed_snapshot_qualification import probe
+    return probe(spec, artifact_root, _node)
 
 
 def _capture_borrow_residency(borrower, sandbox_id, destination):
@@ -1234,6 +728,9 @@ def live_borrow_roundtrip_test(
         snapshot_transfer_concurrency=spec.resources.snapshot_transfer_concurrency,
         transfer_timeout_seconds=spec.resources.pool_transfer_timeout_seconds,
     )
+    from clawbox.cube.managed_snapshot import SnapshotStore
+    store = SnapshotStore.for_experiment(spec.resources, artifact_root, probe_id,
+                                        pool=shared_pool, emit=lambda _: None)
     borrower = SandboxNumaBorrower(
         Path(spec.resources.local_memory_cgroup),
         local_node=spec.resources.local_numa_node,
@@ -1254,6 +751,7 @@ def live_borrow_roundtrip_test(
         ),
         allow_internet_access=spec.sandbox.allow_internet_access,
         role="tool", numa_borrower=borrower,
+        managed_snapshot_store=store, snapshot_home_node=spec.resources.local_numa_node,
         configured_memory_bytes=spec.sandbox.memory_mib * 1024 * 1024,
         **_peer_probe_options(spec, _node),
         **_native_probe_options(native_domain, "tool"),
@@ -1263,6 +761,7 @@ def live_borrow_roundtrip_test(
     observations = {}
     allocation_mib = min(128, max(1, spec.sandbox.memory_mib // 16))
     try:
+        store.start()
         lifecycle.start()
         before = lifecycle.sandbox.commands.run("printf local-ready", timeout=30)
         if before.exit_code or before.stdout != "local-ready":
@@ -1352,6 +851,11 @@ def live_borrow_roundtrip_test(
         cleanup_errors.append(f"owned sandboxes remain: {len(remaining)}")
     if shared_pool.borrowed_bytes:
         cleanup_errors.append("shared live reservation remains after VM cleanup")
+    if not remaining:
+        try:
+            store.close()
+        except Exception as exc:
+            cleanup_errors.append(f'snapshot service cleanup: {exc}')
     result = {
         "required": True,
         "passed": primary_error is None and not cleanup_errors,
@@ -2266,9 +1770,12 @@ def design_probes(spec, probe, *, artifact_root):
                 'pool_transfer_concurrency', 'pool_transfer_timeout_seconds',
                 'template_base_sharing', 'template_base_sharing_artifact', 'base_template_cache',
                 'runtime_poll_interval_seconds')
-        keys += ('snapshot_scheduling_storage',)
+        keys += ('snapshot_scheduling_storage', 'managed_snapshot')
         identity = {key: resources[key] for key in keys}
         identity['snapshot_enabled'] = policy.reclamation.value == 'snapshot_pause'
+        identity['snapshot_page_management'] = (
+            child.execution.snapshot_page_management.model_dump(mode='json')
+            if child.execution.snapshot_page_management is not None else None)
         identity['cpu_qos_policy'] = child.execution.cpu_qos_policy
         identity['cpu_qos_group_idle'] = child.execution.cpu_qos_group_idle
         if child.execution.idle_page_reclaim is not None:

@@ -1,0 +1,31 @@
+#ifndef CLAWBOX_SNAPSHOT_STORE_H
+#define CLAWBOX_SNAPSHOT_STORE_H
+#include <stdint.h>
+#include <stddef.h>
+#define CB_STORE_BLOCK 65536U
+#define CB_STORE_ALIGN 4096U
+/* Immutable checksummed blocks, direct disk I/O, private anonymous restore.
+   Explicit tmpfs tiers retain ordinary memory-file I/O. */
+int cb_store_pack(const char *, const char *, int);
+/* Returns 1 (and removes partial output) if allocated bytes exceed limit. */
+int cb_store_pack_limit(const char *, const char *, int, uint64_t);
+int cb_store_repack(const char *, const char *, int);
+int cb_store_copy(const char *, const char *);
+/* Background packing yields at 64 KiB boundaries while a native checkpoint
+   is writing its foreground increment. Calls may be nested and concurrent. */
+int cb_store_foreground_begin(void);
+int cb_store_foreground_end(void);
+void *cb_store_open(const char *);
+/* Open an unencoded sparse private increment. Disk-backed files use the same
+   direct-I/O pager as packed objects; tmpfs remains an explicit memory tier. */
+void *cb_store_open_raw(const char *);
+int cb_store_read(void *, uint64_t, uint64_t, void *);
+uint64_t cb_store_size(void *);
+void cb_store_close(void *);
+void *cb_pager_create(void);
+int cb_pager_map(void *, void *, void *, uint64_t, uint64_t);
+int cb_pager_prefetch(void *, void *, uint64_t);
+int cb_pager_start(void *);
+void cb_pager_close(void *);
+const char *cb_store_error(void);
+#endif

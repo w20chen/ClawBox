@@ -126,58 +126,69 @@ GPU reclaim and either scope. A valid ETA within the lead requests
 Runtime then Tool restoration through existing memory admission, skipping resident VMs. Tool bridge readiness is checked, but command prediction, growth
 admission and SSH identity checks still occur at the actual command boundary.
 
-Snapshot data preparation is separate from restoring a running VM. The optional
-state-driven mode latches accepted GPU phase boundaries per Runtime/Tool and
-rechecks after the pair checkpoint fence is released. Demand and model completion
-invalidate the pending preparation. Authoritative lineage resolution always
-picks the current page version, while Linux retains ownership of the resulting
-file cache. Expanded-file allowances and concurrent read budgets limit
-speculative work, not permanent cache residency.
+Original templates retain their existing file mappings and Linux page-cache
+sharing. Only private checkpoint increments enter the snapshot store. Each
+increment is immutable, uses independent checksummed 64 KiB blocks, and preserves
+the existing lineage so newer dirty pages override older versions.
 
-`restore.promotion` independently selects whole-lineage relocation before
-restore (`off` by default, or non-evicting `if_fit`). Next-use controls WARM
-admission/eviction only. The preparation hypothesis is that decompression and
-necessary reads can overlap actual model waiting; it does not assume every
-SSD-backed access misses page cache or every WARM snapshot restores faster.
+Idle snapshot storage uses shared raw memory for an imminent return when it fits;
+otherwise Zstd-1 compressed shared memory, bounded compressed local memory, or
+SSD. Unknown return times go to SSD. Under pressure, farthest-returning eligible
+objects move down the tiers when estimated transfer plus restore time fits the
+remaining wait. High/low watermarks are 90%/75%. Running readers pin their source
+version until VM destruction; the controller never reclaims running VM pages.
+If pinned data prevents borrowing, ordinary admission waits or fails rather than
+invalidating live pages. A controller permits four independent codec/storage
+operations and reserves their worst-case transient memory; operations on the same
+snapshot object remain mutually exclusive.
 
-| Location | Contents |
-| --- | --- |
-| Compute-node memory | Running VM pages on the assigned NUMA node |
-| Shared NUMA memory | Live VM pages temporarily rebound under pressure |
-| WARM tmpfs | In-memory checkpoint files on the shared node |
-| COLD storage | Checkpoint files on the configured disk filesystem |
+Checkpoint returns after Cube has durably published the native incremental
+lineage. Private-layer checksum, compression and managed-object publication then
+run on one bounded background worker so this optional compaction cannot sustain
+four competing SSD writers during a checkpoint wave. While a native checkpoint
+is writing, the encoder yields at 64 KiB block boundaries and resumes after the
+foreground wave. Restore and owner cleanup fence on that VM's publication
+future. If encoding is skipped, or restore arrives while its encoder is still
+queued, the store opens the durable raw private increment with direct I/O and
+restores it through the same userfaultfd pager. Only encoding that has already
+started can add restore waiting. The raw
+native layer remains authoritative until the managed object and its source tag
+are complete.
 
-Source RAM and destination pages coexist during checkpoint copy. WARM uses an
-initial conservative reservation, then actual allocated snapshot bytes.
-`warm-only` has no disk fallback. `tiered` can place new snapshots on disk or
-spill eligible WARM generations. With resident WARM accounting, sampled live
-growth that consumes the configured headroom proactively spills eligible WARM
-generations to COLD. Retained lazy-restore generations remain unspillable.
+On restore, the native VMM resolves the authoritative generation for each range.
+Selected hot ranges decode before execution; a per-VM native userfaultfd worker
+fills other missing ranges on demand. Decoded pages are private anonymous memory
+charged to the VM's compute-node budget. Existing pages are never overwritten by
+a repeated fault. Different VMs have independent workers; Python handles no page
+requests. Template pages retain their existing sharing and CoW behavior.
 
-Incremental CoW snapshots can reference an immutable template RAM base. A logical
-reference alone does not prove physical sharing. Template-aware qualification
-checks matching large file-backed mappings in two VMMs, supported by
-`Shared_Clean + Shared_Dirty` and PSS (tmpfs bases can be reported as shared dirty).
-Deduplicate layer device/inode identities when computing
-storage totals.
+Shared snapshot storage, codec workspace (up to 16 MiB per operation and 64 MiB
+per controller), external pool occupancy and borrowed VM memory share one capacity
+reservation. Compressed local capacity
+is deducted from local admission budgets. Managed publication completes before
+raw staging pages are released. Stable source leases protect restore, relocation
+and cleanup; cleanup removes only experiment-owned data after VMs stop.
 
-Cross-tier inheritance preserves ancestors on their original tier in both
-directions. COLD successors may depend on managed WARM layers; creating a COLD
-successor does not make that chain durable or release those DRAM bytes. The
-pool charges each managed WARM inode once, including references from COLD
-generations, refreshing physical allocation after native GC punches dead pages
-or removes a file. These shared ancestors are not ordinary
-generation-level spill candidates.
+Encoded private COLD objects use aligned `O_DIRECT` reads, writes and copies;
+unencoded private COLD increments use aligned `O_DIRECT` reads. Their bytes
+therefore remain on SSD instead of becoming an unbudgeted local DRAM tier.
+Explicit WARM tmpfs objects and original template mappings retain
+ordinary memory-file/page-cache behavior. There is no additional decoded shared
+cache, global page-cache limit, or `drop_caches`.
 
-Checkpoint cleanup scans the page ranges retained by every published lineage
-and rollback record in both tier roots. References are combined by device/inode,
-so shared ordinary hardlinks and managed ancestors have the same page lifetime.
-Unreferenced allocated ranges are hole-punched; pending publishers, unknown
-hardlinks, and immutable templates prevent reclamation. Running VMs retain their
-source checkpoints. Publication and the complete scan/reclaim operation acquire
-the same ordered root locks; relocation copies outside the locks and publishes
-before removing its source. This provides page-reference reclamation at cleanup,
-but scanning cost grows with all stored metadata rather than only changed pages.
+Tool observation runs in bounded background tasks (one by default), tracking at
+most 4096 resident addresses per sample. Busy, late or stale samples are discarded
+and recorded; tools do not wait for scans. The last three valid samples select
+up to 64 MiB of private restore prefetch. This partial, conservative physical-page
+signal is not a complete working-set measurement. Runtime restores on demand.
+See [the guide](guide.md#managed-snapshot-placement-and-hot-pages) and
+[option reference](reference.md) for prerequisites and editable limits.
+
+Qualification checks original-template creation, multi-generation RAM witnesses,
+all snapshot tiers, zero COLD file residency before and after restore, live source
+pinning, private writes, and borrowing/return.
+Small qualification alone does not establish Full1280 throughput or superiority
+to Linux page cache.
 
 ## PMU measurements
 

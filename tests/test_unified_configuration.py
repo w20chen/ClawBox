@@ -1,6 +1,7 @@
 from copy import deepcopy
 from experiment_fixtures import simulator_configuration
 from pathlib import Path
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -33,6 +34,26 @@ def documents():
 def compile_pair(baseline, workload):
     return compile_configuration(BaselineConfig.model_validate(baseline),
                                  WorkloadConfig.model_validate(workload))
+
+
+@pytest.mark.parametrize('field', ['snapshot_branching', 'snapshot_page_profile', 'idle_page_reclaim'])
+def test_retired_snapshot_studies_cannot_bypass_managed_store(field):
+    baseline, workload = documents()
+    baseline.setdefault('execution', {})[field] = {}
+    with pytest.raises(ValueError, match=field):
+        compile_pair(baseline, workload)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Linux snapshot service')
+def test_local_codec_reservation_keeps_applied_cgroup_limit():
+    from clawbox.cube.managed_snapshot import reserve_local_budget
+    baseline, workload = documents()
+    resources = expand_matrix(compile_pair(baseline, workload))[0].resources
+    adjusted = reserve_local_budget(resources)
+    reserve = resources.managed_snapshot.local_compressed_mib
+    assert adjusted.local_memory_capacity_mib == resources.local_memory_capacity_mib-reserve
+    assert adjusted.pool_memory_budget_mib == resources.pool_memory_budget_mib-reserve
+    assert adjusted.physical_live_limit_mib == resources.physical_live_limit_mib
 
 
 def test_default_configuration_keeps_selected_kb_and_opt_in_snapshot_policies():
@@ -81,7 +102,7 @@ def test_retired_public_inputs_are_rejected(tmp_path, version):
         load_experiment(path)
 
 
-def test_branching_source_paths_survive_cwd_change_and_freeze(tmp_path, monkeypatch):
+def test_retired_branching_files_fail_after_cwd_change(tmp_path, monkeypatch):
     from clawbox.experiments.configuration import SUBMISSION_FIELDS
     from clawbox.experiments.inputs import validate_inputs
 
@@ -106,19 +127,8 @@ def test_branching_source_paths_survive_cwd_change_and_freeze(tmp_path, monkeypa
     workload_path.write_text(yaml.safe_dump(workload))
 
     monkeypatch.chdir(tmp_path)
-    spec = load_configuration(baseline_path, workload_path)
-    assert spec.workload.cases[0].source_reference == str(scenario)
-    report = validate_inputs(spec)
-    assert report['traces'][0]['path'] == str(scenario)
-    frozen = tmp_path / 'resolved.yaml'
-    frozen.write_text(dump_experiment(spec), encoding='utf-8')
-    assert validate_inputs(load_experiment(frozen)) == report
-
-    pair = ['--baseline', str(baseline_path), '--workload', str(workload_path)]
-    for _ in range(2):
-        assert cli.main(['experiment', 'validate', *pair, '--inputs']) == 0
-    scenario.unlink()
-    assert cli.main(['experiment', 'validate', *pair, '--inputs']) == 1
+    with pytest.raises(ValueError, match='snapshot_branching is incompatible'):
+        load_configuration(baseline_path, workload_path)
 
 
 def test_files_have_disjoint_ownership_and_no_overrides():
@@ -148,12 +158,11 @@ def test_saved_install_limit_is_not_reset():
     assert compile_pair(b, w).execution.dependency_install_concurrency == 3
 
 
-def test_cache_with_resident_vms_preserves_mapping_mechanism():
+def test_old_separate_template_cache_is_rejected():
     b, w = documents()
     b['environment']['resources']['base_template_cache'] = 'required'
-    spec = compile_pair(b, w)
-    assert spec.resources.snapshot_mechanism == 'incremental-cow'
-    assert spec.policies[0].reclamation.value == 'resident'
+    with pytest.raises(ValueError, match='base_template_cache'):
+        compile_pair(b, w)
 
 
 @pytest.mark.parametrize('placement', ['affinity', 'snapshot_aware'])
@@ -224,42 +233,33 @@ def test_prewarm_can_be_independently_disabled_with_wait_reclaim(events, expecte
 
 
 @pytest.mark.parametrize('compression', ['none', 'zstd-page'])
-def test_page_preparation_allows_uncompressed_wait_tool_snapshots(compression):
+def test_old_snapshot_codecs_are_rejected(compression):
     b, w = documents()
-    b['inference'] = dict(backend='serving_sim', configuration=simulator_configuration())
-    b['mechanisms']['idle_reclaim'].update(policy='wait', scope='tool')
     b['environment']['resources']['snapshot_compression'] = compression
-    b['execution']['snapshot_page_management'] = {'prefetch_budget_mib': 128}
+    with pytest.raises(ValueError, match='snapshot_compression'):
+        compile_pair(b, w)
+
+
+def test_managed_hot_pages_compression_and_borrowing_share_one_configuration():
+    b, w = documents()
+    b['mechanisms']['idle_reclaim'].update(policy='wait', scope='tool')
+    b['mechanisms']['shared_memory']['borrow'] = 'pressure'
+    b['environment']['resources']['managed_snapshot'] = {'hot_prefetch_mib': 32, 'access_sample_every': 8}
     spec = compile_pair(b, w)
-    assert spec.policies[0].consumes_gpu_signals
-
-
-def test_snapshot_checkpoint_gate_is_independent_of_page_preparation():
-    b, w = documents()
-    b['inference'] = dict(backend='serving_sim', configuration=simulator_configuration())
-    b['mechanisms']['idle_reclaim'].update(policy='gpu', scope='agent_and_tool')
-    b['execution']['snapshot_checkpoint_gate'] = {
-        'case_ids': [w['tasks']['cases'][0]['case_id']],
-        'checkpoint_tiers': ['cold'],
-    }
-    control = compile_pair(b, w)
-    assert control.execution.snapshot_checkpoint_gate.checkpoint_tiers == ('cold',)
-    assert control.execution.snapshot_page_management is None
+    assert spec.resources.snapshot_compression == 'block-zstd'
+    assert spec.resources.managed_snapshot.hot_prefetch_mib == 32
+    assert spec.resources.shared_memory_borrow_limit_mib == 4096
+    assert not spec.policies[0].snapshot_next_use_residency  # no GPU forecast in replay
     b['execution']['snapshot_page_management'] = {'prefetch_budget_mib': 128}
-    treatment = compile_pair(b, w)
-    assert treatment.execution.snapshot_checkpoint_gate == control.execution.snapshot_checkpoint_gate
-    assert treatment.execution.snapshot_page_management is not None
+    with pytest.raises(ValueError, match='has been replaced'):
+        compile_pair(b, w)
 
 
-@pytest.mark.parametrize('residency', ['lru', 'next-use'])
-def test_restore_promotion_is_explicit_and_independent_of_residency(residency):
+def test_old_whole_snapshot_promotion_is_rejected():
     b, w = documents()
-    b['inference'] = dict(backend='serving_sim', configuration=simulator_configuration())
-    b['mechanisms']['idle_reclaim'].update(policy='wait')
-    b['mechanisms']['checkpoint'].update(storage='tiered', residency=residency)
-    assert compile_pair(b, w).policies[0].snapshot_restore_promotion == 'off'
     b['mechanisms']['restore']['promotion'] = 'if_fit'
-    assert compile_pair(b, w).policies[0].snapshot_restore_promotion == 'if_fit'
+    with pytest.raises(ValueError, match='promotion'):
+        compile_pair(b, w)
 
 
 def test_context_first_borrow_only_does_not_require_action_costs():

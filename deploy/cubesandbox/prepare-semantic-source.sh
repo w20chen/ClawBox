@@ -53,6 +53,9 @@ COMPRESSED_RELOCATION_PATCH_FILE=$SCRIPT_DIR/compressed-cold-relocation.patch
 WARM_BLOCKS_PATCH_FILE=$SCRIPT_DIR/warm-block-cache.patch
 RESTORE_RPC_PATCH_FILE=$SCRIPT_DIR/snapshot-restore-rpc-deadline.patch
 PRIVATE_PAGES_PATCH_FILE=$SCRIPT_DIR/private-page-reclaim.patch
+UNIFIED_PATCH_FILE=$SCRIPT_DIR/unified-snapshot.patch
+UNIFIED_RAW_DIRECT_PATCH_FILE=$SCRIPT_DIR/unified-snapshot-raw-direct.patch
+UNIFIED_SOURCE_FILE=$SCRIPT_DIR/unified_snapshot.rs
 SOURCE_DIR=${CUBE_SOURCE_DIR:-$SCRIPT_DIR/../../.cubesandbox}
 PATCHSET_STAMP=$SOURCE_DIR/.clawbox-patchset.sha256
 PATCHSET_PENDING=$SOURCE_DIR/.clawbox-patchset.pending
@@ -64,6 +67,22 @@ require() {
 require git
 require sha256sum
 require awk
+
+if [[ ${1:-} == --unified-snapshot-only && $# == 1 ]]; then
+  [[ -d "$SOURCE_DIR/.git" ]] || { echo 'existing prepared CubeSandbox source required' >&2; exit 1; }
+  if ! git -C "$SOURCE_DIR" apply --reverse --check "$UNIFIED_PATCH_FILE" >/dev/null 2>&1; then
+    git -C "$SOURCE_DIR" apply --check "$UNIFIED_PATCH_FILE"
+    git -C "$SOURCE_DIR" apply "$UNIFIED_PATCH_FILE"
+  fi
+  if ! git -C "$SOURCE_DIR" apply --reverse --check "$UNIFIED_RAW_DIRECT_PATCH_FILE" >/dev/null 2>&1; then
+    git -C "$SOURCE_DIR" apply --check "$UNIFIED_RAW_DIRECT_PATCH_FILE"
+    git -C "$SOURCE_DIR" apply "$UNIFIED_RAW_DIRECT_PATCH_FILE"
+  fi
+  cp "$UNIFIED_SOURCE_FILE" "$SOURCE_DIR/hypervisor/vmm/src/unified_snapshot.rs"
+  git -C "$SOURCE_DIR" diff --check
+  echo "unified snapshot backend prepared: $SOURCE_DIR"
+  exit 0
+fi
 
 # Apply just this host fix to a selected experiment baseline. Do not upgrade
 # unrelated native mechanisms or relabel its full patch-set stamp.
@@ -82,7 +101,7 @@ if [[ ${1:-} == --guest-handshake-only && $# == 1 ]]; then
   echo "guest CONNECT handshake fix prepared; other source patches retained: $SOURCE_DIR"
   exit 0
 fi
-(( $# == 0 )) || { echo "usage: CUBE_SOURCE_DIR=DIR bash $0 [--guest-handshake-only]" >&2; exit 2; }
+(( $# == 0 )) || { echo "usage: CUBE_SOURCE_DIR=DIR bash $0 [--guest-handshake-only|--unified-snapshot-only]" >&2; exit 2; }
 
 PATCH_FILES=(
   "$PATCH_FILE" "$HAIRPIN_PATCH_FILE" "$PROVENANCE_PATCH_FILE"
@@ -117,6 +136,7 @@ PATCH_FILES=(
   "$PRIVATE_PAGES_PATCH_FILE"
   "$GUEST_HANDSHAKE_PATCH_FILE"
   "$GUEST_RESTORE_DEADLINE_PATCH_FILE"
+  "$UNIFIED_PATCH_FILE" "$UNIFIED_RAW_DIRECT_PATCH_FILE" "$UNIFIED_SOURCE_FILE"
 )
 for patch_file in "${PATCH_FILES[@]}"; do
   [[ -f "$patch_file" ]] || { echo "missing CubeSandbox patch: $patch_file" >&2; exit 1; }
@@ -146,6 +166,15 @@ finish_patchset() {
     git -C "$SOURCE_DIR" apply --check "$GUEST_RESTORE_DEADLINE_PATCH_FILE"
     git -C "$SOURCE_DIR" apply "$GUEST_RESTORE_DEADLINE_PATCH_FILE"
   fi
+  if ! git -C "$SOURCE_DIR" apply --reverse --check "$UNIFIED_PATCH_FILE" >/dev/null 2>&1; then
+    git -C "$SOURCE_DIR" apply --check "$UNIFIED_PATCH_FILE"
+    git -C "$SOURCE_DIR" apply "$UNIFIED_PATCH_FILE"
+  fi
+  if ! git -C "$SOURCE_DIR" apply --reverse --check "$UNIFIED_RAW_DIRECT_PATCH_FILE" >/dev/null 2>&1; then
+    git -C "$SOURCE_DIR" apply --check "$UNIFIED_RAW_DIRECT_PATCH_FILE"
+    git -C "$SOURCE_DIR" apply "$UNIFIED_RAW_DIRECT_PATCH_FILE"
+  fi
+  cp "$UNIFIED_SOURCE_FILE" "$SOURCE_DIR/hypervisor/vmm/src/unified_snapshot.rs"
   git -C "$SOURCE_DIR" diff --check
   printf '%s\n' "$PATCHSET_ID" > "$PATCHSET_STAMP"
   rm -f "$PATCHSET_PENDING"

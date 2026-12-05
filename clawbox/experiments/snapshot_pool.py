@@ -126,8 +126,8 @@ class WarmSnapshotPool:
         self.next_use_aware = next_use_aware
         self._transfer_slots = BoundedSemaphore(transfer_concurrency)
         # Cube create, checkpoint, restore, spill and NUMA rebind still share
-        # one host-wide lifecycle budget.  A smaller snapshot budget prevents
-        # a checkpoint wave from occupying every slot needed for creation.
+        # one host-wide lifecycle budget.  A smaller snapshot budget limits
+        # background checkpoint/spill I/O without queueing demand restore.
         self._snapshot_transfer_slots = BoundedSemaphore(snapshot_transfer_concurrency)
         # Linux cpuset migrations share one ordered kernel workqueue. Queue
         # rebind transactions here instead of making concurrent cgroup writes
@@ -142,6 +142,11 @@ class WarmSnapshotPool:
         self._expansion_reservations: dict[SnapshotKey, int] = {}
         self._borrow_reservations: dict[str, int] = {}
         self._cache_reservations: dict[str, int] = {}
+        self._managed_store_charge = 0
+        self.managed_store_reclaim = None
+        self._physical_shared_cache = None
+        self._physical_shared_node = None
+        self._physical_shared_limit = None
         # A new rebind keeps its complete configured footprint charged until a
         # post-rebind parent-cgroup observation proves its physical residency.
         # Periodic accounting remains one O(1) aggregate update, not one NUMA
@@ -168,7 +173,7 @@ class WarmSnapshotPool:
         waiter never holds a transfer slot while waiting for another transfer.
         """
         deadline = time.monotonic() + self.transfer_timeout_seconds
-        snapshot_slot = operation in {"checkpoint", "restore", "spill"}
+        snapshot_slot = operation in {"checkpoint", "spill"}
         if snapshot_slot and not self._snapshot_transfer_slots.acquire(
             timeout=self.transfer_timeout_seconds
         ):
@@ -339,6 +344,22 @@ class WarmSnapshotPool:
                 self.capacity_bytes - self._usage_locked() - first_borrow_headroom,
             ))
 
+    @property
+    def borrow_reclaim_headroom_bytes(self) -> int:
+        """Candidate bound including managed storage; reservation performs reclaim.
+
+        Leases and deadlines can prevent reclaim, so this is never a grant.
+        Other reservations and the live-borrow limit remain hard constraints.
+        """
+        with self._lock:
+            first = (self.borrow_resident_headroom_bytes
+                     if self.borrow_resident_headroom_bytes is not None
+                     and not self._borrow_reservations else 0)
+            return max(0, min(
+                self.borrow_capacity_bytes - sum(self._borrow_reservations.values()),
+                self.capacity_bytes - self._usage_locked() + self._managed_store_charge - first,
+            ))
+
     def reserve_borrow(self, sandbox_id: str, upper_bound_bytes: int) -> None:
         """Reserve live VM capacity on the shared NUMA node.
 
@@ -350,6 +371,14 @@ class WarmSnapshotPool:
             raise ValueError("sandbox_id must be non-empty")
         if upper_bound_bytes <= 0:
             raise ValueError("upper_bound_bytes must be positive")
+        if self.managed_store_reclaim is not None:
+            # Store -> pool is the lock order. Never call back while holding
+            # the pool lock; snapshot publication also needs that lock.
+            with self._lock:
+                headroom = (self.borrow_resident_headroom_bytes
+                            if self.borrow_resident_headroom_bytes is not None
+                            and not self._borrow_reservations else 0)
+            self.managed_store_reclaim(upper_bound_bytes+headroom)
         with self._lock:
             if sandbox_id in self._borrow_reservations:
                 raise RuntimeError(f"duplicate shared-memory borrow: {sandbox_id}")
@@ -397,6 +426,10 @@ class WarmSnapshotPool:
             if settle_borrow is not None:
                 self._unobserved_borrows.discard(settle_borrow)
             excess = max(0, self._usage_locked() - self.capacity_bytes)
+            if self._physical_shared_cache is not None:
+                observation = self._physical_cache_observation_locked()
+                excess = max(excess, observation['physical_shared_used_bytes']
+                             - observation['physical_shared_limit_bytes'])
             self._changed.notify_all()
             return excess
 
@@ -775,6 +808,8 @@ class WarmSnapshotPool:
 
     def spill_observed_excess(self) -> tuple[SnapshotManifest, ...]:
         """Restore configured headroom after aggregate shared-live growth."""
+        if self.managed_store_reclaim is not None:
+            self.managed_store_reclaim(0)
         # This is a physical safety action, not a value comparison against a
         # new candidate. Any spillable generation may move to COLD.
         return self.spill_for_admission(
@@ -988,6 +1023,7 @@ class WarmSnapshotPool:
         with self._lock:
             self.refresh_managed_warm_layers(force=False)
             return {
+                **self._physical_cache_observation_locked(),
                 "reserved_bytes": sum(self._reservations.values()),
                 "expansion_reserved_bytes": sum(
                     self._expansion_reservations.values()
@@ -996,6 +1032,7 @@ class WarmSnapshotPool:
                 "managed_warm_bytes": self._managed_warm_bytes_locked(),
                 "borrowed_bytes": sum(self._borrow_reservations.values()),
                 "cache_reserved_bytes": sum(self._cache_reservations.values()),
+                "managed_snapshot_bytes": self._managed_store_charge,
                 "borrow_accounted_bytes": self._borrow_charge_locked(),
                 "accounted_bytes": self._usage_locked(),
                 "observed_shared_live_bytes": self._observed_shared_live_bytes,
@@ -1010,6 +1047,7 @@ class WarmSnapshotPool:
         with self._lock:
             self.refresh_managed_warm_layers(force=False)
             return {
+                **self._physical_cache_observation_locked(),
                 "capacity_bytes": self.capacity_bytes,
                 "external_occupied_bytes": self.external_occupied_bytes,
                 "external_shared_live_bytes": self.external_shared_live_bytes,
@@ -1043,6 +1081,7 @@ class WarmSnapshotPool:
                 "unobserved_borrows": sorted(self._unobserved_borrows),
                 "borrow_reservations": dict(sorted(self._borrow_reservations.items())),
                 "cache_reserved_bytes": sum(self._cache_reservations.values()),
+                "managed_snapshot_bytes": self._managed_store_charge,
                 "reservations": {
                     repr(key): value for key, value in self._reservations.items()
                 },
@@ -1079,13 +1118,70 @@ class WarmSnapshotPool:
                 raise WarmCapacityError("WARM block cache exceeds available shared pool capacity")
             self._cache_reservations[owner] = amount
 
+    def set_managed_store_charge(self, amount: int) -> None:
+        """Atomically budget owned snapshot pages and in-flight codec buffers.
+
+        Host-service allocations are outside the VM cgroup sampled for live
+        borrowing; they are counted here once, by immutable object identity.
+        """
+        with self._changed:
+            if amount < 0:
+                raise ValueError('negative snapshot store charge')
+            if (amount > self._managed_store_charge and
+                    self._usage_locked() - self._managed_store_charge + amount > self.capacity_bytes):
+                raise WarmCapacityError('snapshot store and live borrowing exceed shared capacity')
+            self._managed_store_charge = amount
+            self._changed.notify_all()
+
+    def enable_physical_shared_cache(self, cache, node, physical_limit_bytes):
+        """One physical-node total includes ordinary SSD cache and pinned pages.
+
+This mode is restricted to disk checkpoints without live NUMA borrowing. The
+reservation is a maximum pinned working set, not additional resident memory.
+"""
+        with self._lock:
+            if node is None or self._borrow_reservations or self._manifests:
+                raise ValueError('physical shared cache needs an explicit NUMA node and no WARM/borrow owners')
+            self._physical_shared_node = node
+            self._physical_shared_limit = physical_limit_bytes
+            self._physical_shared_cache = cache
+            if not self.physical_cache_fits():
+                self._physical_shared_cache = None
+                raise WarmCapacityError('shared NUMA physical occupancy plus pin budget exceeds shared_node_limit_mib; review the measured occupancy and configured ceiling')
+
+    def physical_cache_fits(self):
+        with self._lock:
+            if self._physical_shared_cache is None:
+                return True
+            observation = self._physical_cache_observation_locked()
+            return (observation['physical_shared_used_bytes']
+                    + sum(self._cache_reservations.values()) - observation['cache_pinned_bytes']
+                    <= observation['physical_shared_limit_bytes'])
+
+    def _physical_cache_observation_locked(self):
+        if self._physical_shared_cache is None:
+            return {}
+        from .memory import read_numa_meminfo
+        total, free = read_numa_meminfo(Path(
+            f'/sys/devices/system/node/node{self._physical_shared_node}/meminfo'))
+        if not 0 < self._physical_shared_limit <= total:
+            raise ValueError('shared_node_limit_mib must fit the actual shared NUMA node')
+        return dict(shared_accounting_basis='whole_numa_physical',
+                    physical_shared_used_bytes=total - free,
+                    physical_shared_limit_bytes=self._physical_shared_limit,
+                    cache_pinned_bytes=self._physical_shared_cache.used)
+
     def release_cache(self, owner: str) -> None:
         with self._changed:
             del self._cache_reservations[owner]
             self._changed.notify_all()
 
     def _usage_locked(self) -> int:
-        return self.external_warm_bytes + sum(self._cache_reservations.values()) + self._borrow_charge_locked() + sum(self._reservations.values()) + sum(
+        if self._physical_shared_cache is not None:
+            # Pin reservations and the whole-node physical ceiling are separate
+            # constraints. Never add page-cache occupancy to itself.
+            return sum(self._cache_reservations.values())
+        return self._managed_store_charge + self.external_warm_bytes + sum(self._cache_reservations.values()) + self._borrow_charge_locked() + sum(self._reservations.values()) + sum(
             self._expansion_reservations.values()
         ) + self._committed_bytes_locked() + sum(
             getattr(item, "runtime_reserved_bytes", 0)

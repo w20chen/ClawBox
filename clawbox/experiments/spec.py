@@ -592,8 +592,11 @@ class SnapshotPageManagementSpec(StrictFrozenModel):
     """Bounded snapshot preparation of authoritative shared-lineage ranges."""
 
     mode: Literal["gpu_event", "state_driven"] = "gpu_event"
-    candidate_source: Literal["shared_lineage", "restore_resident"] = "shared_lineage"
-    backend: Literal["page_cache", "warm_blocks"] = "page_cache"
+    candidate_source: Literal["shared_lineage", "restore_resident", "tool_access"] = "shared_lineage"
+    backend: Literal["page_cache", "warm_blocks", "pinned_page_cache"] = "page_cache"
+    access_history_steps: int = Field(default=3, ge=1, le=16)
+    warm_cache_max_mappings: int = Field(default=4096, ge=1, le=16384)
+    shared_node_limit_mib: int | None = Field(default=None, ge=1)
     warm_cache_mib: int = Field(default=1024, ge=1)
     warm_cache_vmm_binary: str | None = None
     observe_after_seconds: float = Field(default=1.0, gt=0, allow_inf_nan=False)
@@ -620,9 +623,13 @@ class SnapshotPageManagementSpec(StrictFrozenModel):
 
     @model_validator(mode="after")
     def valid_budgets(self):
+        if self.candidate_source == 'tool_access' and self.candidate_chunk_kib != 4:
+            raise ValueError('tool_access requires candidate_chunk_kib: 4; do not label unobserved neighboring pages hot')
+        if self.backend == 'pinned_page_cache' and self.candidate_source != 'tool_access':
+            raise ValueError('pinned_page_cache requires tool_access candidates')
         if self.prefetch_merge_kib is not None:
-            if self.backend != "page_cache" or self.candidate_source != "restore_resident":
-                raise ValueError("prefetch_merge_kib requires page_cache and restore_resident")
+            if self.backend not in {"page_cache", "pinned_page_cache"} or self.candidate_source not in {"restore_resident", "tool_access"}:
+                raise ValueError("prefetch_merge_kib requires page_cache/pinned_page_cache and a working set")
             if (self.prefetch_merge_kib % 4
                     or self.prefetch_merge_kib < self.candidate_chunk_kib
                     or self.prefetch_merge_kib > self.max_inflight_mib * 1024):
@@ -923,7 +930,32 @@ class PressureControlSpec(StrictFrozenModel):
     min_release_mib: int = Field(default=64, ge=1)
 
 
+class ManagedSnapshotSpec(StrictFrozenModel):
+    """Idle snapshot policy; restored pages belong to VM running-memory budgets."""
+    library: str = '/usr/local/lib/clawbox/libclawbox-snapshot.so'
+    access_sample_every: int = Field(default=8, ge=1)
+    access_sample_pages: int = Field(default=4096, ge=1)
+    access_max_windows: int = Field(default=1, ge=1, le=64)
+    access_window_seconds: float = Field(default=.1, gt=0, le=10, allow_inf_nan=False)
+    metrics_interval_seconds: float = Field(default=5., gt=0, allow_inf_nan=False)
+    placement_interval_seconds: float = Field(default=1., gt=0, allow_inf_nan=False)
+    hot_prefetch_mib: int = Field(default=64, ge=0)
+    local_compressed_mib: int = Field(default=256, ge=0)
+    local_root: str = '/dev/shm'
+    shared_high: float = Field(default=0.9, gt=0, lt=1)
+    shared_low: float = Field(default=0.75, gt=0, lt=1)
+    reclaim_mib_per_second: float = Field(default=1024, gt=0, allow_inf_nan=False)
+    ssd_restore_mib_per_second: float = Field(default=512, gt=0, allow_inf_nan=False)
+
+    @model_validator(mode='after')
+    def ordered_watermarks(self):
+        if self.shared_low >= self.shared_high:
+            raise ValueError('snapshot shared_low must be below shared_high')
+        return self
+
+
 class ResourcesSpec(StrictFrozenModel):
+    managed_snapshot: ManagedSnapshotSpec = Field(default_factory=ManagedSnapshotSpec)
     pressure_control: PressureControlSpec = Field(default_factory=PressureControlSpec)
     lifecycle_admission: Literal["configured-capacity", "os-managed"] = "configured-capacity"
     resident_capacity_accounting: bool = False
@@ -954,14 +986,11 @@ class ResourcesSpec(StrictFrozenModel):
     runtime_poll_interval_seconds: float = Field(default=0.5, gt=0, allow_inf_nan=False)
     local_memory_capacity_mib: int | None = Field(default=None, ge=1)
     warm_memory_capacity_mib: int = Field(default=0, ge=0)
-    snapshot_mechanism: Literal["full-copy", "incremental-cow"] = "incremental-cow"
-    snapshot_compression: Literal["none", "zstd-page"] = "zstd-page"
-    snapshot_compression_binary: str = Field(
-        default="/usr/local/bin/clawbox-zstd-page-snapshot", min_length=1,
-    )
-    snapshot_storage: Literal["tiered", "warm-only"] = "tiered"
-    snapshot_destination: Literal["auto", "cold", "warm"] = "auto"
-    lazy_restore: bool = True
+    snapshot_mechanism: Literal["incremental-cow"] = "incremental-cow"
+    snapshot_compression: Literal["block-zstd"] = "block-zstd"
+    snapshot_storage: Literal["tiered"] = "tiered"
+    snapshot_destination: Literal["auto"] = "auto"
+    lazy_restore: Literal[True] = True
     warm_snapshot_root: str | None = None
     cold_snapshot_root: str | None = None
     local_numa_node: int | None = Field(default=None, ge=0)
@@ -977,7 +1006,7 @@ class ResourcesSpec(StrictFrozenModel):
     snapshot_residency_costs: SnapshotResidencyCostSpec | None = None
     template_base_sharing: Literal["disabled", "required"] = "disabled"
     template_base_sharing_artifact: str | None = None
-    base_template_cache: Literal["disabled", "required"] = "disabled"
+    base_template_cache: Literal["disabled"] = "disabled"
 
     def compute_node_budget_mib(self, node: ComputeNode) -> int:
         """Static ledgers use capacity; measured admission uses HIGH."""
@@ -995,16 +1024,9 @@ class ResourcesSpec(StrictFrozenModel):
 
         Explicit calibrated action destinations take precedence at the call site.
         """
-        if self.snapshot_destination == "cold":
-            return SnapshotTier.COLD
-        if self.snapshot_destination == "warm":
-            return SnapshotTier.WARM
-        if self.snapshot_storage == "warm-only" or (
-            self.memory_scheduling in {"snapshot_only", "joint"}
-            and self.warm_memory_capacity_mib > 0
-        ):
-            return SnapshotTier.WARM
-        return None
+        # This is the native checkpoint staging location. Managed immutable
+        # objects independently select raw/compressed DRAM or direct-I/O SSD.
+        return SnapshotTier.COLD
 
     @model_validator(mode="after")
     def valid_shared_memory_watermarks(self) -> "ResourcesSpec":
@@ -1432,31 +1454,7 @@ class ExperimentSpec(StrictFrozenModel):
                 raise ValueError('idle_page_reclaim requires idle snapshot reclaim, incremental-cow, local COLD storage and physical memory accounting; profiling, checkpoint gates and peer storage are unsupported')
         page_management = self.execution.snapshot_page_management
         if page_management is not None:
-            if page_management.backend == "warm_blocks":
-                if (self.resources.snapshot_destination != "cold"
-                        or not self.resources.warm_snapshot_root
-                        or page_management.warm_cache_mib > self.resources.warm_memory_capacity_mib
-                        or any(p.snapshot_restore_promotion != "off" for p in self.policies)):
-                    raise ValueError("warm_blocks requires COLD destination, WARM capacity/root and restore.promotion=off")
-            if page_profile is not None:
-                raise ValueError(
-                    "snapshot_page_management cannot run with snapshot_page_profile"
-                )
-            if self.agent.driver is not AgentDriver.OPENCLAW:
-                raise ValueError("snapshot_page_management requires agent.driver=openclaw")
-            if self.inference.backend is not InferenceBackend.SERVING_SIM:
-                raise ValueError("snapshot_page_management requires inference.backend=serving_sim")
-            if self.resources.snapshot_mechanism != "incremental-cow":
-                raise ValueError("snapshot_page_management requires incremental-cow snapshots")
-            if self.resources.snapshot_storage != "tiered" or not self.resources.cold_snapshot_root:
-                raise ValueError("snapshot_page_management requires tiered COLD snapshot storage")
-            if any(
-                policy.reclamation is not ReclamationPolicy.SNAPSHOT_PAUSE
-                for policy in self.policies
-            ):
-                raise ValueError(
-                    "snapshot_page_management requires snapshot pause"
-                )
+            raise ValueError('snapshot_page_management has been replaced by resources.managed_snapshot; remove the old setting')
         if any(policy.snapshot_restore_promotion == "if_fit" for policy in self.policies):
             if (self.resources.snapshot_storage != "tiered"
                     or not self.resources.warm_memory_capacity_mib
@@ -1514,10 +1512,6 @@ class ExperimentSpec(StrictFrozenModel):
             if self.resources.snapshot_storage != "tiered":
                 raise ValueError(
                     "snapshot_next_use_residency requires tiered snapshot storage"
-                )
-            if self.resources.default_snapshot_tier is not SnapshotTier.WARM:
-                raise ValueError(
-                    "snapshot_next_use_residency requires WARM as the default snapshot destination"
                 )
             if (
                 not self.resources.warm_memory_capacity_mib

@@ -1,7 +1,7 @@
-# Default Full1280 configuration for main; see manifest.json for validation scope.
+# Default Full1280 configuration with managed snapshots; see manifest.json for validation scope.
 # Python preload and SSH reuse are retained. Native-client/HTTP-pool candidates are absent from this main.
 kind: clawbox-baseline
-name: full1280-main16-default-20261203
+name: full1280-managed16-unified-snapshot-20261205
 environment:
   runtime:
     template_id: tpl-b0a7d998b338482a83717d55
@@ -50,8 +50,16 @@ environment:
     emergency_free_memory_mib: 1024
     local_memory_capacity_mib: 1024000
     warm_memory_capacity_mib: 102400
-    snapshot_compression: zstd-page
-    snapshot_compression_binary: /usr/local/bin/clawbox-zstd-page-snapshot
+    snapshot_compression: block-zstd
+    managed_snapshot:
+      library: /usr/local/lib/clawbox/libclawbox-snapshot.so
+      access_sample_every: 8
+      access_max_windows: 4
+      hot_prefetch_mib: 64
+      local_compressed_mib: 256
+      local_root: /dev/shm
+      shared_high: 0.9
+      shared_low: 0.75
     warm_snapshot_root: /mnt/clawbox-pool
     cold_snapshot_root: /data/clawbox-full1280-activeirq-20261107/cold
     local_numa_node: null
@@ -179,8 +187,8 @@ mechanisms:
     gpu_reclaim_min_remaining_seconds: 1.0
     gpu_signal_max_age_seconds: 5.0
     scope: agent_and_tool
-    cost_aware: false
-    runtime_checkpoint: always
+    cost_aware: true
+    runtime_checkpoint: amortized
     order: lru
   shared_memory:
     shared_memory_resident_headroom_mib: null
@@ -189,16 +197,27 @@ mechanisms:
     borrow: pressure
   checkpoint:
     pool_transfer_concurrency: 32
-    snapshot_transfer_concurrency: 24
+    snapshot_transfer_concurrency: 8
     pool_transfer_timeout_seconds: 300.0
     mechanism: incremental-cow
     storage: tiered
-    residency: value
+    residency: next-use
   restore:
-    prewarm: 'off'
+    prewarm: eta
     prewarm_lead_seconds: 2.0
     promotion: 'off'
-    timing: null
+    timing:
+      initial_checkpoint_seconds: 2.0
+      initial_restore_seconds: 3.0
+      initial_queue_seconds: 25.0
+      admission_mode: queued
+      safety_margin_seconds: 0.5
+      minimum_released_seconds: 1.0
+      sample_window: 32
+      quantile: 0.9
+      max_concurrent_prewarms: 8
+      prewarm_memory_budget_mib: 32768
+      poll_interval_seconds: 0.1
   deployment:
     mode: managed
     resident_capacity_accounting: false

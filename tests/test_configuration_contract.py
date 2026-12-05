@@ -158,6 +158,24 @@ def test_schema_exposes_inference_and_launch_without_injecting_defaults():
         InferenceSpec(backend='serving_sim', configuration=config)
 
 
+def test_managed_snapshot_controls_roundtrip_through_public_configuration():
+    baseline, workload = documents()
+    settings = dict(access_window_seconds=.05, placement_interval_seconds=.5, metrics_interval_seconds=3.)
+    baseline['environment']['resources']['managed_snapshot'] = settings
+    parsed = BaselineConfig.model_validate(baseline)
+    compiled = compile_configuration(parsed, WorkloadConfig.model_validate(workload))
+    for field, value in settings.items():
+        assert getattr(compiled.resources.managed_snapshot, field) == value
+    schema = BaselineConfig.model_json_schema()['$defs']['ManagedSnapshotSpec']['properties']
+    assert schema['access_window_seconds']['default'] == .1
+    assert schema['placement_interval_seconds']['default'] == 1.
+    assert schema['metrics_interval_seconds']['default'] == 5.
+    for field in settings:
+        baseline['environment']['resources']['managed_snapshot'] = {field: 0}
+        with pytest.raises(ValueError, match=field):
+            BaselineConfig.model_validate(baseline)
+
+
 def test_serving_sim_requires_managed_launch_and_valid_cross_field_contract():
     with pytest.raises(ValueError, match='requires.*serving_sim_launch'):
         InferenceSpec(backend='serving_sim')
@@ -266,6 +284,7 @@ def test_host_readiness_rejects_mismatched_sharing_evidence_before_probes(monkey
     b['mechanisms']['placement']['template_affinity'] = True
     b['mechanisms']['placement']['policy'] = 'load_aware'
     b['environment']['resources'].update(local_memory_cgroup='/sys/fs/cgroup/clawbox', pool_memory_budget_mib=12288,
+        local_numa_node=None,
         compute_nodes=[dict(node_id='node0', numa_node=0, cpus='0-3',
                            memory_capacity_mib=16384, low_watermark_mib=8192,
                            high_watermark_mib=12288)])

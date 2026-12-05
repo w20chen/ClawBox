@@ -123,6 +123,46 @@ def test_shared_guard_counts_current_cache_once_and_preexisting_warm_files():
         c._sample_once(.2, True)
 
 
+def test_shared_peak_includes_managed_snapshot_charge():
+    c, _, _ = controller('joint', idle=True)
+    c.shared_pool = WarmSnapshotPool(100, borrow_capacity_bytes=100)
+    c.shared_pool.set_managed_store_charge(60)
+    c.sampler.tier_usage = lambda: (33*1024**2, 10, 33*1024**2+10)
+    c._sample_once(.2, False)
+    assert c.peak_shared_total_bytes == 70
+
+
+def test_borrow_candidate_can_reclaim_managed_storage_before_reserving():
+    c, _, _ = controller('joint')
+    pool = c.shared_pool = WarmSnapshotPool(100, borrow_capacity_bytes=100)
+    pool.set_managed_store_charge(99)
+    calls = []
+    def reclaim(amount):
+        calls.append(amount)
+        pool.set_managed_store_charge(90)
+    pool.managed_store_reclaim = reclaim
+    c.borrower.borrowed = lambda: ()
+    vm = SimpleNamespace(resident=True, sandbox_id='vm', configured_memory_bytes=3,
+                         observe_borrow_candidate=lambda: SimpleNamespace(local_bytes=3))
+    c.register('s', vm, SimpleNamespace(resident=False))
+    assert pool.borrow_headroom_bytes == 1
+    assert c._next_borrow_candidate() is vm
+    pool.reserve_borrow('vm', vm.configured_memory_bytes)
+    assert calls == [3] and pool.borrowed_bytes == 3
+
+
+def test_managed_reclaim_includes_first_borrow_resident_headroom():
+    pool = WarmSnapshotPool(100, borrow_capacity_bytes=100, borrow_resident_headroom_bytes=10)
+    pool.set_managed_store_charge(95)
+    requested = []
+    def reclaim(amount):
+        requested.append(amount)
+        pool.set_managed_store_charge(100-amount)
+    pool.managed_store_reclaim = reclaim
+    pool.reserve_borrow('vm', 3)
+    assert requested == [13]
+
+
 def test_joint_checks_idle_reclaim_for_blocked_demand_below_high():
     c, calls, events = controller('joint', idle=True)
     c.sampler.tier_usage = lambda: (20*1024**2, 0, 20*1024**2)
@@ -259,18 +299,16 @@ def test_snapshot_watermarks_work_without_a_live_borrower():
     assert blocked == [True, False]
 
 
-@pytest.mark.parametrize('mechanism', ['incremental-cow', 'full-copy'])
-@pytest.mark.parametrize('storage', ['tiered', 'warm-only'])
-def test_snapshot_only_preserves_warm_without_live_borrow_in_arms_and_overview(mechanism, storage):
+def test_snapshot_only_preserves_managed_capacity_with_disk_staging():
     raw = raw_spec()
     raw['policies'] = [raw['policies'][1]]
     raw['resources'].update(memory_scheduling='snapshot_only',
         warm_memory_capacity_mib=8192, warm_snapshot_root='/warm',
-        snapshot_mechanism=mechanism, snapshot_storage=storage)
+        snapshot_mechanism='incremental-cow', snapshot_storage='tiered')
     spec = ExperimentSpec.model_validate(raw)
     arms = expand_matrix(spec)
     assert all(a.resources.warm_memory_capacity_mib == 8192 for a in arms)
-    assert all(a.resources.default_snapshot_tier is SnapshotTier.WARM for a in arms)
+    assert all(a.resources.default_snapshot_tier is SnapshotTier.COLD for a in arms)
     assert expand_matrix(spec)[0].resources.warm_memory_capacity_mib == 8192
     # The existing static non-oracle SSD baseline retains its former semantics.
     raw['resources'].update(memory_scheduling='static', snapshot_storage='tiered')
@@ -283,7 +321,7 @@ def test_snapshot_only_validates_both_destinations_before_running(missing):
     raw = raw_spec()
     raw['policies'] = [raw['policies'][1]]
     raw['resources'].update(memory_scheduling='snapshot_only',
-        snapshot_mechanism='full-copy', warm_memory_capacity_mib=8192,
+        snapshot_mechanism='incremental-cow', warm_memory_capacity_mib=8192,
         warm_snapshot_root='/warm', cold_snapshot_root='/cold')
     raw['resources'][missing] = None
     with pytest.raises(ValueError, match=missing):

@@ -1,0 +1,13 @@
+diff --git a/hypervisor/vmm/src/memory_manager.rs b/hypervisor/vmm/src/memory_manager.rs
+--- a/hypervisor/vmm/src/memory_manager.rs
++++ b/hypervisor/vmm/src/memory_manager.rs
+@@ -1579,7 +1579,8 @@ impl MemoryManager {
+                 let fallback_started = Instant::now();
+                 for layer in &lineage.layers {
+                     if let Some(store) = unified.as_mut() {
+-                      if let Some(index) = store.open(&layer.file_path(&memory_file_target.path)).map_err(Error::SnapshotOpen)? {
++                      let private_increment = layer.external_path.is_none() || layer.managed;
++                      if let Some(index) = store.open(&layer.file_path(&memory_file_target.path), private_increment).map_err(Error::SnapshotOpen)? {
+                         if fallback { return Err(Error::SnapshotOpen(io::Error::new(io::ErrorKind::Other,
+                             "managed snapshot cannot use a whole-RAM copy fallback; increase vm.max_map_count"))); }
+                         for range in &layer.ranges {

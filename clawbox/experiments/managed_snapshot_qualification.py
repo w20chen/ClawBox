@@ -1,0 +1,239 @@
+"""Real-VM qualification of the single managed snapshot backend."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import time
+import uuid
+
+from clawbox.cube.client import CubeSandboxClient, OwnedSandboxJournal, Ownership
+from clawbox.cube.lifecycle import CubeSandboxLifecycle
+from clawbox.cube.managed_snapshot import SnapshotStore, file_resident_bytes
+from .snapshot_pool import WarmSnapshotPool
+
+
+def probe(spec, artifact_root, node=None):
+    from .qualification import _native_probe_domain, _native_probe_options
+    from .congestion import locate_cgroup
+    artifact_root.mkdir(parents=True, exist_ok=False)
+    probe_id = 'managed-snapshot-'+uuid.uuid4().hex[:12]
+    client = CubeSandboxClient(journal=OwnedSandboxJournal(artifact_root/'owned-sandboxes.jsonl'))
+    from .base_cache import qualification_warm_bytes
+    pool = WarmSnapshotPool(spec.resources.warm_memory_capacity_mib*1024**2,
+        external_warm_bytes=qualification_warm_bytes(spec.resources))
+    events, proofs, cold_io_proofs, raw_io_proofs = [], [], [], []
+    def emit(event):
+        events.append(event)
+        with (artifact_root/'store-events.jsonl').open('a') as stream:
+            stream.write(json.dumps(event)+'\n')
+    store = SnapshotStore.for_experiment(spec.resources, artifact_root, probe_id, pool=pool, emit=emit)
+    domain = _native_probe_domain(spec, node)
+    failure = None
+    try:
+        store.start()
+        for role, sandbox in (('tool', spec.sandbox), ('runtime', spec.runtime)):
+            vm = CubeSandboxLifecycle(client, template=sandbox.template, node_name=spec.resources.target_node,
+                ownership=Ownership(probe_id, 'qualification', probe_id, spec.experiment_id, role, 'unified'),
+                role=role, cold_snapshot_root=spec.resources.cold_snapshot_root,
+                snapshot_pool=pool, managed_snapshot_store=store,
+                snapshot_home_node=spec.resources.local_numa_node,
+                snapshot_hot_prefetch_bytes=spec.resources.managed_snapshot.hot_prefetch_mib*1024**2,
+                **_native_probe_options(domain, role))
+            vm.start()
+            cgroup = locate_cgroup(vm.sandbox_id, Path(spec.resources.local_memory_cgroup))
+            # Original template creation must not enter the managed restore path.
+            if any((store.registry/f'vm-{pid}.json').exists()
+                   for pid in (cgroup/'cgroup.procs').read_text().split()):
+                raise RuntimeError('initial template unexpectedly used managed private restore')
+            code = """import hashlib,os,signal,time,pathlib
+data=bytearray(os.urandom(8*1024*1024))
+p=pathlib.Path('/tmp/clawbox-managed-witness')
+signal.signal(signal.SIGUSR1,lambda *_:p.write_text(hashlib.sha256(data).hexdigest()))
+signal.signal(signal.SIGUSR2,lambda *_:(data.__setitem__(slice(0,4096),b'Z'*4096),p.write_text(hashlib.sha256(data).hexdigest())))
+p.write_text(hashlib.sha256(data).hexdigest())
+time.sleep(600)
+"""
+            result = vm.sandbox.commands.run('nohup python3 -c '+shlex.quote(code)+
+                ' >/tmp/clawbox-managed-witness.log 2>&1 & echo $!', timeout=30)
+            pid = result.stdout.strip()
+            if result.exit_code or not pid.isdigit():
+                raise RuntimeError('cannot start resident RAM witness: '+result.stderr)
+            def digest(signal):
+                result = vm.sandbox.commands.run('rm -f /tmp/clawbox-managed-witness; kill -'+signal+' '+pid+
+                    '; for i in $(seq 1 600); do test -s /tmp/clawbox-managed-witness && cat /tmp/clawbox-managed-witness && exit 0; sleep 0.1; done; exit 1', timeout=70)
+                value = result.stdout.strip()
+                if result.exit_code or len(value) != 64:
+                    raise RuntimeError('RAM witness did not acknowledge the signal: '+result.stderr)
+                return value
+            # Wait until the interpreter has installed signal handlers.
+            ready = vm.sandbox.commands.run('for i in $(seq 1 300); do test -s /tmp/clawbox-managed-witness && exit 0; sleep 0.1; done; exit 1', timeout=35)
+            if ready.exit_code:
+                raise RuntimeError('RAM witness startup timed out')
+            if role == 'tool':
+                store.tracker.begin(vm, 'witness', cgroup)
+            expected = digest('USR1')
+            if role == 'tool':
+                store.tracker.finish(vm, 'witness')
+            # Force the production skip path once. The unencoded private
+            # increment must still use the direct-I/O userfaultfd pager;
+            # original template pages retain their shared file mapping.
+            vm.set_snapshot_next_use(None, revision=1, expires_at=None)
+            event_start = len(events)
+            vm.checkpoint_and_evict()
+            owner = (role, role)
+            skipped = [event for event in events[event_start:]
+                       if event.get('event') == 'snapshot_lineage_encode_skipped'
+                       and event.get('owner') == repr(owner)]
+            if not skipped or skipped[-1].get('reason') != 'next_use_unknown':
+                raise RuntimeError('qualification did not force raw lineage retention')
+            snapshot = Path(vm._replica_memory_path)
+            lineage = json.loads(Path(str(snapshot)+'.lineage.json').read_text())
+            raw_sources = []
+            for layer in lineage['layers']:
+                if layer.get('external_path') and not layer.get('managed'):
+                    continue
+                source = (Path(layer['external_path']) if layer.get('external_path')
+                          else Path(str(snapshot)+'.layers')/layer['name'])
+                if 'user.clawbox.object' not in os.listxattr(source):
+                    raw_sources.append(source)
+            if not raw_sources:
+                raise RuntimeError('forced skip did not retain an unencoded private increment')
+            raw_cached_before = sum(file_resident_bytes(source) for source in raw_sources)
+            if raw_cached_before:
+                raise RuntimeError(
+                    f'raw COLD checkpoint retained {raw_cached_before} page-cache bytes')
+            vm.restore()
+            actual = digest('USR1')
+            if actual != expected:
+                raise RuntimeError(f'{role} raw direct-I/O RAM digest mismatch')
+            cgroup = locate_cgroup(vm.sandbox_id, Path(spec.resources.local_memory_cgroup))
+            mappings = [store.registry/f'vm-{process}.json'
+                for process in (cgroup/'cgroup.procs').read_text().split()
+                if (store.registry/f'vm-{process}.json').exists()]
+            mapped_sources = {
+                Path(item['source'])
+                for mapping in mappings for item in json.loads(mapping.read_text())
+            }
+            if not set(raw_sources) <= mapped_sources:
+                raise RuntimeError('raw private increments did not enter the native pager')
+            raw_cached_after = sum(file_resident_bytes(source) for source in raw_sources)
+            if raw_cached_after:
+                raise RuntimeError(
+                    f'raw COLD restore populated {raw_cached_after} page-cache bytes')
+            raw_io_proofs.append(dict(
+                role=role, generation=1, object_count=len(raw_sources),
+                cached_bytes_before_restore=raw_cached_before,
+                cached_bytes_after_restore=raw_cached_after,
+                native_mapping_count=len(mapped_sources),
+            ))
+            proofs.append(dict(role=role, generation=1, digest=actual,
+                shared_bytes=store.used, tier='ssd_raw', private_restore_verified=True))
+            expected = digest('USR2')
+
+            for generation, tier in enumerate(
+                    ('shared_raw', 'shared_compressed', 'local_compressed', 'ssd'), 2):
+                # Qualification deliberately exercises managed encoding and all
+                # tiers. Production may retain raw staging when no profitable
+                # idle window is forecast, so publish a fresh distant deadline.
+                now = time.monotonic()
+                vm.set_snapshot_next_use(
+                    now + 1000, revision=generation, expires_at=now + 30,
+                )
+                vm.checkpoint_and_evict()
+                owner = (role, role)
+                # Production checkpoint returns after the durable native
+                # increment is available and compacts it in the background.
+                # This qualification inspects and relocates the compacted
+                # objects directly, so fence that background work here.
+                store.wait_lineage(owner)
+                objects = [store.records[key] for key in store.owners[owner]]
+                if not objects:
+                    raise RuntimeError('checkpoint did not publish private increments')
+                for record in objects:
+                    if not store.transition(record, tier):
+                        raise RuntimeError(f'idle snapshot cannot enter qualification tier {tier}')
+                cached_before = None
+                if tier == 'ssd':
+                    cached_before = sum(file_resident_bytes(record.container)
+                                        for record in objects)
+                    if cached_before:
+                        raise RuntimeError(
+                            f'COLD snapshot write populated {cached_before} page-cache bytes; '
+                            'install the matching direct-I/O snapshot library')
+                vm.restore()
+                actual = digest('USR1')
+                if actual != expected:
+                    raise RuntimeError(f'{role} generation {generation} RAM digest mismatch')
+                cached_after = None
+                if tier == 'ssd':
+                    cached_after = sum(file_resident_bytes(record.container)
+                                       for record in objects)
+                    if cached_after:
+                        raise RuntimeError(
+                            f'COLD snapshot restore populated {cached_after} page-cache bytes; '
+                            'install the matching direct-I/O snapshot library')
+                    cold_io_proofs.append(dict(
+                        role=role, generation=generation,
+                        object_count=len(objects),
+                        cached_bytes_before_restore=cached_before,
+                        cached_bytes_after_restore=cached_after,
+                    ))
+                cgroup = locate_cgroup(vm.sandbox_id, Path(spec.resources.local_memory_cgroup))
+                mappings = [store.registry/f'vm-{pid}.json'
+                    for pid in (cgroup/'cgroup.procs').read_text().split()
+                    if (store.registry/f'vm-{pid}.json').exists()]
+                if not mappings:
+                    raise RuntimeError('native private restore mappings absent; install the matching versioned Shim')
+                before = store.used
+                # A running VM owns its decoded pages. Snapshot storage cannot
+                # be reclaimed out from under its remaining cold reads.
+                for record in objects:
+                    target = 'ssd' if tier != 'ssd' else 'shared_compressed'
+                    if store.transition(record, target):
+                        raise RuntimeError('running VM source lease was not retained')
+                if store.used != before or digest('USR1') != expected:
+                    raise RuntimeError('running-memory isolation failed')
+                proofs.append(dict(role=role, generation=generation, digest=actual,
+                    shared_bytes=store.used, tier=tier, private_restore_verified=True))
+                expected = digest('USR2')
+            vm.close()
+    except BaseException as exc:
+        failure = exc
+    finally:
+        try:
+            # Preserve native staging files until any encoding submitted just
+            # before a probe failure has finished (or reported its error).
+            for owner in (('tool', 'tool'), ('runtime', 'runtime')):
+                try:
+                    store.wait_lineage(owner)
+                except BaseException as exc:
+                    failure = failure or exc
+            client.kill_owned_sandboxes(probe_id)
+            store.close()
+            if domain is not None:
+                domain.close()
+        except Exception as exc:
+            failure = failure or exc
+    if failure is None and len(raw_io_proofs) != 2:
+        failure = RuntimeError(
+            f'expected Tool and Runtime raw direct-I/O proofs; got {len(raw_io_proofs)}')
+    if failure is None and len(cold_io_proofs) != 2:
+        failure = RuntimeError(
+            f'expected Tool and Runtime COLD direct-I/O proofs; got {len(cold_io_proofs)}')
+    direct_io_verified = failure is None
+    result = dict(required=True, passed=failure is None, mechanism='incremental-cow', storage='tiered',
+        managed_store_verified=failure is None, incremental_delta_verified=failure is None,
+        cold_relocation_verified=failure is None,
+        direct_cold_checkpoint_verified=direct_io_verified,
+        cold_direct_io_verified=direct_io_verified,
+        raw_cold_direct_io_verified=failure is None,
+        private_restore_verified=failure is None, original_template_path_verified=failure is None,
+        raw_io_proofs=raw_io_proofs, cold_io_proofs=cold_io_proofs, proofs=proofs,
+        failure=str(failure) if failure else None)
+    (artifact_root/'result.json').write_text(json.dumps(result, indent=2))
+    if failure is not None:
+        raise RuntimeError(f'managed snapshot qualification failed; inspect {artifact_root}/result.json') from failure
+    return result

@@ -641,6 +641,8 @@ def cleanup_owned_sandboxes(
     directory=journal.parent/'priority-domains'
     if directory.exists():
         cleanup_priority_domains(directory)
+    from .managed_snapshot_cleanup import cleanup_managed_stores
+    cleanup_managed_stores(journal.parent)
 
 
 def cleanup_owned_snapshot_directories(
