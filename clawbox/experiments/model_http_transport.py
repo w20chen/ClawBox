@@ -114,7 +114,7 @@ class ModelHTTPTransport:
                             break
                         chunk = json.loads(data)
                         if kind == 'clawbox':
-                            if (mapping is not None or chunk.get('protocol') != 3
+                            if (mapping is not None or chunk.get('protocol') != 4
                                     or chunk.get('session_id') != sid or chunk.get('request_id') != rid
                                     or chunk.get('replay') != expected):
                                 raise RuntimeError('simulator adapter identity metadata mismatch')

@@ -1,0 +1,149 @@
+"""CPU policy and KV ownership checks; not GPU performance evidence."""
+from collections import deque
+import enum
+import math
+from types import SimpleNamespace
+from types import ModuleType
+import sys
+
+import pytest
+
+from serving_sim.policies.continuum_reproduction import CacheMissProfile, ToolCallEstimator
+from serving_sim.policies import continuum_overlay as policy_module
+
+
+class Status(enum.Enum):
+    WAITING = 1
+    RUNNING = 2
+    FINISHED_LENGTH_CAPPED = 3
+    FINISHED_ABORTED = 4
+
+
+class Request(SimpleNamespace):
+    def is_finished(self):
+        return self.status.name.startswith('FINISHED_')
+
+
+def request(job, step=1, *, last=False, arrival=0, tools=None):
+    values = dict(job_id=job, is_last_step=last, step_index=step,
+                  this_func_calls=['exec'] if tools is None else tools)
+    return Request(request_id=f'{job}-{step}',
+                   sampling_params=SimpleNamespace(extra_args={policy_module.SAMPLING_KEY: values}),
+                   status=Status.WAITING, arrival_time=arrival, num_tokens=64,
+                   num_prompt_tokens=60, num_computed_tokens=63, output_token_ids=[1, 2])
+
+
+@pytest.fixture
+def state(monkeypatch):
+    request_module = ModuleType('vllm.v1.request')
+    request_module.RequestStatus = Status
+    monkeypatch.setitem(sys.modules, 'vllm', ModuleType('vllm'))
+    monkeypatch.setitem(sys.modules, 'vllm.v1', ModuleType('vllm.v1'))
+    monkeypatch.setitem(sys.modules, 'vllm.v1.request', request_module)
+    clock = SimpleNamespace(now=0.0)
+    freed = []
+    scheduler = SimpleNamespace(waiting=[], kv_holding_waiting=[], requests={}, running=[],
+                                _free_request_blocks=lambda r: freed.append(r.request_id))
+    scheduler.finish_requests = lambda ids, status: None
+    profile = CacheMissProfile(mode='prefill', model='m', max_context_tokens=1024,
+                               quadratic_seconds=(0, 0, math.e ** 2))
+    policy = policy_module.ContinuumState(
+        scheduler, ToolCallEstimator(cache_miss_profile=profile, clock=lambda: clock.now),
+        clock=lambda: clock.now)
+    return policy, scheduler, clock, freed
+
+
+def finish(policy, req):
+    req.status = Status.FINISHED_LENGTH_CAPPED
+    policy.finished(req)
+    return policy.retain(req)
+
+
+def test_ttl_expiry_keeps_queued_return_then_frees_once(state):
+    policy, scheduler, clock, freed = state
+    first = request('a')
+    policy.arrive(first)
+    assert finish(policy, first)
+    assert policy.pins['a'].deadline == pytest.approx(2)
+    clock.now = 1
+    followup = request('a', 2)
+    policy.arrive(followup)
+    scheduler.waiting.append(followup)
+    clock.now = 3
+    policy.expire()
+    assert not freed
+    scheduler.waiting.clear()
+    policy.expire()
+    policy.expire()
+    assert freed == ['a-1']
+
+
+def test_preempted_empty_request_is_not_pinned(state):
+    policy, _, _, _ = state
+    req = request('a')
+    policy.arrive(req)
+    req.num_computed_tokens = 0
+    assert not finish(policy, req)
+    assert not policy.pins
+
+
+def test_pressure_replacement_and_final_turn_balance_owned_requests(state):
+    policy, _, _, freed = state
+    for step in (1, 2, 3):
+        req = request('a', step, last=step == 3)
+        policy.arrive(req)
+        assert finish(policy, req) is (step < 3)
+    assert not policy.pins
+    assert freed == ['a-1', 'a-2']
+
+
+def test_release_suppresses_delayed_pin_and_trains_only_completed_program(state):
+    policy, scheduler, _, freed = state
+    req = request('a', 7)
+    policy.arrive(req)
+    req.status = Status.FINISHED_LENGTH_CAPPED
+    policy.finished(req)
+    scheduler.requests[req.request_id] = req
+    assert policy.release_program('a', True, 7)['released']
+    assert not policy.retain(req)
+    assert policy.estimator._turn_pairs == [(k, 7-k) for k in range(1, 8)]
+    policy.release_program('a', True, 7)
+    assert not freed
+
+
+def test_cancelled_program_does_not_train_and_late_arrival_is_aborted(state):
+    policy, _, _, _ = state
+    req = request('a', 4)
+    policy.arrive(req)
+    finish(policy, req)
+    policy.release_program('a', False, 4)
+    assert not policy.estimator._turn_pairs
+    late = request('a', 5)
+    assert policy.arrive(late) is False
+    assert late.continuum_released
+
+
+@pytest.mark.parametrize('tools,last', [([], False), (['fast', 'slow'], True)])
+def test_no_tool_or_final_turn_does_not_pin(state, tools, last):
+    policy, _, _, _ = state
+    req = request('a', last=last, tools=tools)
+    policy.arrive(req)
+    assert finish(policy, req) is False
+
+
+class BaseQueue(deque):
+    def remove_request(self, req):
+        self.remove(req)
+
+
+def test_program_fcfs_prefers_a_return_with_a_live_pin(state):
+    policy, _, _, _ = state
+    old, returning = request('old', arrival=1), request('returning', arrival=2)
+    policy.arrive(old)
+    policy.arrive(returning)
+    finish(policy, returning)
+    returning = request('returning', 2, arrival=3)
+    policy.arrive(returning)
+    queue = policy_module._queue_type(BaseQueue)(policy)
+    queue.extend((old, returning))
+    assert queue.peek_request() is returning

@@ -187,7 +187,7 @@ def test_simulator_ports_reserved_ephemeral_and_occupied(tmp_path, monkeypatch):
         return original(path, *a, **k)
     monkeypatch.setattr(Path, 'read_text', read)
     config = dict(base_url='http://127.0.0.1:18000', serving_sim_launch=dict(
-        sim_root=str(tmp_path), venv=str(tmp_path), trace_catalog=str(tmp_path),
+        venv=str(tmp_path), trace_catalog=str(tmp_path),
         cpu_affinity=[0], cores=1, topology='H100:1'))
     with pytest.raises(ValueError, match='ephemeral'):
         preflight.check_ports(config)

@@ -43,12 +43,23 @@ clawbox-tune-server = "clawbox.tuning.server:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["clawbox*"]
+include = ["clawbox*", "serving_sim*"]
 
 [tool.setuptools.package-data]
 "clawbox.integrations" = ["serving_sim_requirements_aarch64.lock"]
 "clawbox.experiments.knowledge" = ["contracts/*.schema.json", "LICENSE", "PROVENANCE.md"]
 "clawbox.experiments.vendor.agentcgroup" = ["LICENSE", "PROVENANCE.md"]
+serving_sim = [
+  "README.md", "AGENTS.md", "requirements.lock",
+  "examples/*.json", "examples/*.jsonl",
+  "params/*.json", "params/continuum/*.json", "params/hf/*/*.json",
+  "routers/*.yaml",
+  "engine/kv_pool/mooncake_shim/*",
+  "routers/dynamo_shim_d66/Cargo.toml", "routers/dynamo_shim_d66/Cargo.lock",
+  "routers/dynamo_shim_d66/build.sh", "routers/dynamo_shim_d66/src/**/*.rs",
+  "routers/dynamo_shim_d66/patches/*.patch",
+  "native/Cargo.toml", "native/Cargo.lock", "native/build.sh", "native/src/*.rs",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

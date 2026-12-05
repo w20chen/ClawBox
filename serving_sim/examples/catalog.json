@@ -1,0 +1,8 @@
+{
+  "traces": [
+    {
+      "trace_id": "protocol-example",
+      "path": "protocol.jsonl"
+    }
+  ]
+}

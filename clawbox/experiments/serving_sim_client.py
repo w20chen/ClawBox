@@ -7,7 +7,7 @@ import json
 import threading
 import time
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -72,6 +72,9 @@ class ServingSimClient(ModelHTTPTransport):
         return self
 
     async def _start(self):
+        from clawbox.integrations.serving_sim_source import (
+            SERVING_SIM_REVISION, SERVING_SIM_UPSTREAM_REVISION,
+        )
         self.diagnostics = Diagnostics(self.output / 'requests.jsonl')
         self.sample_task = asyncio.create_task(self.diagnostics.sample_loop(
             float(self.configuration.get('serving_sim_diagnostic_interval_seconds', 1.))))
@@ -100,9 +103,24 @@ class ServingSimClient(ModelHTTPTransport):
             received = time.time()
             response.raise_for_status()
             info = response.json()
-            if info.get('adapter_protocol') != 3:
+            if info.get('adapter_protocol') != 4:
                 raise ValueError(
-                    f'serving_sim cluster {cluster_id} requires ClawBox adapter protocol 3; restart with the current ClawBox serve command'
+                    f'serving_sim cluster {cluster_id} requires ClawBox adapter protocol 4; restart with the current ClawBox serve command'
+                )
+            if (info.get('simulator_asset_revision') != SERVING_SIM_REVISION
+                    or info.get('simulator_upstream_revision') != SERVING_SIM_UPSTREAM_REVISION):
+                raise ValueError(
+                    f'serving_sim cluster {cluster_id} source identity differs from ClawBox'
+                )
+            if info.get('scheduling_policy') != launch.scheduling_policy:
+                raise ValueError(
+                    f'serving_sim cluster {cluster_id} scheduling policy differs from experiment'
+                )
+            if info.get('scheduler_collaboration') != {
+                'protocol': 1, 'path': '/v1/scheduler/signals',
+            }:
+                raise ValueError(
+                    f'serving_sim cluster {cluster_id} lacks scheduler collaboration protocol 1'
                 )
             forecast = info.get('response_forecast', {})
             expected_forecast = dict(protocol=1, interval_seconds=launch.forecast_interval_seconds,
@@ -156,6 +174,10 @@ class ServingSimClient(ModelHTTPTransport):
         self.trace_clusters = assign_trace_clusters(
             self.case_bindings, len(self.bases),
         )
+        self.trace_model_calls = {
+            row['trace_id']: int(row['model_calls'])
+            for row in self.case_bindings.values()
+        }
         service_document = (
             self.info if len(self.infos) == 1 else {
                 "adapter": "clawbox-pool",
@@ -171,6 +193,8 @@ class ServingSimClient(ModelHTTPTransport):
             json.dumps(service_document, indent=2), encoding="utf-8",
         )
         self.signal_log = (self.output / "observations.jsonl").open("a", encoding="utf-8")
+        self.scheduler_revisions: dict[tuple[int, str], int] = {}
+        self.scheduler_signal_locks: dict[tuple[int, str], asyncio.Lock] = {}
         self.signal_ready = [asyncio.Event() for _ in self.bases]
         self.signal_tasks = [
             asyncio.create_task(self._signals(cluster_id))
@@ -281,6 +305,13 @@ class ServingSimClient(ModelHTTPTransport):
         self.callbacks[rid] = sid, on_signal
         self.requests[rid] = asyncio.current_task()
         try:
+            model_calls = self.trace_model_calls.get(trace_id)
+            if model_calls is None:
+                raise RuntimeError(f'serving_sim trace has no model-call count: {trace_id}')
+            payload = {**payload, 'scheduler': dict(
+                protocol=1, program_id=sid, turn_id=call_id + 1,
+                final=call_id + 1 == model_calls, tool_names=[],
+            )}
             if self.model_io is not None:
                 result = await asyncio.wrap_future(self.model_io.submit(
                     sid, rid, trace_id, call_id, payload, timeout_s))
@@ -328,6 +359,64 @@ class ServingSimClient(ModelHTTPTransport):
         except concurrent.futures.TimeoutError:
             future.cancel()
             raise TimeoutError('simulator Tool outcome audit timed out') from None
+
+    def scheduler_signal(
+        self, *, trace_id: str, program_id: str, event: str,
+        turn_id: int | None = None, tool_call_id: int | None = None,
+        tool_names: list[str] | None = None, remaining_s: float | None = None,
+        valid_for_s: float | None = None, completed: bool | None = None,
+        timeout_s: float = 10.,
+    ) -> dict[str, Any]:
+        """Publish one ordered CPU-to-GPU collaboration event."""
+        self.check()
+        cluster_id = self.trace_clusters.get(trace_id)
+        if cluster_id is None:
+            raise RuntimeError(f'serving_sim trace has no cluster assignment: {trace_id}')
+
+        async def publish():
+            key = (cluster_id, program_id)
+            lock = self.scheduler_signal_locks.setdefault(key, asyncio.Lock())
+            async with lock:
+                revision = self.scheduler_revisions.get(key, 0) + 1
+                clock = self.infos[cluster_id]['clock']
+                server_wall = time.time() - self.clock_offsets_s[cluster_id]
+                observed_at = float(clock['v0']) + max(
+                    0., server_wall - float(clock['wall_epoch0']),
+                ) * float(clock['k'])
+                body: dict[str, Any] = dict(
+                    protocol=1, event=event, program_id=program_id,
+                    revision=revision, observed_at=observed_at,
+                )
+                for name, value in (
+                    ('turn_id', turn_id), ('tool_call_id', tool_call_id),
+                    ('tool_names', tool_names), ('remaining_s', remaining_s),
+                    ('valid_for_s', valid_for_s), ('completed', completed),
+                ):
+                    if value is not None:
+                        body[name] = value
+                response = await self.client.post(
+                    self.bases[cluster_id] + '/v1/scheduler/signals',
+                    json=body, timeout=timeout_s,
+                )
+                response.raise_for_status()
+                result = response.json()
+                if (result.get('accepted') is not True
+                        or result.get('program_id') != program_id
+                        or result.get('revision') != revision):
+                    raise RuntimeError('simulator scheduler signal acknowledgement mismatch')
+                self.scheduler_revisions[key] = revision
+                self.signal_log.write(json.dumps(dict(
+                    event='scheduler_signal_sent', cluster_id=cluster_id,
+                    body=body, acknowledgement=result, sent_unix_s=time.time(),
+                ), separators=(',', ':')) + '\n')
+                return result
+
+        future = asyncio.run_coroutine_threadsafe(publish(), self.loop)
+        try:
+            return future.result(timeout_s + 1.)
+        except concurrent.futures.TimeoutError:
+            future.cancel()
+            raise TimeoutError('simulator scheduler signal timed out') from None
 
     async def _close(self):
         self.stopping = True

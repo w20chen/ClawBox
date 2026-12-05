@@ -25,11 +25,14 @@ from clawbox.experiments.serving_sim_client import (
 )
 from clawbox.experiments.spec import PolicySpec
 from clawbox.experiments.spec_types import EvictionPolicy
+from clawbox.integrations.serving_sim_source import (
+    SERVING_SIM_REVISION, SERVING_SIM_UPSTREAM_REVISION,
+)
 
 
 @contextmanager
 def simulator(mode="success", *, clock_offset_s=0., info_override=None):
-    state = SimpleNamespace(mode=mode, posts=[], signals=Queue(), started=Event(),
+    state = SimpleNamespace(mode=mode, posts=[], scheduler_signals=[], signals=Queue(), started=Event(),
                             disconnected=Event(), finish=Event(), stop=Event())
 
     class Handler(BaseHTTPRequestHandler):
@@ -50,14 +53,20 @@ def simulator(mode="success", *, clock_offset_s=0., info_override=None):
 
         def do_GET(self):
             if self.path == "/v1/clawbox/simulator/info":
-                body = json.dumps({"ready": True, "clock": {"k": 1},
-                    "adapter_protocol": 3,
+                now = time.time() + clock_offset_s
+                body = json.dumps({"ready": True,
+                    "clock": {"v0": 0., "k": 1, "wall_epoch0": now},
+                    "adapter_protocol": 4,
+                    "simulator_asset_revision": SERVING_SIM_REVISION,
+                    "simulator_upstream_revision": SERVING_SIM_UPSTREAM_REVISION,
+                    "scheduling_policy": "native",
+                    "scheduler_collaboration": {"protocol": 1, "path": "/v1/scheduler/signals"},
                     "response_forecast": dict(protocol=1, interval_seconds=.5, window_seconds=5., validity_seconds=2., target="native_response_ready", output_length_source="recorded_current_call"),
                     "prompt_source": "actual",
                     "traces": {"trace": {"model_calls": 1,
                         "missing_reasoning_calls": int(state.mode == "no_reasoning")}},
                     "accepted_requests": 0, "catalog_digest": "catalog",
-                    "service_id": "epoch", "server_wall_time": time.time() + clock_offset_s,
+                    "service_id": "epoch", "server_wall_time": now,
                     "signals": {"head": "epoch:0"},
                     **(info_override or {})}).encode()
                 self.send_headers("application/json", len(body))
@@ -86,8 +95,15 @@ def simulator(mode="success", *, clock_offset_s=0., info_override=None):
                 state.disconnected.set()
 
         def respond(self):
-            assert self.path == "/v1/chat/completions"
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == "/v1/scheduler/signals":
+                state.scheduler_signals.append(body)
+                result = json.dumps({"accepted": True, "duplicate": False,
+                    "program_id": body["program_id"], "revision": body["revision"]}).encode()
+                self.send_headers("application/json", len(result))
+                self.wfile.write(result)
+                return
+            assert self.path == "/v1/chat/completions"
             state.posts.append(body)
             state.started.set()
             if state.mode == 'before_headers':
@@ -101,7 +117,7 @@ def simulator(mode="success", *, clock_offset_s=0., info_override=None):
                            session_id=body["session_id"], replay=body["replay"], t=1.)
             if state.mode == "wrong_binding":
                 binding["replay"] = {"trace_id": "different", "call_id": 0}
-            self.wfile.write(('event: clawbox\ndata: ' + json.dumps(dict(protocol=3,
+            self.wfile.write(('event: clawbox\ndata: ' + json.dumps(dict(protocol=4,
                 session_id=body['session_id'], request_id=body['request_id'],
                 replay=body['replay'], process_sessions={})) + '\n\n').encode())
             self.emit({**binding, "choices": [{"index": 0,
@@ -160,7 +176,7 @@ def client_factory(monkeypatch, tmp_path):
         return ServingSimClient({"base_url": server.url, "model": "test-model",
             "serving_sim_model_io_process": model_process,
             "serving_sim_catalog_manifest": str(tmp_path / "manifest.json"),
-            "serving_sim_launch": dict(sim_root='/sim', venv='/venv',
+            "serving_sim_launch": dict(venv='/venv',
                 trace_catalog='/catalog.json', cpu_affinity=[0], cores=1,
                 topology='8A')}, "", tmp_path / "client")
 
@@ -199,6 +215,22 @@ def test_unique_traces_are_sticky_and_balanced_in_case_order():
     }
 
 
+def test_scheduler_collaboration_signals_are_ordered_and_routed(client_factory):
+    with simulator() as server, client_factory(server) as client:
+        first = client.scheduler_signal(
+            trace_id='trace', program_id='session', event='turn.started', turn_id=1,
+        )
+        second = client.scheduler_signal(
+            trace_id='trace', program_id='session', event='tool.started',
+            turn_id=1, tool_call_id=1, tool_names=['exec'],
+        )
+    assert [first['revision'], second['revision']] == [1, 2]
+    assert [row['revision'] for row in server.scheduler_signals] == [1, 2]
+    assert server.scheduler_signals[0]['program_id'] == 'session'
+    assert server.scheduler_signals[1]['tool_names'] == ['exec']
+    assert all(row['observed_at'] >= 0 for row in server.scheduler_signals)
+
+
 @pytest.mark.parametrize("count", [None, True, 1])
 def test_service_must_explicitly_confirm_no_previous_requests(client_factory, count):
     with simulator(info_override={"accepted_requests": count}) as server:
@@ -218,7 +250,7 @@ def test_service_must_use_actual_agent_prompts(client_factory, source):
 
 
 @pytest.mark.parametrize('override,reason', [
-    ({'adapter_protocol': 2}, 'protocol 3'),
+    ({'adapter_protocol': 3}, 'protocol 4'),
     ({'response_forecast': {}}, 'forecast configuration differs'),
 ])
 def test_forecast_contract_is_checked_before_submission(client_factory, override, reason):
@@ -260,6 +292,10 @@ def test_host_observes_think_end_while_response_stream_is_still_running(client_f
                 assert server.posts[0]["messages"][0]["content"] == "real prompt"
                 assert server.posts[0]["tools"][0]["function"]["name"] == "exec"
                 assert server.posts[0]["replay"] == {"trace_id": "trace", "call_id": 0}
+                assert server.posts[0]["scheduler"] == {
+                    "protocol": 1, "program_id": "session", "turn_id": 1,
+                    "final": True, "tool_names": [],
+                }
             finally:
                 server.finish.set()
             status, content_type, body = pending.result(timeout=2)
