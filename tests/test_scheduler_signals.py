@@ -161,3 +161,13 @@ def test_parallel_tool_forecasts_keep_any_live_dependency_until_one_route():
     assert policy.planned_worker('p0', 25.) == 4
     policy.routed(program='p0', planned=4, chosen=4)
     assert policy.planned_worker('p0', 25.) is None
+
+
+def test_call_carries_collaboration_plan_across_native_router_hold():
+    from serving_sim.workload.call import Call
+    call = Call(1, 'p0', SimpleNamespace(), 1, (), None, 1, 1, None, 0., 0.)
+    assert call.collaboration_planned is None
+    assert call.collaboration_counterfactual is None
+    call.collaboration_planned = 3
+    call.collaboration_counterfactual = 1
+    assert (call.collaboration_planned, call.collaboration_counterfactual) == (3, 1)
