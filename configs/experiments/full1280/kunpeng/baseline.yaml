@@ -86,7 +86,6 @@ inference:
     serving_sim_diagnostic_detail: compact
     qualification_simulator_cluster_count: 2
     serving_sim_launch:
-      sim_root: /var/tmp/agent-sched-bench-gpu-ab16142d-20261129
       venv: /mnt/clawbox-cube/clawbox-full1280-clawtune-20261122/sim-venv-ab16142
       trace_catalog: /data/clawbox-e2e-async-20261202/gpu-bundle/catalog.json
       cpu_affinity:
