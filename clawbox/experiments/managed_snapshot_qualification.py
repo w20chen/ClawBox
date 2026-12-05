@@ -78,6 +78,13 @@ time.sleep(600)
             if role == 'tool':
                 store.tracker.finish(vm, 'witness')
             for generation, tier in enumerate(('shared_raw', 'shared_compressed', 'local_compressed', 'ssd'), 1):
+                # Qualification deliberately exercises managed encoding and all
+                # tiers. Production may retain raw staging when no profitable
+                # idle window is forecast, so publish a fresh distant deadline.
+                now = time.monotonic()
+                vm.set_snapshot_next_use(
+                    now + 1000, revision=generation, expires_at=now + 30,
+                )
                 vm.checkpoint_and_evict()
                 owner = (role, role)
                 # Production checkpoint returns after the durable native
