@@ -379,7 +379,12 @@ class ServingSimClient(ModelHTTPTransport):
             async with lock:
                 revision = self.scheduler_revisions.get(key, 0) + 1
                 clock = self.infos[cluster_id]['clock']
-                server_wall = time.time() - self.clock_offsets_s[cluster_id]
+                # The midpoint alignment is an estimate, not an exact clock
+                # conversion.  Use its conservative lower bound so a fast
+                # signal cannot appear a few milliseconds ahead of the
+                # simulator and be rejected as a future observation.
+                server_wall = (time.time() - self.clock_offsets_s[cluster_id]
+                               - self.clock_uncertainties_s[cluster_id])
                 observed_at = float(clock['v0']) + max(
                     0., server_wall - float(clock['wall_epoch0']),
                 ) * float(clock['k'])

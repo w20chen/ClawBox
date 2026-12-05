@@ -231,6 +231,19 @@ def test_scheduler_collaboration_signals_are_ordered_and_routed(client_factory):
     assert all(row['observed_at'] >= 0 for row in server.scheduler_signals)
 
 
+def test_scheduler_signal_uses_conservative_clock_alignment(client_factory):
+    with simulator() as server, client_factory(server) as client:
+        now = time.time()
+        client.infos[0]['clock'] = {'v0': 0., 'k': 1., 'wall_epoch0': now - 10.}
+        client.clock_offsets_s[0] = 0.
+        client.clock_uncertainties_s[0] = .25
+        client.scheduler_signal(
+            trace_id='trace', program_id='session', event='turn.started', turn_id=1,
+        )
+    observed = server.scheduler_signals[0]['observed_at']
+    assert 9.5 <= observed <= 9.9
+
+
 @pytest.mark.parametrize("count", [None, True, 1])
 def test_service_must_explicitly_confirm_no_previous_requests(client_factory, count):
     with simulator(info_override={"accepted_requests": count}) as server:
