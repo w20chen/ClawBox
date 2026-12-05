@@ -984,6 +984,10 @@ repeat it when changing the simulator listener range.
 | `cpu_affinity`, `cores` | Required | Distinct real logical CPU IDs and their count; this is the total real CPU budget across all clusters. IDs must be outside configured VM compute CPU sets and within supervisor affinity. With multiple clusters, each process gets one CPU and assignments wrap round-robin. |
 | `topology` | Required | Native simulated GPU topology for each independent cluster, e.g. `8A`; separate from real CPU budget. |
 | `scheduling_policy` | `native` | GPU scheduling arm: `native`, `continuum`, or `thunderagent`. Continuum uses the bundled qwen36-r2 prefill profile; ThunderAgent uses the bundled Dynamo policy. Keep all other inputs equal and use a new run ID for each arm. |
+| `collaboration_policy` | `off` | CPU-to-GPU overlay: `off` audits only, `events` consumes fresh lifecycle/readiness events, `prediction` consumes valid ETA forecasts, and `joint` consumes both. It augments the selected GPU policy and records every applied decision. Changing it requires qualification and a new run ID; no image rebuild or retraining. |
+| `collaboration_forecast_horizon_seconds` | 120 seconds | Positive finite maximum forecasted gap eligible for planned-worker routing or Continuum pin retention. Longer forecasts release an existing Continuum pin instead of occupying KV for the entire gap. |
+| `collaboration_event_grace_seconds` | 5 seconds | Positive finite lifetime for a Tool-finished or Runtime-ready route hint, and minimum ready-boundary Continuum pin extension. |
+| `collaboration_late_grace_seconds` | 2 seconds | Positive finite tolerance after a forecasted handoff and validity deadline. Later arrivals fall back to the selected GPU policy. |
 | `decode_time_scale` | `null` (calibrated timing) | Positive finite multiplier for the decode part of each native step. Excludes `tpot_ms`; requires the upstream hybrid step model. Non-physical; prefill and block copy/zero work remain unchanged. Manual `serve`: `--decode-time-scale`. |
 | `tpot_ms` | `null` (calibrated timing) | Positive finite target milliseconds per output token, replacing the decode part of each step. Excludes `decode_time_scale`; requires the upstream hybrid step model. Non-physical; queueing, prefill, maintenance and transport still affect observed timing. Manual `serve`: `--tpot-ms`. |
 | `forecast_interval_seconds` | 0.5 seconds | Minimum interval between same-phase response forecasts; positive and smaller than validity. Manual `serve`: `--forecast-interval-seconds`. |
@@ -1004,9 +1008,11 @@ and response-derived `tool_names` to each model request. Continuum consumes this
 metadata for program FCFS and KV pin lifetime; ThunderAgent consumes it for the
 Dynamo program classifier. The side channel accepts ordered Tool lifecycle,
 handoff-forecast and terminal events. Terminal events release program state;
-the other side-channel events are strict, retained audit inputs and do not yet
-change policy ordering. Native receives the same request metadata and events as
-the comparison control.
+with `collaboration_policy: off` the other side-channel events are strict retained
+audit inputs. Enabled collaboration modes can update Continuum pin deadlines and
+send a short-lived planned worker through Dynamo; ThunderAgent still runs its
+native classifier and worker selector around that explicit placement. Native-off
+receives the same request metadata and events as the comparison control.
 
 Managed launch requires explicit `base_url`, `model` and optional `api_key_env`,
 using local HTTP on `127.0.0.1` or `localhost`; `clawtune_config` cannot override
@@ -1110,6 +1116,7 @@ changes do not require host apply, image rebuilding, or retraining by themselves
 | `--cores` | 4 real logical CPUs selected from allowed affinity; prefix with `taskset -c CPU_LIST` on a shared host |
 | `--topology` | `8A`; simulated GPU topology, independent of real CPU count |
 | `--scheduling-policy` | `native`; choose `native`, `continuum`, or `thunderagent`. Continuum profile and ThunderAgent YAML are bundled. |
+| `--collaboration-policy` | `off`; choose `off`, `events`, `prediction`, or `joint`. The matching horizon/event/late-grace options are positive seconds and default to 120/5/2. |
 | `--trace-catalog` | Required by serve; use the prepared bundle's catalog |
 | `--out` | Required new directory for serve/smoke; preserve completed outputs |
 | `--persistence` | `native` (default) or `final`: both preserve the current simulator's incremental input writes, periodic flush/step release and final summaries at graceful shutdown. Stop with Ctrl-C/SIGTERM and verify `clawbox-persistence.json` has both `finalized: true` and `native_close_succeeded: true`. Abrupt termination leaves incomplete reports. |

@@ -4330,6 +4330,17 @@ class ExperimentWorker:
                     return
                 started = time.time()
                 resume_started_monotonic = time.monotonic()
+                prewarm = coordinator.prewarm_plan(session_id, str(event.get("request_id")))
+                try:
+                    scheduler_publisher = publish_scheduler_signal
+                except NameError:  # standalone callback qualification fixture
+                    scheduler_publisher = None
+                if prewarm is not None and scheduler_publisher is not None:
+                    eta = max(0., float(prewarm.get('lead_seconds', 0.)))
+                    scheduler_publisher(
+                        'runtime.restore_eta', turn_id=max(1, scheduler_turn),
+                        remaining_s=eta, valid_for_s=max(1., eta),
+                    )
                 agent_pid_before = pair_wait_state.get(
                     "runtime_agent_pid_before_pause"
                 )
@@ -4372,6 +4383,8 @@ class ExperimentWorker:
                     )
                 finished = time.time()
                 coordinator.observe_restore_ready(session_id, 'runtime', time.monotonic() - ready_started_monotonic)
+                if scheduler_publisher is not None:
+                    scheduler_publisher('runtime.ready', turn_id=max(1, scheduler_turn))
                 if session_binding is not None:
                     events.write(session_binding.event('session_runtime_resume_ready',
                         role='runtime', request_id=event.get('request_id'),
@@ -4389,6 +4402,7 @@ class ExperimentWorker:
             scheduler_turn = 0
             scheduler_tool_sequence = 0
             scheduler_tools: dict[str, tuple[int, int, str]] = {}
+            scheduler_tool_forecasts: dict[str, float] = {}
             scheduler_tool_events: set[tuple[str, str]] = set()
             scheduler_terminal = False
 
@@ -4418,7 +4432,9 @@ class ExperimentWorker:
                         scheduler_tools[execution_id] = identity
                     return identity
 
-            def publish_scheduler_tool_event(execution_id: str, event: str) -> None:
+            def publish_scheduler_tool_event(
+                execution_id: str, event: str, *, remaining_s: float | None = None,
+            ) -> None:
                 nonlocal scheduler_tool_sequence
                 with scheduler_signal_lock:
                     marker = (execution_id, event)
@@ -4430,10 +4446,14 @@ class ExperimentWorker:
                         identity = (max(1, scheduler_turn), scheduler_tool_sequence, 'exec')
                         scheduler_tools[execution_id] = identity
                     turn_id, tool_call_id, tool_name = identity
-                    publish_scheduler_signal(
-                        event, turn_id=turn_id, tool_call_id=tool_call_id,
+                    fields: dict[str, Any] = dict(
+                        turn_id=turn_id, tool_call_id=tool_call_id,
                         tool_names=[tool_name],
                     )
+                    if remaining_s is not None:
+                        fields.update(remaining_s=max(0., float(remaining_s)),
+                                      valid_for_s=max(1., float(remaining_s)))
+                    publish_scheduler_signal(event, **fields)
                     scheduler_tool_events.add(marker)
 
             def publish_scheduler_terminal(cancelled: bool, *, completed: bool) -> None:
@@ -5198,6 +5218,7 @@ class ExperimentWorker:
                         except ValueError:
                             duration = None
                     if duration is not None:
+                        scheduler_tool_forecasts[execution_id] = float(duration)
                         publish_scheduler_signal(
                             'handoff.forecast', turn_id=turn_id,
                             tool_call_id=tool_call_id, tool_names=[tool_name],
@@ -5491,6 +5512,12 @@ class ExperimentWorker:
                 @trace_callback('tool_completion_timing', events.write, session_id)
                 def complete_openclaw_tool(request: dict[str, Any]) -> dict[str, Any]:
                     execution_id = str(request["execution_id"])
+                    try:
+                        scheduler_tool_publisher = publish_scheduler_tool_event
+                    except NameError:  # standalone callback qualification fixture
+                        scheduler_tool_publisher = None
+                    if scheduler_tool_publisher is not None:
+                        scheduler_tool_publisher(execution_id, 'tool.finishing', remaining_s=0.)
                     logical_identity = {name: request.get(name) for name in (
                         'logical_session_id', 'session_key', 'agent_id', 'tool_call_id', 'run_id')
                         if request.get(name) is not None}
@@ -5701,9 +5728,16 @@ class ExperimentWorker:
                 def record_tool_progress(request):
                     phase = request.get('phase')
                     execution_id = str(request['execution_id'])
-                    publish_scheduler_tool_event(
-                        execution_id, 'tool.finished' if phase == 'end' else 'tool.started',
-                    )
+                    if phase == 'end':
+                        publish_scheduler_tool_event(execution_id, 'tool.finished')
+                        scheduler_tool_forecasts.pop(execution_id, None)
+                    else:
+                        publish_scheduler_tool_event(execution_id, 'tool.started')
+                        remaining = scheduler_tool_forecasts.get(execution_id)
+                        if remaining is not None:
+                            publish_scheduler_tool_event(
+                                execution_id, 'tool.progress', remaining_s=remaining,
+                            )
                     progress_event('complete' if phase == 'end' else 'start',
                                    execution_id)
                 def protect_shared_runtime():

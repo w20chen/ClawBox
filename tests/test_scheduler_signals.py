@@ -1,4 +1,5 @@
 import pytest
+from types import SimpleNamespace
 
 from serving_sim.signals.scheduler_signals import (
     SchedulerSignalError,
@@ -6,6 +7,7 @@ from serving_sim.signals.scheduler_signals import (
     request_metadata,
 )
 from serving_sim.policies.config import configure_policy
+from serving_sim.policies.collaboration import CollaborationPolicy, configure_collaboration
 
 
 def signal(revision=1, event='tool.progress', **fields):
@@ -93,3 +95,69 @@ def test_policy_configuration_records_implementation_and_digests(tmp_path):
     configure_policy(continuum, 'continuum', profile)
     assert continuum['layout'][0]['overlays'] == ['continuum']
     assert continuum['policy']['profile_sha256'] == continuum['layout'][0]['continuum_profile_sha256']
+
+
+def test_collaboration_configuration_is_public_and_preserves_thunder_classifier():
+    native = policy_cfg()
+    configure_policy(native, 'native')
+    configure_collaboration(native, 'joint', forecast_horizon_s=30,
+                            event_grace_s=4, late_grace_s=1)
+    assert native['collaboration_policy'] == 'joint'
+    assert native['router_scores'] is True
+    assert native['policy']['collaboration']['forecast_horizon_s'] == 30
+
+    thunder = policy_cfg()
+    configure_policy(thunder, 'thunderagent')
+    configure_collaboration(thunder, 'joint')
+    assert thunder['router_policy'] == 'thunderagent'
+    assert not thunder.get('router_scores')
+
+
+def test_joint_collaboration_applies_forecast_and_event_to_next_route():
+    forwarded = []
+    engine = SimpleNamespace(collaboration_signal=lambda event, config:
+                             forwarded.append((event, config)) or True)
+    front = SimpleNamespace(program_worker={'p0': 3})
+    sim = SimpleNamespace(front=front, engines=[engine])
+    policy = CollaborationPolicy(sim, dict(mode='joint', forecast_horizon_s=30.,
+        event_grace_s=5., late_grace_s=2.))
+    forecast = signal(event='handoff.forecast', remaining_s=8., valid_for_s=10.)
+    assert policy.observe(forecast, 10.) is True
+    assert policy.planned_worker('p0', 18.) == 3
+    policy.routed(program='p0', planned=3, chosen=3, counterfactual=1)
+    assert policy.stats()['counts']['route_changed'] == 1
+    assert len(forwarded) == 1
+
+    finished = signal(2, event='tool.finished', observed_at=18.)
+    assert policy.observe(finished, 18.) is True
+    assert policy.planned_worker('p0', 22.) == 3
+    policy.release('p0')
+    assert policy.planned_worker('p0', 22.) is None
+
+
+def test_prediction_and_event_ablations_consume_only_their_signal_class():
+    sim = SimpleNamespace(front=SimpleNamespace(program_worker={'p0': 2}), engines=[])
+    prediction = CollaborationPolicy(sim, dict(mode='prediction', forecast_horizon_s=30.,
+        event_grace_s=5., late_grace_s=2.))
+    assert prediction.observe(signal(event='tool.finished'), 10.) is False
+    assert prediction.observe(signal(2, event='handoff.forecast', remaining_s=2., valid_for_s=3.), 10.) is True
+
+    events = CollaborationPolicy(sim, dict(mode='events', forecast_horizon_s=30.,
+        event_grace_s=5., late_grace_s=2.))
+    assert events.observe(signal(event='handoff.forecast', remaining_s=2., valid_for_s=3.), 10.) is False
+    assert events.observe(signal(2, event='tool.finished'), 10.) is True
+
+
+def test_parallel_tool_forecasts_keep_any_live_dependency_until_one_route():
+    sim = SimpleNamespace(front=SimpleNamespace(program_worker={'p0': 4}), engines=[])
+    policy = CollaborationPolicy(sim, dict(mode='prediction', forecast_horizon_s=60.,
+        event_grace_s=5., late_grace_s=2.))
+    short = signal(event='handoff.forecast', tool_call_id=1,
+                   remaining_s=2., valid_for_s=2.)
+    long = signal(2, event='handoff.forecast', tool_call_id=2,
+                  remaining_s=20., valid_for_s=20.)
+    assert policy.observe(long, 10.) is True
+    assert policy.observe(short, 11.) is True
+    assert policy.planned_worker('p0', 25.) == 4
+    policy.routed(program='p0', planned=4, chosen=4)
+    assert policy.planned_worker('p0', 25.) is None

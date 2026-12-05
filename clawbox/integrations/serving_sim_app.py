@@ -257,6 +257,9 @@ def attach_management(app, *, input_digest: str):
                       topology_digest=hashlib.sha256(topology.encode()).hexdigest(),
                       scheduling_policy=service.cfg['scheduling_policy'],
                       scheduling_policy_receipt=service.cfg['policy'],
+                      collaboration_policy=service.cfg.get('collaboration_policy', 'off'),
+                      collaboration_stats=(service.collaboration.stats()
+                                           if hasattr(service, 'collaboration') else None),
                       scheduler_collaboration=dict(protocol=1, path='/v1/scheduler/signals'),
                       decode_time={key: service.cfg[key] for key in ('decode_time_scale', 'tpot_ms')
                                    if service.cfg.get(key) is not None},

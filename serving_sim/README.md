@@ -64,6 +64,14 @@ but switching to this branch requires `./sim setup` once so the native shim incl
 not inherited any old Full1280 qualification: run `./sim check`, a new small smoke, then real-VM qualification
 before a formal Full1280 comparison. Policy comparisons require CPU refill to remain off.
 
+Online ClawBox runs also expose an orthogonal collaboration overlay:
+`--collaboration-policy off|events|prediction|joint`. `off` is the policy-only
+control. The other modes consume CPU Tool/readiness events and/or forecasts,
+forward a bounded planned-worker hint through Dynamo, and update Continuum pin
+deadlines. The timing knobs are `--collaboration-forecast-horizon-seconds`,
+`--collaboration-event-grace-seconds`, and `--collaboration-late-grace-seconds`,
+all in seconds. Decision counts are persisted in `validity.json`.
+
 `--topology 8A` (default; also `xPyD`, `2x8A`) is the **standard deployment** (`engine/topology.py` `standard`):
 MTP k=2 on every card, a 52 GiB CPU KV tier per card pooled into one Mooncake Store shared by all cards (vLLM's
 MooncakeStoreConnector), and Dynamo's soft session affinity of 1,800 s. Anything else takes a topology file (below).
@@ -256,7 +264,8 @@ POST /v1/scheduler/signals
  "tool_names":["search"]}
 ```
 
-Supported events are `turn.started`, `tool.started`, `tool.progress`, `tool.finished`, `handoff.forecast`,
+Supported events are `turn.started`, `tool.started`, `tool.progress`, `tool.finishing`, `tool.finished`,
+`runtime.restore_eta`, `runtime.ready`, `handoff.forecast`,
 `program.finished` and `program.cancelled`. Revisions are monotonic per program; an identical latest revision is
 idempotent, conflicting or stale revisions return 409. `remaining_s` and `valid_for_s` are seconds on the service's
 virtual clock and must appear together; an expired forecast is unavailable rather than silently reused. Terminal

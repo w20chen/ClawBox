@@ -141,6 +141,7 @@ class RealEngine:
         self.flush_wait: set = set()                  # flushed jobs the engine thread still waits for
         self.aborts: list = []                        # aborts in the input queue, not yet read by the engine thread
         self.releases: list = []
+        self.collaboration_signals: list[tuple[dict, dict]] = []
         self.reqs: dict = {}                          # vLLM request id -> its call (call.Call)
         self.params: dict = {}                        # D: decode uid -> P's kv_transfer_params, until it is taken
         self.abort_at_first: set = set()              # D: cancelled decodes, aborted after their first token
@@ -226,6 +227,20 @@ class RealEngine:
             self.v.release(job, completed, last_step)
         self.releases = []
 
+    def collaboration_signal(self, event: dict, config: dict) -> bool:
+        if not any(hasattr(overlay, "collaboration_signal") for overlay in self.v.overlays):
+            return False
+        self.collaboration_signals.append((event, config))
+        self.stalled = False
+        if not self.engine_busy:
+            self.wake()
+        return True
+
+    def _read_collaboration_signals(self) -> None:
+        for event, config in self.collaboration_signals:
+            self.v.collaboration_signal(event, config)
+        self.collaboration_signals = []
+
     def _read_aborts(self) -> None:
         for rid in self.aborts:
             self._abort(rid)
@@ -280,6 +295,7 @@ class RealEngine:
         while True:
             self._read_aborts()                       # _process_input_queue (core.py:1401-1430): aborts,
             self._read_releases()                     # program releases (utility calls) and
+            self._read_collaboration_signals()         # CPU-to-GPU policy updates, then
             self._take_inbox()                        # new requests
             can = v.has_requests() and len(self.gpu) < self.qsize                     # core.py:647-651
             if can and self.stalled and not any(b.ntok for b in self.gpu):

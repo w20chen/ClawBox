@@ -9,7 +9,8 @@ from typing import Any
 
 
 EVENTS = {
-    "turn.started", "tool.started", "tool.progress", "tool.finished",
+    "turn.started", "tool.started", "tool.progress", "tool.finishing", "tool.finished",
+    "runtime.restore_eta", "runtime.ready",
     "handoff.forecast", "program.finished", "program.cancelled",
 }
 TERMINAL = {"program.finished", "program.cancelled"}
@@ -113,6 +114,13 @@ class SchedulerSignalStore:
             required = {"turn_id", "tool_call_id", "tool_names"}
             if required - set(event):
                 raise SchedulerSignalError(400, f"{event['event']} requires turn_id, tool_call_id and tool_names")
+        if event["event"] in {"tool.finishing", "runtime.restore_eta"}:
+            if not {"remaining_s", "valid_for_s"} <= set(event):
+                raise SchedulerSignalError(400, f"{event['event']} requires remaining_s and valid_for_s")
+        if event["event"] == "runtime.restore_eta" and "turn_id" not in event:
+            raise SchedulerSignalError(400, "runtime.restore_eta requires turn_id")
+        if event["event"] == "runtime.ready" and "turn_id" not in event:
+            raise SchedulerSignalError(400, "runtime.ready requires turn_id")
         if event["event"] == "handoff.forecast" and not {"turn_id", "remaining_s", "valid_for_s"} <= set(event):
             raise SchedulerSignalError(400, "handoff.forecast requires turn_id, remaining_s and valid_for_s")
         return event

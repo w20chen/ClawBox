@@ -188,6 +188,14 @@ class SchedulerAdapter:
         for o in self.overlays:
             o.release(self.sched, program, completed, last_step)
 
+    def collaboration_signal(self, event: dict, config: dict) -> int:
+        applied = 0
+        for overlay in self.overlays:
+            callback = getattr(overlay, "collaboration_signal", None)
+            if callback is not None:
+                applied += int(bool(callback(self.sched, event, config)))
+        return applied
+
     # -- a step --------------------------------------------------------------------------------------------------
     def schedule(self):
         policy = getattr(self.sim, "cpu_refill", None)

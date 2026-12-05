@@ -1543,6 +1543,10 @@ inference:
       cores: 4
       topology: 8A
       scheduling_policy: native  # native, continuum, or thunderagent
+      collaboration_policy: off  # off, events, prediction, or joint
+      collaboration_forecast_horizon_seconds: 120.0
+      collaboration_event_grace_seconds: 5.0
+      collaboration_late_grace_seconds: 2.0
       decode_time_scale: null
       tpot_ms: null
       cluster_count: 1
@@ -1567,9 +1571,16 @@ Every model request also carries the causal fields the policies actually need:
 the recorded response. Continuum consumes those fields for program ordering and
 Tool-boundary KV retention; ThunderAgent consumes program/final-turn identity in
 its Dynamo classifier. A terminal collaboration event releases retained program
-state. Tool lifecycle and forecast events are validated and audited for all
-three arms, but they do not currently change either paper policy's ordering;
-the native arm receives the same events and ignores them as a fair control.
+state. With `collaboration_policy: off`, Tool lifecycle and forecast events are
+only validated and audited. `events` uses fresh Tool-finish/runtime-ready
+boundaries, `prediction` uses valid handoff/progress/restore forecasts, and
+`joint` uses both. An enabled overlay supplies a planned worker through Dynamo's
+normal classifier lifecycle and updates Continuum pin deadlines; it does not
+replace the selected GPU policy. Each service records received/applied/expired
+hints, planned-worker uses, counterfactual route changes where preview is
+supported, and Continuum pin updates in `validity.json`. Changing collaboration
+mode or timing requires a new run ID and qualification, but no guest image
+rebuild or retraining.
 
 Leave both speed fields `null` for calibrated timing. To study a different GPU
 decode speed explicitly, set **one** field: `decode_time_scale: 2.0` multiplies

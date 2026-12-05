@@ -120,6 +120,10 @@ class ServingSimClient(ModelHTTPTransport):
                 raise ValueError(
                     f'serving_sim cluster {cluster_id} scheduling policy differs from experiment'
                 )
+            if info.get('collaboration_policy', 'off') != launch.collaboration_policy:
+                raise ValueError(
+                    f'serving_sim cluster {cluster_id} collaboration policy differs from experiment'
+                )
             if info.get('scheduler_collaboration') != {
                 'protocol': 1, 'path': '/v1/scheduler/signals',
             }:

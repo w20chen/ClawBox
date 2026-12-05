@@ -109,6 +109,10 @@ class ServingSimProcess:
             '--venv', self.spec.venv,
             '--cores', str(layout['cores']), '--topology', self.spec.topology,
             '--scheduling-policy', self.spec.scheduling_policy,
+            '--collaboration-policy', self.spec.collaboration_policy,
+            '--collaboration-forecast-horizon-seconds', str(self.spec.collaboration_forecast_horizon_seconds),
+            '--collaboration-event-grace-seconds', str(self.spec.collaboration_event_grace_seconds),
+            '--collaboration-late-grace-seconds', str(self.spec.collaboration_late_grace_seconds),
             '--trace-catalog', self.spec.trace_catalog, '--out', str(layout['output']),
             '--persistence', self.spec.persistence, '--nofile', str(self.spec.nofile),
             '--diagnostic-interval-seconds',
@@ -146,6 +150,7 @@ class ServingSimProcess:
         self.receipt['simulator_upstream_revision'] = SERVING_SIM_UPSTREAM_REVISION
         self.receipt['simulator_source'] = 'clawbox-bundled'
         self.receipt['scheduling_policy'] = self.spec.scheduling_policy
+        self.receipt['collaboration_policy'] = self.spec.collaboration_policy
         self.root.mkdir(parents=True, exist_ok=False)
         try:
             if sys.platform != 'linux':

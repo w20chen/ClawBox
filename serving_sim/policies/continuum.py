@@ -63,6 +63,36 @@ class Continuum:
     def release(self, scheduler, program: str, completed: bool, last_step: int) -> None:
         scheduler._continuum.release_program(program, completed, last_step)
 
+    def collaboration_signal(self, scheduler, event: dict, config: dict) -> bool:
+        state = scheduler._continuum
+        program = event["program_id"]
+        pin = state.pins.get(program)
+        if pin is None:
+            state.counts["collaboration_pin_missing"] += 1
+            return False
+        kind = event["event"]
+        now = state.clock()
+        if kind in {"handoff.forecast", "tool.progress", "tool.finishing", "runtime.restore_eta"}:
+            remaining = event.get("remaining_s")
+            if remaining is None:
+                return False
+            if remaining > config["forecast_horizon_s"]:
+                state.release_pin(program, "collaboration_long_released")
+            else:
+                # Parallel Tools report independently.  A short later signal
+                # must not discard the longer live dependency's pin window.
+                pin.deadline = max(
+                    pin.deadline,
+                    now + remaining + config["late_grace_s"],
+                )
+                state._count("collaboration_ttl_updated")
+            return True
+        if kind in {"tool.finished", "runtime.ready"}:
+            pin.deadline = max(pin.deadline, now + config["event_grace_s"])
+            state._count("collaboration_ready_extended")
+            return True
+        return False
+
     @staticmethod
     def stats(scheduler) -> dict:
         state = scheduler._continuum

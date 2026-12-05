@@ -144,6 +144,7 @@ class DynamoRouter(Frontend):
         self.scan_s = shim.Router.lease_scan_s()
         self.next_scan = self.scan_s
         self.delivered: dict = {}
+        self.program_worker: dict[str, int] = {}
         self.config_repr = [rt.config_repr() for rt, _ in self.routers]
         sim.push(self.scan_s, 'call', self._lease_scan)
         if self.ta and not self.agg.classifies():
@@ -224,7 +225,30 @@ class DynamoRouter(Frontend):
             call.router_hold = self.sim.t - call.engine_arrival
             call.engine_arrival = self.sim.t
             self.book[call.uid] = (self.agg, rid, call)
+            self._collaboration_routed(call, worker)
             self.engine[worker].submit(call, 'agg')
+
+    def _collaboration_plan(self, rt, call) -> tuple[int | None, int | None]:
+        policy = getattr(self.sim, 'collaboration', None)
+        if policy is None:
+            return None, None
+        planned = policy.planned_worker(call.job, self.sim.t)
+        counterfactual = None
+        if planned is not None and self.scores and not self.ta:
+            counterfactual, _ = rt.placement_preview(
+                self._now(), str(call.uid), self._tokens(call), self._session(call))
+        call.collaboration_planned = planned
+        call.collaboration_counterfactual = counterfactual
+        return planned, counterfactual
+
+    def _collaboration_routed(self, call, worker: int) -> None:
+        self.program_worker[call.job] = worker
+        policy = getattr(self.sim, 'collaboration', None)
+        if policy is not None:
+            policy.routed(program=call.job,
+                          planned=getattr(call, 'collaboration_planned', None),
+                          chosen=worker,
+                          counterfactual=getattr(call, 'collaboration_counterfactual', None))
 
     def _admit(self, rt, r, pool, decode_override: bool=False, pinned: int | None=None):
         """Admit r on rt: (its engine, cached tokens), the selected engine and cached token count."""
@@ -260,8 +284,10 @@ class DynamoRouter(Frontend):
             return
         t = self._now()
         if self.pool['A']:
-            e = self._admit(self.agg, r, self.pool['A'])[0]
+            planned, _ = self._collaboration_plan(self.agg, r)
+            e = self._admit(self.agg, r, self.pool['A'], pinned=planned)[0]
             if e is not None:
+                self._collaboration_routed(r, e.idx)
                 e.submit(r, 'agg')
             return
         if self.arm in ('prefix', 'local'):
@@ -291,6 +317,9 @@ class DynamoRouter(Frontend):
         at once on the stopped context, which finishes the booking)."""
         self._end(engine, call)
         self.released.add(call.uid)
+
+    def on_release(self, program: str) -> None:
+        self.program_worker.pop(program, None)
 
     def layout_results(self) -> tuple[dict, dict]:
         if self.ta:

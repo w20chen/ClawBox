@@ -81,6 +81,11 @@ def main(argv=None):
     parser.add_argument('--topology', default='8A')
     parser.add_argument('--scheduling-policy', choices=['native', 'continuum', 'thunderagent'],
                         default='native', help='GPU scheduling arm (default: native)')
+    parser.add_argument('--collaboration-policy', choices=['off', 'events', 'prediction', 'joint'],
+                        default='off', help='CPU-to-GPU collaboration overlay (default: off)')
+    parser.add_argument('--collaboration-forecast-horizon-seconds', type=float, default=120.)
+    parser.add_argument('--collaboration-event-grace-seconds', type=float, default=5.)
+    parser.add_argument('--collaboration-late-grace-seconds', type=float, default=2.)
     speed = parser.add_mutually_exclusive_group()
     speed.add_argument('--decode-time-scale', type=float,
                        help='positive finite decode-time multiplier; non-physical, default: calibrated timing')
@@ -185,6 +190,10 @@ def main(argv=None):
                              v0=args.v0, k=args.k, tokenizer_dir=args.tokenizer_dir,
                              decode_time_scale=args.decode_time_scale, tpot_ms=args.tpot_ms,
                              scheduling_policy=args.scheduling_policy,
+                             collaboration_policy=args.collaboration_policy,
+                             collaboration_forecast_horizon_s=args.collaboration_forecast_horizon_seconds,
+                             collaboration_event_grace_s=args.collaboration_event_grace_seconds,
+                             collaboration_late_grace_s=args.collaboration_late_grace_seconds,
                              continuum_profile=(bundled_continuum_profile()
                                                 if args.scheduling_policy == 'continuum' else None),
                              api_keys=[key] if key else None)
