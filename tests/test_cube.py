@@ -876,7 +876,8 @@ def test_lifecycle_preserves_id_across_pause_restore_and_executor(tmp_path) -> N
     assert sandbox_id not in _Sandbox.items
 
 
-def test_managed_checkpoint_submits_encoding_and_restore_waits_for_owner(tmp_path) -> None:
+@pytest.mark.parametrize('accepted', [True, False])
+def test_managed_checkpoint_reports_whether_encoding_was_accepted(tmp_path, accepted) -> None:
     _Sandbox.items = {}
     calls = []
 
@@ -893,6 +894,7 @@ def test_managed_checkpoint_submits_encoding_and_restore_waits_for_owner(tmp_pat
 
         def register_lineage_async(self, path, *, owner, **kwargs):
             calls.append(('submit', owner, Path(path), kwargs['home_node']))
+            return accepted
 
         def wait_lineage(self, owner, *, cancel_if_queued=False):
             calls.append(('wait', owner, cancel_if_queued))
@@ -917,7 +919,7 @@ def test_managed_checkpoint_submits_encoding_and_restore_waits_for_owner(tmp_pat
     lifecycle.start()
     lifecycle.checkpoint_and_evict()
     metrics = lifecycle.timings[-1]['snapshot_metrics']
-    assert metrics['managed_encoding_pending'] is True
+    assert metrics['managed_encoding_pending'] is accepted
     assert metrics['managed_objects'] == []
     assert calls == [
         ('foreground', 'begin'), ('foreground', 'end'),

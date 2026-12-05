@@ -5,6 +5,7 @@ on the native mapping path. Restores allocate private local VM memory in C.
 """
 from __future__ import annotations
 
+from collections import deque
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
@@ -22,10 +23,11 @@ BLOCK = 65536
 ALIGN = 4096
 CODEC_CONCURRENCY = 4
 # Native checkpoint writes are foreground work.  One background lineage
-# encoder preserves compaction without letting a checkpoint wave compete with
-# four simultaneous full-memory scans and SSD writers.  Queued encodes remain
-# cancellable when restore or cleanup reaches them first.
+# encoder preserves profitable compaction without letting a checkpoint wave
+# compete with four simultaneous full-memory scans and SSD writers. Work is
+# skipped instead of queued when the encoder or predicted idle window is short.
 BACKGROUND_ENCODE_CONCURRENCY = 1
+INITIAL_BACKGROUND_ENCODE_SECONDS = 180.0
 CONFIG_PATH = Path('/run/clawbox-snapshot-store.json')
 
 
@@ -310,6 +312,8 @@ class SnapshotStore:
             thread_name_prefix='snapshot-encode',
         )
         self._pending_lineages = {}
+        self._lineage_active_owner = None
+        self._lineage_service_seconds = deque(maxlen=32)
         self._lineage_accepting = True
         self._lineage_error = None
         self._lineage_pins = {}
@@ -694,8 +698,8 @@ class SnapshotStore:
 
         Until publication completes the native files remain authoritative and
         unmodified; successful registration atomically tags each source before
-        releasing its redundant staging blocks.  Restore may cancel work that
-        has not started and consume that durable raw lineage directly.
+        releasing its redundant staging blocks. Work is accepted only when the
+        encoder is idle and a fresh forecast leaves enough time to finish.
         """
         if owner is None:
             raise ValueError('asynchronous lineage registration requires an owner')
@@ -706,13 +710,45 @@ class SnapshotStore:
             previous = self._pending_lineages.get(owner)
             if previous is not None:
                 raise RuntimeError('snapshot owner already has pending encoding')
+            samples = sorted(self._lineage_service_seconds)
+            estimate = (samples[max(0, (9*len(samples)+9)//10-1)]
+                        if samples else INITIAL_BACKGROUND_ENCODE_SECONDS)
+            deadline = placement.get('next_use')
+            expiry = placement.get('next_use_expires_at')
+            remaining = None if deadline is None else deadline-submitted
+            if deadline is None:
+                reason = 'next_use_unknown'
+            elif expiry is not None and expiry <= submitted:
+                reason = 'next_use_stale'
+            elif remaining < estimate:
+                reason = 'idle_window_too_short'
+            elif self._lineage_active_owner is not None:
+                reason = 'encoder_busy'
+            else:
+                reason = None
+            if reason is not None:
+                event = dict(event='snapshot_lineage_encode_skipped', owner=repr(owner),
+                    snapshot=str(snapshot), reason=reason,
+                    estimated_service_seconds=estimate,
+                    next_use_remaining_seconds=max(0., remaining) if remaining is not None else None,
+                    forecast_expires_in_seconds=(max(0., expiry-submitted)
+                        if expiry is not None else None),
+                    active_owner=(repr(self._lineage_active_owner)
+                        if self._lineage_active_owner is not None else None))
+                self.emit(event)
+                return False
+            self._lineage_active_owner = owner
             timing = {}
 
             def encode():
                 timing['started'] = time.monotonic()
                 return self.register_lineage(snapshot, owner=owner, **placement)
 
-            future = self._lineage_pool.submit(encode)
+            try:
+                future = self._lineage_pool.submit(encode)
+            except BaseException:
+                self._lineage_active_owner = None
+                raise
             pending = dict(future=future, submitted=submitted,
                            snapshot=str(snapshot), timing=timing)
             self._pending_lineages[owner] = pending
@@ -724,6 +760,9 @@ class SnapshotStore:
             queue_seconds = max(0., (started or completed_at)-submitted)
             service_seconds = (max(0., completed_at-started)
                                if started is not None else 0.)
+            with self.lock:
+                if self._lineage_active_owner == owner:
+                    self._lineage_active_owner = None
             if done.cancelled():
                 self.emit(dict(event='snapshot_lineage_encode_cancelled',
                                owner=repr(owner), snapshot=str(snapshot),
@@ -741,6 +780,8 @@ class SnapshotStore:
                                error_type=type(error).__name__, error=str(error)))
                 return
             records = done.result()
+            with self.lock:
+                self._lineage_service_seconds.append(service_seconds)
             self.emit(dict(event='snapshot_lineage_encode_ready', owner=repr(owner),
                            snapshot=str(snapshot), queue_seconds=queue_seconds,
                            service_seconds=service_seconds, total_seconds=elapsed,
@@ -749,7 +790,10 @@ class SnapshotStore:
         future.add_done_callback(completed)
         self.emit(dict(event='snapshot_lineage_encode_submitted', owner=repr(owner),
                        snapshot=str(snapshot),
-                       concurrency=BACKGROUND_ENCODE_CONCURRENCY))
+                       concurrency=BACKGROUND_ENCODE_CONCURRENCY,
+                       estimated_service_seconds=estimate,
+                       next_use_remaining_seconds=max(0., remaining)))
+        return True
 
     def wait_lineage(self, owner, *, cancel_if_queued=False):
         """Fence publication, or retain raw backing when restore beats encoding."""

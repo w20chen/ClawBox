@@ -199,21 +199,29 @@ def test_linux_scan_limits_expensive_physical_tracking_with_stable_gpa_selection
     from pathlib import Path
     from threading import local
     from clawbox.experiments import tool_access
+    from clawbox.experiments.page_access import _VirtualRange
     backend=tool_access.LinuxAccessBackend.__new__(tool_access.LinuxAccessBackend)
     backend.max_pages=32;backend._stats=local();backend.layouts={'template':{}}
     backend.storage=Path('/unused');backend.flags_fd=-1
     vm=VM();vm.template='template'
-    rows=np.column_stack((np.arange(10000,dtype=np.uint64)*4096,
-                          np.arange(10000,dtype=np.uint64)+10000))
-    monkeypatch.setattr(tool_access,'discover_virtual_ranges',lambda **kw:([],{}))
-    monkeypatch.setattr(tool_access,'scan_pages',lambda *a:rows.copy())
+    ranges=[_VirtualRange(pid=1,hva=0x100000,gpa=0,length=10000*4096,
+        path='/memory',file_offset=0,layer_index=0,layer_name='memory',layer_tier='base')]
+    monkeypatch.setattr(tool_access,'discover_virtual_ranges',lambda **kw:(ranges,[1]))
+    scanned=[]
+    def scan_pages(selected):
+        scanned.append(sum(item.length//4096 for item in selected))
+        return np.array([(item.gpa, 10000+item.gpa//4096)
+                         for item in selected],dtype=np.uint64)
+    monkeypatch.setattr(tool_access,'scan_pages',scan_pages)
     inspected=[]
     def flags(fd,pfns):
         inspected.extend(pfns);return dict.fromkeys(pfns,0)
     monkeypatch.setattr(tool_access._PageIdleSegment,'_read_words',flags)
     first=backend.scan(vm,'/unused');second=backend.scan(vm,'/unused')
     assert np.array_equal(first,second)
-    assert len(first)==32 and len(inspected)==64 and backend.resident_pages==10000
+    assert scanned == [32,32]
+    assert len(first)==32 and len(inspected)==64 and backend.resident_pages==32
+    assert backend.candidate_pages==10000 and backend.sampled_address_pages==32
 
 
 def test_hotset_prefetch_excludes_cold_and_superseded_pages(tmp_path):

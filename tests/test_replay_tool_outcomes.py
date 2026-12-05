@@ -51,6 +51,28 @@ def test_deferred_timeout_wrapper_preserves_recorded_failure_identity(monkeypatc
     }]
 
 
+def test_shell_script_line_number_does_not_change_failure_identity(monkeypatch):
+    span = setup_case(monkeypatch,
+        "/bin/sh: 1: python: not found\nExit code: 127",
+        "/bin/sh: 3: python: not found")
+    span['output']['exit_code'] = 127
+    result = tool_outcomes.match_recorded_tool_failures(
+        Path('trace'), [span], session_id='s', reported_failures=1,
+    )
+    assert result[0]['recorded_error'] == '/bin/sh: 1: python: not found'
+
+
+def test_shell_line_normalization_keeps_changed_diagnostic_visible(monkeypatch):
+    span = setup_case(monkeypatch,
+        "/bin/sh: 1: python: not found\nExit code: 127",
+        "/bin/sh: 3: make: not found")
+    span['output']['exit_code'] = 127
+    with pytest.raises(ValueError, match='unexpected replay Tool failure'):
+        tool_outcomes.match_recorded_tool_failures(
+            Path('trace'), [span], session_id='s', reported_failures=1,
+        )
+
+
 def test_recorded_empty_output_nonzero_exit(monkeypatch):
     span = setup_case(monkeypatch, "Exit code: 1", "\n\n(Command exited with code 1)",
                       command='grep missing /testbed/file')

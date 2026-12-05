@@ -70,6 +70,9 @@ def _failure(text: str, code: int | None = None) -> tuple[int, str] | None:
 def _comparison_text(text: str, command: str) -> str:
     """Remove presentation fields, retaining diagnostics and test outcomes."""
     text = text.replace("\r\n", "\n")
+    # Shells report the line within their generated script. Wrappers and
+    # multiline transport can change that line without changing the failure.
+    text = re.sub(r"(?m)^(\S*sh: )\d+(: )", r"\1<line>\2", text)
     text = re.sub(r"(?m)^(Ran \d+ tests? in )\d+(?:\.\d+)?s$", r"\1<elapsed>s", text)
     text = re.sub(
         r"(?m)^(=+ [^\n]+ in )\d+(?:\.\d+)?s( =+)$", r"\1<elapsed>s\2", text,

@@ -202,12 +202,12 @@ class CubeSandboxLifecycle:
                             next_use_revision=self._snapshot_next_use_revision)
         owner = (self.ownership.session_id, self.role)
         if hasattr(store, 'register_lineage_async'):
-            store.register_lineage_async(
+            accepted = store.register_lineage_async(
                 path, owner=owner, home_node=self.snapshot_home_node, **forecast,
             )
             return {**manifest, 'snapshot_backend': 'idle-private-increments-v2',
                     'native_staging_bytes': manifest['allocated_bytes'],
-                    'managed_encoding_pending': True,
+                    'managed_encoding_pending': accepted,
                     'managed_objects': [],
                     'managed_shared_bytes': store.used}
         objects = store.register_lineage(

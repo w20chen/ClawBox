@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import Counter, deque
 from contextlib import ExitStack
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -79,6 +80,34 @@ def scan_pages(ranges, proc_root: Path = Path('/proc')):
     return rows[np.argsort(rows[:, 0])]
 
 
+def sample_virtual_ranges(ranges, max_pages, page_size=4096):
+    """Select stable, evenly spaced guest pages before reading pagemap."""
+    candidate_pages = sum(item.length // page_size for item in ranges)
+    if not max_pages or candidate_pages <= max_pages:
+        return ranges, candidate_pages
+    # Midpoints of equal-size ordinal buckets cover the entire guest mapping.
+    selected_ordinals = [
+        ((2 * index + 1) * candidate_pages) // (2 * max_pages)
+        for index in range(max_pages)
+    ]
+    selected = []
+    range_start = 0
+    ordinal_index = 0
+    for item in ranges:
+        pages = item.length // page_size
+        range_end = range_start + pages
+        while (ordinal_index < len(selected_ordinals)
+               and selected_ordinals[ordinal_index] < range_end):
+            offset = (selected_ordinals[ordinal_index] - range_start) * page_size
+            selected.append(replace(
+                item, hva=item.hva + offset, gpa=item.gpa + offset,
+                file_offset=item.file_offset + offset, length=page_size,
+            ))
+            ordinal_index += 1
+        range_start = range_end
+    return _coalesce_scan_ranges(selected), candidate_pages
+
+
 class LinuxAccessBackend:
     def __init__(self, storage: Path, max_pages=None):
         validate_page_idle_host()
@@ -113,6 +142,14 @@ class LinuxAccessBackend:
     def resident_pages(self):
         return getattr(self._stats, 'resident_pages', 0)
 
+    @property
+    def candidate_pages(self):
+        return getattr(self._stats, 'candidate_pages', 0)
+
+    @property
+    def sampled_address_pages(self):
+        return getattr(self._stats, 'sampled_address_pages', 0)
+
     def scan(self, vm, cgroup):
         snapshot = getattr(vm, '_replica_memory_path', None)
         if not snapshot and vm.template not in self.layouts:
@@ -120,14 +157,11 @@ class LinuxAccessBackend:
         layout = None if snapshot else self.layouts[vm.template]
         ranges, _ = discover_virtual_ranges(cgroup=Path(cgroup),
             snapshot=Path(snapshot) if snapshot else Path('.'), layout=layout)
+        ranges, candidate_pages = sample_virtual_ranges(ranges, self.max_pages)
         rows = scan_pages(ranges)
+        self._stats.candidate_pages = candidate_pages
+        self._stats.sampled_address_pages = sum(item.length // 4096 for item in ranges)
         self._stats.resident_pages = len(rows)
-        if self.max_pages and len(rows) > self.max_pages:
-            # Stable GPA hash sampling: begin/end select the same existing
-            # addresses without arming every physical page of every VM.
-            ranks = (rows[:, 0]//4096)*np.uint64(11400714819323198485)
-            selected = np.argpartition(ranks, self.max_pages-1)[:self.max_pages]
-            rows = rows[np.sort(selected)].copy()
         # page-idle tracks a compound page at its head, not its tail PFNs.
         # Propagate a folio's access to all mapped base pages conservatively.
         pfns = sorted(set(map(int, rows[:, 1])))
@@ -312,6 +346,9 @@ re-arms an existing PFN, which would erase the first window's accesses.
                         history_windows=len(history), accessed_pages=len(hot),
                         hot_pages=len(set().union(*history)),
                         present_pages=getattr(self.backend, 'resident_pages', len(rows)),
+                        candidate_pages=getattr(self.backend, 'candidate_pages', len(rows)),
+                        sampled_address_pages=getattr(
+                            self.backend, 'sampled_address_pages', len(rows)),
                         sampled_present_pages=len(rows),
                         pagemap_record_bytes=previous.nbytes+rows.nbytes,
                         begin_scan_seconds=window['begin_scan_seconds'],

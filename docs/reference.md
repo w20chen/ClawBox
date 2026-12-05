@@ -572,7 +572,7 @@ Under `environment.resources.managed_snapshot`:
 | `access_window_seconds` | 0.1 | Maximum observation duration after arming, in seconds, > 0 and <= 10. Release the slot at Tool completion or this deadline. Long calls are sampled for a bounded interval; late arming is discarded. Requires qualification and a new run ID, no host apply, image rebuild or retraining. |
 | `metrics_interval_seconds` | 5 | Positive interval in seconds between backing-residency observations. Reports allocated and cached bytes and active-reader retention; larger values reduce monitoring work. Requires a new run ID; no host apply, image rebuild or retraining. |
 | `placement_interval_seconds` | 1 | Positive interval in seconds between background placement checks, coalescing forecast updates and expiring stale forecasts. Promotion respects HIGH to avoid repeated promotion/eviction. Requires qualification and a new run ID; no host apply, image rebuild or retraining. |
-| `access_sample_pages` | 4096 | Maximum resident guest addresses per Tool sample, positive integer. Stable hash selection bounds physical tracking; pagemap scanning remains proportional to mapped memory. |
+| `access_sample_pages` | 4096 | Maximum guest addresses per Tool sample, positive integer. Stable, evenly spaced addresses are selected before pagemap reads, so pagemap and physical-page tracking work are both bounded by this value. |
 | `access_sample_every` | 8 | Sample first eligible Tool window after creation/restore, then every N eligible windows; retain last 3 valid samples |
 | `hot_prefetch_mib` | 64 | Maximum selected 4 KiB pages materialized per restore, ranked by sampled access frequency; decoding uses 64 KiB blocks and private pages use VM memory |
 | `local_compressed_mib` | 256 | Reserved local compressed capacity per compute node, subtracted from VM admission budgets; 0 disables this tier |
@@ -591,12 +591,14 @@ checks COLD residency with `mincore` before and after restore. Native restore wr
 private anonymous VM pages charged to compute-node running memory.
 
 Checkpoint completes at durable native-lineage publication. Managed block encoding
-runs asynchronously on one background worker; the native codec controller still
-allows four independent foreground or placement operations. Restore and owner
-cleanup address only their corresponding publication future. Both cancel a
-queued encoder; restore uses the durable raw increment, while already-running
-encoding must finish. The source layer is tagged and its redundant raw blocks
-released only after the managed object is complete.
+uses one background worker only when a fresh next-use forecast leaves enough time
+for the initial 180-second service estimate or the recent successful p90, and the
+worker is idle. Unknown, stale, near-use and busy cases record
+`snapshot_lineage_encode_skipped` and retain the durable raw SSD increment instead
+of queueing work. Restore waits only when accepted encoding is already running.
+The native codec controller still allows four independent foreground or placement
+operations. The source layer is tagged and its redundant raw blocks released only
+after the managed object is complete.
 
 Shared snapshots, external occupancy, codec workspace (up to 16 MiB per operation
 and 64 MiB for the fixed four-operation controller limit, together capped at one
@@ -615,7 +617,7 @@ changes trigger background placement, and expiry removes stale deadline protecti
 Versioned forecasts survive concurrent snapshot commits. Borrow candidates include
 potentially reclaimable backing, with actual leases, deadlines and capacity checked
 again at reservation. Explicit placement operations use up to four codec/storage
-slots, while newly committed lineages use one background encoder. Native checkpoint
+slots, while accepted new lineages use one background encoder. Native checkpoint
 writes preempt that encoder at 64 KiB block boundaries; it resumes after all active
 checkpoint calls finish. The same object remains mutually exclusive, placement
 decisions are serialized, and shutdown waits for in-flight publication. Short
@@ -623,17 +625,18 @@ metadata locks protect ownership and capacity accounting without covering
 compression or SSD I/O.
 `snapshot_operation_queue.wait_seconds` records codec-slot wait and recent contention
 contributes to the feasibility estimate. `snapshot_lineage_encode_ready` separates
-`queue_seconds`, actual encoding `service_seconds`, and total `total_seconds`.
-`snapshot_lineage_encode_cancelled` records queued work bypassed by raw restore;
-`snapshot_lineage_encode_wait.wait_seconds` measures work that was not hidden before
-restore or cleanup. Native library updates require rebuilding
+startup `queue_seconds`, actual encoding `service_seconds`, and total `total_seconds`.
+`snapshot_lineage_encode_skipped` records why raw staging was retained;
+`snapshot_lineage_encode_wait.wait_seconds` measures accepted work that was not
+hidden before restore or cleanup. Native library updates require rebuilding
 and installing the matching library through the host workflow and qualification;
 these changes do not require guest image rebuilds or retraining.
 
 Background sampling never delays tools. Late, stale or failed samples are skipped
-and recorded; the previous valid profile remains. Events distinguish total
-`present_pages` from `sampled_present_pages`. Native code resolves hot ranges
-through lineage and decodes them before resume.
+and recorded; the previous valid profile remains. `candidate_pages` is the mapped
+guest-page population, `sampled_address_pages` is the preselected address count,
+and `sampled_present_pages` is the resident subset observed in pagemap. Native code
+resolves hot ranges through lineage and decodes them before resume.
 `snapshot_access_coverage` reports cumulative Tool calls, attempted windows, valid
 samples, interval/capacity skips, time-bounded samples, discards and failures. Sample
 coverage uses windows as its denominator, not overlapping Tool call count.

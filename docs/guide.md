@@ -841,16 +841,16 @@ snapshots down the tiers; running VM pages are never reclaimed and live readers
 pin their backing.
 
 Cube's durable native increment is the checkpoint completion boundary. The store
-compresses and publishes its private layers on one bounded background worker.
+may compress and publish its private layers on one bounded background worker.
 While any native checkpoint is writing, that worker yields at 64 KiB block
-boundaries and resumes after the foreground checkpoint wave. This keeps
-compaction off the latency-critical SSD path without discarding completed work.
-Restore cancels its own encoder when it is still queued and consumes the durable
-raw increment; it waits only when that encoding has already started. Cleanup also
-cancels queued encoding before removing an owner. Inspect `snapshot_lineage_encode_submitted`,
-`snapshot_lineage_encode_ready`, `snapshot_lineage_encode_cancelled` and
-`snapshot_lineage_encode_wait` to distinguish checkpoint time, background queueing,
-raw fallback and residual restore waiting.
+boundaries and resumes after the foreground checkpoint wave. Encoding is accepted
+only when the worker is idle and a fresh return forecast leaves at least the
+initial 180-second cost estimate or the recent measured p90. Other increments
+remain as durable raw SSD snapshots; they are not queued behind the worker.
+Restore waits only for accepted work that is already running. Inspect
+`snapshot_lineage_encode_submitted`, `snapshot_lineage_encode_skipped`,
+`snapshot_lineage_encode_ready` and `snapshot_lineage_encode_wait` to distinguish
+accepted compaction, raw fallback and residual restore waiting.
 
 Compression writes directly into a reserved memory tier when it fits. A bounded
 attempt that runs out of space is discarded before trying the next tier. SSD
@@ -876,14 +876,16 @@ duration following arming. Long Tools therefore release sampling capacity while
 still executing. This observes a bounded part of execution; short calls that
 finish before arming remain unobserved. Prefetch ranks sampled 4 KiB pages by
 access frequency. Decoding uses 64 KiB blocks but only selected pages are copied
-into VM memory, so the prefetch budget bounds materialized pages.
+into VM memory, so the prefetch budget bounds materialized pages. Guest addresses
+are selected evenly before pagemap is read, so scan cost is bounded by
+`access_sample_pages` rather than total VM memory.
 
 Edit `environment.resources.managed_snapshot`:
 
 ```yaml
 library: /usr/local/lib/clawbox/libclawbox-snapshot.so
 access_sample_every: 8
-access_max_windows: 1
+access_max_windows: 4
 access_window_seconds: 0.1
 access_sample_pages: 4096
 metrics_interval_seconds: 5
@@ -1798,9 +1800,10 @@ mechanisms:
 
 The selected Full1280 baseline uses this adaptive ETA path as the standard policy,
 with queued admission, at most 8 concurrent preparations and a 32768 MiB pair
-budget. These values are bootstrap limits that rolling observations replace or
-bound; they are not separate placement-policy choices. `prewarm: off` remains
-useful only for a matched experimental control.
+budget. Its initial admission-wait estimate is 25 seconds per VM, so a Runtime and
+Tool pair starts roughly 50 seconds earlier until rolling observations replace the
+bootstrap value. These values are one standard policy, not a menu of Full1280
+variants. `prewarm: off` remains useful only for a matched experimental control.
 
 The same baseline permits 32 total lifecycle transfers but only 8 concurrent
 checkpoint or spill writes. Demand restore bypasses the smaller write limit and
@@ -1854,9 +1857,9 @@ With `idle_reclaim.policy: wait`, response forecasts schedule preparation withou
 adding extra pressure-reclaim sweeps; only the GPU reclaim policy rechecks
 eligibility on forecast changes.
 
-To avoid checkpointing Runtime immediately before it is needed, add
-`runtime_checkpoint: amortized` under `mechanisms.idle_reclaim` in the baseline
-above. Keep `scope: agent_and_tool`, `placement.resume_policy: home`, and the
+The selected Full1280 baseline uses `runtime_checkpoint: amortized` under
+`mechanisms.idle_reclaim` to avoid checkpointing Runtime immediately before it is
+needed. It keeps `scope: agent_and_tool`, `placement.resume_policy: home`, and the
 measured `restore.timing` configuration. Tool is reclaimed first; Runtime is
 retained if the response has arrived or a fresh forecast leaves insufficient
 time to cover its checkpoint, restore/readiness and minimum released interval.
@@ -1869,13 +1872,11 @@ alongside throughput, actual memory and checkpoint/restore service. Fewer snapsh
 alone do not prove a benefit. Explicit profile/qualification checkpoints still
 exercise both VMs.
 
-To study how long reclaimed memory stays available, set `order: next_use` in the
-same `idle_reclaim` block while retaining `policy: wait`. Reclamation still starts
-only on the ordinary pressure path, but prefers a candidate whose fresh predicted
-response is furthest away. If none has a usable forecast, LRU remains available.
-Keep `runtime_checkpoint` and all resource budgets fixed when isolating this
-ranking change. Use the same launch command and a new run ID; inspect checkpoint
-frequency, restore latency and full-window throughput together.
+It also uses `policy: wait` with `order: next_use` in the same `idle_reclaim`
+block. Reclamation starts on the ordinary pressure path, then prefers a candidate
+whose fresh predicted response is furthest away. If none has a usable forecast,
+LRU remains available.
+Inspect checkpoint frequency, restore latency and full-window throughput together.
 
 Before guest RPCs, the native Shim gives snapshot-restored guests up to 30 seconds
 to reconnect, with 2 seconds per CONNECT attempt and 200 ms between attempts

@@ -218,7 +218,8 @@ def test_async_lineage_returns_before_pack_and_restore_waits(store, monkeypatch)
         return original(*args, **kwargs)
 
     monkeypatch.setattr(service.native, 'pack', pack)
-    service.register_lineage_async(head, owner='vm')
+    assert service.register_lineage_async(head, owner='vm',
+        next_use=time.monotonic()+1000, next_use_expires_at=time.monotonic()+30)
     assert entered.wait(5)
     assert source.read_bytes() == b'A'*65536
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -232,28 +233,20 @@ def test_async_lineage_returns_before_pack_and_restore_waits(store, monkeypatch)
     assert os.getxattr(source, 'user.clawbox.object').decode() == records[0].object_id
 
 
-def test_restore_cancels_queued_encoding_and_keeps_raw_lineage(store, monkeypatch):
+def test_async_lineage_admission_skips_unprofitable_and_busy_work(store, monkeypatch):
     service, disk, _ = store
     original = service.native.pack
-    lock = threading.Lock()
     release = threading.Event()
     one_active = threading.Event()
-    active = calls = 0
+    calls = 0
     events = []
 
     def pack(*args, **kwargs):
-        nonlocal active, calls
-        with lock:
-            active += 1
-            calls += 1
-            if active == 1:
-                one_active.set()
-        try:
-            assert release.wait(5)
-            return original(*args, **kwargs)
-        finally:
-            with lock:
-                active -= 1
+        nonlocal calls
+        calls += 1
+        one_active.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
 
     def lineage(name):
         head = disk/name
@@ -266,29 +259,39 @@ def test_restore_cancels_queued_encoding_and_keeps_raw_lineage(store, monkeypatc
 
     monkeypatch.setattr(service.native, 'pack', pack)
     service.emit = events.append
-    owners = []
-    for index in range(4):
-        head, _ = lineage(f'busy-{index}')
-        owner = f'busy-{index}'
-        owners.append(owner)
-        service.register_lineage_async(head, owner=owner)
+    now = time.monotonic()
+    head, _ = lineage('accepted')
+    assert service.register_lineage_async(head, owner='accepted',
+        next_use=now+1000, next_use_expires_at=now+30)
     assert one_active.wait(5)
 
-    head, source = lineage('restore')
-    raw = source.read_bytes()
-    service.register_lineage_async(head, owner='restore')
-    before = time.monotonic()
-    assert service.wait_lineage('restore', cancel_if_queued=True) == []
-    assert time.monotonic()-before < .5
-    assert source.read_bytes() == raw and source.stat().st_blocks > 0
-    assert 'user.clawbox.object' not in os.listxattr(source)
-    assert calls == 1 and 'restore' not in service._pending_lineages
-    assert any(event['event'] == 'snapshot_lineage_encode_cancelled'
-               and event['owner'] == repr('restore') for event in events)
+    skipped = {}
+    for owner, placement in {
+        'busy': dict(next_use=now+1000, next_use_expires_at=now+30),
+        'unknown': {},
+        'near': dict(next_use=now+10, next_use_expires_at=now+30),
+        'stale': dict(next_use=now+1000, next_use_expires_at=now-1),
+    }.items():
+        head, source = lineage(owner)
+        skipped[owner] = (source, source.read_bytes())
+        assert not service.register_lineage_async(head, owner=owner, **placement)
+        assert service.wait_lineage(owner, cancel_if_queued=True) == []
+
+    assert calls == 1
+    for source, raw in skipped.values():
+        assert source.read_bytes() == raw and source.stat().st_blocks > 0
+        assert 'user.clawbox.object' not in os.listxattr(source)
+    reasons = {event['owner']: event['reason'] for event in events
+               if event['event'] == 'snapshot_lineage_encode_skipped'}
+    assert reasons == {
+        repr('busy'): 'encoder_busy',
+        repr('unknown'): 'next_use_unknown',
+        repr('near'): 'idle_window_too_short',
+        repr('stale'): 'next_use_stale',
+    }
 
     release.set()
-    for owner in owners:
-        service.wait_lineage(owner)
+    service.wait_lineage('accepted')
 
 
 def test_async_lineage_failure_is_reported_and_raw_source_survives(store, monkeypatch):
@@ -302,7 +305,8 @@ def test_async_lineage_failure_is_reported_and_raw_source_survives(store, monkey
     monkeypatch.setattr(service.native, 'pack', lambda *a, **k: (_ for _ in ()).throw(
         RuntimeError('encode failed')
     ))
-    service.register_lineage_async(head, owner='vm')
+    assert service.register_lineage_async(head, owner='vm',
+        next_use=time.monotonic()+1000, next_use_expires_at=time.monotonic()+30)
     with pytest.raises(RuntimeError, match='encode failed'):
         service.wait_lineage('vm')
     with pytest.raises(RuntimeError, match='lineage encoding failed'):
