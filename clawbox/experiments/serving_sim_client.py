@@ -217,6 +217,7 @@ class ServingSimClient(ModelHTTPTransport):
         )
         self.signal_log = (self.output / "observations.jsonl").open("a", encoding="utf-8")
         self.scheduler_revisions: dict[tuple[int, str], int] = {}
+        self.scheduler_observed_at: dict[tuple[int, str], float] = {}
         self.scheduler_signal_locks: dict[tuple[int, str], asyncio.Lock] = {}
         self.signal_ready = [asyncio.Event() for _ in self.bases]
         self.signal_tasks = [
@@ -420,6 +421,27 @@ class ServingSimClient(ModelHTTPTransport):
                     self.bases[cluster_id] + '/v1/scheduler/signals',
                     json=body, timeout=timeout_s,
                 )
+                terminal_clock_fallback = False
+                original_observed_at = observed_at
+                if (response.status_code == 409
+                        and event in {'program.finished', 'program.cancelled'}):
+                    try:
+                        detail = response.json().get('detail')
+                    except (ValueError, AttributeError):
+                        detail = None
+                    if detail == 'observed_at is ahead of the GPU service clock':
+                        # Terminal events release state at receipt time; their source
+                        # timestamp does not affect policy ordering.  Under heavy host
+                        # contention the client's extrapolated lower bound can briefly
+                        # lead the paced service clock.  Retry only this exact rejection
+                        # with an already acknowledged timestamp (or epoch zero for a
+                        # program whose first signal is cancellation).
+                        body['observed_at'] = self.scheduler_observed_at.get(key, 0.)
+                        terminal_clock_fallback = True
+                        response = await self.client.post(
+                            self.bases[cluster_id] + '/v1/scheduler/signals',
+                            json=body, timeout=timeout_s,
+                        )
                 response.raise_for_status()
                 result = response.json()
                 if (result.get('accepted') is not True
@@ -427,10 +449,17 @@ class ServingSimClient(ModelHTTPTransport):
                         or result.get('revision') != revision):
                     raise RuntimeError('simulator scheduler signal acknowledgement mismatch')
                 self.scheduler_revisions[key] = revision
-                self.signal_log.write(json.dumps(dict(
+                self.scheduler_observed_at[key] = float(body['observed_at'])
+                record = dict(
                     event='scheduler_signal_sent', cluster_id=cluster_id,
                     body=body, acknowledgement=result, sent_unix_s=time.time(),
-                ), separators=(',', ':')) + '\n')
+                )
+                if terminal_clock_fallback:
+                    record['terminal_clock_fallback'] = dict(
+                        original_observed_at=original_observed_at,
+                        retry_observed_at=body['observed_at'],
+                    )
+                self.signal_log.write(json.dumps(record, separators=(',', ':')) + '\n')
                 return result
 
         future = asyncio.run_coroutine_threadsafe(publish(), self.loop)

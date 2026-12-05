@@ -14,6 +14,7 @@ import time
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 from trace_fixtures import llm_spans, write_spans
 from test_gpu_policy import forecast
@@ -38,8 +39,8 @@ def simulator(mode="success", *, clock_offset_s=0., info_override=None):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
-        def send_headers(self, content_type, length=None):
-            self.send_response(200)
+        def send_headers(self, content_type, length=None, status=200):
+            self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Connection", "close")
             if length is not None:
@@ -99,6 +100,24 @@ def simulator(mode="success", *, clock_offset_s=0., info_override=None):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             if self.path == "/v1/scheduler/signals":
                 state.scheduler_signals.append(body)
+                terminal = body['event'] in {'program.finished', 'program.cancelled'}
+                terminal_attempts = sum(
+                    row['event'] in {'program.finished', 'program.cancelled'}
+                    for row in state.scheduler_signals
+                )
+                if (state.mode == 'terminal_clock_conflict' and terminal
+                        and terminal_attempts == 1):
+                    result = json.dumps({
+                        'detail': 'observed_at is ahead of the GPU service clock',
+                    }).encode()
+                    self.send_headers("application/json", len(result), status=409)
+                    self.wfile.write(result)
+                    return
+                if state.mode == 'terminal_stale_conflict' and terminal:
+                    result = json.dumps({'detail': 'stale revision 2; latest is 3'}).encode()
+                    self.send_headers("application/json", len(result), status=409)
+                    self.wfile.write(result)
+                    return
                 result = json.dumps({"accepted": True, "duplicate": False,
                     "program_id": body["program_id"], "revision": body["revision"]}).encode()
                 self.send_headers("application/json", len(result))
@@ -259,6 +278,35 @@ def test_scheduler_signal_clock_alignment_ignores_wall_clock_jump(
         )
     observed = server.scheduler_signals[0]['observed_at']
     assert 10. <= observed <= 10.1
+
+
+def test_terminal_signal_retries_only_clock_conflict_with_acknowledged_time(client_factory):
+    with simulator(mode='terminal_clock_conflict') as server, client_factory(server) as client:
+        client.clock_monotonic_anchors_s[0] = time.monotonic()
+        client.clock_virtual_lower_bounds_s[0] = 10.
+        first = client.scheduler_signal(
+            trace_id='trace', program_id='session', event='turn.started', turn_id=1,
+        )
+        client.clock_virtual_lower_bounds_s[0] = 20.
+        terminal = client.scheduler_signal(
+            trace_id='trace', program_id='session', event='program.cancelled',
+            completed=False,
+        )
+    assert first['revision'] == 1 and terminal['revision'] == 2
+    assert [row['revision'] for row in server.scheduler_signals] == [1, 2, 2]
+    assert server.scheduler_signals[1]['observed_at'] >= 20.
+    assert server.scheduler_signals[2]['observed_at'] == server.scheduler_signals[0]['observed_at']
+
+
+def test_terminal_signal_does_not_swallow_other_conflicts(client_factory):
+    with simulator(mode='terminal_stale_conflict') as server, client_factory(server) as client:
+        with pytest.raises(httpx.HTTPStatusError) as error:
+            client.scheduler_signal(
+                trace_id='trace', program_id='session', event='program.cancelled',
+                completed=False,
+            )
+    assert getattr(error.value, 'response', None).status_code == 409
+    assert len(server.scheduler_signals) == 1
 
 
 @pytest.mark.parametrize("count", [None, True, 1])
