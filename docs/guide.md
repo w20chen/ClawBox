@@ -840,6 +840,18 @@ memory, bounded local compressed memory, or SSD. Pressure moves eligible idle
 snapshots down the tiers; running VM pages are never reclaimed and live readers
 pin their backing.
 
+Cube's durable native increment is the checkpoint completion boundary. The store
+compresses and publishes its private layers on one bounded background worker.
+While any native checkpoint is writing, that worker yields at 64 KiB block
+boundaries and resumes after the foreground checkpoint wave. This keeps
+compaction off the latency-critical SSD path without discarding completed work.
+Restore cancels its own encoder when it is still queued and consumes the durable
+raw increment; it waits only when that encoding has already started. Cleanup also
+cancels queued encoding before removing an owner. Inspect `snapshot_lineage_encode_submitted`,
+`snapshot_lineage_encode_ready`, `snapshot_lineage_encode_cancelled` and
+`snapshot_lineage_encode_wait` to distinguish checkpoint time, background queueing,
+raw fallback and residual restore waiting.
+
 Compression writes directly into a reserved memory tier when it fits. A bounded
 attempt that runs out of space is discarded before trying the next tier. SSD
 fallback remains available when memory cannot hold the object; moving compressed
@@ -1787,6 +1799,13 @@ with queued admission, at most 8 concurrent preparations and a 32768 MiB pair
 budget. These values are bootstrap limits that rolling observations replace or
 bound; they are not separate placement-policy choices. `prewarm: off` remains
 useful only for a matched experimental control.
+
+The same baseline permits 32 total lifecycle transfers but only 8 concurrent
+checkpoint or spill writes. Demand restore bypasses the smaller write limit and
+uses the total lifecycle budget, so it does not wait merely because all eight
+checkpoint slots are occupied. Checkpoint and restore can still contend for the
+same physical storage bandwidth. Changing either limit requires a new run ID and
+qualification, but no host apply, image rebuild or retraining.
 
 Choose the speculative memory budget to fit at least one intended VM pair within
 the existing host budget. It counts configured Runtime/Tool capacities and remains

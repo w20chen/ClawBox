@@ -10,6 +10,10 @@ int cb_store_pack(const char *, const char *, int);
 int cb_store_pack_limit(const char *, const char *, int, uint64_t);
 int cb_store_repack(const char *, const char *, int);
 int cb_store_copy(const char *, const char *);
+/* Background packing yields at 64 KiB boundaries while a native checkpoint
+   is writing its foreground increment. Calls may be nested and concurrent. */
+int cb_store_foreground_begin(void);
+int cb_store_foreground_end(void);
 void *cb_store_open(const char *);
 int cb_store_read(void *, uint64_t, uint64_t, void *);
 uint64_t cb_store_size(void *);

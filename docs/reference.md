@@ -560,7 +560,7 @@ actual raw/compressed DRAM or SSD representation. Old whole-layer codecs and
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `pool_transfer_concurrency` | 1 | Shared limit on Cube lifecycle operations |
-| `snapshot_transfer_concurrency` | null | Smaller checkpoint/restore limit; cannot exceed the shared limit |
+| `snapshot_transfer_concurrency` | null | Smaller checkpoint/spill limit; demand restore uses only the shared lifecycle limit, and this value cannot exceed it |
 | `pool_transfer_timeout_seconds` | 120 | Operation-slot timeout in seconds |
 
 Under `environment.resources.managed_snapshot`:
@@ -589,6 +589,14 @@ to SSD, the controller releases that object's clean write cache with targeted
 remain in Linux page cache and are observed per object. Native restore writes private
 anonymous VM pages charged to compute-node running memory.
 
+Checkpoint completes at durable native-lineage publication. Managed block encoding
+runs asynchronously on one background worker; the native codec controller still
+allows four independent foreground or placement operations. Restore and owner
+cleanup address only their corresponding publication future. Both cancel a
+queued encoder; restore uses the durable raw increment, while already-running
+encoding must finish. The source layer is tagged and its redundant raw blocks
+released only after the managed object is complete.
+
 Shared snapshots, external occupancy, codec workspace (up to 16 MiB per operation
 and 64 MiB for the fixed four-operation controller limit, together capped at one
 quarter of capacity), pending allocations and borrowing use one budget. Local
@@ -605,12 +613,19 @@ compressed bytes. Admission can replace later-use objects below HIGH; forecast
 changes trigger background placement, and expiry removes stale deadline protection.
 Versioned forecasts survive concurrent snapshot commits. Borrow candidates include
 potentially reclaimable backing, with actual leases, deadlines and capacity checked
-again at reservation. Independent objects use up to four codec/storage operations
-concurrently; the same object remains mutually exclusive, placement decisions are
-serialized, and shutdown waits for in-flight publication. Short metadata locks protect
-ownership and capacity accounting without covering compression or SSD I/O.
+again at reservation. Explicit placement operations use up to four codec/storage
+slots, while newly committed lineages use one background encoder. Native checkpoint
+writes preempt that encoder at 64 KiB block boundaries; it resumes after all active
+checkpoint calls finish. The same object remains mutually exclusive, placement
+decisions are serialized, and shutdown waits for in-flight publication. Short
+metadata locks protect ownership and capacity accounting without covering
+compression or SSD I/O.
 `snapshot_operation_queue.wait_seconds` records codec-slot wait and recent contention
-contributes to the feasibility estimate. Native library updates require rebuilding
+contributes to the feasibility estimate. `snapshot_lineage_encode_ready` separates
+`queue_seconds`, actual encoding `service_seconds`, and total `total_seconds`.
+`snapshot_lineage_encode_cancelled` records queued work bypassed by raw restore;
+`snapshot_lineage_encode_wait.wait_seconds` measures work that was not hidden before
+restore or cleanup. Native library updates require rebuilding
 and installing the matching library through the host workflow and qualification;
 these changes do not require guest image rebuilds or retraining.
 

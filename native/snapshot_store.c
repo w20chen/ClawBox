@@ -55,6 +55,9 @@ struct pager {
     unsigned char *decoded;
 };
 static _Thread_local char error_text[512];
+static atomic_uint foreground_operations;
+static pthread_mutex_t foreground_lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t foreground_idle=PTHREAD_COND_INITIALIZER;
 const char *cb_store_error(void) { return error_text; }
 static int fail(const char *format, ...) {
     va_list ap; va_start(ap, format); vsnprintf(error_text, sizeof(error_text), format, ap); va_end(ap);
@@ -93,6 +96,39 @@ static int zero_block(const unsigned char *p,size_t size) {
     const uint64_t *words=(const uint64_t *)p;
     for(size_t i=0;i<size/8;i++) if(words[i]) return 0;
     return 1;
+}
+int cb_store_foreground_begin(void) {
+    atomic_fetch_add_explicit(&foreground_operations,1,memory_order_acq_rel);
+    return 0;
+}
+int cb_store_foreground_end(void) {
+    unsigned previous=atomic_fetch_sub_explicit(&foreground_operations,1,memory_order_acq_rel);
+    if(!previous) {
+        atomic_fetch_add_explicit(&foreground_operations,1,memory_order_release);
+        return fail("unbalanced snapshot foreground operation");
+    }
+    if(previous==1) {
+        int error=pthread_mutex_lock(&foreground_lock);
+        if(error)return fail("snapshot foreground lock: %s",strerror(error));
+        error=pthread_cond_broadcast(&foreground_idle);
+        int unlock=pthread_mutex_unlock(&foreground_lock);
+        if(error)return fail("snapshot foreground broadcast: %s",strerror(error));
+        if(unlock)return fail("snapshot foreground unlock: %s",strerror(unlock));
+    }
+    return 0;
+}
+static int wait_for_foreground(void) {
+    if(!atomic_load_explicit(&foreground_operations,memory_order_acquire))return 0;
+    int error=pthread_mutex_lock(&foreground_lock);
+    if(error)return fail("snapshot foreground lock: %s",strerror(error));
+    while(atomic_load_explicit(&foreground_operations,memory_order_acquire)) {
+        error=pthread_cond_wait(&foreground_idle,&foreground_lock);
+        if(error)break;
+    }
+    int unlock=pthread_mutex_unlock(&foreground_lock);
+    if(error)return fail("snapshot foreground wait: %s",strerror(error));
+    if(unlock)return fail("snapshot foreground unlock: %s",strerror(unlock));
+    return 0;
 }
 static int buffered_fd(const char *path,int flags) {
     int fd=open(path,flags|O_CLOEXEC|O_NOFOLLOW,0600);
@@ -136,6 +172,7 @@ static int pack_file(const char *source,const char *destination,int compress,int
     size_t tail=h.logical_size%CB_STORE_BLOCK;
     uint64_t tail_zero_hash=tail?checksum(raw,tail):zero_hash;
     for(uint64_t i=0;i<h.blocks;i++) {
+        if(wait_for_foreground())goto done;
         uint64_t start=i*CB_STORE_BLOCK;size_t length=h.logical_size-start<CB_STORE_BLOCK?h.logical_size-start:CB_STORE_BLOCK;
         if(repack) {
             struct entry *e=&old_index[i];
@@ -188,6 +225,7 @@ static int pack_file(const char *source,const char *destination,int compress,int
         cursor+=aligned(size);
     }
     if(!compress && ftruncate(out,h.data_offset+h.logical_size)){fail("raw snapshot size failed");goto done;}
+    if(wait_for_foreground())goto done;
     if(write_full(out,metadata,h.data_offset,0)||fsync(out)) {fail("snapshot commit failed: %s",strerror(errno));goto done;}
     rc=0;
 done:
@@ -212,10 +250,12 @@ int cb_store_copy(const char *source,const char *destination) {
     if(fstat(in,&st)||st.st_size<=0||st.st_size%CB_STORE_ALIGN){fail("invalid packed file size");goto done;}
     out=buffered_fd(destination,O_WRONLY|O_CREAT|O_EXCL);if(out<0)goto done;
     for(uint64_t offset=0;offset<(uint64_t)st.st_size;) {
+        if(wait_for_foreground())goto done;
         size_t n=(uint64_t)st.st_size-offset;if(n>1024*1024)n=1024*1024;
         if(read_full(in,bytes,n,offset)||write_full(out,bytes,n,offset))goto done;
         offset+=n;
     }
+    if(wait_for_foreground())goto done;
     if(fsync(out)){fail("packed copy commit: %s",strerror(errno));goto done;}
     rc=0;
 done:

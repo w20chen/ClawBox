@@ -199,6 +199,116 @@ def test_close_waits_for_inflight_registration(store, monkeypatch):
         closing.result(timeout=5)
     assert not service.shared.exists() and service._active_operations == 0
 
+
+def test_async_lineage_returns_before_pack_and_restore_waits(store, monkeypatch):
+    service, disk, _ = store
+    head = disk/'checkpoint'
+    layers = Path(str(head)+'.layers'); layers.mkdir()
+    source = layers/'delta'; source.write_bytes(b'A'*65536)
+    Path(str(head)+'.lineage.json').write_text(json.dumps({
+        'layers': [{'name': 'delta'}],
+    }))
+    original = service.native.pack
+    entered = threading.Event()
+    release = threading.Event()
+
+    def pack(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(service.native, 'pack', pack)
+    service.register_lineage_async(head, owner='vm')
+    assert entered.wait(5)
+    assert source.read_bytes() == b'A'*65536
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        waiting = pool.submit(service.wait_lineage, 'vm')
+        time.sleep(.05)
+        assert not waiting.done()
+        release.set()
+        records = waiting.result(timeout=5)
+    assert len(records) == 1
+    assert source.stat().st_blocks == 0
+    assert os.getxattr(source, 'user.clawbox.object').decode() == records[0].object_id
+
+
+def test_restore_cancels_queued_encoding_and_keeps_raw_lineage(store, monkeypatch):
+    service, disk, _ = store
+    original = service.native.pack
+    lock = threading.Lock()
+    release = threading.Event()
+    one_active = threading.Event()
+    active = calls = 0
+    events = []
+
+    def pack(*args, **kwargs):
+        nonlocal active, calls
+        with lock:
+            active += 1
+            calls += 1
+            if active == 1:
+                one_active.set()
+        try:
+            assert release.wait(5)
+            return original(*args, **kwargs)
+        finally:
+            with lock:
+                active -= 1
+
+    def lineage(name):
+        head = disk/name
+        layers = Path(str(head)+'.layers'); layers.mkdir()
+        source = layers/'delta'; source.write_bytes(name.encode()*4096)
+        Path(str(head)+'.lineage.json').write_text(json.dumps({
+            'layers': [{'name': 'delta'}],
+        }))
+        return head, source
+
+    monkeypatch.setattr(service.native, 'pack', pack)
+    service.emit = events.append
+    owners = []
+    for index in range(4):
+        head, _ = lineage(f'busy-{index}')
+        owner = f'busy-{index}'
+        owners.append(owner)
+        service.register_lineage_async(head, owner=owner)
+    assert one_active.wait(5)
+
+    head, source = lineage('restore')
+    raw = source.read_bytes()
+    service.register_lineage_async(head, owner='restore')
+    before = time.monotonic()
+    assert service.wait_lineage('restore', cancel_if_queued=True) == []
+    assert time.monotonic()-before < .5
+    assert source.read_bytes() == raw and source.stat().st_blocks > 0
+    assert 'user.clawbox.object' not in os.listxattr(source)
+    assert calls == 1 and 'restore' not in service._pending_lineages
+    assert any(event['event'] == 'snapshot_lineage_encode_cancelled'
+               and event['owner'] == repr('restore') for event in events)
+
+    release.set()
+    for owner in owners:
+        service.wait_lineage(owner)
+
+
+def test_async_lineage_failure_is_reported_and_raw_source_survives(store, monkeypatch):
+    service, disk, _ = store
+    head = disk/'checkpoint'
+    layers = Path(str(head)+'.layers'); layers.mkdir()
+    source = layers/'delta'; source.write_bytes(b'A'*65536)
+    Path(str(head)+'.lineage.json').write_text(json.dumps({
+        'layers': [{'name': 'delta'}],
+    }))
+    monkeypatch.setattr(service.native, 'pack', lambda *a, **k: (_ for _ in ()).throw(
+        RuntimeError('encode failed')
+    ))
+    service.register_lineage_async(head, owner='vm')
+    with pytest.raises(RuntimeError, match='encode failed'):
+        service.wait_lineage('vm')
+    with pytest.raises(RuntimeError, match='lineage encoding failed'):
+        service.check()
+    assert source.read_bytes() == b'A'*65536
+
 def test_start_has_no_socket_and_does_not_overwrite_another_config(store):
     service,disk,_=store;config=disk/'config.json';config.write_text('previous')
     with pytest.raises(RuntimeError,match='already exists'):service.start(config, lock_path=disk/'store.lock')

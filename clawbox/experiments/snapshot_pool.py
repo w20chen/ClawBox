@@ -126,8 +126,8 @@ class WarmSnapshotPool:
         self.next_use_aware = next_use_aware
         self._transfer_slots = BoundedSemaphore(transfer_concurrency)
         # Cube create, checkpoint, restore, spill and NUMA rebind still share
-        # one host-wide lifecycle budget.  A smaller snapshot budget prevents
-        # a checkpoint wave from occupying every slot needed for creation.
+        # one host-wide lifecycle budget.  A smaller snapshot budget limits
+        # background checkpoint/spill I/O without queueing demand restore.
         self._snapshot_transfer_slots = BoundedSemaphore(snapshot_transfer_concurrency)
         # Linux cpuset migrations share one ordered kernel workqueue. Queue
         # rebind transactions here instead of making concurrent cgroup writes
@@ -173,7 +173,7 @@ class WarmSnapshotPool:
         waiter never holds a transfer slot while waiting for another transfer.
         """
         deadline = time.monotonic() + self.transfer_timeout_seconds
-        snapshot_slot = operation in {"checkpoint", "restore", "spill"}
+        snapshot_slot = operation in {"checkpoint", "spill"}
         if snapshot_slot and not self._snapshot_transfer_slots.acquire(
             timeout=self.transfer_timeout_seconds
         ):

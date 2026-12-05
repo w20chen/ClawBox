@@ -200,10 +200,22 @@ class CubeSandboxLifecycle:
             forecast = dict(next_use=self._snapshot_next_use_monotonic_s,
                             next_use_expires_at=self._snapshot_next_use_expires_at,
                             next_use_revision=self._snapshot_next_use_revision)
-        objects = store.register_lineage(path, owner=(self.ownership.session_id, self.role),
-            home_node=self.snapshot_home_node, **forecast)
+        owner = (self.ownership.session_id, self.role)
+        if hasattr(store, 'register_lineage_async'):
+            store.register_lineage_async(
+                path, owner=owner, home_node=self.snapshot_home_node, **forecast,
+            )
+            return {**manifest, 'snapshot_backend': 'idle-private-increments-v2',
+                    'native_staging_bytes': manifest['allocated_bytes'],
+                    'managed_encoding_pending': True,
+                    'managed_objects': [],
+                    'managed_shared_bytes': store.used}
+        objects = store.register_lineage(
+            path, owner=owner, home_node=self.snapshot_home_node, **forecast,
+        )
         return {**manifest, 'snapshot_backend': 'idle-private-increments-v2',
                 'native_staging_bytes': manifest['allocated_bytes'],
+                'managed_encoding_pending': False,
                 'managed_objects': [asdict(record) for record in objects],
                 'managed_shared_bytes': store.used}
 
@@ -666,11 +678,18 @@ class CubeSandboxLifecycle:
                     tier = SnapshotTier.COLD
                 if tier is None:
                     with self._transfer("checkpoint", stage_seconds), self._measure_stage(stage_seconds, "api_checkpoint_s"):
-                        pause_attempted = True
-                        self.client.pause_sandbox(
-                            self.sandbox, snapshot_mechanism=self.snapshot_mechanism,
+                        priority = (
+                            self.managed_snapshot_store.foreground_checkpoint()
+                            if self.managed_snapshot_store is not None
+                            and hasattr(self.managed_snapshot_store, "foreground_checkpoint")
+                            else nullcontext()
                         )
-                        pause_completed = True
+                        with priority:
+                            pause_attempted = True
+                            self.client.pause_sandbox(
+                                self.sandbox, snapshot_mechanism=self.snapshot_mechanism,
+                            )
+                            pause_completed = True
                 else:
                     if tier is SnapshotTier.LOCAL:
                         raise ValueError("cannot checkpoint a sandbox to LOCAL")
@@ -708,35 +727,42 @@ class CubeSandboxLifecycle:
                     if tier is SnapshotTier.WARM:
                         self._warm_paths.add(path)
                     with self._transfer("checkpoint", stage_seconds), self._measure_stage(stage_seconds, "api_checkpoint_s"):
-                        pause_attempted = True
-                        try:
-                            manifest = self.client.pause_sandbox(
-                                self.sandbox, tier=tier.value,
-                                memory_snapshot_path=path, generation=self._generation,
-                                snapshot_mechanism=self.snapshot_mechanism,
-                            )
-                        except Exception as pause_error:
-                            # CubeMaster 130400 at BeginPause means no pause
-                            # was accepted.  Retry this idempotent begin once,
-                            # but only after the exact sandbox still reports
-                            # Running.  Reuse the generation and path so no
-                            # WARM reservation or lineage generation is lost.
+                        priority = (
+                            self.managed_snapshot_store.foreground_checkpoint()
+                            if self.managed_snapshot_store is not None
+                            and hasattr(self.managed_snapshot_store, "foreground_checkpoint")
+                            else nullcontext()
+                        )
+                        with priority:
+                            pause_attempted = True
                             try:
-                                retry_state = self.client.get_sandbox_state(self.sandbox)
-                            except Exception:
-                                retry_state = None
-                            if not (
-                                self._is_pause_begin_connection_error(pause_error)
-                                and retry_state == "running"
-                            ):
-                                raise
-                            stage_seconds["pause_begin_retry_count"] = 1.0
-                            manifest = self.client.pause_sandbox(
-                                self.sandbox, tier=tier.value,
-                                memory_snapshot_path=path, generation=self._generation,
-                                snapshot_mechanism=self.snapshot_mechanism,
-                            )
-                        pause_completed = True
+                                manifest = self.client.pause_sandbox(
+                                    self.sandbox, tier=tier.value,
+                                    memory_snapshot_path=path, generation=self._generation,
+                                    snapshot_mechanism=self.snapshot_mechanism,
+                                )
+                            except Exception as pause_error:
+                                # CubeMaster 130400 at BeginPause means no pause
+                                # was accepted.  Retry this idempotent begin once,
+                                # but only after the exact sandbox still reports
+                                # Running.  Reuse the generation and path so no
+                                # WARM reservation or lineage generation is lost.
+                                try:
+                                    retry_state = self.client.get_sandbox_state(self.sandbox)
+                                except Exception:
+                                    retry_state = None
+                                if not (
+                                    self._is_pause_begin_connection_error(pause_error)
+                                    and retry_state == "running"
+                                ):
+                                    raise
+                                stage_seconds["pause_begin_retry_count"] = 1.0
+                                manifest = self.client.pause_sandbox(
+                                    self.sandbox, tier=tier.value,
+                                    memory_snapshot_path=path, generation=self._generation,
+                                    snapshot_mechanism=self.snapshot_mechanism,
+                                )
+                            pause_completed = True
                     manifest = self._annotate_snapshot_lineage(
                         manifest, key=key, parent=lineage_parent, tier=tier,
                     )
@@ -1720,6 +1746,10 @@ class CubeSandboxLifecycle:
 
     def restore(self) -> float:
         if self.managed_snapshot_store is not None:
+            if hasattr(self.managed_snapshot_store, 'wait_lineage'):
+                self.managed_snapshot_store.wait_lineage(
+                    (self.ownership.session_id, self.role), cancel_if_queued=True,
+                )
             self.managed_snapshot_store.check()
             if hasattr(self.managed_snapshot_store, 'tracker'):
                 self.managed_snapshot_store.prefetch(self, self.snapshot_hot_prefetch_bytes)

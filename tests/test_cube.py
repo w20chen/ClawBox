@@ -876,6 +876,59 @@ def test_lifecycle_preserves_id_across_pause_restore_and_executor(tmp_path) -> N
     assert sandbox_id not in _Sandbox.items
 
 
+def test_managed_checkpoint_submits_encoding_and_restore_waits_for_owner(tmp_path) -> None:
+    _Sandbox.items = {}
+    calls = []
+
+    class AsyncStore:
+        used = 0
+
+        @contextmanager
+        def foreground_checkpoint(self):
+            calls.append(('foreground', 'begin'))
+            try:
+                yield
+            finally:
+                calls.append(('foreground', 'end'))
+
+        def register_lineage_async(self, path, *, owner, **kwargs):
+            calls.append(('submit', owner, Path(path), kwargs['home_node']))
+
+        def wait_lineage(self, owner, *, cancel_if_queued=False):
+            calls.append(('wait', owner, cancel_if_queued))
+            return []
+
+        def check(self):
+            calls.append(('check',))
+
+        def update_next_use(self, *args, **kwargs):
+            pass
+
+        def release_owner(self, owner):
+            calls.append(('release', owner))
+
+    store = AsyncStore()
+    lifecycle = CubeSandboxLifecycle(
+        CubeSandboxClient(sandbox_class=_Sandbox),
+        template='tpl', node_name='node-a', ownership=_owner(),
+        cold_snapshot_root=str(tmp_path/'cold'), managed_snapshot_store=store,
+        snapshot_home_node=1,
+    )
+    lifecycle.start()
+    lifecycle.checkpoint_and_evict()
+    metrics = lifecycle.timings[-1]['snapshot_metrics']
+    assert metrics['managed_encoding_pending'] is True
+    assert metrics['managed_objects'] == []
+    assert calls == [
+        ('foreground', 'begin'), ('foreground', 'end'),
+        ('submit', ('session', 'tool'), Path(metrics['memory_snapshot_path']), 1),
+    ]
+    lifecycle.restore()
+    assert calls[3:5] == [('wait', ('session', 'tool'), True), ('check',)]
+    lifecycle.close()
+    assert calls[-1] == ('release', ('session', 'tool'))
+
+
 def test_incremental_lifecycle_events_expose_compact_cross_tier_lineage(tmp_path) -> None:
     _Sandbox.items = {}
     client = CubeSandboxClient(sandbox_class=_Sandbox)

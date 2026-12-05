@@ -196,7 +196,7 @@ mechanisms:
     borrow: pressure
   checkpoint:
     pool_transfer_concurrency: 32
-    snapshot_transfer_concurrency: 24
+    snapshot_transfer_concurrency: 8
     pool_transfer_timeout_seconds: 300.0
     mechanism: incremental-cow
     storage: tiered

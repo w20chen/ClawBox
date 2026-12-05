@@ -6,6 +6,7 @@ on the native mapping path. Restores allocate private local VM memory in C.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 import ctypes as C
 from dataclasses import dataclass, asdict, replace
@@ -20,6 +21,11 @@ import uuid
 BLOCK = 65536
 ALIGN = 4096
 CODEC_CONCURRENCY = 4
+# Native checkpoint writes are foreground work.  One background lineage
+# encoder preserves compaction without letting a checkpoint wave compete with
+# four simultaneous full-memory scans and SSD writers.  Queued encodes remain
+# cancellable when restore or cleanup reaches them first.
+BACKGROUND_ENCODE_CONCURRENCY = 1
 CONFIG_PATH = Path('/run/clawbox-snapshot-store.json')
 
 
@@ -172,6 +178,13 @@ class NativeStore:
                 'and run experiment qualify before launch') from exc
         self.lib.cb_store_copy.argtypes = [C.c_char_p, C.c_char_p]
         self.lib.cb_store_repack.argtypes = [C.c_char_p, C.c_char_p, C.c_int]
+        try:
+            self.lib.cb_store_foreground_begin.argtypes = []
+            self.lib.cb_store_foreground_end.argtypes = []
+        except AttributeError as exc:
+            raise RuntimeError('snapshot library lacks foreground checkpoint priority; '
+                'rebuild with bash scripts/build-snapshot-store.sh OUTPUT, install the '
+                'matching library, and run experiment qualify before launch') from exc
         self.lib.cb_store_open.argtypes = [C.c_char_p]
         self.lib.cb_store_open.restype = C.c_void_p
         self.lib.cb_store_close.argtypes = [C.c_void_p]
@@ -195,6 +208,14 @@ class NativeStore:
     def repack(self, source, destination, compress, node=-1):
         with bind_memory(node):
             self.check(self.lib.cb_store_repack(os.fsencode(source), os.fsencode(destination), compress))
+
+    @contextmanager
+    def foreground_checkpoint(self):
+        self.check(self.lib.cb_store_foreground_begin())
+        try:
+            yield
+        finally:
+            self.check(self.lib.cb_store_foreground_end())
 
 
 @dataclass
@@ -280,6 +301,17 @@ class SnapshotStore:
         self._operation_state = local()
         self._queue_delay = (0., 0.)
         self._object_locks = {}
+        # Native pause has already published a complete raw incremental
+        # lineage on SSD.  Compact those private layers away from the
+        # checkpoint caller, then fence restore/cleanup on the owner-specific
+        # future.  The fixed worker count is also the codec memory bound.
+        self._lineage_pool = ThreadPoolExecutor(
+            max_workers=BACKGROUND_ENCODE_CONCURRENCY,
+            thread_name_prefix='snapshot-encode',
+        )
+        self._pending_lineages = {}
+        self._lineage_accepting = True
+        self._lineage_error = None
         self._lineage_pins = {}
         self._placement_lock = RLock()
         self._forecast_revisions = {}
@@ -321,6 +353,10 @@ class SnapshotStore:
                     self._active_operations -= 1
                     if not self._active_operations:
                         self._lifecycle.notify_all()
+
+    def foreground_checkpoint(self):
+        """Let native checkpoint writes preempt background packing I/O."""
+        return self.native.foreground_checkpoint()
 
     @contextmanager
     def _codec(self):
@@ -536,7 +572,7 @@ class SnapshotStore:
                     except BaseException:
                         try:
                             with self.lock:
-                                if self.records.get(key) is record:
+                                if key in self.records and self.records[key] is record:
                                     del self.records[key]
                                 self.charges.pop(key, None)
                             if tagged:
@@ -655,6 +691,91 @@ class SnapshotStore:
                     self._lineage_pins.pop(token, None)
                 self.collect()
                 raise
+
+    def register_lineage_async(self, snapshot, *, owner, **placement):
+        """Compact a durable native lineage without extending checkpoint time.
+
+        Until publication completes the native files remain authoritative and
+        unmodified; successful registration atomically tags each source before
+        releasing its redundant staging blocks.  Restore may cancel work that
+        has not started and consume that durable raw lineage directly.
+        """
+        if owner is None:
+            raise ValueError('asynchronous lineage registration requires an owner')
+        submitted = time.monotonic()
+        with self.lock:
+            if not self._lineage_accepting:
+                raise RuntimeError('snapshot storage is closing')
+            previous = self._pending_lineages.get(owner)
+            if previous is not None:
+                raise RuntimeError('snapshot owner already has pending encoding')
+            timing = {}
+
+            def encode():
+                timing['started'] = time.monotonic()
+                return self.register_lineage(snapshot, owner=owner, **placement)
+
+            future = self._lineage_pool.submit(encode)
+            pending = dict(future=future, submitted=submitted,
+                           snapshot=str(snapshot), timing=timing)
+            self._pending_lineages[owner] = pending
+
+        def completed(done):
+            completed_at = time.monotonic()
+            elapsed = completed_at-submitted
+            started = timing.get('started')
+            queue_seconds = max(0., (started or completed_at)-submitted)
+            service_seconds = (max(0., completed_at-started)
+                               if started is not None else 0.)
+            if done.cancelled():
+                self.emit(dict(event='snapshot_lineage_encode_cancelled',
+                               owner=repr(owner), snapshot=str(snapshot),
+                               queue_seconds=queue_seconds,
+                               service_seconds=0., total_seconds=elapsed))
+                return
+            error = done.exception()
+            if error is not None:
+                with self.lock:
+                    if self._lineage_error is None:
+                        self._lineage_error = error
+                self.emit(dict(event='snapshot_lineage_encode_failed', owner=repr(owner),
+                               snapshot=str(snapshot), queue_seconds=queue_seconds,
+                               service_seconds=service_seconds, total_seconds=elapsed,
+                               error_type=type(error).__name__, error=str(error)))
+                return
+            records = done.result()
+            self.emit(dict(event='snapshot_lineage_encode_ready', owner=repr(owner),
+                           snapshot=str(snapshot), queue_seconds=queue_seconds,
+                           service_seconds=service_seconds, total_seconds=elapsed,
+                           object_count=len(records)))
+
+        future.add_done_callback(completed)
+        self.emit(dict(event='snapshot_lineage_encode_submitted', owner=repr(owner),
+                       snapshot=str(snapshot),
+                       concurrency=BACKGROUND_ENCODE_CONCURRENCY))
+
+    def wait_lineage(self, owner, *, cancel_if_queued=False):
+        """Fence publication, or retain raw backing when restore beats encoding."""
+        with self.lock:
+            pending = self._pending_lineages.get(owner)
+        if pending is None:
+            return []
+        started = time.monotonic()
+        status = 'ok'
+        try:
+            if cancel_if_queued and pending['future'].cancel():
+                status = 'cancelled'
+                return []
+            return pending['future'].result()
+        except BaseException:
+            status = 'error'
+            raise
+        finally:
+            with self.lock:
+                if self._pending_lineages.get(owner) is pending:
+                    self._pending_lineages.pop(owner, None)
+            self.emit(dict(event='snapshot_lineage_encode_wait', owner=repr(owner),
+                           wait_seconds=time.monotonic()-started, status=status))
 
     def update_next_use(self, owner, deadline, expires_at, *, revision=None):
         with self.lock:
@@ -842,11 +963,16 @@ class SnapshotStore:
             self._account()
 
     def release_owner(self, owner):
-        with self._operation():
-            with self.lock:
-                self.owners.pop(owner, None); self.forecasts.pop(owner, None)
-                self._forecast_revisions.pop(owner, None)
-            self.collect()
+        try:
+            # Releasing an owner removes its snapshot immediately afterwards;
+            # packing work that has not started has no value.
+            self.wait_lineage(owner, cancel_if_queued=True)
+        finally:
+            with self._operation():
+                with self.lock:
+                    self.owners.pop(owner, None); self.forecasts.pop(owner, None)
+                    self._forecast_revisions.pop(owner, None)
+                self.collect()
 
     def attach_tracker(self, storage, sample_every=8, sample_pages=4096, max_windows=8,
                        window_seconds=.1):
@@ -883,6 +1009,8 @@ class SnapshotStore:
                        hot_pages=len(hot), planned_bytes=loaded))
 
     def check(self):
+        if self._lineage_error is not None:
+            raise RuntimeError('snapshot lineage encoding failed') from self._lineage_error
         if self._policy_error is not None:
             raise RuntimeError('snapshot placement failed') from self._policy_error
         if hasattr(self, 'tracker'):
@@ -891,6 +1019,20 @@ class SnapshotStore:
     def close(self):
         import fcntl, shutil
         from contextlib import ExitStack
+        with self.lock:
+            self._lineage_accepting = False
+            pending = list(self._pending_lineages.values())
+        lineage_error = None
+        for item in pending:
+            if item['future'].cancel():
+                continue
+            try:
+                item['future'].result()
+            except BaseException as exc:
+                lineage_error = lineage_error or exc
+        self._lineage_pool.shutdown(wait=True)
+        with self.lock:
+            self._pending_lineages.clear()
         self._stop.set()
         with self._lifecycle:
             self._closing = True
@@ -919,3 +1061,5 @@ class SnapshotStore:
                 self.pool.set_managed_store_charge(0); self.pool.managed_store_reclaim = None
             if self.guard:
                 self.guard.close(); self.guard = None
+        if lineage_error is not None:
+            raise RuntimeError('snapshot lineage encoding failed during shutdown') from lineage_error

@@ -79,7 +79,13 @@ time.sleep(600)
                 store.tracker.finish(vm, 'witness')
             for generation, tier in enumerate(('shared_raw', 'shared_compressed', 'local_compressed', 'ssd'), 1):
                 vm.checkpoint_and_evict()
-                objects = [store.records[key] for key in store.owners[(role, role)]]
+                owner = (role, role)
+                # Production checkpoint returns after the durable native
+                # increment is available and compacts it in the background.
+                # This qualification inspects and relocates the compacted
+                # objects directly, so fence that background work here.
+                store.wait_lineage(owner)
+                objects = [store.records[key] for key in store.owners[owner]]
                 if not objects:
                     raise RuntimeError('checkpoint did not publish private increments')
                 for record in objects:
@@ -112,6 +118,13 @@ time.sleep(600)
         failure = exc
     finally:
         try:
+            # Preserve native staging files until any encoding submitted just
+            # before a probe failure has finished (or reported its error).
+            for owner in (('tool', 'tool'), ('runtime', 'runtime')):
+                try:
+                    store.wait_lineage(owner)
+                except BaseException as exc:
+                    failure = failure or exc
             client.kill_owned_sandboxes(probe_id)
             store.close()
             if domain is not None:

@@ -4,6 +4,8 @@ import ctypes as C
 import mmap
 import os
 import tempfile
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 import pytest
 pytestmark = pytest.mark.skipif(os.name != 'posix' or not os.environ.get('CLAWBOX_STORE_LIB'),
@@ -91,6 +93,30 @@ def test_parallel_pack_has_independent_errors_and_contents(library, root):
             assert read(lib, obj, 0, len(expected)) == expected
         finally:
             lib.cb_store_close(obj)
+
+
+def test_foreground_checkpoint_holds_background_pack(library, root):
+    lib = library
+    lib.cb_store_foreground_begin.argtypes = []
+    lib.cb_store_foreground_end.argtypes = []
+    source, target = root/'priority.raw', root/'priority.pack'
+    source.write_bytes(os.urandom(8*65536))
+    finished = threading.Event()
+    result = []
+
+    assert lib.cb_store_foreground_begin() == 0
+    thread = threading.Thread(target=lambda: (
+        result.append(lib.cb_store_pack(os.fsencode(source), os.fsencode(target), True)),
+        finished.set(),
+    ))
+    thread.start()
+    try:
+        time.sleep(.05)
+        assert not finished.is_set()
+    finally:
+        assert lib.cb_store_foreground_end() == 0
+    thread.join(5)
+    assert not thread.is_alive() and result == [0] and target.exists()
 
 @pytest.mark.parametrize('compressed',[False,True])
 def test_private_faults_hot_prefetch_and_vm_isolation(library,root,compressed):

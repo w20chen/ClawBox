@@ -142,6 +142,18 @@ invalidating live pages. A controller permits four independent codec/storage
 operations and reserves their worst-case transient memory; operations on the same
 snapshot object remain mutually exclusive.
 
+Checkpoint returns after Cube has durably published the native incremental
+lineage. Private-layer checksum, compression and managed-object publication then
+run on one bounded background worker so this optional compaction cannot sustain
+four competing SSD writers during a checkpoint wave. While a native checkpoint
+is writing, the encoder yields at 64 KiB block boundaries and resumes after the
+foreground wave. Restore and owner cleanup fence on that VM's publication
+future. If restore arrives while its encoder is still
+queued, the store cancels that work and restores directly from the durable raw
+lineage. Only encoding that has already started can add restore waiting. The raw
+native layer remains authoritative until the managed object and its source tag
+are complete.
+
 On restore, the native VMM resolves the authoritative generation for each range.
 Selected hot ranges decode before execution; a per-VM native userfaultfd worker
 fills other missing ranges on demand. Decoded pages are private anonymous memory
@@ -152,7 +164,7 @@ requests. Template pages retain their existing sharing and CoW behavior.
 Shared snapshot storage, codec workspace (up to 16 MiB per operation and 64 MiB
 per controller), external pool occupancy and borrowed VM memory share one capacity
 reservation. Compressed local capacity
-is deducted from local admission budgets. Snapshot publication completes before
+is deducted from local admission budgets. Managed publication completes before
 raw staging pages are released. Stable source leases protect restore, relocation
 and cleanup; cleanup removes only experiment-owned data after VMs stop.
 
