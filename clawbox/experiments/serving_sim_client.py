@@ -5,6 +5,7 @@ import asyncio
 import concurrent.futures
 import json
 import math
+import re
 import threading
 import time
 from pathlib import Path
@@ -421,15 +422,17 @@ class ServingSimClient(ModelHTTPTransport):
                     self.bases[cluster_id] + '/v1/scheduler/signals',
                     json=body, timeout=timeout_s,
                 )
-                terminal_clock_fallback = False
+                terminal_clock_fallback = None
+                terminal_revision_resync = None
                 original_observed_at = observed_at
-                if (response.status_code == 409
-                        and event in {'program.finished', 'program.cancelled'}):
+                terminal = event in {'program.finished', 'program.cancelled'}
+                while response.status_code == 409 and terminal:
                     try:
                         detail = response.json().get('detail')
                     except (ValueError, AttributeError):
                         detail = None
-                    if detail == 'observed_at is ahead of the GPU service clock':
+                    if (detail == 'observed_at is ahead of the GPU service clock'
+                            and terminal_clock_fallback is None):
                         # Terminal events release state at receipt time; their source
                         # timestamp does not affect policy ordering.  Under heavy host
                         # contention the client's extrapolated lower bound can briefly
@@ -437,11 +440,39 @@ class ServingSimClient(ModelHTTPTransport):
                         # with an already acknowledged timestamp (or epoch zero for a
                         # program whose first signal is cancellation).
                         body['observed_at'] = self.scheduler_observed_at.get(key, 0.)
-                        terminal_clock_fallback = True
-                        response = await self.client.post(
-                            self.bases[cluster_id] + '/v1/scheduler/signals',
-                            json=body, timeout=timeout_s,
+                        terminal_clock_fallback = dict(
+                            original_observed_at=original_observed_at,
+                            retry_observed_at=body['observed_at'],
                         )
+                    elif terminal_revision_resync is None and isinstance(detail, str):
+                        match = re.fullmatch(
+                            r'revision (\d+) already exists with different contents; '
+                            r'latest is (\d+)', detail,
+                        )
+                        if match is None:
+                            break
+                        conflicting_revision, latest_revision = map(int, match.groups())
+                        if (conflicting_revision != body['revision']
+                                or latest_revision != conflicting_revision):
+                            break
+                        # A non-terminal signal can be committed by the service even
+                        # when its acknowledgement is lost.  The client then reuses
+                        # that revision for cleanup.  Resynchronize only this explicit
+                        # same-revision conflict; ordinary stale/conflicting 409s still
+                        # fail so policy errors cannot be hidden.
+                        revision = latest_revision + 1
+                        body['revision'] = revision
+                        terminal_revision_resync = dict(
+                            conflicting_revision=conflicting_revision,
+                            service_latest_revision=latest_revision,
+                            retry_revision=revision,
+                        )
+                    else:
+                        break
+                    response = await self.client.post(
+                        self.bases[cluster_id] + '/v1/scheduler/signals',
+                        json=body, timeout=timeout_s,
+                    )
                 response.raise_for_status()
                 result = response.json()
                 if (result.get('accepted') is not True
@@ -454,11 +485,10 @@ class ServingSimClient(ModelHTTPTransport):
                     event='scheduler_signal_sent', cluster_id=cluster_id,
                     body=body, acknowledgement=result, sent_unix_s=time.time(),
                 )
-                if terminal_clock_fallback:
-                    record['terminal_clock_fallback'] = dict(
-                        original_observed_at=original_observed_at,
-                        retry_observed_at=body['observed_at'],
-                    )
+                if terminal_clock_fallback is not None:
+                    record['terminal_clock_fallback'] = terminal_clock_fallback
+                if terminal_revision_resync is not None:
+                    record['terminal_revision_resync'] = terminal_revision_resync
                 self.signal_log.write(json.dumps(record, separators=(',', ':')) + '\n')
                 return result
 

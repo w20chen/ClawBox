@@ -34,7 +34,8 @@ from clawbox.integrations.serving_sim_source import (
 @contextmanager
 def simulator(mode="success", *, clock_offset_s=0., info_override=None):
     state = SimpleNamespace(mode=mode, posts=[], scheduler_signals=[], signals=Queue(), started=Event(),
-                            disconnected=Event(), finish=Event(), stop=Event())
+                            disconnected=Event(), finish=Event(), stop=Event(),
+                            scheduler_latest={}, scheduler_ack_dropped=False)
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -118,6 +119,24 @@ def simulator(mode="success", *, clock_offset_s=0., info_override=None):
                     self.send_headers("application/json", len(result), status=409)
                     self.wfile.write(result)
                     return
+                if state.mode == 'scheduler_ack_lost':
+                    previous = state.scheduler_latest.get(body['program_id'])
+                    if (previous is not None
+                            and body['revision'] == previous['revision']
+                            and body != previous):
+                        result = json.dumps({'detail':
+                            f"revision {body['revision']} already exists with different contents; "
+                            f"latest is {previous['revision']}"}).encode()
+                        self.send_headers("application/json", len(result), status=409)
+                        self.wfile.write(result)
+                        return
+                    state.scheduler_latest[body['program_id']] = dict(body)
+                    if not terminal and not state.scheduler_ack_dropped:
+                        state.scheduler_ack_dropped = True
+                        self.close_connection = True
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                        self.connection.close()
+                        return
                 result = json.dumps({"accepted": True, "duplicate": False,
                     "program_id": body["program_id"], "revision": body["revision"]}).encode()
                 self.send_headers("application/json", len(result))
@@ -307,6 +326,29 @@ def test_terminal_signal_does_not_swallow_other_conflicts(client_factory):
             )
     assert getattr(error.value, 'response', None).status_code == 409
     assert len(server.scheduler_signals) == 1
+
+
+def test_terminal_signal_resyncs_after_nonterminal_ack_is_lost(client_factory):
+    with simulator(mode='scheduler_ack_lost') as server, client_factory(server) as client:
+        with pytest.raises(httpx.TransportError):
+            client.scheduler_signal(
+                trace_id='trace', program_id='session', event='turn.started', turn_id=1,
+            )
+        terminal = client.scheduler_signal(
+            trace_id='trace', program_id='session', event='program.cancelled',
+            completed=False,
+        )
+    assert terminal['revision'] == 2
+    assert [row['revision'] for row in server.scheduler_signals] == [1, 1, 2]
+    assert [row['event'] for row in server.scheduler_signals] == [
+        'turn.started', 'program.cancelled', 'program.cancelled',
+    ]
+    records = [json.loads(line) for line in
+               (client.output / 'observations.jsonl').read_text().splitlines()]
+    resync = records[-1]['terminal_revision_resync']
+    assert resync == dict(
+        conflicting_revision=1, service_latest_revision=1, retry_revision=2,
+    )
 
 
 @pytest.mark.parametrize("count", [None, True, 1])

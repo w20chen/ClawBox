@@ -136,7 +136,11 @@ class SchedulerSignalStore:
         previous = self.programs.get(pid)
         if previous is not None and revision == previous.revision:
             if digest != previous.digest:
-                raise SchedulerSignalError(409, "revision already exists with different contents")
+                raise SchedulerSignalError(
+                    409,
+                    f"revision {revision} already exists with different contents; "
+                    f"latest is {previous.revision}",
+                )
             return dict(accepted=True, duplicate=True, program_id=pid, revision=revision)
         if previous is not None and revision < previous.revision:
             raise SchedulerSignalError(409, f"stale revision {revision}; latest is {previous.revision}")
