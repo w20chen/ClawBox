@@ -24,7 +24,7 @@ def probe(spec, artifact_root, node=None):
     from .base_cache import qualification_warm_bytes
     pool = WarmSnapshotPool(spec.resources.warm_memory_capacity_mib*1024**2,
         external_warm_bytes=qualification_warm_bytes(spec.resources))
-    events, proofs, cold_io_proofs = [], [], []
+    events, proofs, cold_io_proofs, raw_io_proofs = [], [], [], []
     def emit(event):
         events.append(event)
         with (artifact_root/'store-events.jsonl').open('a') as stream:
@@ -77,7 +77,64 @@ time.sleep(600)
             expected = digest('USR1')
             if role == 'tool':
                 store.tracker.finish(vm, 'witness')
-            for generation, tier in enumerate(('shared_raw', 'shared_compressed', 'local_compressed', 'ssd'), 1):
+            # Force the production skip path once. The unencoded private
+            # increment must still use the direct-I/O userfaultfd pager;
+            # original template pages retain their shared file mapping.
+            vm.set_snapshot_next_use(None, revision=1, expires_at=None)
+            event_start = len(events)
+            vm.checkpoint_and_evict()
+            owner = (role, role)
+            skipped = [event for event in events[event_start:]
+                       if event.get('event') == 'snapshot_lineage_encode_skipped'
+                       and event.get('owner') == repr(owner)]
+            if not skipped or skipped[-1].get('reason') != 'next_use_unknown':
+                raise RuntimeError('qualification did not force raw lineage retention')
+            snapshot = Path(vm._replica_memory_path)
+            lineage = json.loads(Path(str(snapshot)+'.lineage.json').read_text())
+            raw_sources = []
+            for layer in lineage['layers']:
+                if layer.get('external_path') and not layer.get('managed'):
+                    continue
+                source = (Path(layer['external_path']) if layer.get('external_path')
+                          else Path(str(snapshot)+'.layers')/layer['name'])
+                if 'user.clawbox.object' not in os.listxattr(source):
+                    raw_sources.append(source)
+            if not raw_sources:
+                raise RuntimeError('forced skip did not retain an unencoded private increment')
+            raw_cached_before = sum(file_resident_bytes(source) for source in raw_sources)
+            if raw_cached_before:
+                raise RuntimeError(
+                    f'raw COLD checkpoint retained {raw_cached_before} page-cache bytes')
+            vm.restore()
+            actual = digest('USR1')
+            if actual != expected:
+                raise RuntimeError(f'{role} raw direct-I/O RAM digest mismatch')
+            cgroup = locate_cgroup(vm.sandbox_id, Path(spec.resources.local_memory_cgroup))
+            mappings = [store.registry/f'vm-{process}.json'
+                for process in (cgroup/'cgroup.procs').read_text().split()
+                if (store.registry/f'vm-{process}.json').exists()]
+            mapped_sources = {
+                Path(item['source'])
+                for mapping in mappings for item in json.loads(mapping.read_text())
+            }
+            if not set(raw_sources) <= mapped_sources:
+                raise RuntimeError('raw private increments did not enter the native pager')
+            raw_cached_after = sum(file_resident_bytes(source) for source in raw_sources)
+            if raw_cached_after:
+                raise RuntimeError(
+                    f'raw COLD restore populated {raw_cached_after} page-cache bytes')
+            raw_io_proofs.append(dict(
+                role=role, generation=1, object_count=len(raw_sources),
+                cached_bytes_before_restore=raw_cached_before,
+                cached_bytes_after_restore=raw_cached_after,
+                native_mapping_count=len(mapped_sources),
+            ))
+            proofs.append(dict(role=role, generation=1, digest=actual,
+                shared_bytes=store.used, tier='ssd_raw', private_restore_verified=True))
+            expected = digest('USR2')
+
+            for generation, tier in enumerate(
+                    ('shared_raw', 'shared_compressed', 'local_compressed', 'ssd'), 2):
                 # Qualification deliberately exercises managed encoding and all
                 # tiers. Production may retain raw staging when no profitable
                 # idle window is forecast, so publish a fresh distant deadline.
@@ -160,6 +217,9 @@ time.sleep(600)
                 domain.close()
         except Exception as exc:
             failure = failure or exc
+    if failure is None and len(raw_io_proofs) != 2:
+        failure = RuntimeError(
+            f'expected Tool and Runtime raw direct-I/O proofs; got {len(raw_io_proofs)}')
     if failure is None and len(cold_io_proofs) != 2:
         failure = RuntimeError(
             f'expected Tool and Runtime COLD direct-I/O proofs; got {len(cold_io_proofs)}')
@@ -169,8 +229,9 @@ time.sleep(600)
         cold_relocation_verified=failure is None,
         direct_cold_checkpoint_verified=direct_io_verified,
         cold_direct_io_verified=direct_io_verified,
+        raw_cold_direct_io_verified=failure is None,
         private_restore_verified=failure is None, original_template_path_verified=failure is None,
-        cold_io_proofs=cold_io_proofs, proofs=proofs,
+        raw_io_proofs=raw_io_proofs, cold_io_proofs=cold_io_proofs, proofs=proofs,
         failure=str(failure) if failure else None)
     (artifact_root/'result.json').write_text(json.dumps(result, indent=2))
     if failure is not None:

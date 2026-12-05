@@ -636,7 +636,10 @@ Background sampling never delays tools. Late, stale or failed samples are skippe
 and recorded; the previous valid profile remains. `candidate_pages` is the mapped
 guest-page population, `sampled_address_pages` is the preselected address count,
 and `sampled_present_pages` is the resident subset observed in pagemap. Native code
-resolves hot ranges through lineage and decodes them before resume.
+resolves hot ranges through lineage and fills them before resume. Encoded
+increments are decoded; unencoded private increments use the same direct-I/O
+userfaultfd pager without a compression step. Original template mappings remain
+on the normal shared file path.
 `snapshot_access_coverage` reports cumulative Tool calls, attempted windows, valid
 samples, interval/capacity skips, time-bounded samples, discards and failures. Sample
 coverage uses windows as its denominator, not overlapping Tool call count.

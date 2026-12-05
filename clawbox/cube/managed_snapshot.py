@@ -1027,13 +1027,23 @@ class SnapshotStore:
         from clawbox.experiments.page_prefetch import resolve_lineage_ranges
         # Materialize only selected 4 KiB pages. Native decoding still uses
         # 64 KiB blocks; grouping hints by block preserves decode locality.
-        ranges, _ = resolve_lineage_ranges(Path(path), chunk_bytes=ALIGN,
+        snapshot = Path(path)
+        ranges, _ = resolve_lineage_ranges(snapshot, chunk_bytes=ALIGN,
             candidate_gpas=sorted(hot))
+        document = json.loads(Path(str(snapshot)+'.lineage.json').read_text())
+        private_layers = {
+            index for index, layer in enumerate(document['layers'])
+            if not layer.get('external_path') or layer.get('managed')
+        }
         ranges = sorted(ranges, key=lambda item: (-sum(hot.get(gpa, 0) for gpa in
                          range(item.gpa, item.gpa+item.length, ALIGN))/item.length, item.gpa))
         selected, loaded = [], 0
         for item in ranges:
-            if source_key(item.path) not in self.records:
+            # Encoded objects are tagged. An unencoded private increment has
+            # no tag, but the native raw backend can prefetch it through the
+            # same direct-I/O pager. Original template layers stay excluded.
+            if (source_key(item.path) not in self.records
+                    and item.layer_index not in private_layers):
                 continue
             if loaded+item.length > budget_bytes:
                 continue

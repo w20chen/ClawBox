@@ -54,6 +54,7 @@ WARM_BLOCKS_PATCH_FILE=$SCRIPT_DIR/warm-block-cache.patch
 RESTORE_RPC_PATCH_FILE=$SCRIPT_DIR/snapshot-restore-rpc-deadline.patch
 PRIVATE_PAGES_PATCH_FILE=$SCRIPT_DIR/private-page-reclaim.patch
 UNIFIED_PATCH_FILE=$SCRIPT_DIR/unified-snapshot.patch
+UNIFIED_RAW_DIRECT_PATCH_FILE=$SCRIPT_DIR/unified-snapshot-raw-direct.patch
 UNIFIED_SOURCE_FILE=$SCRIPT_DIR/unified_snapshot.rs
 SOURCE_DIR=${CUBE_SOURCE_DIR:-$SCRIPT_DIR/../../.cubesandbox}
 PATCHSET_STAMP=$SOURCE_DIR/.clawbox-patchset.sha256
@@ -72,6 +73,10 @@ if [[ ${1:-} == --unified-snapshot-only && $# == 1 ]]; then
   if ! git -C "$SOURCE_DIR" apply --reverse --check "$UNIFIED_PATCH_FILE" >/dev/null 2>&1; then
     git -C "$SOURCE_DIR" apply --check "$UNIFIED_PATCH_FILE"
     git -C "$SOURCE_DIR" apply "$UNIFIED_PATCH_FILE"
+  fi
+  if ! git -C "$SOURCE_DIR" apply --reverse --check "$UNIFIED_RAW_DIRECT_PATCH_FILE" >/dev/null 2>&1; then
+    git -C "$SOURCE_DIR" apply --check "$UNIFIED_RAW_DIRECT_PATCH_FILE"
+    git -C "$SOURCE_DIR" apply "$UNIFIED_RAW_DIRECT_PATCH_FILE"
   fi
   cp "$UNIFIED_SOURCE_FILE" "$SOURCE_DIR/hypervisor/vmm/src/unified_snapshot.rs"
   git -C "$SOURCE_DIR" diff --check
@@ -131,7 +136,7 @@ PATCH_FILES=(
   "$PRIVATE_PAGES_PATCH_FILE"
   "$GUEST_HANDSHAKE_PATCH_FILE"
   "$GUEST_RESTORE_DEADLINE_PATCH_FILE"
-  "$UNIFIED_PATCH_FILE" "$UNIFIED_SOURCE_FILE"
+  "$UNIFIED_PATCH_FILE" "$UNIFIED_RAW_DIRECT_PATCH_FILE" "$UNIFIED_SOURCE_FILE"
 )
 for patch_file in "${PATCH_FILES[@]}"; do
   [[ -f "$patch_file" ]] || { echo "missing CubeSandbox patch: $patch_file" >&2; exit 1; }
@@ -164,6 +169,10 @@ finish_patchset() {
   if ! git -C "$SOURCE_DIR" apply --reverse --check "$UNIFIED_PATCH_FILE" >/dev/null 2>&1; then
     git -C "$SOURCE_DIR" apply --check "$UNIFIED_PATCH_FILE"
     git -C "$SOURCE_DIR" apply "$UNIFIED_PATCH_FILE"
+  fi
+  if ! git -C "$SOURCE_DIR" apply --reverse --check "$UNIFIED_RAW_DIRECT_PATCH_FILE" >/dev/null 2>&1; then
+    git -C "$SOURCE_DIR" apply --check "$UNIFIED_RAW_DIRECT_PATCH_FILE"
+    git -C "$SOURCE_DIR" apply "$UNIFIED_RAW_DIRECT_PATCH_FILE"
   fi
   cp "$UNIFIED_SOURCE_FILE" "$SOURCE_DIR/hypervisor/vmm/src/unified_snapshot.rs"
   git -C "$SOURCE_DIR" diff --check

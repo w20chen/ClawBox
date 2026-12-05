@@ -22,8 +22,8 @@ type Start=unsafe extern "C" fn(Handle)->i32;
 type Error=unsafe extern "C" fn()->*const libc::c_char;
 pub struct Restore {
     library: Handle, pager: Handle, registry: PathBuf,
-    objects: Vec<(Handle,File,PathBuf)>, mappings: Vec<Mapping>,
-    open: Open, close: Close, size: Size, map: Map, prefetch: Prefetch,
+    objects: Vec<(Handle,Option<File>,PathBuf)>, mappings: Vec<Mapping>,
+    open: Open, open_raw: Open, close: Close, size: Size, map: Map, prefetch: Prefetch,
     start: Start, pager_close: Close, error: Error,
 }
 unsafe impl Send for Restore {}
@@ -54,6 +54,7 @@ impl Restore {
             let loaded=(||{
                 Ok(Self {library,pager:std::ptr::null_mut(),registry:config.registry,
                     objects:Vec::new(),mappings:Vec::new(),open:symbol(library,b"cb_store_open\0")?,
+                    open_raw:symbol(library,b"cb_store_open_raw\0")?,
                     close:symbol(library,b"cb_store_close\0")?,size:symbol(library,b"cb_store_size\0")?,
                     map:symbol(library,b"cb_pager_map\0")?,prefetch:symbol(library,b"cb_pager_prefetch\0")?,
                     start:symbol(library,b"cb_pager_start\0")?,pager_close:symbol(library,b"cb_pager_close\0")?,
@@ -63,13 +64,23 @@ impl Restore {
         }
     }
     fn last_error(&self)->io::Error {unsafe{invalid(CStr::from_ptr((self.error)()).to_string_lossy())}}
-    pub fn open(&mut self,source:&Path)->io::Result<Option<usize>> {
+    pub fn open(&mut self,source:&Path,private_increment:bool)->io::Result<Option<usize>> {
         let mut identity=[0u8;128];
         let count=unsafe{libc::getxattr(cpath(source)?.as_ptr(),b"user.clawbox.object\0".as_ptr() as _,
             identity.as_mut_ptr() as _,identity.len())};
         if count<0 {
             let error=io::Error::last_os_error();
-            if error.raw_os_error()==Some(libc::ENODATA){return Ok(None);}
+            if error.raw_os_error()==Some(libc::ENODATA) {
+                if !private_increment{return Ok(None);}
+                let object=unsafe{(self.open_raw)(cpath(source)?.as_ptr())};
+                if object.is_null(){return Err(self.last_error());}
+                if unsafe{(self.size)(object)}!=fs::metadata(source)?.len() {
+                    unsafe{(self.close)(object)};return Err(invalid("raw logical size mismatch"));
+                }
+                let index=self.objects.len();
+                self.objects.push((object,None,source.to_path_buf()));
+                return Ok(Some(index));
+            }
             return Err(error);
         }
         let key=String::from_utf8(identity[..count as usize].to_vec()).map_err(|_|invalid("invalid tag"))?;
@@ -83,7 +94,7 @@ impl Restore {
         if unsafe{(self.size)(object)}!=descriptor.logical_bytes||descriptor.logical_bytes!=fs::metadata(source)?.len() {
             unsafe{(self.close)(object)};return Err(invalid("logical size mismatch"));
         }
-        let index=self.objects.len();self.objects.push((object,lease,source.to_path_buf()));
+        let index=self.objects.len();self.objects.push((object,Some(lease),source.to_path_buf()));
         Ok(Some(index))
     }
     pub fn map(&mut self,index:usize,address:Handle,offset:u64,length:u64)->io::Result<()> {

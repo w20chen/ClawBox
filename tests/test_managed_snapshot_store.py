@@ -541,6 +541,27 @@ def test_prefetch_selects_frequent_pages_with_exact_budget(store):
     assert not Path(str(snapshot)+'.managed-hot.json').exists()
 
 
+def test_prefetch_includes_unencoded_private_increment_but_not_template(store):
+    from types import SimpleNamespace
+    service, disk, _ = store
+    snapshot = disk/'raw-head'
+    template = disk/'template.mem'
+    template.write_bytes(b'T'*65536)
+    layers = Path(str(snapshot)+'.layers'); layers.mkdir()
+    private = layers/'000001.mem'; private.write_bytes(b'P'*65536)
+    Path(str(snapshot)+'.lineage.json').write_text(json.dumps(dict(
+        schema_version=2, logical_bytes=65536, layers=[
+            dict(name='000000.mem', external_path=str(template),
+                 ranges=[dict(gpa=0, offset=0, length=4096)]),
+            dict(name='000001.mem',
+                 ranges=[dict(gpa=4096, offset=4096, length=4096)]),
+        ])))
+    service.tracker = SimpleNamespace(profile=lambda _: {0: 2, 4096: 3}, close=lambda: None)
+    vm = SimpleNamespace(_replica_memory_path=str(snapshot), sandbox_id='raw-vm')
+    service.prefetch(vm, 8192)
+    assert json.loads(Path(str(snapshot)+'.managed-hot.json').read_text()) == [[4096, 4096]]
+
+
 def test_observed_shared_growth_reclaims_managed_objects(store):
     service, disk, _ = store
     record = register(service, disk, data=os.urandom(1024**2))

@@ -148,9 +148,10 @@ run on one bounded background worker so this optional compaction cannot sustain
 four competing SSD writers during a checkpoint wave. While a native checkpoint
 is writing, the encoder yields at 64 KiB block boundaries and resumes after the
 foreground wave. Restore and owner cleanup fence on that VM's publication
-future. If restore arrives while its encoder is still
-queued, the store cancels that work and restores directly from the durable raw
-lineage. Only encoding that has already started can add restore waiting. The raw
+future. If encoding is skipped, or restore arrives while its encoder is still
+queued, the store opens the durable raw private increment with direct I/O and
+restores it through the same userfaultfd pager. Only encoding that has already
+started can add restore waiting. The raw
 native layer remains authoritative until the managed object and its source tag
 are complete.
 
@@ -168,9 +169,10 @@ is deducted from local admission budgets. Managed publication completes before
 raw staging pages are released. Stable source leases protect restore, relocation
 and cleanup; cleanup removes only experiment-owned data after VMs stop.
 
-Private COLD objects use aligned `O_DIRECT` reads, writes and copies. Their
-compressed bytes therefore remain on SSD instead of becoming an unbudgeted local
-DRAM tier. Explicit WARM tmpfs objects and original template mappings retain
+Encoded private COLD objects use aligned `O_DIRECT` reads, writes and copies;
+unencoded private COLD increments use aligned `O_DIRECT` reads. Their bytes
+therefore remain on SSD instead of becoming an unbudgeted local DRAM tier.
+Explicit WARM tmpfs objects and original template mappings retain
 ordinary memory-file/page-cache behavior. There is no additional decoded shared
 cache, global page-cache limit, or `drop_caches`.
 

@@ -16,6 +16,9 @@ int cb_store_copy(const char *, const char *);
 int cb_store_foreground_begin(void);
 int cb_store_foreground_end(void);
 void *cb_store_open(const char *);
+/* Open an unencoded sparse private increment. Disk-backed files use the same
+   direct-I/O pager as packed objects; tmpfs remains an explicit memory tier. */
+void *cb_store_open_raw(const char *);
 int cb_store_read(void *, uint64_t, uint64_t, void *);
 uint64_t cb_store_size(void *);
 void cb_store_close(void *);

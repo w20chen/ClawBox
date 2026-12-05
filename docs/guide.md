@@ -921,12 +921,15 @@ shared backing and workspace; it is a ledger/cgroup total, not a measurement of
 every host page on that NUMA node. Unrelated cache and kernel memory remain visible
 in NUMA physical free-memory observations.
 
-Disk-backed private objects require `O_DIRECT` for native packing, relocation and
-restore. The controller also calls targeted `POSIX_FADV_DONTNEED` after durable
-publication to remove any pages introduced by external inspection. Qualification
-uses non-faulting `mincore` observations before and after a full VM restore and
-fails if COLD file data becomes resident. No global `drop_caches` or host-wide
-page-cache limit is used.
+Disk-backed encoded private objects require `O_DIRECT` for native packing,
+relocation and restore. When background encoding is skipped, the durable raw
+private increment is also read through the direct-I/O userfaultfd pager. The
+controller calls targeted `POSIX_FADV_DONTNEED` after durable publication to
+remove any pages introduced by external inspection. Qualification forces this
+raw path and uses non-faulting `mincore` observations before and after full VM
+restores; it fails if either raw or encoded COLD data becomes resident. Original
+template mappings keep normal shared page-cache behavior. No global
+`drop_caches` or host-wide page-cache limit is used.
 
 Memory roots must be tmpfs and the cold root disk backed with `O_DIRECT` support.
 Requires 4 KiB host pages, `CONFIG_IDLE_PAGE_TRACKING`, privileged pagemap/userfaultfd, libnuma/libzstd

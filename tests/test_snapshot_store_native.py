@@ -19,6 +19,7 @@ def library():
         getattr(lib,name).argtypes=[C.c_char_p,C.c_char_p,C.c_int]
     lib.cb_store_copy.argtypes=[C.c_char_p,C.c_char_p]
     lib.cb_store_open.argtypes=[C.c_char_p];lib.cb_store_open.restype=C.c_void_p
+    lib.cb_store_open_raw.argtypes=[C.c_char_p];lib.cb_store_open_raw.restype=C.c_void_p
     lib.cb_store_read.argtypes=[C.c_void_p,C.c_uint64,C.c_uint64,C.c_void_p]
     lib.cb_store_close.argtypes=[C.c_void_p]
     lib.cb_pager_create.restype=C.c_void_p
@@ -88,6 +89,34 @@ def test_tmpfs_pack_and_restore_remains_memory_backed(library, tmpfs_root):
         assert read(lib, obj, 0, len(data)) == data
     finally:
         lib.cb_store_close(obj)
+
+
+def test_raw_sparse_disk_restore_uses_direct_io_pager_without_page_cache(library, root):
+    from clawbox.cube.managed_snapshot import file_resident_bytes, release_file_cache
+    lib = library
+    size = 3*65536
+    path = root/'raw-private.mem'
+    with path.open('w+b', buffering=0) as stream:
+        stream.truncate(size)
+        os.pwrite(stream.fileno(), b'A'*4096, 0)
+        os.pwrite(stream.fileno(), b'Z'*4096, 2*65536+4096)
+        os.fsync(stream.fileno())
+    release_file_cache(path)
+    assert file_resident_bytes(path) == 0
+    obj = lib.cb_store_open_raw(os.fsencode(path)); assert obj, lib.cb_store_error()
+    view = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    ref = C.c_char.from_buffer(view)
+    pager = lib.cb_pager_create(); assert pager, lib.cb_store_error()
+    try:
+        assert lib.cb_pager_map(pager, obj, C.addressof(ref), 0, size) == 0
+        assert lib.cb_pager_prefetch(pager, C.addressof(ref), 4096) == 0
+        assert lib.cb_pager_start(pager) == 0
+        assert view[:4096] == b'A'*4096
+        assert view[65536:65536+4096] == bytes(4096)
+        assert view[2*65536+4096:2*65536+8192] == b'Z'*4096
+        assert file_resident_bytes(path) == 0
+    finally:
+        lib.cb_pager_close(pager); del ref; view.close(); lib.cb_store_close(obj)
 
 
 def test_hot_prefetch_materializes_only_requested_pages(library, root):

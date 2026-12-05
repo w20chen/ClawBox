@@ -43,6 +43,7 @@ struct object {
     int source;
     uint64_t size, blocks, data_offset;
     struct entry *index;
+    int raw_source;
 };
 struct mapping { struct object *object; uintptr_t address; uint64_t offset, length; };
 struct pager {
@@ -305,6 +306,19 @@ void *cb_store_open(const char *container) {
     free(head);return o;
 error:free(head);cb_store_close(o);return NULL;
 }
+void *cb_store_open_raw(const char *source) {
+    struct object *o=calloc(1,sizeof(*o));struct stat st;
+    if(!o){fail("raw snapshot open allocation failed");return NULL;}
+    o->source=-1;
+    o->source=tier_fd(source,O_RDONLY);if(o->source<0)goto error;
+    if(fstat(o->source,&st)||!S_ISREG(st.st_mode)||st.st_size<=0
+        ||st.st_size%CB_STORE_ALIGN||(uint64_t)st.st_size>(1ULL<<40)) {
+        fail("raw snapshot must be a nonempty 4 KiB aligned regular file");goto error;
+    }
+    o->size=st.st_size;o->blocks=(o->size+CB_STORE_BLOCK-1)/CB_STORE_BLOCK;
+    o->raw_source=1;return o;
+error:cb_store_close(o);return NULL;
+}
 uint64_t cb_store_size(void *handle){return ((struct object *)handle)->size;}
 void cb_store_close(void *handle) {
     struct object *o=handle;if(!o)return;
@@ -320,20 +334,26 @@ int cb_store_read(void *handle,uint64_t offset,uint64_t length,void *destination
     unsigned char encoded[CB_STORE_BLOCK] __attribute__((aligned(CB_STORE_ALIGN)));
     while(length) {
         uint64_t block=offset/CB_STORE_BLOCK,start=block*CB_STORE_BLOCK;
-        struct entry *e=&o->index[block];
         size_t bytes=o->size-start;if(bytes>CB_STORE_BLOCK)bytes=CB_STORE_BLOCK;
-        if(e->encoding==BLOCK_ZERO)memset(raw,0,bytes);
-        else {
+        if(o->raw_source) {
+            /* Sparse holes read as zeroes. The source size, offset, buffer and
+             * request length are aligned, so disk-backed reads stay O_DIRECT. */
+            if(read_full(o->source,raw,bytes,start))return -1;
+        } else {
+            struct entry *e=&o->index[block];
+            if(e->encoding==BLOCK_ZERO)memset(raw,0,bytes);
+            else {
             /* Disk descriptors use O_DIRECT.  Payload offsets and stored
              * extents are 4 KiB aligned; decode only the logical byte count. */
-            if(read_full(o->source,encoded,aligned(e->bytes),e->offset))return -1;
-            if(e->encoding==BLOCK_RAW)memcpy(raw,encoded,bytes);
-            else {
-                size_t n=ZSTD_decompress(raw,sizeof(raw),encoded,e->bytes);
-                if(ZSTD_isError(n)||n!=bytes)return fail("corrupt compressed snapshot block");
+                if(read_full(o->source,encoded,aligned(e->bytes),e->offset))return -1;
+                if(e->encoding==BLOCK_RAW)memcpy(raw,encoded,bytes);
+                else {
+                    size_t n=ZSTD_decompress(raw,sizeof(raw),encoded,e->bytes);
+                    if(ZSTD_isError(n)||n!=bytes)return fail("corrupt compressed snapshot block");
+                }
             }
+            if(checksum(raw,bytes)!=e->checksum)return fail("snapshot block checksum mismatch");
         }
-        if(checksum(raw,bytes)!=e->checksum)return fail("snapshot block checksum mismatch");
         size_t n=bytes-(offset-start);if(n>length)n=length;
         memcpy(destination,raw+(offset-start),n);
         destination=(char *)destination+n;offset+=n;length-=n;
