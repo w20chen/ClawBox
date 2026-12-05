@@ -3080,7 +3080,7 @@ class ExperimentWorker:
                 pool=snapshot_pool, emit=events.write)
             managed_store.start()
             events.write(dict(event='managed_snapshot_started', configuration=arm.resources.managed_snapshot.model_dump(),
-                              shared_bytes=managed_store.used, ssd_io='buffered', compression_block_bytes=65536))
+                              shared_bytes=managed_store.used, ssd_io='O_DIRECT', compression_block_bytes=65536))
             preparation_seconds = time.monotonic()-arm_started_monotonic
             arm_started_wall = time.time()
             arm_started_monotonic = time.monotonic()

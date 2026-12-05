@@ -1025,7 +1025,7 @@ class ResourcesSpec(StrictFrozenModel):
         Explicit calibrated action destinations take precedence at the call site.
         """
         # This is the native checkpoint staging location. Managed immutable
-        # objects independently select raw/compressed DRAM or buffered SSD.
+        # objects independently select raw/compressed DRAM or direct-I/O SSD.
         return SnapshotTier.COLD
 
     @model_validator(mode="after")
