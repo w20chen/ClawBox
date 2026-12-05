@@ -79,6 +79,28 @@ def summarize(path, *, min_samples=3):
     sampled_pages = sum(int(row.get('sampled_planned_pages') or 0) for row in observed)
     used_pages = sum(int(row.get('used_prefetched_pages') or 0) for row in observed)
     unobserved_pages = sum(int(row.get('unobserved_planned_pages') or 0) for row in observed)
+    plans_by_source, observed_by_source = defaultdict(list), defaultdict(list)
+    for row in plans:
+        plans_by_source[str(row.get('profile_source') or 'unknown')].append(row)
+    for row in observed:
+        observed_by_source[str(row.get('profile_source') or 'unknown')].append(row)
+    profile_sources = {}
+    for source in sorted(set(plans_by_source) | set(observed_by_source)):
+        source_plans = plans_by_source[source]
+        source_observed = observed_by_source[source]
+        profile_sources[source] = {
+            'prefetch_plans': len(source_plans),
+            'nonempty_prefetch_plans': sum(
+                int(row.get('planned_pages') or 0) > 0 for row in source_plans),
+            'prefetch_observations': len(source_observed),
+            'sampled_planned_pages': sum(
+                int(row.get('sampled_planned_pages') or 0)
+                for row in source_observed),
+            'used_prefetched_pages': sum(
+                int(row.get('used_prefetched_pages') or 0)
+                for row in source_observed),
+            'sampled_prefetch_hit_rate': sampled_hit_rate(source_observed),
+        }
 
     same_previous = [row for row in access if row.get('same_key_history_available')]
     adjacent_same = [row for row in access if row.get('previous_window_same_key')]
@@ -168,6 +190,7 @@ def summarize(path, *, min_samples=3):
             'spatial_page_fraction': ratio(spatial_pages, planned_pages),
             'spatial_expansion_factor': ratio(planned_pages, private_hot_pages),
             'spatial_hit_attribution_available': False,
+            'by_profile_source': profile_sources,
         },
         'tools': keys,
         'measurement_limits': [
@@ -193,6 +216,7 @@ def markdown(summary):
     same = evidence['adjacent_same_key']
     different = evidence['adjacent_different_key']
     prefetch = summary['prefetch_evidence']
+    sources = prefetch['by_profile_source']
     lines = [
         '# Tool-specific snapshot access evidence', '',
         f"Access samples: {summary['scope']['access_samples']}; "
@@ -209,6 +233,12 @@ def markdown(summary):
         f"sampled planned pages were accessed ({percent(prefetch['sampled_prefetch_hit_rate'])}). "
         f"64 KiB block expansion added {prefetch['spatial_prefetch_pages']} pages "
         f"({percent(prefetch['spatial_page_fraction'])} of the plan).", '',
+        *(f"{source}: {row['used_prefetched_pages']} of "
+          f"{row['sampled_planned_pages']} sampled planned pages were accessed "
+          f"({percent(row['sampled_prefetch_hit_rate'])}) across "
+          f"{row['prefetch_observations']} observations."
+          for source, row in sources.items()),
+        '',
         '| Tool category | samples | accessed pages p50/p90 | same-key pairs | same-key coverage | cross-key pairs | cross-key coverage | private fraction | planned KiB p50 | sampled prefetch hit |',
         '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
     ]

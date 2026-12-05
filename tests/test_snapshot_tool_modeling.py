@@ -45,6 +45,16 @@ def test_tool_modeling_summary_separates_same_and_cross_key_reuse(tmp_path):
         'spatial_page_fraction': 15/16,
         'spatial_expansion_factor': 16,
         'spatial_hit_attribution_available': False,
+        'by_profile_source': {
+            'unknown': {
+                'prefetch_plans': 1,
+                'nonempty_prefetch_plans': 1,
+                'prefetch_observations': 1,
+                'sampled_planned_pages': 2,
+                'used_prefetched_pages': 1,
+                'sampled_prefetch_hit_rate': .5,
+            },
+        },
     }
     pytest = result['tools']['exec:pytest']
     assert pytest['private_hot_page_fraction'] == .5
