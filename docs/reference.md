@@ -583,11 +583,12 @@ Under `environment.resources.managed_snapshot`:
 
 `snapshot_compression` is `block-zstd`: independent checksummed 64 KiB Zstd-1
 blocks, raw blocks when compression saves no space, and explicit zero blocks.
-Original templates are never converted. After an owned object is durably written
-to SSD, the controller releases that object's clean write cache with targeted
-`POSIX_FADV_DONTNEED`; it never changes global cache limits. Later demand reads may
-remain in Linux page cache and are observed per object. Native restore writes private
-anonymous VM pages charged to compute-node running memory.
+Original templates are never converted. Disk-backed private objects require
+aligned `O_DIRECT` for packing, copying and restore; tmpfs tiers use ordinary
+memory-file I/O. After durable SSD publication the controller additionally issues
+targeted `POSIX_FADV_DONTNEED`, without changing global cache limits. Qualification
+checks COLD residency with `mincore` before and after restore. Native restore writes
+private anonymous VM pages charged to compute-node running memory.
 
 Checkpoint completes at durable native-lineage publication. Managed block encoding
 runs asynchronously on one background worker; the native codec controller still
@@ -637,7 +638,7 @@ through lineage and decodes them before resume.
 samples, interval/capacity skips, time-bounded samples, discards and failures. Sample
 coverage uses windows as its denominator, not overlapping Tool call count.
 `snapshot_storage_usage` separates shared/local allocated backing, SSD allocation,
-SSD page-cache residency, pinned subsets and workspace reservation. Pinned bytes
+unexpected SSD page-cache residency, pinned subsets and workspace reservation. Pinned bytes
 are subsets, not additional allocations. VM cgroup residency is separate. The
 shared peak includes managed shared storage and workspace; it does not include
 host cache outside the VM cgroup. Use physical NUMA free-memory samples when

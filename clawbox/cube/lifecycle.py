@@ -1905,6 +1905,9 @@ class CubeSandboxLifecycle:
                         **({"storage_domain": self.storage_domain} if self.storage_domain else {}),
                         refresh_placement=self.prepare_cgroup,
                     )
+                if (self.managed_snapshot_store is not None
+                        and hasattr(self.managed_snapshot_store, 'clear_prefetch')):
+                    self.managed_snapshot_store.clear_prefetch(self)
                 verified = None
                 if self.verify_cgroup is not None:
                     with self._measure_stage(stage_seconds, "verify_cgroup_s"):
@@ -2224,6 +2227,9 @@ class CubeSandboxLifecycle:
                     self._release_page_reclaim_files()
                     if self.numa_borrower is not None:
                         self.numa_borrower.release_destroyed(self.sandbox_id)
+                if (self.managed_snapshot_store is not None
+                        and hasattr(self.managed_snapshot_store, 'clear_prefetch')):
+                    self.managed_snapshot_store.clear_prefetch(self)
                 if self.snapshot_page_controller is not None:
                     self.snapshot_page_controller.release_vm(self)
                 # A staged Tool may be bound locally while Master still owns its

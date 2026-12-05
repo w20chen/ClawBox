@@ -168,11 +168,11 @@ is deducted from local admission budgets. Managed publication completes before
 raw staging pages are released. Stable source leases protect restore, relocation
 and cleanup; cleanup removes only experiment-owned data after VMs stop.
 
-SSD reads and checkpoint writes use ordinary buffered I/O. Linux may cache the
-compressed SSD bytes and original template pages. There is no additional decoded
-shared cache, global page-cache limit, or `drop_caches`. The purpose of the store
-is idle VM compression, explicit NUMA placement and lending shared capacity, not
-claiming faster SSD caching than Linux.
+Private COLD objects use aligned `O_DIRECT` reads, writes and copies. Their
+compressed bytes therefore remain on SSD instead of becoming an unbudgeted local
+DRAM tier. Explicit WARM tmpfs objects and original template mappings retain
+ordinary memory-file/page-cache behavior. There is no additional decoded shared
+cache, global page-cache limit, or `drop_caches`.
 
 Tool observation runs in bounded background tasks (one by default), tracking at
 most 4096 resident addresses per sample. Busy, late or stale samples are discarded
@@ -183,7 +183,8 @@ See [the guide](guide.md#managed-snapshot-placement-and-hot-pages) and
 [option reference](reference.md) for prerequisites and editable limits.
 
 Qualification checks original-template creation, multi-generation RAM witnesses,
-all snapshot tiers, live source pinning, private writes, and borrowing/return.
+all snapshot tiers, zero COLD file residency before and after restore, live source
+pinning, private writes, and borrowing/return.
 Small qualification alone does not establish Full1280 throughput or superiority
 to Linux page cache.
 

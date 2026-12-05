@@ -496,16 +496,13 @@ def test_far_deadline_uses_ssd_and_near_deadline_uses_shared_memory(store):
     assert near.tier.startswith('shared_')
 
 
-def test_cached_ssd_object_waits_for_cache_loss_before_promotion(store, monkeypatch):
+def test_page_cache_observation_does_not_replace_explicit_promotion(store, monkeypatch):
     import clawbox.cube.managed_snapshot as module
     service, disk, _ = store
     record = register(service, disk, data=os.urandom(1024**2))
     service.owners['vm'] = {record.object_id}
     service.update_next_use('vm', time.monotonic(), time.monotonic()+5, revision=1)
     monkeypatch.setattr(module, 'file_resident_bytes', lambda _: module.allocated(record.container))
-    service.rebalance()
-    assert record.tier == 'ssd'
-    monkeypatch.setattr(module, 'file_resident_bytes', lambda _: 0)
     service.rebalance()
     assert record.tier == 'shared_compressed'
 
@@ -536,6 +533,8 @@ def test_prefetch_selects_frequent_pages_with_exact_budget(store):
     service.prefetch(vm, 8192)
     hints = json.loads(Path(str(snapshot)+'.managed-hot.json').read_text())
     assert hints == [[65536,4096],[69632,4096]]
+    service.clear_prefetch(vm)
+    assert not Path(str(snapshot)+'.managed-hot.json').exists()
 
 
 def test_observed_shared_growth_reclaims_managed_objects(store):

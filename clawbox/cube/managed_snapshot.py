@@ -393,13 +393,10 @@ class SnapshotStore:
             delay if time.monotonic()-observed < 5 else 0)
 
     def _promotion_estimate(self, record):
-        """Return bytes and seconds relevant to an SSD-to-memory promotion."""
+        """Return transfer bytes and seconds for explicit tier promotion."""
         stored = allocated(record.container)
-        cached = min(stored, file_resident_bytes(record.container)) if record.tier == 'ssd' else 0
-        uncached = max(0, stored-cached)
-        return dict(stored=stored, cached=cached, uncached=uncached,
-                    copy_seconds=stored/self.reclaim_rate,
-                    saved_seconds=uncached/self.restore_rate)
+        return dict(stored=stored, copy_seconds=stored/self.reclaim_rate,
+                    saved_seconds=stored/self.restore_rate)
 
     def _promotion_due(self, record, deadline):
         estimate = self._promotion_estimate(record)
@@ -812,13 +809,6 @@ class SnapshotStore:
                 return False
             if deadline-time.monotonic() > self._cost(amount, record.data_bytes):
                 return False
-            if record.tier == 'ssd' and estimate['saved_seconds'] <= estimate['copy_seconds']:
-                self.emit(dict(event='snapshot_promotion_skipped', object_id=record.object_id,
-                               reason='ssd_page_cache', cached_bytes=estimate['cached'],
-                               uncached_bytes=estimate['uncached'],
-                               copy_seconds=estimate['copy_seconds'],
-                               expected_saved_seconds=estimate['saved_seconds']))
-                return False
             # Avoid displacing other snapshots for an object already in use.
             with (self.registry/(record.object_id+'.lease')).open('r+b') as lease:
                 try:
@@ -1007,6 +997,11 @@ class SnapshotStore:
         atomic_json(Path(path+'.managed-hot.json'), sorted(selected))
         self.emit(dict(event='snapshot_hot_prefetch_planned', sandbox_id=vm.sandbox_id,
                        hot_pages=len(hot), planned_bytes=loaded))
+
+    def clear_prefetch(self, vm):
+        path = vm._replica_memory_path
+        if path:
+            Path(path+'.managed-hot.json').unlink(missing_ok=True)
 
     def check(self):
         if self._lineage_error is not None:

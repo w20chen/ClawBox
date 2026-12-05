@@ -130,16 +130,29 @@ static int wait_for_foreground(void) {
     if(unlock)return fail("snapshot foreground unlock: %s",strerror(unlock));
     return 0;
 }
-static int buffered_fd(const char *path,int flags) {
+/* Snapshot objects in tmpfs are the explicitly budgeted memory tiers.  Every
+ * disk-backed private object bypasses the host page cache so COLD cannot turn
+ * into an unaccounted DRAM tier.  Open first because a new destination has no
+ * inode to inspect; Linux permits O_DIRECT to be enabled with F_SETFL. */
+static int tier_fd(const char *path,int flags) {
     int fd=open(path,flags|O_CLOEXEC|O_NOFOLLOW,0600);
     if(fd<0) return fail("open %s: %s",path,strerror(errno));
+    struct statfs fs;
+    if(fstatfs(fd,&fs)) {int error=errno;close(fd);errno=error;return fail("statfs %s: %s",path,strerror(errno));}
+    if(fs.f_type!=TMPFS_MAGIC) {
+        int current=fcntl(fd,F_GETFL);
+        if(current<0 || fcntl(fd,F_SETFL,current|O_DIRECT)) {
+            int error=errno;close(fd);errno=error;
+            return fail("O_DIRECT required for snapshot disk storage %s: %s",path,strerror(errno));
+        }
+    }
     return fd;
 }
 static int pack_file(const char *source,const char *destination,int compress,int repack,uint64_t limit) {
     int in=-1,out=-1,rc=-1; void *raw=NULL,*encoded=NULL,*metadata=NULL;
     struct entry *old_index=NULL; void *old_payload=NULL;
     struct stat stat; struct header h={0};
-    in=buffered_fd(source,O_RDONLY); if(in<0) goto done;
+    in=tier_fd(source,O_RDONLY); if(in<0) goto done;
     if(fstat(in,&stat) || !S_ISREG(stat.st_mode) || stat.st_size<=0 || stat.st_size%CB_STORE_ALIGN) {
         fail("snapshot input must be a nonempty 4 KiB aligned regular file");goto done;
     }
@@ -165,7 +178,7 @@ static int pack_file(const char *source,const char *destination,int compress,int
     if(!metadata||!raw||!encoded) {fail("snapshot pack allocation failed");goto done;}
     memset(metadata,0,h.data_offset);memcpy(metadata,&h,sizeof(h));
     struct entry *index=(struct entry *)((char *)metadata+CB_STORE_ALIGN);
-    out=buffered_fd(destination,O_RDWR|O_CREAT|O_EXCL);if(out<0) goto done;
+    out=tier_fd(destination,O_RDWR|O_CREAT|O_EXCL);if(out<0) goto done;
     uint64_t cursor=h.data_offset;
     memset(raw,0,CB_STORE_BLOCK);
     uint64_t zero_hash=checksum(raw,CB_STORE_BLOCK);
@@ -246,9 +259,9 @@ int cb_store_repack(const char *source,const char *destination,int compress) {
 int cb_store_copy(const char *source,const char *destination) {
     int in=-1,out=-1,rc=-1;void *bytes=buffer(1024*1024);struct stat st;
     if(!bytes)return fail("copy allocation failed");
-    in=buffered_fd(source,O_RDONLY);if(in<0)goto done;
+    in=tier_fd(source,O_RDONLY);if(in<0)goto done;
     if(fstat(in,&st)||st.st_size<=0||st.st_size%CB_STORE_ALIGN){fail("invalid packed file size");goto done;}
-    out=buffered_fd(destination,O_WRONLY|O_CREAT|O_EXCL);if(out<0)goto done;
+    out=tier_fd(destination,O_WRONLY|O_CREAT|O_EXCL);if(out<0)goto done;
     for(uint64_t offset=0;offset<(uint64_t)st.st_size;) {
         if(wait_for_foreground())goto done;
         size_t n=(uint64_t)st.st_size-offset;if(n>1024*1024)n=1024*1024;
@@ -267,7 +280,7 @@ done:
 void *cb_store_open(const char *container) {
     struct object *o=calloc(1,sizeof(*o));void *head=buffer(CB_STORE_ALIGN);
     if(!o||!head) {free(o);free(head);fail("snapshot open allocation failed");return NULL;}
-    o->source=buffered_fd(container,O_RDONLY);if(o->source<0)goto error;
+    o->source=tier_fd(container,O_RDONLY);if(o->source<0)goto error;
     if(read_full(o->source,head,CB_STORE_ALIGN,0))goto error;
     struct header h;memcpy(&h,head,sizeof(h));
     if(memcmp(h.magic,CB_MAGIC,8)||h.block_size!=CB_STORE_BLOCK||h.alignment!=CB_STORE_ALIGN
@@ -303,14 +316,17 @@ void cb_store_close(void *handle) {
 int cb_store_read(void *handle,uint64_t offset,uint64_t length,void *destination) {
     struct object *o=handle;
     if(!o||offset>o->size||length>o->size-offset)return fail("read outside snapshot");
-    unsigned char raw[CB_STORE_BLOCK],encoded[CB_STORE_BLOCK];
+    unsigned char raw[CB_STORE_BLOCK] __attribute__((aligned(CB_STORE_ALIGN)));
+    unsigned char encoded[CB_STORE_BLOCK] __attribute__((aligned(CB_STORE_ALIGN)));
     while(length) {
         uint64_t block=offset/CB_STORE_BLOCK,start=block*CB_STORE_BLOCK;
         struct entry *e=&o->index[block];
         size_t bytes=o->size-start;if(bytes>CB_STORE_BLOCK)bytes=CB_STORE_BLOCK;
         if(e->encoding==BLOCK_ZERO)memset(raw,0,bytes);
         else {
-            if(read_full(o->source,encoded,e->bytes,e->offset))return -1;
+            /* Disk descriptors use O_DIRECT.  Payload offsets and stored
+             * extents are 4 KiB aligned; decode only the logical byte count. */
+            if(read_full(o->source,encoded,aligned(e->bytes),e->offset))return -1;
             if(e->encoding==BLOCK_RAW)memcpy(raw,encoded,bytes);
             else {
                 size_t n=ZSTD_decompress(raw,sizeof(raw),encoded,e->bytes);

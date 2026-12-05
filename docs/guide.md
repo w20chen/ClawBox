@@ -863,9 +863,9 @@ can also reclaim eligible snapshot storage before committing its reservation.
 
 The VM restores selected hot ranges before execution and handles other misses in
 native code. Restored pages use local running-memory budgets. There is no Python
-page service or shared decoded-page cache. SSD reads remain buffered; Linux can
-cache compressed files and templates. Do not shrink global page cache or clear
-caches. The store adds idle compression, explicit placement and capacity lending;
+page service or shared decoded-page cache. Private COLD objects use aligned
+`O_DIRECT` I/O; original templates and ordinary files retain Linux page-cache
+sharing. The store adds idle compression, explicit placement and capacity lending;
 performance benefits still require measurement.
 
 Bounded background tasks observe Tool accesses. Busy, late and stale samples are
@@ -919,13 +919,15 @@ shared backing and workspace; it is a ledger/cgroup total, not a measurement of
 every host page on that NUMA node. Unrelated cache and kernel memory remain visible
 in NUMA physical free-memory observations.
 
-The controller calls targeted `POSIX_FADV_DONTNEED` after durably publishing an
-experiment-owned cold object, so checkpoint writes do not make the entire cold tier
-look warm. Demand reads may populate Linux page cache again. No global `drop_caches`
-or host-wide page-cache limit is used.
+Disk-backed private objects require `O_DIRECT` for native packing, relocation and
+restore. The controller also calls targeted `POSIX_FADV_DONTNEED` after durable
+publication to remove any pages introduced by external inspection. Qualification
+uses non-faulting `mincore` observations before and after a full VM restore and
+fails if COLD file data becomes resident. No global `drop_caches` or host-wide
+page-cache limit is used.
 
-Memory roots must be tmpfs and the cold root disk backed. Requires 4 KiB host
-pages, `CONFIG_IDLE_PAGE_TRACKING`, privileged pagemap/userfaultfd, libnuma/libzstd
+Memory roots must be tmpfs and the cold root disk backed with `O_DIRECT` support.
+Requires 4 KiB host pages, `CONFIG_IDLE_PAGE_TRACKING`, privileged pagemap/userfaultfd, libnuma/libzstd
 and explicit local/shared NUMA placement. Install the matching host library and
 versioned Shim through the existing build/install workflow, then run
 `experiment qualify` before launch. Guest templates, agents and timeouts remain

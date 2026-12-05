@@ -4,7 +4,8 @@
 #include <stddef.h>
 #define CB_STORE_BLOCK 65536U
 #define CB_STORE_ALIGN 4096U
-/* Immutable checksummed blocks, buffered SSD I/O, private anonymous restore. */
+/* Immutable checksummed blocks, direct disk I/O, private anonymous restore.
+   Explicit tmpfs tiers retain ordinary memory-file I/O. */
 int cb_store_pack(const char *, const char *, int);
 /* Returns 1 (and removes partial output) if allocated bytes exceed limit. */
 int cb_store_pack_limit(const char *, const char *, int, uint64_t);

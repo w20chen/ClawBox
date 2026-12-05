@@ -17,6 +17,7 @@ def library():
     lib.cb_store_error.restype=C.c_char_p
     for name in ('cb_store_pack','cb_store_repack'):
         getattr(lib,name).argtypes=[C.c_char_p,C.c_char_p,C.c_int]
+    lib.cb_store_copy.argtypes=[C.c_char_p,C.c_char_p]
     lib.cb_store_open.argtypes=[C.c_char_p];lib.cb_store_open.restype=C.c_void_p
     lib.cb_store_read.argtypes=[C.c_void_p,C.c_uint64,C.c_uint64,C.c_void_p]
     lib.cb_store_close.argtypes=[C.c_void_p]
@@ -32,6 +33,14 @@ def root():
     with tempfile.TemporaryDirectory(dir=os.environ['CLAWBOX_STORE_TEST_SSD']) as path:
         yield Path(path)
 
+@pytest.fixture
+def tmpfs_root():
+    root = Path(os.environ.get('CLAWBOX_STORE_TEST_TMPFS', '/dev/shm'))
+    if not root.is_dir():
+        pytest.skip('requires a tmpfs test directory')
+    with tempfile.TemporaryDirectory(dir=root) as path:
+        yield Path(path)
+
 def pack(lib,root,data,compressed=True,name='snapshot'):
     source,target=root/(name+'.raw'),root/(name+'.pack');source.write_bytes(data)
     assert lib.cb_store_pack(os.fsencode(source),os.fsencode(target),compressed)==0,lib.cb_store_error()
@@ -41,6 +50,44 @@ def read(lib,obj,offset,length):
     output=C.create_string_buffer(length)
     assert lib.cb_store_read(obj,offset,length,output)==0,lib.cb_store_error()
     return output.raw
+
+
+@pytest.mark.parametrize('compressed', [False, True])
+def test_disk_pack_copy_and_restore_bypass_page_cache(library, root, compressed):
+    from clawbox.cube.managed_snapshot import file_resident_bytes
+    lib = library
+    data = b'A'*65536 + bytes(65536) + os.urandom(65536) + b'tail'*1024
+    path = pack(lib, root, data, compressed)
+    assert file_resident_bytes(path) == 0
+    obj = lib.cb_store_open(os.fsencode(path)); assert obj, lib.cb_store_error()
+    try:
+        assert read(lib, obj, 0, len(data)) == data
+    finally:
+        lib.cb_store_close(obj)
+    assert file_resident_bytes(path) == 0
+
+    copied = root/'copied.pack'
+    assert lib.cb_store_copy(os.fsencode(path), os.fsencode(copied)) == 0, lib.cb_store_error()
+    assert file_resident_bytes(path) == file_resident_bytes(copied) == 0
+    other = lib.cb_store_open(os.fsencode(copied)); assert other, lib.cb_store_error()
+    try:
+        assert read(lib, other, 4096, len(data)-4096) == data[4096:]
+    finally:
+        lib.cb_store_close(other)
+    assert file_resident_bytes(copied) == 0
+
+
+def test_tmpfs_pack_and_restore_remains_memory_backed(library, tmpfs_root):
+    from clawbox.cube.managed_snapshot import file_resident_bytes
+    lib = library
+    data = os.urandom(65536)
+    path = pack(lib, tmpfs_root, data, compressed=False)
+    assert file_resident_bytes(path) > 0
+    obj = lib.cb_store_open(os.fsencode(path)); assert obj, lib.cb_store_error()
+    try:
+        assert read(lib, obj, 0, len(data)) == data
+    finally:
+        lib.cb_store_close(obj)
 
 
 def test_hot_prefetch_materializes_only_requested_pages(library, root):

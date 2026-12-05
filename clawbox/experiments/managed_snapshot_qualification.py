@@ -11,7 +11,7 @@ import uuid
 
 from clawbox.cube.client import CubeSandboxClient, OwnedSandboxJournal, Ownership
 from clawbox.cube.lifecycle import CubeSandboxLifecycle
-from clawbox.cube.managed_snapshot import SnapshotStore
+from clawbox.cube.managed_snapshot import SnapshotStore, file_resident_bytes
 from .snapshot_pool import WarmSnapshotPool
 
 
@@ -24,7 +24,7 @@ def probe(spec, artifact_root, node=None):
     from .base_cache import qualification_warm_bytes
     pool = WarmSnapshotPool(spec.resources.warm_memory_capacity_mib*1024**2,
         external_warm_bytes=qualification_warm_bytes(spec.resources))
-    events, proofs = [], []
+    events, proofs, cold_io_proofs = [], [], []
     def emit(event):
         events.append(event)
         with (artifact_root/'store-events.jsonl').open('a') as stream:
@@ -91,10 +91,32 @@ time.sleep(600)
                 for record in objects:
                     if not store.transition(record, tier):
                         raise RuntimeError(f'idle snapshot cannot enter qualification tier {tier}')
+                cached_before = None
+                if tier == 'ssd':
+                    cached_before = sum(file_resident_bytes(record.container)
+                                        for record in objects)
+                    if cached_before:
+                        raise RuntimeError(
+                            f'COLD snapshot write populated {cached_before} page-cache bytes; '
+                            'install the matching direct-I/O snapshot library')
                 vm.restore()
                 actual = digest('USR1')
                 if actual != expected:
                     raise RuntimeError(f'{role} generation {generation} RAM digest mismatch')
+                cached_after = None
+                if tier == 'ssd':
+                    cached_after = sum(file_resident_bytes(record.container)
+                                       for record in objects)
+                    if cached_after:
+                        raise RuntimeError(
+                            f'COLD snapshot restore populated {cached_after} page-cache bytes; '
+                            'install the matching direct-I/O snapshot library')
+                    cold_io_proofs.append(dict(
+                        role=role, generation=generation,
+                        object_count=len(objects),
+                        cached_bytes_before_restore=cached_before,
+                        cached_bytes_after_restore=cached_after,
+                    ))
                 cgroup = locate_cgroup(vm.sandbox_id, Path(spec.resources.local_memory_cgroup))
                 mappings = [store.registry/f'vm-{pid}.json'
                     for pid in (cgroup/'cgroup.procs').read_text().split()
@@ -131,11 +153,18 @@ time.sleep(600)
                 domain.close()
         except Exception as exc:
             failure = failure or exc
+    if failure is None and len(cold_io_proofs) != 2:
+        failure = RuntimeError(
+            f'expected Tool and Runtime COLD direct-I/O proofs; got {len(cold_io_proofs)}')
+    direct_io_verified = failure is None
     result = dict(required=True, passed=failure is None, mechanism='incremental-cow', storage='tiered',
         managed_store_verified=failure is None, incremental_delta_verified=failure is None,
-        cold_relocation_verified=failure is None, direct_cold_checkpoint_verified=failure is None,
+        cold_relocation_verified=failure is None,
+        direct_cold_checkpoint_verified=direct_io_verified,
+        cold_direct_io_verified=direct_io_verified,
         private_restore_verified=failure is None, original_template_path_verified=failure is None,
-        proofs=proofs, failure=str(failure) if failure else None)
+        cold_io_proofs=cold_io_proofs, proofs=proofs,
+        failure=str(failure) if failure else None)
     (artifact_root/'result.json').write_text(json.dumps(result, indent=2))
     if failure is not None:
         raise RuntimeError(f'managed snapshot qualification failed; inspect {artifact_root}/result.json') from failure
