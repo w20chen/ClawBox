@@ -1425,39 +1425,38 @@ a different simulated model are a workload prediction, not model accuracy or
 original-model performance evidence. Use a new bundle directory for changed
 inputs; repeat preparation with an existing output fails without overwriting it.
 
-Keep the GPU repository unmodified. Run the ClawBox-owned launcher from the
-ClawBox checkout (or use the installed `clawbox-serving-sim` command). It imports
-the original simulator application, adds ClawBox management routes, and attaches
-current-request process-identity metadata to chat responses. Native token timing,
-model outputs and per-session signals remain owned by the simulator. ARM dependency selection,
-tokenizer-cache reuse and `GLOO_SOCKET_IFNAME=lo` belong to this launcher;
-an explicit interface setting is preserved. No upstream source patch is applied.
+The simulator source is a ClawBox asset. A complete ClawBox checkout or install
+contains the `serving_sim` package, Continuum profile, ThunderAgent configuration
+and native build sources; no separate GPU repository checkout is used. Run the
+ClawBox-owned launcher from this checkout (or use the installed
+`clawbox-serving-sim` command). Source provenance and the ClawBox changes are
+listed in `docs/serving-sim-provenance.md`.
+
+The launcher adds ClawBox management routes and current-request process identity
+metadata. Native token timing, model outputs and per-session signals remain
+owned by the bundled simulator. ARM dependency selection, tokenizer-cache reuse
+and `GLOO_SOCKET_IFNAME=lo` belong to this launcher; an explicit interface
+setting is preserved.
 Reserve its actual CPU budget separately from experiment VM CPUs.
 `--cores` bounds real simulator CPUs; `--topology` selects simulated GPUs.
 
-For sim-release `ab16142d9835052d5966f3c19679ce6d22789004`, upgrade using a new
-GPU checkout and a separate simulator environment; retain the previous checkout,
-environment and run outputs. Clone on Linux to preserve native build scripts:
-
-This exact commit is required: startup rejects another revision or tracked
-source edits. The integration does not send CPU feedback to the GPU scheduler;
-model requests, GPU progress signals, response forecasts and ClawTune continue
-to operate. Changing the GitHub branch does not update existing host checkouts;
-set `sim_root` in a new baseline revision and qualify it.
+The bundled simulator asset is `9303d0acfab68138b6716e6e8fdb4a524b57b4d7`.
+It is based on the original `sim-release` revision
+`ab16142d9835052d5966f3c19679ce6d22789004` and includes the ClawBox scheduler
+work recorded in the provenance document. Updating ClawBox updates the source;
+run `setup` again when native assets change, retain the old environment and run
+outputs, and use a new run ID with fresh qualification.
 
 ```bash
-git clone --branch sim-release https://github.com/HCAHOI/agent-sched-bench-gpu.git /absolute/agent-sched-bench-gpu
-git -C /absolute/agent-sched-bench-gpu checkout --detach ab16142d9835052d5966f3c19679ce6d22789004
 export SIM_VENV=/absolute/simulator-venv
-python3 -m clawbox.integrations.serving_sim setup --sim-root /absolute/agent-sched-bench-gpu --cores 4
-python3 -m clawbox.integrations.serving_sim check --sim-root /absolute/agent-sched-bench-gpu --cores 4
+python3 -m clawbox.integrations.serving_sim setup --cores 4
+python3 -m clawbox.integrations.serving_sim check --cores 4
 ```
 
-Use your authorized Git transport for this repository. Setup builds the new
-Rust simulator extension and the native shims. Existing pinned tokenizer caches
-can be reused. Point the new experiment at this checkout/environment and use a
-new run ID with fresh qualification; the simulator upgrade alone needs no VM
-image rebuild, host apply or retraining.
+Setup builds the Rust simulator extension and native shims from ClawBox. Existing
+pinned tokenizer caches can be reused. Point the new experiment at this
+environment and use a new run ID with fresh qualification; the simulator update
+alone needs no VM image rebuild, host apply or retraining.
 
 This release changes the standard `8A` GPU topology: shared-prefix checkpoints
 are enabled by default. Record the new simulator revision and topology digest;
@@ -1491,7 +1490,6 @@ inference:
     serving_sim_diagnostic_detail: compact
     serving_sim_keepalive_expiry_seconds: 2.0
     serving_sim_launch:
-      sim_root: /absolute/agent-sched-bench-gpu
       venv: /absolute/simulator-venv
       trace_catalog: /absolute/gpu-bundle/catalog.json
       tokenizer_dir: /absolute/downloaded-tokenizer-snapshot
@@ -1500,6 +1498,7 @@ inference:
       cpu_affinity: [240, 241, 242, 243]
       cores: 4
       topology: 8A
+      scheduling_policy: native  # native, continuum, or thunderagent
       decode_time_scale: null
       tpot_ms: null
       cluster_count: 1
@@ -1509,6 +1508,24 @@ inference:
       startup_timeout_seconds: 180
       shutdown_timeout_seconds: 720
 ```
+
+Use three separate runs with otherwise identical baselines and
+`scheduling_policy` set to `native`, `continuum`, and `thunderagent`.
+Continuum automatically uses the
+bundled qwen36-r2 prefill profile; ThunderAgent automatically uses the bundled
+Dynamo policy and 1,800-second soft affinity. Do not combine these comparisons
+with CPU-refill controls. ClawBox publishes protocol-1 scheduler events for turn
+start, Tool start/finish, available Tool-duration forecasts, and program
+finish/cancellation. Revisions are monotonic per Session, and both the CPU
+observation log and GPU `scheduler-signals.jsonl` retain the exchange.
+Every model request also carries the causal fields the policies actually need:
+`program_id`, `turn_id`, the final-turn bit, and the Tool names recovered from
+the recorded response. Continuum consumes those fields for program ordering and
+Tool-boundary KV retention; ThunderAgent consumes program/final-turn identity in
+its Dynamo classifier. A terminal collaboration event releases retained program
+state. Tool lifecycle and forecast events are validated and audited for all
+three arms, but they do not currently change either paper policy's ordering;
+the native arm receives the same events and ignores them as a fair control.
 
 Leave both speed fields `null` for calibrated timing. To study a different GPU
 decode speed explicitly, set **one** field: `decode_time_scale: 2.0` multiplies
@@ -1554,7 +1571,7 @@ default or existing frozen experiments:
 ```yaml
     base_url: http://127.0.0.1:18096
     serving_sim_launch:
-      # Keep the path/cache fields from the managed example above.
+      # Keep the environment/catalog/cache fields from the managed example above.
       cpu_affinity: [240, 241, 242, 243, 244, 245, 246, 247]
       cores: 8
       topology: 8A
@@ -1565,11 +1582,15 @@ default or existing frozen experiments:
       startup_timeout_seconds: 600
 ```
 
-On kunpeng, the current default baseline and matching workload are
-`configs/experiments/full1280/kunpeng/baseline.yaml`
-and `workload.yaml` in the same directory. Use these as `--baseline` and
-`--workload` in the preparation workflow above, retain the creation standard,
-and use a new run ID. `launch` qualifies the changed inputs before running;
+On kunpeng, the three scheduler-comparison baselines are
+`baseline-scheduler-native.yaml`, `baseline-scheduler-continuum.yaml`, and
+`baseline-scheduler-thunderagent.yaml` under
+`configs/experiments/full1280/kunpeng/`; all use `workload.yaml` in the same
+directory. They differ only in the baseline name and `scheduling_policy`.
+Use one baseline per run, retain the creation standard, and use a new run ID
+for every policy. The older `baseline.yaml` and its manifest are retained as
+historical inputs and still record their external `sim_root`; new runs use the
+bundled baselines. `launch` qualifies the changed inputs before running;
 configuration validation alone does not qualify the 16-engine baseline.
 This selects main's retained collector templates and synchronous KB. Python
 preload and authenticated SSH reuse remain enabled. Native-client and HTTP-pool
@@ -1681,14 +1702,15 @@ in the new experiment's `environment.runtime`, and qualify it again.
 Preserve the old templates and case-specific Tool mappings. This update needs
 no Tool rebuild or ClawTune retraining; live inference keeps its context guards.
 
-The following commands describe that external-service alternative:
+The following commands describe the manual-service alternative using the same
+bundled source:
 
 ```bash
 export SIM_VENV=/absolute/simulator-venv
-python3 -m clawbox.integrations.serving_sim setup --sim-root /absolute/agent-sched-bench-gpu --cores 4
-python3 -m clawbox.integrations.serving_sim check --sim-root /absolute/agent-sched-bench-gpu --cores 4
-python3 -m clawbox.integrations.serving_sim smoke --sim-root /absolute/agent-sched-bench-gpu --cores 4 --out /absolute/native-smoke
-python3 -m clawbox.integrations.serving_sim serve --sim-root /absolute/agent-sched-bench-gpu \
+python3 -m clawbox.integrations.serving_sim setup --cores 4
+python3 -m clawbox.integrations.serving_sim check --cores 4
+python3 -m clawbox.integrations.serving_sim smoke --cores 4 --out /absolute/native-smoke
+python3 -m clawbox.integrations.serving_sim serve --scheduling-policy native \
   --cores 4 --topology 8A --trace-catalog /absolute/gpu-bundle/catalog.json \
   --k 1 --port 8000 --out /absolute/gpu-qualification
 ```

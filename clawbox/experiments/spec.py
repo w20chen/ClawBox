@@ -144,7 +144,6 @@ class AgentSpec(StrictFrozenModel):
 
 
 class ServingSimLaunchSpec(StrictFrozenModel):
-    sim_root: str
     venv: str
     trace_catalog: str
     cpu_affinity: tuple[Annotated[int, Field(ge=0, strict=True)], ...] = Field(min_length=1)
@@ -156,6 +155,7 @@ class ServingSimLaunchSpec(StrictFrozenModel):
     forecast_window_seconds: float = Field(default=5., gt=0, allow_inf_nan=False, strict=True)
     forecast_validity_seconds: float = Field(default=2., gt=0, allow_inf_nan=False, strict=True)
     cluster_count: int = Field(default=1, ge=1, strict=True)
+    scheduling_policy: Literal['native', 'continuum', 'thunderagent'] = 'native'
     routing: Literal['sticky_balanced_by_case'] = 'sticky_balanced_by_case'
     persistence: Literal['native', 'final'] = 'final'
     nofile: int = Field(default=65536, gt=0, strict=True)
@@ -170,7 +170,7 @@ class ServingSimLaunchSpec(StrictFrozenModel):
             raise ValueError('forecast interval must be below forecast validity')
         if self.decode_time_scale is not None and self.tpot_ms is not None:
             raise ValueError('decode_time_scale and tpot_ms are mutually exclusive')
-        for name in ('sim_root', 'venv', 'trace_catalog', 'tokenizer_dir', 'cache_dir', 'hf_hub_cache'):
+        for name in ('venv', 'trace_catalog', 'tokenizer_dir', 'cache_dir', 'hf_hub_cache'):
             value = getattr(self, name)
             if value is not None and not PurePosixPath(value).is_absolute():
                 raise ValueError(f'serving_sim_launch.{name} must be an absolute Linux path')

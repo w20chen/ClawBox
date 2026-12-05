@@ -1,4 +1,4 @@
-"""Run with the unmodified simulator checkout on PYTHONPATH."""
+"""Exercise the ClawBox adapter around the bundled simulator package."""
 import asyncio
 import json
 from types import SimpleNamespace as NS
@@ -153,7 +153,8 @@ def app():
     result = FastAPI()
     feed = sd.attach_routes(result, ['key'])
     result.state.feed = feed
-    result.state.service = NS(feed=feed, cfg={'topology': {'cards': []}},
+    result.state.service = NS(feed=feed, cfg={'topology': {'cards': []},
+        'scheduling_policy': 'native', 'policy': {'name': 'native'}},
         clawbox_forecast={}, running=True, driver=NS(done=lambda: False), registry=NS(requests={}),
         refs=NS(traces={'trace': ()}), clock=NS(v0=0., k=1.), epoch0=100., trace_prompts=None)
     return attach_management(result, input_digest='catalog')

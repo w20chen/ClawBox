@@ -1,0 +1,239 @@
+{
+  "schema_version": 1,
+  "measurement": "prefill_recompute_cost",
+  "model": "Qwen/Qwen3.6-27B-FP8",
+  "measured_on": "simulator",
+  "stack": "qwen36-r2",
+  "runtime_binding": {
+    "model": "Qwen/Qwen3.6-27B-FP8",
+    "model_dtype": "bfloat16",
+    "kv_cache_dtype": "fp8_e4m3",
+    "tensor_parallel_size": 1,
+    "gpu": {
+      "name": "qwen36-r2 simulated card (no GPU execution)",
+      "memory_mib": 54635,
+      "count": 1
+    },
+    "kv_layout": {
+      "num_hidden_layers": 64,
+      "num_key_value_heads": 4,
+      "head_dim": 256,
+      "dtype": "fp8_e4m3",
+      "dtype_size": 1,
+      "bytes_per_token_per_gpu": 131072
+    }
+  },
+  "kv_cache_dtype": "fp8",
+  "quantization": "fp8",
+  "max_model_len": 262145,
+  "kv_layout": {
+    "num_hidden_layers": 64,
+    "num_key_value_heads": 4,
+    "head_dim": 256,
+    "dtype": "fp8_e4m3",
+    "dtype_size": 1,
+    "bytes_per_token": 131072
+  },
+  "device": {
+    "device": "qwen36-r2 simulated card (no GPU execution)",
+    "execution": "CPU native vLLM scheduler; virtual calibrated GPU time"
+  },
+  "engine_settings": {
+    "model": "Qwen/Qwen3.6-27B-FP8",
+    "dtype": "auto",
+    "quantization": "fp8",
+    "kv_cache_dtype": "fp8",
+    "max_model_len": 262145,
+    "enable_prefix_caching": false,
+    "enable_chunked_prefill": true,
+    "max_num_batched_tokens": 16384,
+    "scheduling_policy": "fcfs",
+    "enforce_eager": false,
+    "gpu_memory_utilization": 0.9,
+    "seed": 0,
+    "block_size": 1568,
+    "hf_overrides": null,
+    "mamba_cache_mode": "none"
+  },
+  "points": [
+    {
+      "context_tokens": 8,
+      "prefill_ms_median": 35.097496196710736,
+      "prefill_ms_min": 35.09749619671071,
+      "prefill_ms_max": 35.097496196710765,
+      "ms_per_token": 4.387187024588842,
+      "repeats": 10
+    },
+    {
+      "context_tokens": 512,
+      "prefill_ms_median": 64.569666761777,
+      "prefill_ms_min": 64.56966676177689,
+      "prefill_ms_max": 64.569666761777,
+      "ms_per_token": 0.1261126303940957,
+      "repeats": 10
+    },
+    {
+      "context_tokens": 1024,
+      "prefill_ms_median": 107.51225741697246,
+      "prefill_ms_min": 107.51225741697246,
+      "prefill_ms_max": 107.51225741697267,
+      "ms_per_token": 0.10499243888376217,
+      "repeats": 10
+    },
+    {
+      "context_tokens": 2048,
+      "prefill_ms_median": 199.78446222535774,
+      "prefill_ms_min": 199.7844622253573,
+      "prefill_ms_max": 199.78446222535774,
+      "ms_per_token": 0.09755100694597546,
+      "repeats": 10
+    },
+    {
+      "context_tokens": 4096,
+      "prefill_ms_median": 381.05514941143605,
+      "prefill_ms_min": 381.05514941143605,
+      "prefill_ms_max": 381.0551494114369,
+      "ms_per_token": 0.09303104233677638,
+      "repeats": 10
+    },
+    {
+      "context_tokens": 8192,
+      "prefill_ms_median": 822.5366779107501,
+      "prefill_ms_min": 822.5366779107493,
+      "prefill_ms_max": 822.536677910751,
+      "ms_per_token": 0.10040730931527711,
+      "repeats": 10
+    },
+    {
+      "context_tokens": 16384,
+      "prefill_ms_median": 1707.6985358736606,
+      "prefill_ms_min": 1707.6985358736572,
+      "prefill_ms_max": 1707.6985358736606,
+      "ms_per_token": 0.1042296469649451,
+      "repeats": 10
+    },
+    {
+      "context_tokens": 32768,
+      "prefill_ms_median": 3888.713679179759,
+      "prefill_ms_min": 3888.713679179759,
+      "prefill_ms_max": 3888.713679179759,
+      "ms_per_token": 0.11867412351012448,
+      "repeats": 10
+    },
+    {
+      "context_tokens": 65536,
+      "prefill_ms_median": 9666.726517091603,
+      "prefill_ms_min": 9666.726517091603,
+      "prefill_ms_max": 9666.726517091618,
+      "ms_per_token": 0.14750254084917608,
+      "repeats": 10
+    },
+    {
+      "context_tokens": 98304,
+      "prefill_ms_median": 17330.19097446953,
+      "prefill_ms_min": 17330.19097446953,
+      "prefill_ms_max": 17330.190974469617,
+      "ms_per_token": 0.17629181899484792,
+      "repeats": 10
+    },
+    {
+      "context_tokens": 131072,
+      "prefill_ms_median": 26883.025549035097,
+      "prefill_ms_min": 26883.02554903504,
+      "prefill_ms_max": 26883.025549035097,
+      "ms_per_token": 0.2051012081072624,
+      "repeats": 10
+    },
+    {
+      "context_tokens": 196608,
+      "prefill_ms_median": 51660.836683378424,
+      "prefill_ms_min": 51660.83668337819,
+      "prefill_ms_max": 51660.836683378424,
+      "ms_per_token": 0.26276060324797784,
+      "repeats": 10
+    },
+    {
+      "context_tokens": 262144,
+      "prefill_ms_median": 84009.83584087976,
+      "prefill_ms_min": 84009.83584087908,
+      "prefill_ms_max": 84009.83584087976,
+      "ms_per_token": 0.32047209106780916,
+      "repeats": 10
+    }
+  ],
+  "vocab_size": 248320,
+  "linear_fit": {
+    "slope_ms_per_token": 0.29205556727053267,
+    "intercept_ms": -3257.472400945015,
+    "r_squared": 0.9562464546360535,
+    "note": "adopt slope_ms_per_token as the P2 recompute rate; prefill is super-linear so a linear rate under-charges long context"
+  },
+  "quadratic_fit": {
+    "coefficients": [
+      8.808195519739149e-07,
+      0.08950901184936265,
+      16.251525576565886
+    ],
+    "coefficient_order": [
+      "context_tokens^2",
+      "context_tokens",
+      "intercept"
+    ],
+    "r_squared": 0.9999998722657187,
+    "note": "Continuum online prefill-reload estimator"
+  },
+  "overhead_floor_ms": 35.097496196710736,
+  "min_context_tokens": 8,
+  "notes": [
+    "profile engine max_model_len = last point + 1 for the one output token, as in the Qwen3-32B profile.",
+    "No GPU measurements: deterministic virtual time from frozen qwen36-r2.",
+    "Native prefill timing is first_token - first_sched, as in DualMap simulated-card calibration; no HTTP return cost.",
+    "Prefix caching off uses native Mamba none; formal serving uses prefix caching and Mamba align.",
+    "runtime_binding.kv_layout is legacy validator HF geometry, not physical hybrid KV bytes/token; full-attention KV uses 16/64 layers and GDN state is separate. gpu.memory_mib is the simulated HBM cache budget."
+  ],
+  "simulated_card": {
+    "role": "A",
+    "model": "Qwen/Qwen3.6-27B-FP8",
+    "engine_version": "0.31.0",
+    "kv_dtype": "fp8",
+    "block": 411043360,
+    "kv_bytes_per_token": 32768,
+    "max_model_len": 262145,
+    "max_num_batched_tokens": 16384,
+    "max_num_seqs": 1024,
+    "hbm_blocks": 1115,
+    "tier_blocks": 0,
+    "nixl": false,
+    "overlays": [],
+    "kv_pool": null,
+    "cache_layout": "hybrid",
+    "model_revision": "e89b16ebf1988b3d6befa7de50abc2d76f26eb09",
+    "hbm_bytes": 57288949760,
+    "cpu_tier_bytes": 0,
+    "physical_layout": "LBHNC",
+    "scheduler_block": 411043360
+  },
+  "max_rss_kib": 1218360,
+  "native_cache_groups": [
+    {
+      "kind": "MambaSpec",
+      "block_size": 262145,
+      "mamba_cache_mode": "none"
+    },
+    {
+      "kind": "MambaSpec",
+      "block_size": 262145,
+      "mamba_cache_mode": "none"
+    },
+    {
+      "kind": "MambaSpec",
+      "block_size": 262145,
+      "mamba_cache_mode": "none"
+    },
+    {
+      "kind": "FullAttentionSpec",
+      "block_size": 1568,
+      "mamba_cache_mode": null
+    }
+  ]
+}

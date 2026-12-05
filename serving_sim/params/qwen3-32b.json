@@ -1,0 +1,203 @@
+{
+  "transfer": {
+    "nixl_post": {
+      "a_s": 0.003394,
+      "b_s_per_descriptor": 6.406e-06,
+      "form": "a_s + b_s_per_descriptor * contiguous_layer_descriptors",
+      "source": "Measured/fitted hardware timing or capacity; numerical values and statistic are retained.",
+      "check": "Measured/fitted hardware timing or capacity; numerical values and statistic are retained.",
+      "date": "2026-10-11"
+    },
+    "nixl_rate": {
+      "bytes_per_s": 34700000000.0,
+      "form": "rate of one NIXL READ of one P:D pair alone (links.xfer: lat + bytes / rate; links.xfer serializes each card's copies and models no contention between pairs, so the rate is a pair's alone, not the ~26 GB/s per card measured with all 16 pairs copying at once): the equal-weight mean of a same-socket and a cross-socket pair, as the stage-2 GPU order pairs them half and half",
+      "source": "Measured/fitted hardware timing or capacity; numerical values and statistic are retained.",
+      "date": "2026-10-11"
+    }
+  },
+  "engine_loop": {
+    "empty_step_ms": {
+      "ms": 0.76,
+      "form": "engine-thread period of an empty step (0 scheduled tokens: everything waits for KV, or every request's last token is in flight), charged by engine_real.RealEngine on an empty batch",
+      "source": "Measured/fitted hardware timing or capacity; numerical values and statistic are retained.",
+      "date": "2026-10-11"
+    }
+  },
+  "stack_id": "qwen3-32b",
+  "status": "fitted",
+  "status_note": "Timing constants are fitted; validation scope and failures are recorded separately.",
+  "stack": {
+    "engine": "vllm",
+    "engine_version": "0.28.0",
+    "engine_fork": "upstream vLLM 0.28.0",
+    "model": "Qwen/Qwen3-32B-FP8",
+    "dense": true,
+    "card": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "kv_dtype": "fp8",
+    "block_size": 64,
+    "kv_bytes_per_token": 131072,
+    "max_num_batched_tokens": 16384,
+    "max_num_seqs": 1024,
+    "max_model_len": 131072,
+    "async_scheduling": true,
+    "attention_backend": "FLASHINFER",
+    "cuda_graphs": true,
+    "connector": "Measured/fitted hardware timing or capacity; numerical values and statistic are retained.",
+    "connector_layout": null,
+    "sm_count": 188,
+    "num_kv_heads": 8
+  },
+  "memory": {
+    "hbm_blocks": 6265
+  },
+  "step": {
+    "selected": "e3_fluid_split",
+    "selection_reason": "Use the calibrated step-cost form named by selected.",
+    "models": {
+      "e3_fluid_split": {
+        "form": "e3",
+        "xqa_sms": 188,
+        "xqa_kv_heads": 8,
+        "decode_graph_sizes": [
+          1,
+          2,
+          4,
+          8,
+          16,
+          24,
+          32,
+          40,
+          48,
+          56,
+          64,
+          72,
+          80,
+          88,
+          96,
+          104,
+          112,
+          120,
+          128,
+          136,
+          144,
+          152,
+          160,
+          168,
+          176,
+          184,
+          192,
+          200,
+          208,
+          216,
+          224,
+          232,
+          240,
+          248,
+          256,
+          272,
+          288,
+          304,
+          320,
+          336,
+          352,
+          368,
+          384,
+          400,
+          416,
+          432,
+          448,
+          464,
+          480,
+          496,
+          512
+        ],
+        "kv_combine": "fluid",
+        "d0": 25.344673865308202,
+        "c_req": 0.05372808765395665,
+        "k_ctx": 0.09083282207911635,
+        "k_tail": 0.5813300613063447,
+        "m_short_p0": 4096.0,
+        "m0": 17.01277931443788,
+        "m_tok": 0.08704121499609738,
+        "m_attn": 5.993235505304167,
+        "m_short": 3.0731115037180636,
+        "m_attn_self": 3.6202797560380318,
+        "step_noise_dec": 0.038808111986657436,
+        "step_noise_pf": 0.08350012956383221,
+        "idle_start_ms": 9.957685605617957,
+        "idle_start_per_request_ms": 0.9537624701267047,
+        "async_pickup": true
+      }
+    }
+  },
+  "tier": {
+    "tier_store_rate": 56974279387.66643,
+    "tier_store_lat_s": -1.1293902756355738e-05,
+    "tier_load_rate": 45382466975.95421,
+    "tier_load_lat_s": 0.0006331913407351538
+  },
+  "frontend": {
+    "frontend_s": 0.010441425828236782,
+    "frontend_s_per_ktok": 0.00025676265121953533,
+    "frontend_return_s": 0.005304176475298561,
+    "frontend_return_s_per_ktok": 5.326659002054501e-05
+  },
+  "client": {
+    "client_return_s": 0.028,
+    "client_call_overhead_s": 0.001
+  },
+  "validation": {
+    "hardware": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "cost_engine": "vLLM 0.28.0",
+    "date": "2026-10-11",
+    "profile_kind": "single-card scheduled-step composition profiles",
+    "statistic": "leave-one-profile-level-out median absolute step error",
+    "profile_level_checks": [
+      {
+        "decode_steps": 0,
+        "prefill_steps": 523,
+        "decode_median_abs_error": null,
+        "prefill_median_abs_error": 0.026805146372861667
+      },
+      {
+        "decode_steps": 6239,
+        "prefill_steps": 921,
+        "decode_median_abs_error": 0.012020789353411294,
+        "prefill_median_abs_error": 0.03218204334196026
+      },
+      {
+        "decode_steps": 23540,
+        "prefill_steps": 399,
+        "decode_median_abs_error": 0.018969441493010823,
+        "prefill_median_abs_error": 0.028742941618276945
+      },
+      {
+        "decode_steps": 8187,
+        "prefill_steps": 0,
+        "decode_median_abs_error": 0.022612084665944724,
+        "prefill_median_abs_error": null
+      },
+      {
+        "decode_steps": 15511,
+        "prefill_steps": 1951,
+        "decode_median_abs_error": 0.01733867958636835,
+        "prefill_median_abs_error": 0.016474023689102002
+      },
+      {
+        "decode_steps": 38249,
+        "prefill_steps": 6199,
+        "decode_median_abs_error": 0.009358958854003549,
+        "prefill_median_abs_error": 0.01613208510915577
+      }
+    ],
+    "independent_end_to_end_validation": false
+  },
+  "provenance": {
+    "hardware": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "cost_engine": "vLLM 0.28.0",
+    "profile_date": "2026-10-11",
+    "step_profile_kind": "scheduled-step composition profiles",
+    "capacity_statistic": "native startup GPU KV byte/block capacity",
+    "transfer_statistic": "physical bytes per transfer time; posting time by contiguous descriptor count"
+  }
+}

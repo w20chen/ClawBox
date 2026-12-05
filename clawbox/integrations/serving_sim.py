@@ -1,4 +1,4 @@
-"""Set up and launch the external GPU simulator without editing its source."""
+"""Set up and launch the GPU simulator bundled with ClawBox."""
 from __future__ import annotations
 
 import argparse
@@ -43,16 +43,16 @@ def setup(args, python: Path):
     if not python.exists():
         run(['uv', 'venv', '--python', '3.12', args.venv])
     lock = (Path(__file__).with_name('serving_sim_requirements_aarch64.lock')
-            if platform.machine() == 'aarch64' else args.sim_root/'serving_sim/requirements.lock')
+            if platform.machine() == 'aarch64' else args.asset_root/'serving_sim/requirements.lock')
     run(['uv', 'pip', 'sync', '--python', python, '--require-hashes', lock])
     child = [python, '-m', 'clawbox.integrations.serving_sim', '_metadata',
-             '--sim-root', args.sim_root, '--venv', args.venv, '--cores', args.cores]
+             '--venv', args.venv, '--cores', args.cores]
     env = dict(os.environ, BUILD_JOBS=str(min(args.cores, 6)), JOBS=str(min(args.cores, 6)),
                PYO3_PYTHON=str(python), SIM_BUILD_CORES=str(args.cores),
                SIM_CPUSET=','.join(map(str, sorted(os.sched_getaffinity(0)))))
-    run(['bash', args.sim_root/'serving_sim/native/build.sh'], env=env)
+    run(['bash', args.asset_root/'serving_sim/native/build.sh'], env=env)
     run(child)
-    run(['bash', args.sim_root/'serving_sim/routers/dynamo_shim_d66/build.sh'], env=env)
+    run(['bash', args.asset_root/'serving_sim/routers/dynamo_shim_d66/build.sh'], env=env)
     source = Path(os.environ.get('MOONCAKE_SRC', Path.home()/'.cache/agent-sched-bench/mooncake-v0.3.13.post1')).expanduser()
     if not source.exists():
         source.parent.mkdir(parents=True, exist_ok=True)
@@ -64,7 +64,7 @@ def setup(args, python: Path):
     run(['git', '-C', source, 'diff', '--quiet', 'HEAD', '--'])
     run(['git', '-C', source, 'submodule', 'update', '--init', '--recursive'])
     env['MOONCAKE_SRC'] = str(source)
-    run(['bash', args.sim_root/'serving_sim/engine/kv_pool/mooncake_shim/build.sh'], env=env)
+    run(['bash', args.asset_root/'serving_sim/engine/kv_pool/mooncake_shim/build.sh'], env=env)
     child[3] = '_check'
     run(child)
 
@@ -72,7 +72,6 @@ def setup(args, python: Path):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=['setup', 'check', 'smoke', 'serve', '_check', '_metadata'])
-    parser.add_argument('--sim-root', required=True, type=Path, help='unmodified GPU simulator checkout')
     parser.add_argument('--venv', type=Path, default=Path(os.environ.get('SIM_VENV',
                         Path.home()/'.cache/clawbox/serving-sim/venv')), help='isolated simulator environment; reused if present')
     parser.add_argument('--cores', type=int, default=4, help='real allowed logical CPUs (default: 4)')
@@ -80,6 +79,8 @@ def main(argv=None):
     parser.add_argument('--diagnostic-interval-seconds', type=float, default=1.,
                         help='process and event-loop sample interval in seconds (default: 1)')
     parser.add_argument('--topology', default='8A')
+    parser.add_argument('--scheduling-policy', choices=['native', 'continuum', 'thunderagent'],
+                        default='native', help='GPU scheduling arm (default: native)')
     speed = parser.add_mutually_exclusive_group()
     speed.add_argument('--decode-time-scale', type=float,
                        help='positive finite decode-time multiplier; non-physical, default: calibrated timing')
@@ -122,15 +123,17 @@ def main(argv=None):
         if hard != resource.RLIM_INFINITY and args.nofile > hard:
             raise ValueError(f'NOFILE hard limit {hard} is below {args.nofile}; raise LimitNOFILE or ulimit -Hn before launch')
         resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, args.nofile), hard))
-        args.sim_root = args.sim_root.expanduser().resolve()
+        from .serving_sim_source import (
+            bundled_continuum_profile, bundled_simulator_root, verify_simulator_source,
+        )
+        args.asset_root = bundled_simulator_root()
         args.venv = args.venv.expanduser().resolve()
-        if not (args.sim_root/'serving_sim/setup.py').is_file():
-            raise ValueError('--sim-root must point to the GPU simulator checkout')
-        from .serving_sim_source import verify_simulator_source
-        verify_simulator_source(args.sim_root)
-        sys.path.insert(0, str(args.sim_root))
+        verify_simulator_source()
+        if args.command != 'serve' and args.scheduling_policy != 'native':
+            raise ValueError('--scheduling-policy applies to serve only')
+        sys.path.insert(0, str(args.asset_root))
         os.environ['PYTHONPATH'] = os.pathsep.join([str(Path(__file__).resolve().parents[2]),
-                                                   str(args.sim_root), os.environ.get('PYTHONPATH', '')])
+                                                   str(args.asset_root), os.environ.get('PYTHONPATH', '')])
         os.environ.update(PYTHONHASHSEED='0', CUDA_VISIBLE_DEVICES='', OMP_NUM_THREADS='1',
                           OPENBLAS_NUM_THREADS='1', TOKENIZERS_PARALLELISM='false', SIM_VENV=str(args.venv))
         os.environ.setdefault('GLOO_SOCKET_IFNAME', 'lo')
@@ -181,6 +184,9 @@ def main(argv=None):
                              forecast_validity_seconds=args.forecast_validity_seconds,
                              v0=args.v0, k=args.k, tokenizer_dir=args.tokenizer_dir,
                              decode_time_scale=args.decode_time_scale, tpot_ms=args.tpot_ms,
+                             scheduling_policy=args.scheduling_policy,
+                             continuum_profile=(bundled_continuum_profile()
+                                                if args.scheduling_policy == 'continuum' else None),
                              api_keys=[key] if key else None)
             uvicorn.run(app, host=args.host, port=args.port,
                         ssl_keyfile=args.ssl_keyfile, ssl_certfile=args.ssl_certfile)

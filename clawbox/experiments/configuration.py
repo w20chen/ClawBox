@@ -102,7 +102,7 @@ def resolved_documents(baseline_path: Path, workload_path: Path) -> tuple[dict, 
         if inference.get(key):
             inference[key] = _file(inference[key], baseline_root)
     launch = inference.get('serving_sim_launch') or {}
-    for key in ('sim_root', 'venv', 'trace_catalog', 'tokenizer_dir', 'cache_dir', 'hf_hub_cache'):
+    for key in ('venv', 'trace_catalog', 'tokenizer_dir', 'cache_dir', 'hf_hub_cache'):
         if launch.get(key):
             launch[key] = _file(launch[key], baseline_root)
     placement = baseline['execution'].get('tool_placement')

@@ -4385,9 +4385,79 @@ class ExperimentWorker:
                     "runtime_agent_pid_before_pause": agent_pid_before,
                 })
 
+            scheduler_signal_lock = Lock()
+            scheduler_turn = 0
+            scheduler_tool_sequence = 0
+            scheduler_tools: dict[str, tuple[int, int, str]] = {}
+            scheduler_tool_events: set[tuple[str, str]] = set()
+            scheduler_terminal = False
+
+            def publish_scheduler_signal(event: str, **fields: Any) -> dict[str, Any] | None:
+                if arm.inference.backend.value != 'serving_sim':
+                    return None
+                result = self.serving_sim.scheduler_signal(
+                    trace_id=simulator_binding['trace_id'], program_id=session_id,
+                    event=event, **fields,
+                )
+                events.write({
+                    'event': 'gpu_scheduler_signal', 'session_id': session_id,
+                    'signal': event, 'revision': result['revision'],
+                    **{name: value for name, value in fields.items()
+                       if name in {'turn_id', 'tool_call_id', 'tool_names',
+                                   'remaining_s', 'valid_for_s', 'completed'}},
+                })
+                return result
+
+            def scheduler_tool_identity(execution_id: str, tool_name: str) -> tuple[int, int, str]:
+                nonlocal scheduler_tool_sequence
+                with scheduler_signal_lock:
+                    identity = scheduler_tools.get(execution_id)
+                    if identity is None:
+                        scheduler_tool_sequence += 1
+                        identity = (max(1, scheduler_turn), scheduler_tool_sequence, tool_name)
+                        scheduler_tools[execution_id] = identity
+                    return identity
+
+            def publish_scheduler_tool_event(execution_id: str, event: str) -> None:
+                nonlocal scheduler_tool_sequence
+                with scheduler_signal_lock:
+                    marker = (execution_id, event)
+                    if marker in scheduler_tool_events:
+                        return
+                    identity = scheduler_tools.get(execution_id)
+                    if identity is None:
+                        scheduler_tool_sequence += 1
+                        identity = (max(1, scheduler_turn), scheduler_tool_sequence, 'exec')
+                        scheduler_tools[execution_id] = identity
+                    turn_id, tool_call_id, tool_name = identity
+                    publish_scheduler_signal(
+                        event, turn_id=turn_id, tool_call_id=tool_call_id,
+                        tool_names=[tool_name],
+                    )
+                    scheduler_tool_events.add(marker)
+
+            def publish_scheduler_terminal(cancelled: bool, *, completed: bool) -> None:
+                nonlocal scheduler_terminal
+                with scheduler_signal_lock:
+                    if scheduler_terminal or arm.inference.backend.value != 'serving_sim':
+                        return
+                    fields: dict[str, Any] = {'completed': completed}
+                    if scheduler_turn > 0:
+                        fields['turn_id'] = scheduler_turn
+                    publish_scheduler_signal(
+                        'program.cancelled' if cancelled else 'program.finished',
+                        **fields,
+                    )
+                    scheduler_terminal = True
+
             def on_model_request_started(event: dict[str, Any]) -> None:
                 """Register actual waiting synchronously; enqueue only blocking policy work."""
+                nonlocal scheduler_turn
                 request_id = str(event.get("request_id"))
+                turn_id = int(event.get('replay_index', 0)) + 1
+                with scheduler_signal_lock:
+                    scheduler_turn = max(scheduler_turn, turn_id)
+                    publish_scheduler_signal('turn.started', turn_id=turn_id)
                 progress_event('model_start', request_id)
                 with wait_lock, generated_model_requests_lock:
                     if (request_id in generated_model_requests
@@ -5064,6 +5134,8 @@ class ExperimentWorker:
                     nonlocal admitted_route, admitted_route_requires_preflight
                     control_marks = {"started": time.monotonic()}
                     execution_id = str(request["execution_id"])
+                    tool_name = str(request.get('operation') or 'exec')
+                    turn_id, tool_call_id, _ = scheduler_tool_identity(execution_id, tool_name)
                     logical_identity = {name: request.get(name) for name in (
                         'logical_session_id', 'session_key', 'agent_id', 'tool_call_id', 'run_id')
                         if request.get(name) is not None}
@@ -5112,6 +5184,21 @@ class ExperimentWorker:
                             duration = None
                         self.policy_control.forecaster.predicted(session_id, execution_id,
                             duration=duration, memory=amount, dependency_limited=dependency_limited)
+                    else:
+                        from .priority import tool_duration_prediction
+                        try:
+                            duration = tool_duration_prediction(
+                                prediction, source='lattice',
+                            )['predicted_duration_seconds']
+                        except ValueError:
+                            duration = None
+                    if duration is not None:
+                        publish_scheduler_signal(
+                            'handoff.forecast', turn_id=turn_id,
+                            tool_call_id=tool_call_id, tool_names=[tool_name],
+                            remaining_s=float(duration),
+                            valid_for_s=max(1., float(duration)),
+                        )
                     with reservation_lock:
                         pending_admissions.add(execution_id)
                     events.write({'event': 'tool_admission_queued',
@@ -5383,7 +5470,8 @@ class ExperimentWorker:
                     return {
                         "decision": "ADMIT", "admitted_memory_mib": accounted_amount,
                         "notify_execution_start": bool((managed_command and arm.resources.prediction_mode == 'host-live' and arm.execution.clawtune_signals.admission_eta)
-                                                       or (progress_control and arm.policy.runtime_control.adaptive)),
+                                                       or (progress_control and arm.policy.runtime_control.adaptive)
+                                                       or arm.inference.backend.value == 'serving_sim'),
                         "progress_timeout_seconds": arm.execution.policy_progress_timeout_seconds,
                         "local_admitted_memory_mib": local_amount,
                         "admission_memory_tier": admission_memory_tier,
@@ -5508,6 +5596,7 @@ class ExperimentWorker:
                             )
                     if report is not None:
                         events.write({"event": "first_tool_after_restore", "session_id": session_id, **report})
+                    publish_scheduler_tool_event(execution_id, 'tool.finished')
                     events.write({"event": "tool_completed", "session_id": session_id,
                                   "execution_id": execution_id,
                                   "execution_scope": str(request.get('execution_scope') or 'agent-tool'),
@@ -5604,8 +5693,12 @@ class ExperimentWorker:
                 )
                 def record_tool_progress(request):
                     phase = request.get('phase')
+                    execution_id = str(request['execution_id'])
+                    publish_scheduler_tool_event(
+                        execution_id, 'tool.finished' if phase == 'end' else 'tool.started',
+                    )
                     progress_event('complete' if phase == 'end' else 'start',
-                                   str(request['execution_id']))
+                                   execution_id)
                 def protect_shared_runtime():
                     changed = coordinator.protect_shared_runtime(session_id)
                     with wait_lock:
@@ -6023,6 +6116,7 @@ class ExperimentWorker:
                 timeline["validation_end"] = time.time()
             coordinator.set_tool_active(session_id, False)
             finalization_active = False
+            publish_scheduler_terminal(False, completed=valid)
             events.write({"event": "session_complete", "session_id": session_id, "valid": valid})
             if not valid:
                 raise RuntimeError(f"validation failed for {session_id}")
@@ -6119,6 +6213,12 @@ class ExperimentWorker:
                 except Exception as exc:
                     cleanup_errors.append(f"{label}: {type(exc).__name__}: {exc}")
                     return None
+
+            if locals().get('scheduler_terminal') is False:
+                cleanup_step(
+                    'GPU scheduler cancellation signal',
+                    lambda: publish_scheduler_terminal(True, completed=False),
+                )
 
             if policy_events.preparation is not None:
                 cleanup_step('snapshot preparation',

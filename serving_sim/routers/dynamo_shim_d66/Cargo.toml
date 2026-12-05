@@ -1,0 +1,26 @@
+[package]
+name = "dynamo_shim_d66"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "dynamo_shim_d66"
+crate-type = ["cdylib"]
+
+[dependencies]
+dynamo-kv-router = { path = ".upstream/dynamo/lib/kv-router", features = ["bench", "standalone-selection"] }
+dynamo-custom-policy-builtin = { path = ".upstream/dynamo/lib/router-plugins/builtin" }
+dynamo-tokens = { path = ".upstream/dynamo/lib/tokens" }
+tokio = { version = "=1.52.4", features = ["full", "test-util"] }
+tokio-util = { version = "0.7.17", features = ["rt"] }
+pyo3 = { version = "0.23.4", features = ["extension-module"] }
+parking_lot = "0.12.5"
+tracing = "0.1"
+anyhow = "1"
+async-trait = "0.1"
+fastrand = "2"
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+thiserror = "2"

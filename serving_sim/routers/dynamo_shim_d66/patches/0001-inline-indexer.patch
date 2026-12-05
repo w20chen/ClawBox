@@ -1,0 +1,237 @@
+--- a/lib/kv-router/src/indexer/traits.rs
++++ b/lib/kv-router/src/indexer/traits.rs
+@@ -216,6 +216,25 @@
+         metrics: Option<Arc<KvIndexerMetrics>>,
+     ) -> anyhow::Result<()>;
+ 
++    /// Pollable worker loop for caller-driven mutation lanes. Backends must retain
++    /// the same per-lane state and task handlers as their threaded worker.
++    fn inline_worker(
++        &self,
++        event_receiver: flume::Receiver<WorkerTask>,
++        metrics: Option<Arc<KvIndexerMetrics>>,
++    ) -> futures_util::future::BoxFuture<'_, anyhow::Result<()>> {
++        self.worker_loop(event_receiver, metrics, true)
++    }
++
++    fn worker_loop(
++        &self,
++        _event_receiver: flume::Receiver<WorkerTask>,
++        _metrics: Option<Arc<KvIndexerMetrics>>,
++        _inline: bool,
++    ) -> futures_util::future::BoxFuture<'_, anyhow::Result<()>> {
++        panic!("this backend does not support inline workers")
++    }
++
+     /// Find matches for a sequence of block hashes.
+     fn find_matches(&self, sequence: &[LocalBlockHash], early_exit: bool) -> OverlapScores;
+ 
+--- a/lib/kv-router/src/indexer/concurrent_radix_tree_compressed/sync_impl.rs
++++ b/lib/kv-router/src/indexer/concurrent_radix_tree_compressed/sync_impl.rs
+@@ -17,13 +17,28 @@
+         event_receiver: flume::Receiver<WorkerTask>,
+         metrics: Option<Arc<KvIndexerMetrics>>,
+     ) -> anyhow::Result<()> {
++        futures_util::FutureExt::now_or_never(self.worker_loop(event_receiver, metrics, false))
++            .expect("blocking worker yielded")
++    }
++
++    fn worker_loop(
++        &self,
++        event_receiver: flume::Receiver<WorkerTask>,
++        metrics: Option<Arc<KvIndexerMetrics>>,
++        inline: bool,
++    ) -> futures_util::future::BoxFuture<'_, anyhow::Result<()>> {
++        Box::pin(async move {
+         let mut lookup = FxHashMap::default();
+         let counters = metrics.as_ref().map(|m| m.prebind());
+         let mut approximate_lru = ApproximateLruLane::default();
+         #[cfg(feature = "bench")]
+         let mut observation = WorkerObservationState::default();
+ 
+-        while let Ok(task) = event_receiver.recv() {
++        while let Ok(task) = if inline {
++            event_receiver.recv_async().await
++        } else {
++            event_receiver.recv()
++        } {
+             match task {
+                 WorkerTask::Event(event) => {
+                     let kind = EventKind::of(&event.event.data);
+@@ -174,6 +189,7 @@
+ 
+         tracing::debug!("ConcurrentRadixTreeCompressed worker thread shutting down");
+         Ok(())
++        })
+     }
+ 
+     fn find_matches(&self, sequence: &[LocalBlockHash], early_exit: bool) -> OverlapScores {
+--- a/lib/kv-router/src/indexer/lower_tier.rs
++++ b/lib/kv-router/src/indexer/lower_tier.rs
+@@ -1035,12 +1035,27 @@
+         event_receiver: flume::Receiver<WorkerTask>,
+         metrics: Option<Arc<KvIndexerMetrics>>,
+     ) -> anyhow::Result<()> {
++        futures_util::FutureExt::now_or_never(self.worker_loop(event_receiver, metrics, false))
++            .expect("blocking worker yielded")
++    }
++
++    fn worker_loop(
++        &self,
++        event_receiver: flume::Receiver<WorkerTask>,
++        metrics: Option<Arc<KvIndexerMetrics>>,
++        inline: bool,
++    ) -> futures_util::future::BoxFuture<'_, anyhow::Result<()>> {
++        Box::pin(async move {
+         let mut worker_blocks = WorkerBlockIndex::default();
+         let counters = metrics.as_ref().map(|m| m.prebind());
+         #[cfg(feature = "bench")]
+         let mut observation = WorkerObservationState::default();
+ 
+-        while let Ok(task) = event_receiver.recv() {
++        while let Ok(task) = if inline {
++            event_receiver.recv_async().await
++        } else {
++            event_receiver.recv()
++        } {
+             match task {
+                 WorkerTask::Event(event) => {
+                     let kind = EventKind::of(&event.event.data);
+@@ -1130,6 +1145,7 @@
+ 
+         tracing::debug!("LowerTierIndexer worker thread shutting down");
+         Ok(())
++        })
+     }
+ 
+     fn find_matches(&self, sequence: &[LocalBlockHash], _early_exit: bool) -> OverlapScores {
+--- a/lib/kv-router/src/indexer/thread_pool.rs
++++ b/lib/kv-router/src/indexer/thread_pool.rs
+@@ -73,7 +73,7 @@
+ 
+     /// Channels to send tasks to worker threads (one per thread).
+     /// Sending `WorkerTask::Terminate` signals the thread to shut down.
+-    worker_event_channels: Vec<flume::Sender<WorkerTask>>,
++    worker_event_channels: Vec<WorkerSender>,
+ 
+     /// Number of worker threads.
+     num_workers: usize,
+@@ -99,8 +99,35 @@
+     observation_active: AtomicBool,
+ }
+ 
++/// A zero-thread lane polls the same worker loop after each send, retaining its
++/// private lookup state between calls. The lock serializes concurrent producers.
++#[derive(Clone)]
++struct WorkerSender {
++    sender: flume::Sender<WorkerTask>,
++    inline: Option<Arc<Mutex<futures_util::future::BoxFuture<'static, anyhow::Result<()>>>>>,
++}
++
++impl WorkerSender {
++    fn send(&self, task: WorkerTask) -> Result<(), flume::SendError<WorkerTask>> {
++        if let Some(worker) = &self.inline {
++            let mut worker = worker.lock().expect("inline worker mutex poisoned");
++            self.sender.send(task)?;
++            let waker = futures_util::task::noop_waker();
++            let mut cx = std::task::Context::from_waker(&waker);
++            if let std::task::Poll::Ready(result) = worker.as_mut().poll(&mut cx) {
++                result.expect("inline indexer worker failed");
++            }
++            Ok(())
++        } else {
++            self.sender.send(task)
++        }
++    }
++
++    fn len(&self) -> usize { self.sender.len() }
++}
++
+ struct ThreadPoolLruSink {
+-    sender: flume::Sender<WorkerTask>,
++    sender: WorkerSender,
+     fallback_prune_manager: WorkerPruneManager,
+ }
+ 
+@@ -177,7 +204,7 @@
+     ///
+     /// # Panics
+     ///
+-    /// Panics if `num_workers` is 0.
++    /// Zero workers selects caller-driven inline mode (supported backends only).
+     pub fn new(backend: T, num_workers: usize, kv_block_size: u32) -> Self {
+         Self::new_with_metrics(backend, num_workers, kv_block_size, None)
+     }
+@@ -197,7 +224,7 @@
+     ///
+     /// # Panics
+     ///
+-    /// Panics if `num_workers` is 0.
++    /// Zero workers selects caller-driven inline mode (supported backends only).
+     pub fn new_with_metrics(
+         backend: T,
+         num_workers: usize,
+@@ -256,7 +283,8 @@
+             Some(ApproximateRetentionConfig::Lru { fallback_ttl }) => (Some(fallback_ttl), true),
+             None => (None, false),
+         };
+-        assert!(num_workers > 0, "Number of workers must be greater than 0");
++        let inline = num_workers == 0;
++        let num_workers = num_workers.max(1);
+         assert!(
+             prune_config.is_none() || backend.supports_routing_decision_pruning(),
+             "backend does not support routing-decision pruning"
+@@ -272,10 +300,21 @@
+         let synthetic_event_id = Arc::new(AtomicU64::new(0));
+         for worker_idx in 0..num_workers {
+             let (event_sender, event_receiver) = flume::unbounded::<WorkerTask>();
+-            worker_event_senders.push(event_sender);
+ 
+             let backend = Arc::clone(&backend);
+             let metrics = metrics.clone();
++
++            if inline {
++                let worker = Box::pin(async move {
++                    backend.inline_worker(event_receiver, metrics).await
++                });
++                worker_event_senders.push(WorkerSender {
++                    sender: event_sender,
++                    inline: Some(Arc::new(Mutex::new(worker))),
++                });
++                continue;
++            }
++            worker_event_senders.push(WorkerSender { sender: event_sender, inline: None });
+ 
+             let handle = std::thread::spawn(move || {
+                 // This is observability, not recovery: if the worker panics, log
+@@ -911,7 +950,7 @@
+     }
+ 
+     fn enqueue_prune_removes(
+-        worker_event_channels: &[flume::Sender<WorkerTask>],
++        worker_event_channels: &[WorkerSender],
+         worker_assignments: &DashMap<WorkerWithDpRank, usize, FxBuildHasher>,
+         worker_assignment_count: &AtomicUsize,
+         num_workers: usize,
+@@ -954,7 +993,7 @@
+ 
+     fn spawn_prune_pump(
+         prune_manager: WorkerPruneManager,
+-        worker_event_channels: Vec<flume::Sender<WorkerTask>>,
++        worker_event_channels: Vec<WorkerSender>,
+         worker_assignments: Arc<DashMap<WorkerWithDpRank, usize, FxBuildHasher>>,
+         worker_assignment_count: Arc<AtomicUsize>,
+         num_workers: usize,
+--- a/lib/kv-router/src/indexer/lower_tier_indexers.rs
++++ b/lib/kv-router/src/indexer/lower_tier_indexers.rs
+@@ -55,10 +55,6 @@
+         block_size: u32,
+         metrics: Option<Arc<KvIndexerMetrics>>,
+     ) -> Self {
+-        assert!(
+-            num_threads > 0,
+-            "lower-tier indexer threads must be non-zero"
+-        );
+         Self {
+             num_threads,
+             block_size,

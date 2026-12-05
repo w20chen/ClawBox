@@ -741,7 +741,7 @@ Fields below are under baseline `execution` except the rows explicitly prefixed
 | `kb_update_threads` | 2 | Observation workers per host-live KB process, integer 0–8. Keeps unrelated pairs' predictions responsive during overlay computation and journal writes; each pair still waits for its own durable update before its next request. `0` uses the synchronous computation lane. Uses host control CPUs; requires updated host code and a new run ID, without host apply, image rebuild or retraining. |
 | `kb_http_timeout_seconds` | 30 | Positive finite seconds for prediction and the total observation delivery deadline. |
 | `kb_observation_retries` | 2 | 0–5 additional observation delivery attempts within that deadline. Commands are never retried. |
-| `kb_observation_mode` | `sync` | Host-live observation delivery: the default waits for durable commit, matching the selected collector baseline. The maintained [Full1280 baseline](../configs/experiments/full1280/kunpeng/baseline.yaml) explicitly selects `sync`, disables optional study controls and uses 16 engines. Optional `async` returns a `queued` acknowledgement after the bounded host queue owns the payload. Queued is not an applied generation or crash-durable receipt. Same-pair KB operations remain ordered; session finalization and shutdown drain updates and fail on errors. An interrupted owner is detected by uncommitted claims. Async requires a ToolBridge with `kb_async_ack: true`; rebuild older Tool templates when enabling it. Switching mode requires qualification and a new run ID, without host apply or retraining. |
+| `kb_observation_mode` | `sync` | Host-live observation delivery: the default waits for durable commit, matching the selected collector baseline. The maintained [Full1280 native scheduler baseline](../configs/experiments/full1280/kunpeng/baseline-scheduler-native.yaml) explicitly selects `sync`, disables optional study controls and uses 16 engines. Optional `async` returns a `queued` acknowledgement after the bounded host queue owns the payload. Queued is not an applied generation or crash-durable receipt. Same-pair KB operations remain ordered; session finalization and shutdown drain updates and fail on errors. An interrupted owner is detected by uncommitted claims. Async requires a ToolBridge with `kb_async_ack: true`; rebuild older Tool templates when enabling it. Switching mode requires qualification and a new run ID, without host apply or retraining. |
 | `clawtune_signals.endpoint` | `null` | HTTP(S) receiver URL reachable from Runtime VMs; unset disables external publication. URLs cannot contain credentials or fragments. The destination is added to Runtime outbound rules. Requires the updated Runtime plugin/sidecar. |
 | `clawtune_signals.admission_eta` | `true` | Correct host-live shell Session ETA with observed admission waiting and guest execution boundaries. Requires the updated Runtime adapter and a Tool bridge supporting progress events (qualification checks support; rebuild older Tool images). Online conditional median from up to 512 recent executions, at least 3 comparable completed waits; ongoing waits are censored. Polls every 1 s; evidence expires after 2 s. Cold/unsupported/stale cases return null. New run ID; no host apply or KB retraining. `false` restores upstream execution-only ETA. |
 | `clawtune_signals.token_env` | `null` | Name of the worker environment variable containing the receiver bearer token. Missing configured tokens fail the run with a remedy. The frozen spec stores only the variable name. |
@@ -977,9 +977,10 @@ repeat it when changing the simulator listener range.
 
 | Field | Default / requirement | Meaning |
 | --- | --- | --- |
-| `sim_root`, `venv`, `trace_catalog` | Required absolute Linux paths | Verified unmodified GPU source, existing simulator environment, and GPU-side catalog. CPU scheduling does not parse the catalog. |
+| `venv`, `trace_catalog` | Required absolute Linux paths | Existing simulator environment and GPU-side catalog. Simulator source is bundled with ClawBox; CPU scheduling does not parse the catalog. |
 | `cpu_affinity`, `cores` | Required | Distinct real logical CPU IDs and their count; this is the total real CPU budget across all clusters. IDs must be outside configured VM compute CPU sets and within supervisor affinity. With multiple clusters, each process gets one CPU and assignments wrap round-robin. |
 | `topology` | Required | Native simulated GPU topology for each independent cluster, e.g. `8A`; separate from real CPU budget. |
+| `scheduling_policy` | `native` | GPU scheduling arm: `native`, `continuum`, or `thunderagent`. Continuum uses the bundled qwen36-r2 prefill profile; ThunderAgent uses the bundled Dynamo policy. Keep all other inputs equal and use a new run ID for each arm. |
 | `decode_time_scale` | `null` (calibrated timing) | Positive finite multiplier for the decode part of each native step. Excludes `tpot_ms`; requires the upstream hybrid step model. Non-physical; prefill and block copy/zero work remain unchanged. Manual `serve`: `--decode-time-scale`. |
 | `tpot_ms` | `null` (calibrated timing) | Positive finite target milliseconds per output token, replacing the decode part of each step. Excludes `decode_time_scale`; requires the upstream hybrid step model. Non-physical; queueing, prefill, maintenance and transport still affect observed timing. Manual `serve`: `--tpot-ms`. |
 | `forecast_interval_seconds` | 0.5 seconds | Minimum interval between same-phase response forecasts; positive and smaller than validity. Manual `serve`: `--forecast-interval-seconds`. |
@@ -994,6 +995,15 @@ repeat it when changing the simulator listener range.
 | `tokenizer_dir` | Unset | Optional absolute path to the existing native tokenizer assets; otherwise native lookup applies. |
 | `cache_dir` | Unset | Optional absolute path to the existing cache used by simulator setup. Sets `SERVING_SIM_CACHE` in the child, including processor metadata lookup; otherwise inherited `SERVING_SIM_CACHE` or the launcher's default `venv.parent/cache` applies. |
 | `hf_hub_cache` | Unset | Optional absolute Hugging Face hub cache directory; sets child `HF_HUB_CACHE`. Needed to reuse pinned processor metadata from another account/cache. Independent of `tokenizer_dir`; otherwise inherited Hugging Face cache settings apply. |
+
+Scheduler collaboration protocol 1 attaches `program_id`, `turn_id`, `final`,
+and response-derived `tool_names` to each model request. Continuum consumes this
+metadata for program FCFS and KV pin lifetime; ThunderAgent consumes it for the
+Dynamo program classifier. The side channel accepts ordered Tool lifecycle,
+handoff-forecast and terminal events. Terminal events release program state;
+the other side-channel events are strict, retained audit inputs and do not yet
+change policy ordering. Native receives the same request metadata and events as
+the comparison control.
 
 Managed launch requires explicit `base_url`, `model` and optional `api_key_env`,
 using local HTTP on `127.0.0.1` or `localhost`; `clawtune_config` cannot override
@@ -1031,8 +1041,8 @@ it may be unset when the simulator has no authentication. A provider-specific
 The experiment worker launches this adapter from the configured managed launch.
 For standalone adapter diagnostics, use `python3 -m clawbox.integrations.serving_sim`
 from the ClawBox checkout, or the installed `clawbox-serving-sim` command.
-Standalone service flags do not replace the managed experiment contract. This adapter imports the unmodified
-GPU application. Adapter protocol 3 adds expiring current-response forecasts and retains process-handle mappings
+Standalone service flags do not replace the managed experiment contract. This adapter imports the bundled
+GPU application. Adapter protocol 4 adds scheduler-policy identity and the protocol-1 CPU/GPU collaboration endpoint while retaining expiring current-response forecasts and process-handle mappings
 to the existing chat stream without another per-request round trip. Its management
 paths are `/v1/clawbox/simulator/info` and `/request-signals/clawbox/events`.
 `/v1/clawbox/simulator/tool-outcomes` audits recorded versus actual Tool failures
@@ -1063,11 +1073,12 @@ retraining is required.
 disable structured traces or warning/error logs. A change requires a new run ID;
 host apply, image rebuild and retraining are unnecessary.
 
-The adapter targets sim-release `ab16142d9835052d5966f3c19679ce6d22789004`.
-Launch verifies the full Git commit and rejects tracked source changes. There
-is no CPU-refill configuration or CPU-to-GPU feedback route in this integration.
-The launch receipt records `simulator_revision`; retain prior baseline revisions
-and use a new run ID and qualification after changing `sim_root`.
+The adapter ships simulator asset `9303d0acfab68138b6716e6e8fdb4a524b57b4d7`,
+derived from sim-release `ab16142d9835052d5966f3c19679ce6d22789004`.
+Launch verifies that required bundled source, profile and native assets are
+installed. The launch receipt records `simulator_revision`, `simulator_source`
+and `scheduling_policy`; retain prior baseline revisions and use a new run ID
+and qualification after changing the ClawBox asset or scheduling arm.
 Its standard topology enables shared-prefix checkpoints; retain the revision
 and topology digest when comparing runs. The updated Mooncake shim requires
 setup/build in the new checkout. Original `history_tokens` values are preserved
@@ -1092,10 +1103,10 @@ changes do not require host apply, image rebuilding, or retraining by themselves
 | Launcher option | Default / requirement |
 | --- | --- |
 | Command | `setup`, `check`, `smoke`, or `serve`; setup installs dependencies/builds native libraries, check only verifies them |
-| `--sim-root` | Required absolute path to the original GPU checkout; do not install ClawBox patches there |
 | `--venv` | `SIM_VENV`, otherwise `~/.cache/clawbox/serving-sim/venv`; use a dedicated Python environment |
 | `--cores` | 4 real logical CPUs selected from allowed affinity; prefix with `taskset -c CPU_LIST` on a shared host |
 | `--topology` | `8A`; simulated GPU topology, independent of real CPU count |
+| `--scheduling-policy` | `native`; choose `native`, `continuum`, or `thunderagent`. Continuum profile and ThunderAgent YAML are bundled. |
 | `--trace-catalog` | Required by serve; use the prepared bundle's catalog |
 | `--out` | Required new directory for serve/smoke; preserve completed outputs |
 | `--persistence` | `native` (default) or `final`: both preserve the current simulator's incremental input writes, periodic flush/step release and final summaries at graceful shutdown. Stop with Ctrl-C/SIGTERM and verify `clawbox-persistence.json` has both `finalized: true` and `native_close_succeeded: true`. Abrupt termination leaves incomplete reports. |
@@ -1275,7 +1286,7 @@ longest valid response ETA; next-use uses the same estimate and its expiry.
 Signal loss or epoch changes fail the arm without silently selecting another policy.
 
 Changing the bundle, simulator settings or GPU policy requires a new run ID and
-matching qualification and a fresh service running adapter protocol 3. These settings alone require no VM image rebuild, host
+matching qualification and a fresh service running adapter protocol 4. These settings alone require no VM image rebuild, host
 apply or ClawTune retraining. A changed Runtime/Tool environment follows the
 existing image and qualification rules. Keep original traces and prior runs.
 

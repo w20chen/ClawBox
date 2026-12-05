@@ -12,12 +12,12 @@ from clawbox.experiments.serving_sim_process import (
 def configuration():
     return dict(model='test', serving_sim_catalog_manifest='/manifest.json',
                 base_url='http://127.0.0.1:8000', serving_sim_launch=dict(
-        sim_root='/sim', venv='/venv', trace_catalog='/catalog.json',
+        venv='/venv', trace_catalog='/catalog.json',
         cpu_affinity=[240, 241, 242, 243], cores=4, topology='8A'))
 
 
 @pytest.mark.parametrize('field,value', [('cores', 3), ('cpu_affinity', [0, 0, 1, 2]),
-    ('sim_root', 'relative'), ('cache_dir', 'relative'), ('hf_hub_cache', 'relative'),
+    ('cache_dir', 'relative'), ('hf_hub_cache', 'relative'),
     ('shutdown_timeout_seconds', 0), ('nofile', 0),
     ('forecast_interval_seconds', 0), ('forecast_interval_seconds', 2.),
     ('forecast_window_seconds', float('inf')), ('forecast_validity_seconds', .5),
@@ -98,6 +98,15 @@ def test_decode_timing_modes_are_exclusive():
         InferenceSpec(backend='serving_sim', configuration=config)
 
 
+@pytest.mark.parametrize('policy', ['native', 'continuum', 'thunderagent'])
+def test_scheduling_policy_reaches_managed_service(policy, tmp_path):
+    config = configuration()
+    config['serving_sim_launch']['scheduling_policy'] = policy
+    service = ServingSimProcess(config, tmp_path)
+    command = service._command(service.layouts[0])
+    assert command[command.index('--scheduling-policy') + 1] == policy
+
+
 def test_forecast_parameters_reach_managed_service(tmp_path):
     config = configuration()
     values = dict(forecast_interval_seconds=.2, forecast_window_seconds=3.,
@@ -121,7 +130,7 @@ def test_removed_refill_fields_rejected_and_no_flags_forwarded(tmp_path):
 @pytest.mark.parametrize('flags', [['--tpot-ms', 'nan'], ['--decode-time-scale', '0']])
 def test_manual_decode_timing_rejects_invalid_values(flags, capsys):
     from clawbox.integrations.serving_sim import main
-    assert main(['serve', '--sim-root', '/sim', *flags]) == 2
+    assert main(['serve', *flags]) == 2
     assert 'positive and finite' in capsys.readouterr().err
 
 

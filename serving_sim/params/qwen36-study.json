@@ -1,0 +1,56 @@
+{
+  "stack_id": "qwen36-study",
+  "candidate_of": "qwen36-lbhnc",
+  "default_candidate": "C",
+  "status_note": "C is the research default, with measured serialized transport and separate stream delivery. Development gates pass under the accepted H1 exclusion; r2 is not frozen. A, B and frozen remain explicit alternatives.",
+  "candidates": {
+    "A": {
+      "decode_skew_alpha": 0.41587023633979686
+    },
+    "B": {
+      "xqa_work": {
+        "sm_count": 188,
+        "kv_heads": 4,
+        "head_dim": 256,
+        "kv_bytes": 1,
+        "tile_tokens": 256,
+        "max_seq_len": 262144,
+        "launch_us": 21.826186334486465,
+        "sm_tokens_per_us": 47.046502712876986,
+        "hbm_bytes_per_us": 1505839.902014931
+      }
+    },
+    "frozen": {},
+    "C": {
+      "xqa_sharing": {
+        "sm_count": 188,
+        "resident_ctas_per_sm": 1,
+        "kv_heads": 4,
+        "head_dim": 256,
+        "kv_bytes": 1,
+        "tile_tokens": 256,
+        "max_seq_len": 262144,
+        "cta_bytes_per_us": 27976.33495619402,
+        "hbm_bytes_per_us": 1505887.3730322572,
+        "launch_us": 21.53018763000353
+      },
+      "transport": {
+        "parameters": {
+          "frontend_s": 0.0050674710894736755,
+          "frontend_s_per_ktok": 0.00019335750812189323,
+          "frontend_return_s": 0.0034360444906291966,
+          "frontend_return_s_per_ktok": 5.528948491192688e-05,
+          "client_return_s": 0.0059536513199796625,
+          "client_return_s_per_ktok": 9.452653506476013e-05
+        },
+        "source": "round5/transport/fit.json;399 serialized profile-T calls; stream and completed-response boundaries separated",
+        "protocol": "terminal_echo"
+      }
+    }
+  },
+  "sources": {
+    "A": "73d9768; qwen36-pd-real-20261029/after-gpu-skew.json",
+    "B": "ac6a53b; qwen36-stepmodel-20261029/cta-v20-sm/item1-fit.json",
+    "C": "qwen36-stepmodel-20261029/round4/item1-sharing/fit.json; residency from item1-residency"
+  }
+}

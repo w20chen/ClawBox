@@ -1,0 +1,8 @@
+# Upstream d66ae1a: native classifier + worker selection, untuned defaults.
+request_classifier:
+  type: thunderagent
+worker_selection:
+  aggregated: thunderagent
+  instances:
+    - name: thunderagent
+      type: thunderagent

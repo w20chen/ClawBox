@@ -106,8 +106,9 @@ class ServingSimProcess:
         command = [
             'taskset', '-c', ','.join(map(str, layout['cpu_affinity'])),
             sys.executable, '-m', 'clawbox.integrations.serving_sim', 'serve',
-            '--sim-root', self.spec.sim_root, '--venv', self.spec.venv,
+            '--venv', self.spec.venv,
             '--cores', str(layout['cores']), '--topology', self.spec.topology,
+            '--scheduling-policy', self.spec.scheduling_policy,
             '--trace-catalog', self.spec.trace_catalog, '--out', str(layout['output']),
             '--persistence', self.spec.persistence, '--nofile', str(self.spec.nofile),
             '--diagnostic-interval-seconds',
@@ -138,15 +139,20 @@ class ServingSimProcess:
         return []
 
     def start(self):
-        from clawbox.integrations.serving_sim_source import verify_simulator_source
-        self.receipt['simulator_revision'] = verify_simulator_source(Path(self.spec.sim_root))
+        from clawbox.integrations.serving_sim_source import (
+            SERVING_SIM_UPSTREAM_REVISION, verify_simulator_source,
+        )
+        self.receipt['simulator_revision'] = verify_simulator_source()
+        self.receipt['simulator_upstream_revision'] = SERVING_SIM_UPSTREAM_REVISION
+        self.receipt['simulator_source'] = 'clawbox-bundled'
+        self.receipt['scheduling_policy'] = self.spec.scheduling_policy
         self.root.mkdir(parents=True, exist_ok=False)
         try:
             if sys.platform != 'linux':
                 raise RuntimeError('managed serving_sim requires Linux; run on the configured experiment host')
             if not set(self.spec.cpu_affinity) <= os.sched_getaffinity(0):
                 raise ValueError('simulator CPU affinity is outside the supervisor allowed CPUs')
-            for name in ('sim_root', 'venv', 'trace_catalog', 'tokenizer_dir', 'cache_dir', 'hf_hub_cache'):
+            for name in ('venv', 'trace_catalog', 'tokenizer_dir', 'cache_dir', 'hf_hub_cache'):
                 value = getattr(self.spec, name)
                 if value is not None and not Path(value).exists():
                     raise FileNotFoundError(f'serving_sim_launch.{name} does not exist: {value}')

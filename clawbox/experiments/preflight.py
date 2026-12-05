@@ -101,7 +101,9 @@ def check_ports(configuration: dict) -> dict:
     from .serving_sim_client import serving_sim_bases
     from urllib.parse import urlsplit
     launch = ServingSimLaunchSpec.model_validate(configuration['serving_sim_launch'])
-    for key in ('sim_root', 'venv', 'trace_catalog', 'tokenizer_dir', 'cache_dir', 'hf_hub_cache'):
+    from clawbox.integrations.serving_sim_source import verify_simulator_source
+    verify_simulator_source()
+    for key in ('venv', 'trace_catalog', 'tokenizer_dir', 'cache_dir', 'hf_hub_cache'):
         value = getattr(launch, key)
         if value is not None and not Path(value).exists():
             raise FileNotFoundError(f'serving_sim_launch.{key}: {value}')

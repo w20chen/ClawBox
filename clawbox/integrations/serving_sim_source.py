@@ -1,23 +1,35 @@
-"""The single supported simulator revision for new ClawBox experiments."""
+"""Locate the simulator source shipped as part of ClawBox."""
 from pathlib import Path
-import subprocess
 
 
-SERVING_SIM_REVISION = 'ab16142d9835052d5966f3c19679ce6d22789004'
+SERVING_SIM_REVISION = '9303d0acfab68138b6716e6e8fdb4a524b57b4d7'
+SERVING_SIM_UPSTREAM_REVISION = 'ab16142d9835052d5966f3c19679ce6d22789004'
 
 
-def verify_simulator_source(root: Path) -> str:
-    root = Path(root).resolve()
-    revision = subprocess.check_output(
-        ['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True,
-    ).strip()
-    if revision != SERVING_SIM_REVISION:
+def bundled_simulator_root() -> Path:
+    """Return the install/source root containing the bundled serving_sim package."""
+    return Path(__file__).resolve().parents[2]
+
+
+def bundled_continuum_profile() -> Path:
+    return bundled_simulator_root() / 'serving_sim/params/continuum/qwen36-r2-sim-prefill.json'
+
+
+def verify_simulator_source() -> str:
+    """Fail if the ClawBox installation omitted required simulator assets."""
+    root = bundled_simulator_root()
+    required = (
+        root / 'serving_sim/setup.py',
+        root / 'serving_sim/native/Cargo.toml',
+        root / 'serving_sim/routers/dynamo_shim_d66/Cargo.toml',
+        root / 'serving_sim/routers/dynamo_thunderagent.yaml',
+        bundled_continuum_profile(),
+    )
+    missing = [str(path) for path in required if not path.is_file()]
+    if missing:
         raise ValueError(
-            f'simulator must use {SERVING_SIM_REVISION}; found {revision}. '
-            'Create a separate checkout at the supported commit and update sim_root; '
-            'preserve existing experiment sources.'
+            'ClawBox installation is missing bundled simulator assets: '
+            + ', '.join(missing)
+            + '; reinstall ClawBox from the complete source tree'
         )
-    if subprocess.run(['git', '-C', str(root), 'diff', '--quiet', 'HEAD', '--']).returncode:
-        raise ValueError('simulator has tracked changes; use a separate clean checkout at '
-                         + SERVING_SIM_REVISION)
-    return revision
+    return SERVING_SIM_REVISION

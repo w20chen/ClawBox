@@ -1,4 +1,4 @@
-"""Management routes around an unmodified serving_sim ASGI application.
+"""Management routes around ClawBox's bundled serving_sim ASGI application.
 
 The upstream service owns its engine, clock, request handling and original
 routes. These ClawBox routes only expose run identity and aggregate its feed.
@@ -18,7 +18,7 @@ from clawbox.experiments.serving_sim_diagnostics import Diagnostics, exception_r
 
 INFO_PATH = "/v1/clawbox/simulator/info"
 EVENTS_PATH = "/request-signals/clawbox/events"
-ADAPTER_PROTOCOL = 3
+ADAPTER_PROTOCOL = 4
 OUTCOMES_PATH = '/v1/clawbox/simulator/tool-outcomes'
 
 
@@ -228,6 +228,7 @@ def attach_management(app, *, input_digest: str):
 
     @app.get(INFO_PATH)
     async def info():
+        from .serving_sim_source import SERVING_SIM_REVISION, SERVING_SIM_UPSTREAM_REVISION
         nofile = None
         if os.name == 'posix':
             import resource
@@ -238,6 +239,8 @@ def attach_management(app, *, input_digest: str):
         topology = json.dumps(service.cfg['topology'], sort_keys=True, separators=(',', ':'))
         result = dict(schema_version=1, adapter='clawbox', adapter_protocol=ADAPTER_PROTOCOL,
                       service_id=service.feed.epoch,
+                      simulator_asset_revision=SERVING_SIM_REVISION,
+                      simulator_upstream_revision=SERVING_SIM_UPSTREAM_REVISION,
                       ready=service.running and not service.driver.done(),
                       accepted_requests=len(service.registry.requests), server_wall_time=time.time(),
                       clock=dict(v0=service.clock.v0, k=service.clock.k, wall_epoch0=service.epoch0),
@@ -247,6 +250,9 @@ def attach_management(app, *, input_digest: str):
                           missing_reasoning_calls=sum(r.reasoning_tokens is None for r in calls))
                           for tid, calls in service.refs.traces.items()},
                       topology_digest=hashlib.sha256(topology.encode()).hexdigest(),
+                      scheduling_policy=service.cfg['scheduling_policy'],
+                      scheduling_policy_receipt=service.cfg['policy'],
+                      scheduler_collaboration=dict(protocol=1, path='/v1/scheduler/signals'),
                       decode_time={key: service.cfg[key] for key in ('decode_time_scale', 'tpot_ms')
                                    if service.cfg.get(key) is not None},
                       response_forecast=service.clawbox_forecast,
