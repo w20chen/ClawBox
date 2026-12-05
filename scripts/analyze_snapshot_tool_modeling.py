@@ -35,6 +35,12 @@ def sampled_hit_rate(rows):
     return numerator/denominator if denominator else None
 
 
+def sampled_subset_hit_rate(rows, prefix):
+    denominator = sum(int(row.get(f'sampled_{prefix}_pages') or 0) for row in rows)
+    numerator = sum(int(row.get(f'used_{prefix}_pages') or 0) for row in rows)
+    return numerator/denominator if denominator else None
+
+
 def ratio(numerator, denominator):
     return numerator/denominator if denominator else None
 
@@ -75,10 +81,23 @@ def summarize(path, *, min_samples=3):
 
     planned_pages = sum(int(row.get('planned_pages') or 0) for row in plans)
     private_hot_pages = sum(int(row.get('private_hot_pages') or 0) for row in plans)
+    predicted_planned_pages = sum(int(row.get(
+        'predicted_planned_pages', row.get('private_hot_pages')) or 0) for row in plans)
     spatial_pages = sum(int(row.get('spatial_prefetch_pages') or 0) for row in plans)
     sampled_pages = sum(int(row.get('sampled_planned_pages') or 0) for row in observed)
     used_pages = sum(int(row.get('used_prefetched_pages') or 0) for row in observed)
     unobserved_pages = sum(int(row.get('unobserved_planned_pages') or 0) for row in observed)
+    attributed = [row for row in observed
+                  if 'sampled_predicted_pages' in row and 'sampled_spatial_pages' in row]
+    attribution_available = bool(observed) and len(attributed) == len(observed)
+    sampled_predicted_pages = sum(int(row.get('sampled_predicted_pages') or 0)
+                                  for row in attributed)
+    used_predicted_pages = sum(int(row.get('used_predicted_pages') or 0)
+                               for row in attributed)
+    sampled_spatial_pages = sum(int(row.get('sampled_spatial_pages') or 0)
+                                for row in attributed)
+    used_spatial_pages = sum(int(row.get('used_spatial_pages') or 0)
+                             for row in attributed)
     plans_by_source, observed_by_source = defaultdict(list), defaultdict(list)
     for row in plans:
         plans_by_source[str(row.get('profile_source') or 'unknown')].append(row)
@@ -100,6 +119,22 @@ def summarize(path, *, min_samples=3):
                 int(row.get('used_prefetched_pages') or 0)
                 for row in source_observed),
             'sampled_prefetch_hit_rate': sampled_hit_rate(source_observed),
+            'sampled_predicted_pages': sum(
+                int(row.get('sampled_predicted_pages') or 0)
+                for row in source_observed),
+            'used_predicted_pages': sum(
+                int(row.get('used_predicted_pages') or 0)
+                for row in source_observed),
+            'sampled_predicted_hit_rate': sampled_subset_hit_rate(
+                source_observed, 'predicted'),
+            'sampled_spatial_pages': sum(
+                int(row.get('sampled_spatial_pages') or 0)
+                for row in source_observed),
+            'used_spatial_pages': sum(
+                int(row.get('used_spatial_pages') or 0)
+                for row in source_observed),
+            'sampled_spatial_hit_rate': sampled_subset_hit_rate(
+                source_observed, 'spatial'),
         }
 
     same_previous = [row for row in access if row.get('same_key_history_available')]
@@ -141,6 +176,10 @@ def summarize(path, *, min_samples=3):
                 private_total),
             'prefetch_observations': len(key_observed),
             'sampled_prefetch_hit_rate': sampled_hit_rate(key_observed),
+            'sampled_predicted_hit_rate': sampled_subset_hit_rate(
+                key_observed, 'predicted'),
+            'sampled_spatial_hit_rate': sampled_subset_hit_rate(
+                key_observed, 'spatial'),
         }
 
     # Other event families may use run_id for an Agent-internal execution.  The
@@ -150,7 +189,7 @@ def summarize(path, *, min_samples=3):
                       if row.get('run_id')})
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     return {
-        'schema_version': 1,
+        'schema_version': 2,
         'source': {'event_log': str(path.resolve()), 'sha256': digest, 'run_ids': run_ids},
         'scope': {
             'access_samples': len(access),
@@ -186,10 +225,18 @@ def summarize(path, *, min_samples=3):
             'unobserved_planned_pages': unobserved_pages,
             'planned_pages': planned_pages,
             'private_hot_pages': private_hot_pages,
+            'predicted_planned_pages': predicted_planned_pages,
             'spatial_prefetch_pages': spatial_pages,
             'spatial_page_fraction': ratio(spatial_pages, planned_pages),
-            'spatial_expansion_factor': ratio(planned_pages, private_hot_pages),
-            'spatial_hit_attribution_available': False,
+            'spatial_expansion_factor': ratio(planned_pages, predicted_planned_pages),
+            'spatial_hit_attribution_available': attribution_available,
+            'sampled_predicted_pages': sampled_predicted_pages,
+            'used_predicted_pages': used_predicted_pages,
+            'sampled_predicted_hit_rate': ratio(
+                used_predicted_pages, sampled_predicted_pages),
+            'sampled_spatial_pages': sampled_spatial_pages,
+            'used_spatial_pages': used_spatial_pages,
+            'sampled_spatial_hit_rate': ratio(used_spatial_pages, sampled_spatial_pages),
             'by_profile_source': profile_sources,
         },
         'tools': keys,
@@ -197,7 +244,9 @@ def summarize(path, *, min_samples=3):
             'Page access is measured on the bounded page-idle address sample, not every guest page.',
             'Prefetch hit rate covers planned pages present in that sample; unobserved planned pages are reported separately.',
             'Same-key previous occurrence may be separated by other tools; adjacent same/different rows provide the equal-distance comparison.',
-            'The current event schema measures hits across the complete expanded plan; it cannot attribute a hit specifically to an added spatial page.',
+            ('Predicted and same-block spatial pages have separate sampled hit attribution.'
+             if attribution_available else
+             'This input predates separate predicted and same-block spatial hit attribution.'),
         ],
     }
 
@@ -232,7 +281,9 @@ def markdown(summary):
         f"{prefetch['used_prefetched_pages']} of {prefetch['sampled_planned_pages']} "
         f"sampled planned pages were accessed ({percent(prefetch['sampled_prefetch_hit_rate'])}). "
         f"64 KiB block expansion added {prefetch['spatial_prefetch_pages']} pages "
-        f"({percent(prefetch['spatial_page_fraction'])} of the plan).", '',
+        f"({percent(prefetch['spatial_page_fraction'])} of the plan). "
+        f"Sampled predicted-page hit rate is {percent(prefetch['sampled_predicted_hit_rate'])}; "
+        f"sampled same-block spatial-page hit rate is {percent(prefetch['sampled_spatial_hit_rate'])}.", '',
         *(f"{source}: {row['used_prefetched_pages']} of "
           f"{row['sampled_planned_pages']} sampled planned pages were accessed "
           f"({percent(row['sampled_prefetch_hit_rate'])}) across "

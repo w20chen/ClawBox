@@ -24,6 +24,9 @@ from .page_access import (
 )
 
 
+_TEMPLATE_TOOL_HISTORY_WINDOWS = 32
+
+
 def tool_profile_key(operation, command):
     """Stable, deliberately coarse Tool identity for access-history reuse."""
     operation = str(operation or 'exec').strip().lower()
@@ -244,6 +247,8 @@ re-arms an existing PFN, which would erase the first window's accesses.
         self._profiles = WeakKeyDictionary()
         self._key_history = WeakKeyDictionary()
         self._key_profiles = WeakKeyDictionary()
+        self._template_key_history = {}
+        self._template_key_profiles = {}
         self._last_window = WeakKeyDictionary()
         self._prefetch_plans = WeakKeyDictionary()
         self._references = Counter()
@@ -375,6 +380,14 @@ re-arms an existing PFN, which would erase the first window's accesses.
                         key_history.append(frozenset(hot))
                         self._key_profiles.setdefault(vm, {})[profile_key] = dict(
                             Counter(gpa for step in key_history for gpa in step))
+                        template = str(getattr(vm, 'template', '') or '').strip()
+                        if template:
+                            template_key = (template, profile_key)
+                            template_history = self._template_key_history.setdefault(
+                                template_key, deque(maxlen=_TEMPLATE_TOOL_HISTORY_WINDOWS))
+                            template_history.append(frozenset(hot))
+                            self._template_key_profiles[template_key] = dict(
+                                Counter(gpa for step in template_history for gpa in step))
                     self._last_window[vm] = (profile_key, frozenset(hot))
                     self.emit(dict(event='snapshot_tool_access', role=vm.role,
                         sandbox_id=vm.sandbox_id, generation=vm._generation,
@@ -415,6 +428,10 @@ re-arms an existing PFN, which would erase the first window's accesses.
                         sampled = set(map(int, previous[:, 0])) | set(map(int, rows[:, 0]))
                         tracked = plan['pages'] & sampled
                         hits = tracked & set(hot)
+                        predicted_tracked = plan['predicted_pages'] & sampled
+                        predicted_hits = predicted_tracked & set(hot)
+                        spatial_tracked = plan['spatial_pages'] & sampled
+                        spatial_hits = spatial_tracked & set(hot)
                         self.emit(dict(event='snapshot_hot_prefetch_observed', role=vm.role,
                             sandbox_id=vm.sandbox_id, generation=vm._generation,
                             planned_profile_key=plan['profile_key'],
@@ -424,7 +441,19 @@ re-arms an existing PFN, which would erase the first window's accesses.
                             unobserved_planned_pages=len(plan['pages']-sampled),
                             used_prefetched_pages=len(hits),
                             unused_sampled_prefetched_pages=len(tracked-hits),
-                            sampled_prefetch_hit_rate=(len(hits)/len(tracked) if tracked else None)))
+                            sampled_prefetch_hit_rate=(len(hits)/len(tracked) if tracked else None),
+                            predicted_planned_pages=len(plan['predicted_pages']),
+                            sampled_predicted_pages=len(predicted_tracked),
+                            unobserved_predicted_pages=len(plan['predicted_pages']-sampled),
+                            used_predicted_pages=len(predicted_hits),
+                            sampled_predicted_hit_rate=(len(predicted_hits)/len(predicted_tracked)
+                                                        if predicted_tracked else None),
+                            spatial_planned_pages=len(plan['spatial_pages']),
+                            sampled_spatial_pages=len(spatial_tracked),
+                            unobserved_spatial_pages=len(plan['spatial_pages']-sampled),
+                            used_spatial_pages=len(spatial_hits),
+                            sampled_spatial_hit_rate=(len(spatial_hits)/len(spatial_tracked)
+                                                      if spatial_tracked else None)))
             finally:
                 with self._lock:
                     del self._windows[vm]
@@ -442,20 +471,33 @@ re-arms an existing PFN, which would erase the first window's accesses.
             profiles = self._key_profiles.get(vm, {})
             if profile_key is not None and profile_key in profiles:
                 return dict(profiles[profile_key])
+            template = str(getattr(vm, 'template', '') or '').strip()
+            template_key = (template, profile_key)
+            if template and profile_key is not None and template_key in self._template_key_profiles:
+                return dict(self._template_key_profiles[template_key])
             return dict(self._profiles.get(vm, {}))
 
     def profile_source(self, vm, profile_key=None):
         with self._lock:
             if profile_key is not None and profile_key in self._key_profiles.get(vm, {}):
                 return 'tool_key'
+            template = str(getattr(vm, 'template', '') or '').strip()
+            if (template and profile_key is not None
+                    and (template, profile_key) in self._template_key_profiles):
+                return 'template_tool_key'
             return 'vm_history'
 
-    def register_prefetch(self, vm, pages, *, profile_key=None, profile_source='vm_history'):
+    def register_prefetch(self, vm, pages, *, predicted_pages=None,
+                          profile_key=None, profile_source='vm_history'):
         if vm.role != 'tool':
             return
         with self._lock:
+            pages = frozenset(map(int, pages))
+            predicted = (pages if predicted_pages is None
+                         else frozenset(map(int, predicted_pages)) & pages)
             self._prefetch_plans[vm] = dict(
-                generation=vm._generation, pages=frozenset(map(int, pages)),
+                generation=vm._generation, pages=pages,
+                predicted_pages=predicted, spatial_pages=pages-predicted,
                 profile_key=profile_key, profile_source=profile_source)
 
     def score(self, vm, item):
@@ -484,6 +526,8 @@ re-arms an existing PFN, which would erase the first window's accesses.
             self._profiles.clear()
             self._key_history.clear()
             self._key_profiles.clear()
+            self._template_key_history.clear()
+            self._template_key_profiles.clear()
             self._last_window.clear()
             self._prefetch_plans.clear()
             self.backend.close()
@@ -603,8 +647,10 @@ represent the tool's accesses. Keep the previous valid profile instead.
     def profile_source(self, vm, profile_key=None):
         return self.tracker.profile_source(vm, profile_key)
 
-    def register_prefetch(self, vm, pages, *, profile_key=None, profile_source='vm_history'):
-        self.tracker.register_prefetch(vm, pages, profile_key=profile_key,
+    def register_prefetch(self, vm, pages, *, predicted_pages=None,
+                          profile_key=None, profile_source='vm_history'):
+        self.tracker.register_prefetch(vm, pages, predicted_pages=predicted_pages,
+                                       profile_key=profile_key,
                                        profile_source=profile_source)
 
     def check(self):

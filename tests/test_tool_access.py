@@ -12,6 +12,7 @@ from clawbox.experiments.page_prefetch import SnapshotPagePrefetchController
 
 class VM:
     role = 'tool'
+    template = 'tool-template'
     sandbox_id = 'test'
     _generation = 0
     resident = True
@@ -88,6 +89,22 @@ def test_tool_keys_keep_distinct_histories_and_publish_comparable_reuse():
     assert row['previous_window_current_coverage'] == 0
 
 
+def test_same_template_tool_history_bootstraps_a_new_vm_before_generic_fallback():
+    history, backend, _ = tracker(steps=3)
+    learned = VM()
+    fresh = VM()
+    backend.rows[learned] = [(4096, 10), (8192, 11)]
+    history.begin(learned, 'pytest', None, 'exec:pytest')
+    backend.idle.remove(10)
+    history.finish(learned, 'pytest')
+
+    assert history.profile(fresh, 'exec:pytest') == {4096: 1}
+    assert history.profile_source(fresh, 'exec:pytest') == 'template_tool_key'
+    fresh.template = 'other-template'
+    assert history.profile(fresh, 'exec:pytest') == {}
+    assert history.profile_source(fresh, 'exec:pytest') == 'vm_history'
+
+
 def test_each_tool_key_is_sampled_once_before_its_interval():
     history, backend, _ = tracker()
     history.spec.access_sample_every = 8
@@ -105,7 +122,7 @@ def test_prefetch_hit_event_reports_only_pages_covered_by_the_sample():
     history, backend, events = tracker()
     vm = VM()
     backend.rows[vm] = [(4096, 10), (8192, 11)]
-    history.register_prefetch(vm, {4096, 8192, 12288},
+    history.register_prefetch(vm, {4096, 8192, 12288}, predicted_pages={4096, 12288},
                               profile_key='exec:pytest', profile_source='tool_key')
     history.begin(vm, 'pytest', None, 'exec:pytest')
     backend.idle.remove(10)
@@ -117,6 +134,12 @@ def test_prefetch_hit_event_reports_only_pages_covered_by_the_sample():
     assert row['unobserved_planned_pages'] == 1
     assert row['used_prefetched_pages'] == 1
     assert row['sampled_prefetch_hit_rate'] == .5
+    assert row['sampled_predicted_pages'] == 1
+    assert row['used_predicted_pages'] == 1
+    assert row['sampled_predicted_hit_rate'] == 1
+    assert row['sampled_spatial_pages'] == 1
+    assert row['used_spatial_pages'] == 0
+    assert row['sampled_spatial_hit_rate'] == 0
 
 
 def test_tool_profile_key_uses_clawtune_normalized_command_heads(monkeypatch):

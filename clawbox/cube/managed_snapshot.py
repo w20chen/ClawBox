@@ -1088,17 +1088,20 @@ class SnapshotStore:
                 selected[-1] = (selected[-1][0], selected[-1][1]+ALIGN)
             else:
                 selected.append((gpa, ALIGN))
-        atomic_json(Path(path+'.managed-hot.json'), selected)
-        self.tracker.register_prefetch(vm, selected_pages, profile_key=profile_key,
-                                       profile_source=profile_source)
         private_hot_pages = {gpa for item in hot_ranges
                              for gpa in range(item.gpa, item.gpa+item.length, ALIGN)}
+        atomic_json(Path(path+'.managed-hot.json'), selected)
+        predicted_pages = selected_pages & private_hot_pages
+        self.tracker.register_prefetch(vm, selected_pages, predicted_pages=predicted_pages,
+                                       profile_key=profile_key,
+                                       profile_source=profile_source)
         self.emit(dict(event='snapshot_hot_prefetch_planned', sandbox_id=vm.sandbox_id,
                        tool_profile_key=profile_key, profile_source=profile_source,
                        hot_pages=len(hot), private_hot_pages=len(private_hot_pages),
                        candidate_storage_blocks=len(blocks),
                        fully_selected_storage_blocks=selected_blocks,
                        planned_pages=len(selected_pages),
+                       predicted_planned_pages=len(predicted_pages),
                        spatial_prefetch_pages=len(selected_pages-private_hot_pages),
                        planned_bytes=loaded, budget_bytes=budget_bytes))
 

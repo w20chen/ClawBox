@@ -874,15 +874,19 @@ hints; coverage is partial and shared-page attribution conservative. Histories
 are separated by a stable Tool category: shell commands use ClawTune's normalized
 first non-`cd` command head (for example `exec:pytest` or `exec:git`), while other
 operations use their operation name. Exact command hashes are not used because
-they make histories too sparse. A restore whose next Tool is not yet known uses
-the VM-wide history.
+they make histories too sparse. Selection first uses the VM's category history,
+then the last 32 valid observations for the same template and category, and
+finally the VM-wide history. A restore whose next Tool is not yet known uses the
+VM-wide history.
 Each observation ends at Tool completion or after the configured observation
 duration following arming. Long Tools therefore release sampling capacity while
 still executing. This observes a bounded part of execution; short calls that
 finish before arming remain unobserved. Prefetch ranks sampled 4 KiB pages by
 access frequency. Since native storage already reads or decodes 64 KiB blocks,
 the standard policy copies other authoritative private pages from a selected
-block while the same materialization budget permits. Guest addresses
+block while the same materialization budget permits. Events report predicted
+4 KiB pages and these same-block additions separately, so their hit rates can be
+judged independently. Guest addresses
 are selected evenly before pagemap is read, so scan cost is bounded by
 `access_sample_pages` rather than total VM memory.
 
@@ -1859,11 +1863,14 @@ mechanisms:
 ```
 
 The selected Full1280 baseline uses this adaptive ETA path as the standard policy,
-with queued admission, at most 8 concurrent preparations and a 32768 MiB pair
+with queued admission, at most 8 concurrent preparations and a 65536 MiB pair
 budget. Its initial admission-wait estimate is 25 seconds per VM, so a Runtime and
 Tool pair starts roughly 50 seconds earlier until rolling observations replace the
-bootstrap value. These values are one standard policy, not a menu of Full1280
-variants. `prewarm: off` remains useful only for a matched experimental control.
+bootstrap value. The larger residency budget addresses the observed case where
+completed preparations retained all eight 4 GiB pair reservations while later
+forecasts waited; ordinary memory admission remains authoritative. These values
+are one standard policy, not a menu of Full1280 variants. `prewarm: off` remains
+useful only for a matched experimental control.
 
 The same baseline permits 32 total lifecycle transfers but only 8 concurrent
 checkpoint or spill writes. Demand restore bypasses the smaller write limit and

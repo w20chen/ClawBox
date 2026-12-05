@@ -18,10 +18,13 @@ def test_tool_modeling_summary_separates_same_and_cross_key_reuse(tmp_path):
              previous_window_same_key=False, previous_window_reused_pages=0),
         dict(event='snapshot_hot_prefetch_planned', run_id='run',
              tool_profile_key='exec:pytest', hot_pages=2, private_hot_pages=1,
-             planned_pages=16, spatial_prefetch_pages=15, planned_bytes=65536),
+             planned_pages=16, predicted_planned_pages=1,
+             spatial_prefetch_pages=15, planned_bytes=65536),
         dict(event='snapshot_hot_prefetch_observed', run_id='run',
              actual_tool_profile_key='exec:pytest', sampled_planned_pages=2,
-             unobserved_planned_pages=14, used_prefetched_pages=1),
+             unobserved_planned_pages=14, used_prefetched_pages=1,
+             sampled_predicted_pages=1, used_predicted_pages=1,
+             sampled_spatial_pages=1, used_spatial_pages=0),
         # run_id has a different meaning in unrelated Agent event families and
         # must not leak into the experiment identity reported here.
         dict(event='model_response_timing', run_id='agent-internal'),
@@ -41,10 +44,17 @@ def test_tool_modeling_summary_separates_same_and_cross_key_reuse(tmp_path):
         'unobserved_planned_pages': 14,
         'planned_pages': 16,
         'private_hot_pages': 1,
+        'predicted_planned_pages': 1,
         'spatial_prefetch_pages': 15,
         'spatial_page_fraction': 15/16,
         'spatial_expansion_factor': 16,
-        'spatial_hit_attribution_available': False,
+        'spatial_hit_attribution_available': True,
+        'sampled_predicted_pages': 1,
+        'used_predicted_pages': 1,
+        'sampled_predicted_hit_rate': 1,
+        'sampled_spatial_pages': 1,
+        'used_spatial_pages': 0,
+        'sampled_spatial_hit_rate': 0,
         'by_profile_source': {
             'unknown': {
                 'prefetch_plans': 1,
@@ -53,6 +63,12 @@ def test_tool_modeling_summary_separates_same_and_cross_key_reuse(tmp_path):
                 'sampled_planned_pages': 2,
                 'used_prefetched_pages': 1,
                 'sampled_prefetch_hit_rate': .5,
+                'sampled_predicted_pages': 1,
+                'used_predicted_pages': 1,
+                'sampled_predicted_hit_rate': 1,
+                'sampled_spatial_pages': 1,
+                'used_spatial_pages': 0,
+                'sampled_spatial_hit_rate': 0,
             },
         },
     }
@@ -60,7 +76,10 @@ def test_tool_modeling_summary_separates_same_and_cross_key_reuse(tmp_path):
     assert pytest['private_hot_page_fraction'] == .5
     assert pytest['spatial_expansion_factor'] == 16
     assert pytest['sampled_prefetch_hit_rate'] == .5
+    assert pytest['sampled_predicted_hit_rate'] == 1
+    assert pytest['sampled_spatial_hit_rate'] == 0
     report = markdown(result)
     assert 'same-category coverage' in report
     assert 'exec:pytest' in report
     assert '1 of 2 sampled planned pages' in report
+    assert 'predicted-page hit rate is 100.0%' in report
