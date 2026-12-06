@@ -151,6 +151,31 @@ def test_joint_priority_marks_only_causally_planned_returns():
     assert policy.stats()['counts']['return_priority_requests'] == 1
 
 
+def test_joint_sjf_marks_causal_short_returns_without_worker_hint():
+    cfg = policy_cfg()
+    configure_policy(cfg, 'thunderagent')
+    configure_collaboration(cfg, 'joint-sjf', short_output_tokens=128)
+    assert cfg['collaboration_policy'] == 'joint-sjf'
+    assert cfg['policy']['collaboration']['short_output_tokens'] == 128
+
+    sim = SimpleNamespace(front=SimpleNamespace(program_worker={'p0': 3}), engines=[])
+    policy = CollaborationPolicy(sim, dict(mode='joint-sjf', forecast_horizon_s=30.,
+        event_grace_s=5., late_grace_s=2., short_output_tokens=128))
+    assert policy.observe(signal(event='tool.finished'), 10.) is True
+    assert policy.causal_return('p0', 11.) is True
+    assert policy.planned_worker('p0', 11.) is None
+    short = SimpleNamespace(collaboration_returned=True, O=96)
+    long = SimpleNamespace(collaboration_returned=True, O=256)
+    ordinary = SimpleNamespace(collaboration_returned=False, O=32)
+    assert policy.request_priority(short) == -1
+    assert policy.request_priority(long) == 0
+    assert policy.request_priority(ordinary) == 0
+    policy.routed(program='p0', planned=None, chosen=2, causal_returned=True)
+    assert policy.causal_return('p0', 11.) is False
+    counts = policy.stats()['counts']
+    assert counts['short_return_requests'] == counts['long_return_requests'] == 1
+
+
 def test_prediction_and_event_ablations_consume_only_their_signal_class():
     sim = SimpleNamespace(front=SimpleNamespace(program_worker={'p0': 2}), engines=[])
     prediction = CollaborationPolicy(sim, dict(mode='prediction', forecast_horizon_s=30.,

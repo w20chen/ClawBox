@@ -118,6 +118,18 @@ def test_forecast_parameters_reach_managed_service(tmp_path):
         assert float(command[command.index('--' + name.replace('_', '-')) + 1]) == value
 
 
+def test_joint_sjf_threshold_reaches_managed_service(tmp_path):
+    config = configuration()
+    config['serving_sim_launch'].update(
+        scheduling_policy='thunderagent', collaboration_policy='joint-sjf',
+        collaboration_short_output_tokens=128,
+    )
+    service = ServingSimProcess(config, tmp_path)
+    command = service._command(service.layouts[0])
+    assert command[command.index('--collaboration-policy') + 1] == 'joint-sjf'
+    assert command[command.index('--collaboration-short-output-tokens') + 1] == '128'
+
+
 def test_removed_refill_fields_rejected_and_no_flags_forwarded(tmp_path):
     config = configuration()
     service = ServingSimProcess(config, tmp_path)

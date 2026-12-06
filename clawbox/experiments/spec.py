@@ -157,11 +157,12 @@ class ServingSimLaunchSpec(StrictFrozenModel):
     cluster_count: int = Field(default=1, ge=1, strict=True)
     scheduling_policy: Literal['native', 'continuum', 'thunderagent'] = 'native'
     collaboration_policy: Literal[
-        'off', 'events', 'prediction', 'joint', 'joint-priority'
+        'off', 'events', 'prediction', 'joint', 'joint-priority', 'joint-sjf'
     ] = 'off'
     collaboration_forecast_horizon_seconds: float = Field(default=120., gt=0, allow_inf_nan=False, strict=True)
     collaboration_event_grace_seconds: float = Field(default=5., gt=0, allow_inf_nan=False, strict=True)
     collaboration_late_grace_seconds: float = Field(default=2., gt=0, allow_inf_nan=False, strict=True)
+    collaboration_short_output_tokens: int = Field(default=128, ge=1, strict=True)
     routing: Literal['sticky_balanced_by_case'] = 'sticky_balanced_by_case'
     persistence: Literal['native', 'final'] = 'final'
     nofile: int = Field(default=65536, gt=0, strict=True)

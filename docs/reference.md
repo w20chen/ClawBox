@@ -984,10 +984,11 @@ repeat it when changing the simulator listener range.
 | `cpu_affinity`, `cores` | Required | Distinct real logical CPU IDs and their count; this is the total real CPU budget across all clusters. IDs must be outside configured VM compute CPU sets and within supervisor affinity. With multiple clusters, each process gets one CPU and assignments wrap round-robin. |
 | `topology` | Required | Native simulated GPU topology for each independent cluster, e.g. `8A`; separate from real CPU budget. |
 | `scheduling_policy` | `native` | GPU scheduling arm: `native`, `continuum`, or `thunderagent`. Continuum uses the bundled qwen36-r2 prefill profile; ThunderAgent uses the bundled Dynamo policy. Keep all other inputs equal and use a new run ID for each arm. |
-| `collaboration_policy` | `off` | CPU-to-GPU overlay: `off` audits only, `events` consumes fresh lifecycle/readiness events, `prediction` consumes valid ETA forecasts, `joint` consumes both, and `joint-priority` also prioritizes causally predicted returns in the selected worker's native queue. It augments the selected GPU policy and records every applied decision. Changing it requires qualification and a new run ID; no image rebuild or retraining. |
+| `collaboration_policy` | `off` | CPU-to-GPU overlay: `off` audits only, `events` consumes fresh lifecycle/readiness events, `prediction` consumes valid ETA forecasts, `joint` consumes both, `joint-priority` prioritizes every causally predicted return, and `joint-sjf` leaves ThunderAgent routing intact while prioritizing only causally returned short requests. It augments the selected GPU policy and records every applied decision. Changing it requires qualification and a new run ID; no image rebuild or retraining. |
 | `collaboration_forecast_horizon_seconds` | 120 seconds | Positive finite maximum forecasted gap eligible for planned-worker routing or Continuum pin retention. Longer forecasts release an existing Continuum pin instead of occupying KV for the entire gap. |
 | `collaboration_event_grace_seconds` | 5 seconds | Positive finite lifetime for a Tool-finished or Runtime-ready route hint, and minimum ready-boundary Continuum pin extension. |
 | `collaboration_late_grace_seconds` | 2 seconds | Positive finite tolerance after a forecasted handoff and validity deadline. Later arrivals fall back to the selected GPU policy. |
+| `collaboration_short_output_tokens` | 128 tokens | Positive integer declared-output threshold used only by `joint-sjf`. Eligible CPU-return requests at or below it receive one native queue priority level; longer returns and first requests keep the GPU policy's normal order. |
 | `decode_time_scale` | `null` (calibrated timing) | Positive finite multiplier for the decode part of each native step. Excludes `tpot_ms`; requires the upstream hybrid step model. Non-physical; prefill and block copy/zero work remain unchanged. Manual `serve`: `--decode-time-scale`. |
 | `tpot_ms` | `null` (calibrated timing) | Positive finite target milliseconds per output token, replacing the decode part of each step. Excludes `decode_time_scale`; requires the upstream hybrid step model. Non-physical; queueing, prefill, maintenance and transport still affect observed timing. Manual `serve`: `--tpot-ms`. |
 | `forecast_interval_seconds` | 0.5 seconds | Minimum interval between same-phase response forecasts; positive and smaller than validity. Manual `serve`: `--forecast-interval-seconds`. |
@@ -1010,8 +1011,9 @@ Dynamo program classifier. The side channel accepts ordered Tool lifecycle,
 handoff-forecast and terminal events. Terminal events release program state;
 with `collaboration_policy: off` the other side-channel events are strict retained
 audit inputs. Enabled collaboration modes can update Continuum pin deadlines and
-send a short-lived planned worker through Dynamo; ThunderAgent still runs its
-native classifier and worker selector around that explicit placement. Native-off
+send a short-lived planned worker through Dynamo. `joint-sjf` is the exception:
+it sends no placement hint, so ThunderAgent's native classifier and worker
+selector remain the complete routing path. Native-off
 receives the same request metadata and events as the comparison control.
 
 Managed launch requires explicit `base_url`, `model` and optional `api_key_env`,

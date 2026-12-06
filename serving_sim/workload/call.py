@@ -24,7 +24,7 @@ class Call:
                  "reasoning_output_tokens", "first_visible_token",
                  "preempt_wait", "local_hit", "nixl_tokens", "tier_tokens",
                  "pk", "p_req", "parent", "bypass", "d_wait", "final", "rejected", "history_tokens",
-                 "collaboration_planned", "collaboration_counterfactual")
+                 "collaboration_planned", "collaboration_counterfactual", "collaboration_returned")
 
     def __init__(self, uid: int, job: str, session, step: int, pkeys, whole, P: int, O: int, func, t_send: float,
                  engine_arrival: float, chars: int | None = None, reasoning_output_tokens: int | None = None):
@@ -41,6 +41,7 @@ class Call:
         self.continuum = None
         self.collaboration_planned = None
         self.collaboration_counterfactual = None
+        self.collaboration_returned = False
         self.chars = chars
         self.before_prior_done = False
         self.request_id = f"{job}:{step}"

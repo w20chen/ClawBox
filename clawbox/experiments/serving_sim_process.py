@@ -113,6 +113,7 @@ class ServingSimProcess:
             '--collaboration-forecast-horizon-seconds', str(self.spec.collaboration_forecast_horizon_seconds),
             '--collaboration-event-grace-seconds', str(self.spec.collaboration_event_grace_seconds),
             '--collaboration-late-grace-seconds', str(self.spec.collaboration_late_grace_seconds),
+            '--collaboration-short-output-tokens', str(self.spec.collaboration_short_output_tokens),
             '--trace-catalog', self.spec.trace_catalog, '--out', str(layout['output']),
             '--persistence', self.spec.persistence, '--nofile', str(self.spec.nofile),
             '--diagnostic-interval-seconds',

@@ -232,13 +232,15 @@ class DynamoRouter(Frontend):
         policy = getattr(self.sim, 'collaboration', None)
         if policy is None:
             return None, None
-        planned = policy.planned_worker(call.job, self.sim.t)
+        causal_returned = policy.causal_return(call.job, self.sim.t) if policy.sjf else False
+        planned = None if policy.sjf else policy.planned_worker(call.job, self.sim.t)
         counterfactual = None
         if planned is not None and self.scores and not self.ta:
             counterfactual, _ = rt.placement_preview(
                 self._now(), str(call.uid), self._tokens(call), self._session(call))
         call.collaboration_planned = planned
         call.collaboration_counterfactual = counterfactual
+        call.collaboration_returned = causal_returned
         return planned, counterfactual
 
     def _collaboration_routed(self, call, worker: int) -> None:
@@ -248,7 +250,8 @@ class DynamoRouter(Frontend):
             policy.routed(program=call.job,
                           planned=getattr(call, 'collaboration_planned', None),
                           chosen=worker,
-                          counterfactual=getattr(call, 'collaboration_counterfactual', None))
+                          counterfactual=getattr(call, 'collaboration_counterfactual', None),
+                          causal_returned=getattr(call, 'collaboration_returned', False))
 
     def _admit(self, rt, r, pool, decode_override: bool=False, pinned: int | None=None):
         """Admit r on rt: (its engine, cached tokens), the selected engine and cached token count."""

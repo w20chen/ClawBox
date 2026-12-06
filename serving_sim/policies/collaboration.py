@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 import math
 
 
-MODES = ("off", "events", "prediction", "joint", "joint-priority")
+MODES = ("off", "events", "prediction", "joint", "joint-priority", "joint-sjf")
 
 
 def configure_collaboration(
@@ -22,17 +22,21 @@ def configure_collaboration(
     forecast_horizon_s: float = 120.0,
     event_grace_s: float = 5.0,
     late_grace_s: float = 2.0,
+    short_output_tokens: int = 128,
 ) -> None:
     if mode not in MODES:
         raise ValueError(f"collaboration_policy must be one of {MODES}")
     values = (forecast_horizon_s, event_grace_s, late_grace_s)
     if any(isinstance(value, bool) or not math.isfinite(value) or value <= 0 for value in values):
         raise ValueError("collaboration timing values must be positive finite seconds")
+    if isinstance(short_output_tokens, bool) or not isinstance(short_output_tokens, int) or short_output_tokens <= 0:
+        raise ValueError("collaboration short-output threshold must be a positive integer")
     cfg["collaboration"] = dict(
         mode=mode,
         forecast_horizon_s=float(forecast_horizon_s),
         event_grace_s=float(event_grace_s),
         late_grace_s=float(late_grace_s),
+        short_output_tokens=short_output_tokens,
     )
     cfg["collaboration_policy"] = mode
     cfg["validity"]["collaboration_policy"] = mode
@@ -71,15 +75,19 @@ class CollaborationPolicy:
 
     @property
     def predictions(self) -> bool:
-        return self.mode in {"prediction", "joint", "joint-priority"}
+        return self.mode in {"prediction", "joint", "joint-priority", "joint-sjf"}
 
     @property
     def events(self) -> bool:
-        return self.mode in {"events", "joint", "joint-priority"}
+        return self.mode in {"events", "joint", "joint-priority", "joint-sjf"}
 
     @property
     def priority(self) -> bool:
         return self.mode == "joint-priority"
+
+    @property
+    def sjf(self) -> bool:
+        return self.mode == "joint-sjf"
 
     def _target(self, program: str) -> int | None:
         return getattr(self.sim.front, "program_worker", {}).get(program)
@@ -128,12 +136,10 @@ class CollaborationPolicy:
         self.counts["applied"] += 1
         return True
 
-    def planned_worker(self, program: str, now: float) -> int | None:
-        self.counts["route_considered"] += 1
+    def _eligible_return(self, program: str, now: float) -> bool:
         state = self.states.get(program)
-        if state is None or state.terminal or state.target is None:
-            self.counts["route_no_state"] += 1
-            return None
+        if state is None or state.terminal:
+            return False
         use_event = (self.events and state.tool_finished_at is not None
                      and now - state.tool_finished_at <= self.config["event_grace_s"])
         use_prediction = False
@@ -144,25 +150,52 @@ class CollaborationPolicy:
                 and now <= forecast.expires + self.config["late_grace_s"]
                 for forecast in state.forecasts.values()
             )
-        if not (use_event or use_prediction):
+        return use_event or use_prediction
+
+    def causal_return(self, program: str, now: float) -> bool:
+        """Mark a request whose CPU dependency causally became ready.
+
+        Joint-SJF deliberately leaves ThunderAgent's classifier and worker
+        selection untouched.  The side channel only identifies the next
+        request as a return from CPU work; the GPU's declared output budget
+        then decides whether it joins the short-request priority class.
+        """
+        self.counts["causal_return_considered"] += 1
+        if not self.sjf or not self._eligible_return(program, now):
+            self.counts["causal_return_unmarked"] += 1
+            return False
+        self.counts["causal_return_marked"] += 1
+        return True
+
+    def planned_worker(self, program: str, now: float) -> int | None:
+        self.counts["route_considered"] += 1
+        if self.sjf:
+            self.counts["route_hint_disabled"] += 1
+            return None
+        state = self.states.get(program)
+        if state is None or state.terminal or state.target is None:
+            self.counts["route_no_state"] += 1
+            return None
+        if not self._eligible_return(program, now):
             self.counts["route_hint_expired"] += 1
             return None
         self.counts["route_hinted"] += 1
         return state.target
 
     def routed(self, *, program: str, planned: int | None, chosen: int,
-               counterfactual: int | None = None) -> None:
+               counterfactual: int | None = None, causal_returned: bool = False) -> None:
         self.states.setdefault(program, _State()).target = chosen
-        if planned is None:
+        if planned is None and not causal_returned:
             return
-        self.counts["planned_worker_applied"] += 1
+        if planned is not None:
+            self.counts["planned_worker_applied"] += 1
         state = self.states.get(program)
         if state is not None:
             # A hint is one-shot.  New CPU lifecycle signals populate the next
             # turn; an old forecast must not steer a later request twice.
             state.forecasts.clear()
             state.tool_finished_at = None
-        if counterfactual is not None:
+        if planned is not None and counterfactual is not None:
             self.counts["counterfactual_previews"] += 1
             if chosen != counterfactual:
                 self.counts["route_changed"] += 1
@@ -177,11 +210,18 @@ class CollaborationPolicy:
         mode uses the same accepted prediction/readiness state to order the
         selected worker's waiting queue.  Lower values run first in vLLM.
         """
-        if not self.priority:
+        if not (self.priority or self.sjf):
             return 0
-        if getattr(call, "collaboration_planned", None) is None:
+        causal = (getattr(call, "collaboration_returned", False) if self.sjf
+                  else getattr(call, "collaboration_planned", None) is not None)
+        if not causal:
             self.counts["ordinary_priority_requests"] += 1
             return 0
+        if self.sjf and call.O > self.config["short_output_tokens"]:
+            self.counts["long_return_requests"] += 1
+            return 0
+        if self.sjf:
+            self.counts["short_return_requests"] += 1
         self.counts["return_priority_requests"] += 1
         return -1
 

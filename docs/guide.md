@@ -1543,10 +1543,11 @@ inference:
       cores: 4
       topology: 8A
       scheduling_policy: native  # native, continuum, or thunderagent
-      collaboration_policy: off  # off, events, prediction, joint, or joint-priority
+      collaboration_policy: off  # off, events, prediction, joint, joint-priority, or joint-sjf
       collaboration_forecast_horizon_seconds: 120.0
       collaboration_event_grace_seconds: 5.0
       collaboration_late_grace_seconds: 2.0
+      collaboration_short_output_tokens: 128
       decode_time_scale: null
       tpot_ms: null
       cluster_count: 1
@@ -1575,8 +1576,12 @@ state. With `collaboration_policy: off`, Tool lifecycle and forecast events are
 only validated and audited. `events` uses fresh Tool-finish/runtime-ready
 boundaries, `prediction` uses valid handoff/progress/restore forecasts, and
 `joint` uses both. `joint-priority` additionally gives a causally predicted
-return priority in the selected worker's native vLLM queue. An enabled overlay supplies a planned worker through Dynamo's
-normal classifier lifecycle and updates Continuum pin deadlines; it does not
+return priority in the selected worker's native vLLM queue. `joint-sjf` keeps
+ThunderAgent's classifier and worker choice intact, then prioritizes only
+causally returned requests whose declared output budget is at most
+`collaboration_short_output_tokens`. An enabled overlay supplies a planned worker through Dynamo's
+normal classifier lifecycle and updates Continuum pin deadlines; `joint-sjf`
+is the exception and deliberately supplies no worker hint. The overlay does not
 replace the selected GPU policy. Each service records received/applied/expired
 hints, planned-worker uses, counterfactual route changes where preview is
 supported, and Continuum pin updates in `validity.json`. Changing collaboration
