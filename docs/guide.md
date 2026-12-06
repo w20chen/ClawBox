@@ -1543,7 +1543,7 @@ inference:
       cores: 4
       topology: 8A
       scheduling_policy: native  # native, continuum, or thunderagent
-      collaboration_policy: off  # off, events, prediction, or joint
+      collaboration_policy: off  # off, events, prediction, joint, or joint-priority
       collaboration_forecast_horizon_seconds: 120.0
       collaboration_event_grace_seconds: 5.0
       collaboration_late_grace_seconds: 2.0
@@ -1574,7 +1574,8 @@ its Dynamo classifier. A terminal collaboration event releases retained program
 state. With `collaboration_policy: off`, Tool lifecycle and forecast events are
 only validated and audited. `events` uses fresh Tool-finish/runtime-ready
 boundaries, `prediction` uses valid handoff/progress/restore forecasts, and
-`joint` uses both. An enabled overlay supplies a planned worker through Dynamo's
+`joint` uses both. `joint-priority` additionally gives a causally predicted
+return priority in the selected worker's native vLLM queue. An enabled overlay supplies a planned worker through Dynamo's
 normal classifier lifecycle and updates Continuum pin deadlines; it does not
 replace the selected GPU policy. Each service records received/applied/expired
 hints, planned-worker uses, counterfactual route changes where preview is

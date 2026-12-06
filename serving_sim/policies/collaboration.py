@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 import math
 
 
-MODES = ("off", "events", "prediction", "joint")
+MODES = ("off", "events", "prediction", "joint", "joint-priority")
 
 
 def configure_collaboration(
@@ -71,11 +71,15 @@ class CollaborationPolicy:
 
     @property
     def predictions(self) -> bool:
-        return self.mode in {"prediction", "joint"}
+        return self.mode in {"prediction", "joint", "joint-priority"}
 
     @property
     def events(self) -> bool:
-        return self.mode in {"events", "joint"}
+        return self.mode in {"events", "joint", "joint-priority"}
+
+    @property
+    def priority(self) -> bool:
+        return self.mode == "joint-priority"
 
     def _target(self, program: str) -> int | None:
         return getattr(self.sim.front, "program_worker", {}).get(program)
@@ -164,6 +168,22 @@ class CollaborationPolicy:
                 self.counts["route_changed"] += 1
             else:
                 self.counts["route_unchanged"] += 1
+
+    def request_priority(self, call) -> int:
+        """Prioritize a causally predicted return in native vLLM.
+
+        Dynamo routing already preserves the previous worker whenever that is
+        best, so a planned-worker hint often leaves placement unchanged.  This
+        mode uses the same accepted prediction/readiness state to order the
+        selected worker's waiting queue.  Lower values run first in vLLM.
+        """
+        if not self.priority:
+            return 0
+        if getattr(call, "collaboration_planned", None) is None:
+            self.counts["ordinary_priority_requests"] += 1
+            return 0
+        self.counts["return_priority_requests"] += 1
+        return -1
 
     def release(self, program: str) -> None:
         self.states.pop(program, None)

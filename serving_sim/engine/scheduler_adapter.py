@@ -84,7 +84,8 @@ class SchedulerAdapter:
                 m.time = vt
         self.B = ecfg["block"]
         self.cpu_refill_mode = str((sim.cfg.get("cpu_refill") or {}).get("mode", "off"))
-        if self.cpu_refill_mode == "decode-admission-first":
+        collaboration_mode = str((sim.cfg.get("collaboration") or {}).get("mode", "off"))
+        if self.cpu_refill_mode == "decode-admission-first" or collaboration_mode == "joint-priority":
             # vLLM owns ordering and preemption. The adapter supplies only the
             # public policy choice and per-request priorities.
             ecfg["scheduling_policy"] = "priority"
@@ -155,6 +156,9 @@ class SchedulerAdapter:
                     hasher = _known_prefix_hasher(self.hasher, state.native_blocks[:reused])
         policy = getattr(self.sim, "cpu_refill", None)
         priority = 0 if policy is None else policy.request_priority(call.kind)
+        collaboration = getattr(self.sim, "collaboration", None)
+        if collaboration is not None:
+            priority = min(priority, collaboration.request_priority(call))
         req = Request(str(call.uid), tokens,
                       SamplingParams(max_tokens=call.O, ignore_eos=True, detokenize=False, extra_args=extra), None,
                       arrival_time=call.engine_arrival, priority=priority, block_hasher=hasher)

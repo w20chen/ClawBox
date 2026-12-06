@@ -135,6 +135,22 @@ def test_joint_collaboration_applies_forecast_and_event_to_next_route():
     assert policy.planned_worker('p0', 22.) is None
 
 
+def test_joint_priority_marks_only_causally_planned_returns():
+    cfg = policy_cfg()
+    configure_policy(cfg, 'native')
+    configure_collaboration(cfg, 'joint-priority')
+    assert cfg['collaboration_policy'] == 'joint-priority'
+
+    sim = SimpleNamespace(front=SimpleNamespace(program_worker={}), engines=[])
+    policy = CollaborationPolicy(sim, dict(mode='joint-priority', forecast_horizon_s=30.,
+        event_grace_s=5., late_grace_s=2.))
+    ordinary = SimpleNamespace(collaboration_planned=None)
+    returning = SimpleNamespace(collaboration_planned=3)
+    assert policy.request_priority(ordinary) == 0
+    assert policy.request_priority(returning) == -1
+    assert policy.stats()['counts']['return_priority_requests'] == 1
+
+
 def test_prediction_and_event_ablations_consume_only_their_signal_class():
     sim = SimpleNamespace(front=SimpleNamespace(program_worker={'p0': 2}), engines=[])
     prediction = CollaborationPolicy(sim, dict(mode='prediction', forecast_horizon_s=30.,
