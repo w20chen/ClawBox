@@ -178,6 +178,7 @@ python scripts/refresh-swe-collector-images.py \
   --registry REGISTRY/clawbox/collector-refresh \
   --output-dir /absolute/path/collector-refresh \
   --workers 8 --batch-size 16 --minimum-free-gib MIN_FREE_GIB \
+  --remove-local-image-after-ready \
   --storage-check-path /absolute/path/cube-storage
 ```
 
@@ -186,6 +187,12 @@ for separate registry/artifact filesystems; each path must exist. The helper
 adds collector-only layers, carries over prewarm settings, registers templates,
 and writes `workload-collector-refreshed.json` and `catalog.json`. Old images and
 templates are preserved by default. Use the generated workload in a new qualified run.
+
+`--remove-local-image-after-ready` limits temporary Docker usage without deleting
+the published registry image or either Cube template. For each case it removes
+only the exact target tag under `--registry`, and only after the push digest is
+recorded and the replacement template is READY with that same digest. The action
+is resumable and does not prune unrelated images or volumes.
 
 The overlay also copies the pinned `jsonschema-rs==0.63.2` package from the
 validated collector's Python 3.11 environment, including its compiled extension
@@ -223,6 +230,30 @@ generated workload and requires new sharing evidence and qualification.
 
 A predictor/KB-only update uses [one Runtime rebuild](installation.md#refresh-the-runtime-predictor-and-kb)
 and leaves all these Tool templates reusable.
+
+### Apply a small collector repair at Tool startup
+
+When old Tool templates must remain available and only the bridge, collector,
+contracts, or host-KB validator changed, package a digest-pinned runtime overlay:
+
+```bash
+python scripts/package-tool-runtime-overlay.py \
+  --collector-image 'REGISTRY/VALIDATED_TOOL@sha256:DIGEST' \
+  --output /absolute/path/tool-runtime-overlay.tar.gz
+```
+
+Set `execution.tool_runtime_overlay.path` and `.sha256` from the receipt. Every
+Tool VM receives and verifies the same compressed archive after creation and
+before its environment preflight or first Tool call. The original template and
+image remain unchanged. `max_mib` defaults to 64 MiB and
+`install_timeout_seconds` to 30 seconds. Each VM records
+`tool_runtime_overlay_installed` with bytes, write time, install time, total
+service time, and exit status so startup overhead is directly reportable.
+
+Use the overlay in every arm of a matched comparison, including controls. It is
+a per-VM startup cost, not a per-call action. A changed overlay requires a new
+run ID and real-VM qualification, but not a template rebuild, host apply, or KB
+retraining.
 
 If a recorded command creates a Conda environment, an offline Tool image must
 retain the packages that command needs. Build a cache overlay from versions in

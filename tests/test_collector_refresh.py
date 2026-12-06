@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -80,6 +81,95 @@ def test_api_refusal_does_not_claim_retirement():
         module.retire_replaced_template(state, api, Missing)
     assert "old_template_retired_at" not in state
     assert "old" in api.items and "new" in api.items
+
+
+def local_record():
+    return dict(
+        status="template-ready", new_template_id="new",
+        new_image="registry/repository@sha256:abc",
+    )
+
+
+def command(returncode=0, *, stdout="", stderr=""):
+    return SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+def test_local_image_removed_only_after_ready_digest_match():
+    api, state, removed = Templates(), local_record(), []
+    api.items["new"].image_info = state["new_image"]
+    inspect = lambda *args, **kwargs: command(stdout=json.dumps([{
+        "RepoTags": ["registry/repository:case-revision"],
+        "RepoDigests": [state["new_image"]],
+    }]))
+    remove = lambda argv, **kwargs: removed.append(argv) or command()
+
+    module.remove_local_published_image(
+        state, "registry/repository:case-revision", "registry/repository", api,
+        image_inspect=inspect, image_remove=remove,
+    )
+
+    assert removed == [[
+        "docker", "image", "rm", "--no-prune",
+        "registry/repository:case-revision",
+    ]]
+    assert state["local_image_cleanup"] == "removed"
+    assert state["local_image_removed_at"] > 0
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("unfinished", "before template readiness"),
+        ("foreign-tag", "outside the selected registry"),
+        ("foreign-digest", "selected registry digest"),
+        ("template-not-ready", "not READY"),
+        ("template-digest", "published digest"),
+        ("local-digest", "local image digest differs"),
+    ],
+)
+def test_local_image_removal_rejects_unverified_target(change, message):
+    api, state, removed = Templates(), local_record(), []
+    api.items["new"].image_info = state["new_image"]
+    tag, registry = "registry/repository:case-revision", "registry/repository"
+    local_digest = state["new_image"]
+    if change == "unfinished":
+        state["status"] = "image-published"
+    elif change == "foreign-tag":
+        tag = "other/repository:case-revision"
+    elif change == "foreign-digest":
+        state["new_image"] = "other/repository@sha256:abc"
+    elif change == "template-not-ready":
+        api.items["new"].status = "BUILDING"
+    elif change == "template-digest":
+        api.items["new"].image_info = "registry/repository@sha256:different"
+    else:
+        local_digest = "registry/repository@sha256:different"
+    inspect = lambda *args, **kwargs: command(stdout=json.dumps([{
+        "RepoTags": [tag], "RepoDigests": [local_digest],
+    }]))
+    remove = lambda argv, **kwargs: removed.append(argv) or command()
+
+    with pytest.raises(RuntimeError, match=message):
+        module.remove_local_published_image(
+            state, tag, registry, api,
+            image_inspect=inspect, image_remove=remove,
+        )
+    assert removed == []
+
+
+def test_local_image_cleanup_resume_accepts_only_missing_exact_tag():
+    api, state = Templates(), local_record()
+    api.items["new"].image_info = state["new_image"]
+    inspect = lambda *args, **kwargs: command(
+        returncode=1, stderr="Error response from daemon: No such image",
+    )
+
+    module.remove_local_published_image(
+        state, "registry/repository:case-revision", "registry/repository", api,
+        image_inspect=inspect,
+    )
+
+    assert state["local_image_cleanup"] == "already-absent"
 
 
 def test_overlay_copies_compiled_protocol_validator_from_collector():

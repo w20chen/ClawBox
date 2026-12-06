@@ -1,3 +1,4 @@
+import hashlib
 import pytest
 from types import SimpleNamespace
 
@@ -38,6 +39,54 @@ def test_live_tool_progress_is_aged_once_and_crosses_finishing_threshold():
         {**message, 'payload': {'remaining_duration_ms': 7000.}},
         received_at=101., finishing_lead_s=5.,
     )['finishing'] is False
+
+
+def test_tool_runtime_overlay_is_authenticated_installed_and_timed(tmp_path):
+    from clawbox.experiments.spec import ToolRuntimeOverlaySpec
+    from clawbox.experiments.worker import (
+        _install_tool_runtime_overlay, _tool_runtime_overlay_bytes,
+    )
+    archive = tmp_path / "overlay.tar.gz"
+    archive.write_bytes(b"small authenticated overlay")
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    overlay = ToolRuntimeOverlaySpec(path=archive.as_posix(), sha256=digest)
+    writes, commands, events = [], [], []
+
+    class Client:
+        @staticmethod
+        def write_file(sandbox, path, data):
+            writes.append((sandbox, path, data))
+
+    class Executor:
+        @staticmethod
+        def execute(command, timeout):
+            commands.append((command, timeout))
+            return SimpleNamespace(exit_code=0, stdout="", stderr="")
+
+    _tool_runtime_overlay_bytes.cache_clear()
+    evidence = _install_tool_runtime_overlay(
+        Client(), "sandbox", Executor(), overlay,
+        emit=events.append, session_id="session",
+    )
+    assert writes[0][2] == archive.read_bytes()
+    assert digest in commands[0][0]
+    assert "tool_progress_signals" in commands[0][0]
+    assert evidence == events[0]
+    assert evidence["bytes"] == len(archive.read_bytes())
+    assert evidence["service_seconds"] >= 0
+
+
+def test_tool_runtime_overlay_rejects_changed_or_oversized_input(tmp_path):
+    from clawbox.experiments.worker import _tool_runtime_overlay_bytes
+    archive = tmp_path / "overlay.tar.gz"
+    archive.write_bytes(b"changed")
+    _tool_runtime_overlay_bytes.cache_clear()
+    with pytest.raises(RuntimeError, match="SHA256 mismatch"):
+        _tool_runtime_overlay_bytes(archive.as_posix(), "0" * 64, 100)
+    with pytest.raises(RuntimeError, match="above the configured"):
+        _tool_runtime_overlay_bytes(
+            archive.as_posix(), hashlib.sha256(archive.read_bytes()).hexdigest(), 1,
+        )
 
 
 def test_monotonic_revision_duplicate_and_conflict():

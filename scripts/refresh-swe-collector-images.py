@@ -147,6 +147,63 @@ def retire_replaced_template(record: dict[str, Any], template_api, not_found_err
     record["old_template_retired_at"] = time.time()
 
 
+def remove_local_published_image(
+    record: dict[str, Any],
+    tag: str,
+    registry: str,
+    template_api,
+    *,
+    image_inspect=subprocess.run,
+    image_remove=subprocess.run,
+) -> None:
+    """Remove only this refresh's local tag after its published template is READY."""
+    if record.get("local_image_removed_at"):
+        return
+    if record.get("status") != "template-ready":
+        raise RuntimeError("refusing local image removal before template readiness")
+    if tag.rsplit(":", 1)[0] != registry or not tag.startswith(registry + ":"):
+        raise RuntimeError("refusing local image removal outside the selected registry")
+    published = str(record.get("new_image") or "")
+    if not published.startswith(registry + "@sha256:"):
+        raise RuntimeError("refusing local image removal without the selected registry digest")
+
+    replacement = template_api.get(record["new_template_id"])
+    if (str(replacement.status).lower() not in READY
+            or str(replacement.image_info) != published):
+        raise RuntimeError("replacement template is not READY with the published digest")
+
+    inspected = image_inspect(
+        ["docker", "image", "inspect", tag],
+        text=True, capture_output=True, check=False,
+    )
+    if inspected.returncode:
+        # A resumed run may follow a successful removal whose state write was
+        # interrupted. The registry image and READY template remain authoritative.
+        diagnostic = (inspected.stderr or inspected.stdout or "").lower()
+        if "no such image" not in diagnostic:
+            raise RuntimeError(
+                f"could not inspect local refresh image {tag}: "
+                f"{(inspected.stderr or inspected.stdout or '').strip()}"
+            )
+        record["local_image_cleanup"] = "already-absent"
+    else:
+        details = json.loads(inspected.stdout)
+        if len(details) != 1:
+            raise RuntimeError(f"expected one local image for {tag!r}")
+        local = details[0]
+        if tag not in (local.get("RepoTags") or []):
+            raise RuntimeError("local image inspection did not return the exact target tag")
+        if published not in (local.get("RepoDigests") or []):
+            raise RuntimeError("local image digest differs from the published digest")
+        image_remove(
+            ["docker", "image", "rm", "--no-prune", tag],
+            text=True, capture_output=True, check=True,
+        )
+        record["local_image_cleanup"] = "removed"
+    record["local_image_tag"] = tag
+    record["local_image_removed_at"] = time.time()
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workload", type=Path, required=True)
@@ -166,6 +223,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--prune-build-cache-between-batches", action="store_true",
         help="delete all unused Docker build cache after each completed non-final batch",
+    )
+    parser.add_argument(
+        "--remove-local-image-after-ready", action="store_true",
+        help=(
+            "remove only this run's local target tag after push and after its "
+            "replacement template is READY with the recorded registry digest"
+        ),
     )
     parser.add_argument("--minimum-free-gib", type=float, default=64.0)
     parser.add_argument(
@@ -290,6 +354,14 @@ def main() -> int:
             retire_replaced_template(record, Template, TemplateNotFoundError)
             save(record["case_id"], record)
 
+    def target_tag(case_id: str) -> str:
+        return f"{args.registry}:{safe_name(case_id)}-{args.clawtune_revision[:12]}"
+
+    def clean_local_image(record: dict[str, Any], tag: str) -> None:
+        if args.remove_local_image_after_ready:
+            remove_local_published_image(record, tag, args.registry, Template)
+            save(record["case_id"], record)
+
     def update(task: dict[str, Any]) -> dict[str, Any]:
         case_id = str(task["case_id"])
         reregister = case_id in reregister_cases
@@ -305,6 +377,7 @@ def main() -> int:
             and not reregister
         ):
             retire(previous)
+            clean_local_image(previous, target_tag(case_id))
             return previous
         if reregister and previous.get("status") == "template-ready":
             if previous.get("template_reregister_generation") == args.reregister_generation:
@@ -361,7 +434,7 @@ def main() -> int:
         save(case_id, record)
         try:
             storage_safe()
-            tag = f"{args.registry}:{safe_name(case_id)}-{args.clawtune_revision[:12]}"
+            tag = target_tag(case_id)
             if not record.get("new_image"):
                 with tempfile.TemporaryDirectory(prefix="clawbox-collector-overlay-") as temp:
                     context = Path(temp)
@@ -378,6 +451,7 @@ def main() -> int:
                         )
                 record["new_image"] = immutable_digest(tag)
                 record["new_image_digest"] = record["new_image"].rsplit("@", 1)[-1]
+                record["image_published_at"] = time.time()
                 record["status"] = "image-published"
                 save(case_id, record)
 
@@ -476,6 +550,7 @@ def main() -> int:
             record.pop("error", None)
             save(case_id, record)
             retire(record)
+            clean_local_image(record, tag)
             print(case_id, record["status"], template_id, flush=True)
             return record
         except Exception as exc:

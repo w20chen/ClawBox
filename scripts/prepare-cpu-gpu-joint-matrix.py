@@ -39,7 +39,13 @@ def main() -> int:
     parser.add_argument("--late-grace-seconds", type=float, default=5.)
     parser.add_argument("--finishing-lead-seconds", type=float, default=5.)
     parser.add_argument("--measurement-window-seconds", type=float, default=900.)
+    parser.add_argument("--tool-runtime-overlay")
+    parser.add_argument("--tool-runtime-overlay-sha256")
     args = parser.parse_args()
+    if bool(args.tool_runtime_overlay) != bool(args.tool_runtime_overlay_sha256):
+        parser.error(
+            "--tool-runtime-overlay and --tool-runtime-overlay-sha256 are required together"
+        )
     if args.out.exists():
         raise FileExistsError(f"refusing to replace matrix directory: {args.out}")
     args.out.mkdir(parents=True)
@@ -71,6 +77,13 @@ def main() -> int:
             progress_min_interval_seconds=1.0,
             progress_min_delta_seconds=0.5,
         )
+        if args.tool_runtime_overlay:
+            value["execution"]["tool_runtime_overlay"] = {
+                "path": args.tool_runtime_overlay,
+                "sha256": args.tool_runtime_overlay_sha256,
+                "max_mib": 64,
+                "install_timeout_seconds": 30.0,
+            }
         if not arm["cpu_gpu"]:
             # Preserve snapshot capacity, but remove GPU-derived reclaim/prewarm.
             idle = value["mechanisms"]["idle_reclaim"]
@@ -107,6 +120,11 @@ def main() -> int:
             event_grace=args.event_grace_seconds,
             late_grace=args.late_grace_seconds,
             finishing_lead=args.finishing_lead_seconds,
+        ),
+        tool_runtime_overlay=(
+            dict(path=args.tool_runtime_overlay,
+                 sha256=args.tool_runtime_overlay_sha256)
+            if args.tool_runtime_overlay else None
         ),
     )
     (args.out / "matrix.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

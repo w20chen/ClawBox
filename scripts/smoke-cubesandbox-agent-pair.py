@@ -21,7 +21,7 @@ from pathlib import Path
 
 from cubesandbox import NEVER_TIMEOUT, Sandbox, Template
 
-from clawbox.cube import CubeSandboxClient
+from clawbox.cube import CubeCommandExecutor, CubeSandboxClient
 from clawbox.cube.api_retry import read_with_backoff
 from clawbox.experiments.openclaw_driver import (
     NativeSSHConfig,
@@ -33,6 +33,8 @@ from clawbox.experiments.openclaw_driver import (
 from clawbox.experiments.policy_control import PolicyControlServer
 from clawbox.experiments.native_artifacts import _validate_clause
 from clawbox.experiments.ssh_credentials import generate_ssh_credentials
+from clawbox.experiments.spec import ToolRuntimeOverlaySpec
+from clawbox.experiments.worker import _install_tool_runtime_overlay
 
 
 ARTIFACT_ROOT = "/var/lib/clawtune/artifacts/tool-resource/"
@@ -319,7 +321,13 @@ def main() -> int:
                         help="Also verify cancellation and telemetry after process-group termination")
     parser.add_argument("--tool-progress-probe", action="store_true",
                         help="Also verify command-native pytest progress through the real Tool VM")
+    parser.add_argument("--tool-runtime-overlay", type=Path)
+    parser.add_argument("--tool-runtime-overlay-sha256")
     args = parser.parse_args()
+    if bool(args.tool_runtime_overlay) != bool(args.tool_runtime_overlay_sha256):
+        parser.error(
+            "--tool-runtime-overlay and --tool-runtime-overlay-sha256 are required together"
+        )
     if not args.control_host:
         parser.error("--control-host or CLAWBOX_CONTROL_HOST is required")
     owner = f"pair-smoke-{uuid.uuid4().hex}"
@@ -335,6 +343,7 @@ def main() -> int:
     admission_routes: list[dict[str, object]] = []
     tool_holder: dict[str, object] = {}
     timings: dict[str, float] = {}
+    overlay_evidence = None
     try:
         for template_id in (args.runtime_template, args.tool_template):
             status = str(Template.get(template_id).status).lower()
@@ -362,8 +371,18 @@ def main() -> int:
         timings["tool_create_seconds"] = time.monotonic() - started
         tool_holder["sandbox"] = tool
         tool_id = tool.sandbox_id
+        if args.tool_runtime_overlay is not None:
+            overlay = ToolRuntimeOverlaySpec(
+                path=args.tool_runtime_overlay.as_posix(),
+                sha256=args.tool_runtime_overlay_sha256,
+            )
+            overlay_evidence = _install_tool_runtime_overlay(
+                cube, tool, CubeCommandExecutor(cube, lambda: tool, cwd="/workspace"),
+                overlay, emit=lambda _event: None, session_id=session_id,
+            )
         setup_result = tool.commands.run(
             native_tool_bridge_setup_command(
+                restart=args.tool_runtime_overlay is not None,
                 require_tool_progress_signals=args.tool_progress_probe,
             ), timeout=30, cwd="/workspace",
         )
@@ -736,6 +755,7 @@ def main() -> int:
                 "ssh_config_before": ssh_policy_before,
                 "ssh_config_after": ssh_policy_after,
                 "restore_count": restore_count, "timings": timings,
+                "tool_runtime_overlay": overlay_evidence,
                 "telemetry": validation,
                 "pre_pause_telemetry": pre_pause_validation,
                 "exact_id_validation": True,

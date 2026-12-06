@@ -9,7 +9,7 @@ from test_host_kb import setup_manager, prediction_payload
 from clawbox.experiments.knowledge.runtime_config import HostSidecarConfig
 from clawbox.experiments.knowledge.runtime_state import build_state
 from clawbox.experiments.policy_control import PolicyControlServer
-from clawbox.experiments.spec import ClawTuneSignalsSpec
+from clawbox.experiments.spec import ClawTuneSignalsSpec, ToolRuntimeOverlaySpec
 from clawtune_kb.contracts import data_root, validate
 from clawtune_sidecar.api.app import create_app
 
@@ -170,6 +170,22 @@ def test_signal_settings_survive_public_baseline_and_frozen_run(tmp_path):
     path = tmp_path / 'experiment.yaml'
     path.write_text(dump_experiment(spec), encoding='utf-8')
     assert load_experiment(path).execution.clawtune_signals == ClawTuneSignalsSpec(**settings)
+
+
+def test_tool_runtime_overlay_is_public_and_requires_absolute_digest_path(tmp_path):
+    from test_unified_configuration import documents, compile_pair
+    baseline, workload = documents()
+    settings = {
+        "path": "/data/collector-repair.tar.gz",
+        "sha256": "a" * 64,
+        "max_mib": 32,
+        "install_timeout_seconds": 12.0,
+    }
+    baseline["execution"]["tool_runtime_overlay"] = settings
+    spec = compile_pair(baseline, workload)
+    assert spec.execution.tool_runtime_overlay == ToolRuntimeOverlaySpec(**settings)
+    with pytest.raises(ValueError, match="absolute host path"):
+        ToolRuntimeOverlaySpec(path="relative.tar.gz", sha256="a" * 64)
 
 
 def test_native_state_uses_current_predictor_and_monitor(tmp_path):

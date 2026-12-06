@@ -23,6 +23,7 @@ from collections import Counter
 from contextlib import ExitStack, contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from dataclasses import asdict, replace
+from functools import lru_cache
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Event, Lock, RLock, Semaphore, Thread
@@ -118,6 +119,85 @@ def _clawtune_tool_progress_update(
         'valid_for_s': valid_for,
         'finishing': remaining <= finishing_lead_s,
     }
+
+
+@lru_cache(maxsize=4)
+def _tool_runtime_overlay_bytes(path: str, expected_sha256: str,
+                                max_bytes: int) -> bytes:
+    """Read and authenticate one host overlay once per Worker process."""
+    source = Path(path)
+    try:
+        size = source.stat().st_size
+    except OSError as exc:
+        raise RuntimeError(f"cannot read Tool runtime overlay {source}: {exc}") from exc
+    if size > max_bytes:
+        raise RuntimeError(
+            f"Tool runtime overlay is {size} bytes, above the configured {max_bytes}-byte limit"
+        )
+    data = source.read_bytes()
+    observed = hashlib.sha256(data).hexdigest()
+    if observed != expected_sha256:
+        raise RuntimeError(
+            f"Tool runtime overlay SHA256 mismatch: expected {expected_sha256}, observed {observed}"
+        )
+    return data
+
+
+def _install_tool_runtime_overlay(client, sandbox, executor, overlay, *,
+                                  emit, session_id: str) -> dict[str, Any]:
+    """Install the digest-pinned collector repair before any measured Tool call."""
+    started = time.monotonic()
+    data = _tool_runtime_overlay_bytes(
+        overlay.path, overlay.sha256, overlay.max_mib * 1024 * 1024,
+    )
+    archive = f"/tmp/clawbox-tool-runtime-overlay-{overlay.sha256[:12]}.tar.gz"
+    write_started = time.monotonic()
+    client.write_file(sandbox, archive, data)
+    write_finished = time.monotonic()
+    quoted_archive = shlex.quote(archive)
+    command = (
+        "set -eu; "
+        f"printf '%s  %s\\n' {shlex.quote(overlay.sha256)} {quoted_archive} "
+        "| sha256sum -c - >/dev/null; "
+        # Templates can retain a prewarmed collector process. Stop only this
+        # VM's bridge/collector before replacing their on-disk implementation;
+        # otherwise the old Python modules remain live despite a valid overlay.
+        "pkill -x tool-bridge 2>/dev/null || true; "
+        "pkill -f '[g]uest_collector_server.py' 2>/dev/null || true; "
+        "rm -f /run/clawtune/guest-collector.sock "
+        "/run/clawtune/guest-collector.token /run/clawtune/prewarmed "
+        "/var/log/clawtune-guest-collector.unavailable; "
+        "rm -rf /opt/clawtune-guest/services/sidecar/src "
+        "/opt/clawtune-guest/contracts /opt/clawtune-guest/tools "
+        "/opt/clawbox/clawbox "
+        "/opt/clawtune/venv/lib/python3.11/site-packages/jsonschema_rs "
+        "/opt/clawtune/venv/lib/python3.11/site-packages/jsonschema_rs-0.63.2.dist-info; "
+        f"tar -xzf {quoted_archive} -C /; "
+        "chmod 755 /usr/local/bin/tool-bridge; "
+        "/usr/local/bin/tool-bridge --self-test "
+        "| grep -q '\"tool_progress_signals\":true'; "
+        f"rm -f {quoted_archive}"
+    )
+    install_started = time.monotonic()
+    result = executor.execute(command, overlay.install_timeout_seconds)
+    finished = time.monotonic()
+    evidence = {
+        "event": "tool_runtime_overlay_installed",
+        "session_id": session_id,
+        "sha256": overlay.sha256,
+        "bytes": len(data),
+        "write_seconds": write_finished - write_started,
+        "install_seconds": finished - install_started,
+        "service_seconds": finished - started,
+        "exit_code": result.exit_code,
+    }
+    emit(evidence)
+    if result.exit_code:
+        raise RuntimeError(
+            "Tool runtime overlay installation failed: "
+            + (result.stderr or result.stdout)[-1000:]
+        )
+    return evidence
 
 
 def native_ssh_identity_command(route: NativeSSHRoute, session_id: str) -> str:
@@ -5030,6 +5110,12 @@ class ExperimentWorker:
                 self.client, lambda: runtime_lifecycle.sandbox, cwd=arm.runtime.workspace,
             )
             executor = CubeCommandExecutor(self.client, lambda: lifecycle.sandbox, cwd=arm.sandbox.workspace)
+            if arm.execution.tool_runtime_overlay is not None:
+                _install_tool_runtime_overlay(
+                    self.client, lifecycle.sandbox, executor,
+                    arm.execution.tool_runtime_overlay,
+                    emit=events.write, session_id=session_id,
+                )
             for role, guest, guest_executor in (
                 ("runtime", arm.runtime, runtime_executor),
                 ("tool", arm.sandbox, executor),
@@ -5884,6 +5970,7 @@ class ExperimentWorker:
                     )
                 tool_bridge_result = executor.execute(native_tool_bridge_setup_command(
                                                 knowledge_environment=kb_env,
+                    restart=arm.execution.tool_runtime_overlay is not None,
                     require_progress_events=(arm.policy.runtime_control.adaptive or (arm.resources.prediction_mode == 'host-live' and arm.execution.clawtune_signals.admission_eta)),
                     require_tool_progress_signals=gpu_scheduler_bridge,
                     command_timeout_seconds=arm.execution.command_timeout_seconds,

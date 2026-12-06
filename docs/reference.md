@@ -892,6 +892,18 @@ filesystem. This is a build stop floor, not a guarantee of Cube admission or
 enough space for the full corpus. Set it above the host's snapshot storage
 reserve, allowing for concurrent builds; verify reclaimed space with `df`
 because reflink copies can share physical blocks.
+`--remove-local-image-after-ready` defaults to off. When enabled, it removes the
+exact local target tag only after its registry digest is recorded and the new
+template is READY with that digest. Registry content, templates, unrelated local
+images and Docker volumes are not removed.
+
+`execution.tool_runtime_overlay` optionally installs a small collector repair
+after each Tool VM is created and before its preflight or first Tool call. `path`
+is an absolute host path, `sha256` authenticates the archive, `max_mib` defaults
+to 64, and `install_timeout_seconds` defaults to 30. The archive produced by
+`scripts/package-tool-runtime-overlay.py` contains the Tool Bridge, sidecar
+sources, contracts, helper, ClawBox protocol code, and compiled jsonschema-rs
+dependency. Installation emits timing evidence and does not mutate the template.
 
 `agent.driver` defaults to `openclaw`; `inference.backend` defaults to `replay`.
 Replay serves recorded model responses and executes Tools normally. `serving_sim`

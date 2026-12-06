@@ -706,8 +706,24 @@ class ClawTuneSignalsSpec(StrictFrozenModel):
         }
 
 
+class ToolRuntimeOverlaySpec(StrictFrozenModel):
+    path: str = Field(min_length=1)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    max_mib: int = Field(default=64, ge=1, le=256)
+    install_timeout_seconds: float = Field(default=30., gt=0, le=300,
+                                           allow_inf_nan=False)
+
+    @field_validator("path")
+    @classmethod
+    def absolute_host_path(cls, value: str) -> str:
+        if not PurePosixPath(value).is_absolute():
+            raise ValueError("tool_runtime_overlay.path must be an absolute host path")
+        return value
+
+
 class ExecutionSpec(StrictFrozenModel):
     clawtune_signals: ClawTuneSignalsSpec = Field(default_factory=ClawTuneSignalsSpec)
+    tool_runtime_overlay: ToolRuntimeOverlaySpec | None = None
     kb_scope_policy: Literal['pair'] = 'pair'
     retain_clause_telemetry_artifacts: bool = False
     kb_http_timeout_seconds: float = Field(default=30., gt=0, allow_inf_nan=False)
