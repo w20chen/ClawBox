@@ -61,6 +61,12 @@ class PreparationQueue:
         self.spec, self.emit = spec, emit
         self._condition = Condition()
         self._items: dict[tuple, _Preparation] = {}
+        # A preparation operation belongs to one session/request.  Its failure
+        # must not poison the arm-wide clock: ordinary response delivery or the
+        # next Tool admission can retry the restore on demand, and an
+        # unrecoverable VM is already isolated by the session worker.  Only a
+        # failure of the shared dispatch loop is fatal to the arm.
+        self._operation_failures = 0
         self._failures: list[BaseException] = []
         self._closed = False
         self._pool = ThreadPoolExecutor(max_workers=spec.max_concurrent_prewarms,
@@ -139,9 +145,12 @@ class PreparationQueue:
                        'reason': 'session_or_arm_stopping'})
         except BaseException as exc:
             with self._condition:
-                self._failures.append(exc)
+                self._operation_failures += 1
                 item.cancelled = True
-            self._report_failure(exc, phase='operation', key=key)
+            self._report_failure(
+                exc, phase='operation', key=key,
+                fatal_to_arm=False, fallback='on_demand_restore',
+            )
         finally:
             with self._condition:
                 item.active = False
@@ -167,12 +176,15 @@ class PreparationQueue:
                 self._failures.append(exc)
             self._report_failure(exc, phase='dispatch')
 
-    def _report_failure(self, exc, *, phase, key=None):
+    def _report_failure(self, exc, *, phase, key=None, fatal_to_arm=True,
+                        fallback=None):
         # Keep the original cause even if the diagnostic sink has failed.
         try:
             self.emit({'event': 'snapshot_preparation_failed', 'phase': phase,
                        'session_id': key[0] if key else None,
                        'request_id': key[1] if key else None,
+                       'fatal_to_arm': fatal_to_arm,
+                       **({'fallback': fallback} if fallback else {}),
                        'error_type': type(exc).__name__, 'error': str(exc),
                        'traceback': ''.join(traceback.format_exception(exc))[-16384:]})
         except Exception:
@@ -195,4 +207,6 @@ class PreparationQueue:
         with self._condition:
             return {'pending': len(self._items), 'active': sum(x.active for x in self._items.values()),
                     'reserved_mib': sum(x.reserved_mib for x in self._items.values()),
-                    'failures': len(self._failures)}
+                    'operation_failures': self._operation_failures,
+                    'fatal_failures': len(self._failures),
+                    'failures': self._operation_failures + len(self._failures)}

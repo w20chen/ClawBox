@@ -216,7 +216,7 @@ def test_least_slack_and_residency_budget_survive_job_completion(monkeypatch):
         q.close()
 
 
-def test_queue_timer_expiry_cancellation_and_failure_propagation():
+def test_queue_operation_failure_is_session_scoped_and_falls_back_to_demand():
     events = []
     q = PreparationQueue(timing(poll_interval_seconds=.01), emit=events.append)
     called = Event()
@@ -233,14 +233,18 @@ def test_queue_timer_expiry_cancellation_and_failure_propagation():
         assert called.wait(2)
         with q._condition:
             assert q._condition.wait_for(
-                lambda: bool(q._failures) and not any(item.active for item in q._items.values()), timeout=1)
-        with pytest.raises(RuntimeError, match='snapshot preparation failed'):
-            q.check()
+                lambda: q.metrics()['operation_failures'] == 1
+                and not any(item.active for item in q._items.values()), timeout=1)
+        # The arm-wide health check stays healthy.  The request will retry the
+        # restore on the synchronous response/admission path.
+        q.check()
         failures = [row for row in events if row['event'] == 'snapshot_preparation_failed']
         assert len(failures) == 1
         assert failures[0]['session_id'] == 's'
         assert failures[0]['request_id'] == 'r'
         assert failures[0]['phase'] == 'operation'
+        assert failures[0]['fatal_to_arm'] is False
+        assert failures[0]['fallback'] == 'on_demand_restore'
         assert 'ValueError: real restore failed' in failures[0]['traceback']
         q.submit(('s', 'expired'), lambda: None, lambda: pytest.fail('expired forecast ran'))
         q.cancel_session('s')
