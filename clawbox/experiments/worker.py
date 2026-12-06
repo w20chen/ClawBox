@@ -121,6 +121,16 @@ def _clawtune_tool_progress_update(
     }
 
 
+def _scheduler_forecast_at_admission(
+    duration: float | None, *, live_bridge: bool,
+) -> tuple[float | None, bool]:
+    """Retain every usable forecast; publish early only without live re-anchoring."""
+    if duration is None:
+        return None, False
+    forecast = float(duration)
+    return forecast, not live_bridge
+
+
 @lru_cache(maxsize=4)
 def _tool_runtime_overlay_bytes(path: str, expected_sha256: str,
                                 max_bytes: int) -> bytes:
@@ -5424,13 +5434,25 @@ class ExperimentWorker:
                             )['predicted_duration_seconds']
                         except ValueError:
                             duration = None
-                    if duration is not None and not gpu_scheduler_bridge:
-                        scheduler_tool_forecasts[execution_id] = float(duration)
+                    scheduler_forecast, publish_forecast_now = (
+                        _scheduler_forecast_at_admission(
+                            duration, live_bridge=gpu_scheduler_bridge,
+                        )
+                    )
+                    if scheduler_forecast is not None:
+                        # Keep the historical duration even when the live
+                        # ClawTune bridge is enabled.  Live progress is a
+                        # refinement, not a replacement: most commands have
+                        # no command-native progress adapter, and dropping the
+                        # baseline here leaves prediction-only collaboration
+                        # with no usable signal at all.
+                        scheduler_tool_forecasts[execution_id] = scheduler_forecast
+                    if publish_forecast_now:
                         publish_scheduler_signal(
                             'handoff.forecast', turn_id=turn_id,
                             tool_call_id=tool_call_id, tool_names=[tool_name],
-                            remaining_s=float(duration),
-                            valid_for_s=max(1., float(duration)),
+                            remaining_s=scheduler_forecast,
+                            valid_for_s=max(1., scheduler_forecast),
                         )
                     with reservation_lock:
                         pending_admissions.add(execution_id)
@@ -5938,6 +5960,21 @@ class ExperimentWorker:
                         scheduler_progress_updates.pop(execution_id, None)
                     else:
                         publish_scheduler_tool_event(execution_id, 'tool.started')
+                        remaining = scheduler_tool_forecasts.get(execution_id)
+                        if remaining is not None and gpu_scheduler_bridge:
+                            # Admission can precede execution by seconds under
+                            # Full1280 load.  Re-anchor the historical forecast
+                            # at the authoritative execution-start boundary;
+                            # fresh launcher progress will revise it later.
+                            turn_id, tool_call_id, tool_name = scheduler_tool_identity(
+                                execution_id, 'exec',
+                            )
+                            publish_scheduler_signal(
+                                'handoff.forecast', turn_id=turn_id,
+                                tool_call_id=tool_call_id, tool_names=[tool_name],
+                                remaining_s=remaining,
+                                valid_for_s=max(1., remaining),
+                            )
                     progress_event('complete' if phase == 'end' else 'start',
                                    execution_id)
                 def protect_shared_runtime():

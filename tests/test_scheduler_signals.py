@@ -41,6 +41,14 @@ def test_live_tool_progress_is_aged_once_and_crosses_finishing_threshold():
     )['finishing'] is False
 
 
+def test_live_bridge_retains_lattice_forecast_for_execution_start():
+    from clawbox.experiments.worker import _scheduler_forecast_at_admission
+
+    assert _scheduler_forecast_at_admission(7.5, live_bridge=True) == (7.5, False)
+    assert _scheduler_forecast_at_admission(7.5, live_bridge=False) == (7.5, True)
+    assert _scheduler_forecast_at_admission(None, live_bridge=True) == (None, False)
+
+
 def test_tool_runtime_overlay_is_authenticated_installed_and_timed(tmp_path):
     from clawbox.experiments.spec import ToolRuntimeOverlaySpec
     from clawbox.experiments.worker import (
