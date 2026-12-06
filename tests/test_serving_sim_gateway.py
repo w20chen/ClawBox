@@ -328,27 +328,24 @@ def test_terminal_signal_does_not_swallow_other_conflicts(client_factory):
     assert len(server.scheduler_signals) == 1
 
 
-def test_terminal_signal_resyncs_after_nonterminal_ack_is_lost(client_factory):
+def test_scheduler_signal_retries_idempotently_after_ack_is_lost(client_factory):
     with simulator(mode='scheduler_ack_lost') as server, client_factory(server) as client:
-        with pytest.raises(httpx.TransportError):
-            client.scheduler_signal(
-                trace_id='trace', program_id='session', event='turn.started', turn_id=1,
-            )
+        first = client.scheduler_signal(
+            trace_id='trace', program_id='session', event='turn.started', turn_id=1,
+        )
         terminal = client.scheduler_signal(
             trace_id='trace', program_id='session', event='program.cancelled',
             completed=False,
         )
-    assert terminal['revision'] == 2
+    assert first['revision'] == 1 and terminal['revision'] == 2
     assert [row['revision'] for row in server.scheduler_signals] == [1, 1, 2]
     assert [row['event'] for row in server.scheduler_signals] == [
-        'turn.started', 'program.cancelled', 'program.cancelled',
+        'turn.started', 'turn.started', 'program.cancelled',
     ]
     records = [json.loads(line) for line in
                (client.output / 'observations.jsonl').read_text().splitlines()]
-    resync = records[-1]['terminal_revision_resync']
-    assert resync == dict(
-        conflicting_revision=1, service_latest_revision=1, retry_revision=2,
-    )
+    assert records[-2]['transport_retry']['revision'] == 1
+    assert records[-2]['transport_retry']['error_type'] == 'RemoteProtocolError'
 
 
 @pytest.mark.parametrize("count", [None, True, 1])

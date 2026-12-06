@@ -418,10 +418,27 @@ class ServingSimClient(ModelHTTPTransport):
                 ):
                     if value is not None:
                         body[name] = value
-                response = await self.client.post(
-                    self.bases[cluster_id] + '/v1/scheduler/signals',
-                    json=body, timeout=timeout_s,
-                )
+                transport_retry = None
+                try:
+                    response = await self.client.post(
+                        self.bases[cluster_id] + '/v1/scheduler/signals',
+                        json=body, timeout=timeout_s,
+                    )
+                except httpx.TransportError as exc:
+                    # Scheduler revisions are idempotent when the full body is
+                    # identical.  Retry the exact revision once: this covers a
+                    # response connection reset whether the service committed
+                    # the first request or never received it.  Protocol/status
+                    # failures and a second transport failure still propagate.
+                    transport_retry = {
+                        'error_type': type(exc).__name__,
+                        'error': str(exc),
+                        'revision': revision,
+                    }
+                    response = await self.client.post(
+                        self.bases[cluster_id] + '/v1/scheduler/signals',
+                        json=body, timeout=timeout_s,
+                    )
                 terminal_clock_fallback = None
                 terminal_revision_resync = None
                 original_observed_at = observed_at
@@ -489,12 +506,14 @@ class ServingSimClient(ModelHTTPTransport):
                     record['terminal_clock_fallback'] = terminal_clock_fallback
                 if terminal_revision_resync is not None:
                     record['terminal_revision_resync'] = terminal_revision_resync
+                if transport_retry is not None:
+                    record['transport_retry'] = transport_retry
                 self.signal_log.write(json.dumps(record, separators=(',', ':')) + '\n')
                 return result
 
         future = asyncio.run_coroutine_threadsafe(publish(), self.loop)
         try:
-            return future.result(timeout_s + 1.)
+            return future.result(2. * timeout_s + 1.)
         except concurrent.futures.TimeoutError:
             future.cancel()
             raise TimeoutError('simulator scheduler signal timed out') from None
