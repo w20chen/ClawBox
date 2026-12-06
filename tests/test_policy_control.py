@@ -50,6 +50,54 @@ def _post(session, path: str, execution_id: str, *, digest: str | None = None, r
     return json.load(urllib.request.urlopen(request))
 
 
+def _post_json(session, path: str, value: dict) -> dict:
+    request = urllib.request.Request(
+        session.url + path, data=json.dumps(value).encode(), method='POST',
+        headers={'Authorization': f'Bearer {session.token}',
+                 'Content-Type': 'application/json'},
+    )
+    return json.load(urllib.request.urlopen(request))
+
+
+def test_live_progress_signal_is_authenticated_ordered_and_forwarded():
+    from clawtune_sidecar.signal_protocol import envelope
+    forwarded = []
+    with PolicyControlServer(advertise_host='127.0.0.1', advertised_port=0,
+                             bind_host='127.0.0.1', bind_port=0) as server:
+        session = server.register('signals', admit=lambda _: {}, complete=lambda _: {},
+                                  start=lambda _: None, signal=forwarded.append)
+        _post(session, '/v1/tool/admit', 'exec-progress', receipt='receipt')
+        _post(session, '/v1/tool/start', 'exec-progress')
+        source_time = time.time() - 4.
+        started = envelope('execution.started', {'pid': 123, 'progress_adapter': 'CurlProgress'},
+                           source='launcher', identity={'execution_id': 'exec-progress'}, sequence=1,
+                           observed_at=source_time - 1.)
+        assert _post_json(session, '/v1/signals', started)['accepted']
+        progress = envelope('execution.progress', {
+            'elapsed_duration_ms': 1000., 'remaining_duration_ms': 4000.,
+            'remaining_source': 'curl.time_left', 'remaining_kind': 'estimated',
+        }, source='launcher', identity={'execution_id': 'exec-progress'}, sequence=2,
+            observed_at=source_time, expires_at=time.time() + 2.)
+        assert _post_json(session, '/v1/signals', progress)['accepted']
+        assert _post_json(session, '/v1/signals', progress)['duplicate']
+        assert [row['type'] for row in forwarded] == ['execution.started', 'execution.progress']
+        stale = {**progress, 'signal_id': 'stale', 'sequence': 3,
+                 'observed_at': source_time + 1., 'expires_at': time.time() - 1.}
+        assert _post_json(session, '/v1/signals', stale)['reason'] == 'expired'
+        assert len(forwarded) == 2
+        fresh = {**progress, 'signal_id': 'fresh', 'sequence': 3,
+                 'observed_at': time.time(), 'expires_at': time.time() + 2,
+                 'payload': {**progress['payload'], 'elapsed_duration_ms': 1500.,
+                             'remaining_duration_ms': 2500.}}
+        assert _post_json(session, '/v1/signals', fresh)['accepted']
+        assert len(forwarded) == 3
+        _post(session, '/v1/tool/start', 'exec-progress', phase='end')
+        after = {**progress, 'signal_id': 'after', 'sequence': 4,
+                 'observed_at': time.time(), 'expires_at': time.time() + 2}
+        assert _post_json(session, '/v1/signals', after)['reason'] == 'execution_finished'
+        _post(session, '/v1/tool/complete', 'exec-progress')
+
+
 def test_request_timing_persists_outer_progress_wait_without_credentials(monkeypatch):
     rows = []
     saved = Event()

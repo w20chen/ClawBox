@@ -29,6 +29,10 @@ class Waiting:
     finished: bool = False
     invalid: bool = False
     conditions: object = None
+    progress_at: float | None = None
+    progress_remaining: float | None = None
+    progress_valid_until: float | None = None
+    progress_total: float | None = None
 
 
 class AdmissionForecaster:
@@ -132,6 +136,29 @@ class AdmissionForecaster:
                 item.conditions = self.bindings[session][3]()
                 if item.observations:
                     self.history.append((item.category, item.observations, item.started))
+
+    def progress(self, session, execution, *, elapsed, remaining, valid_for):
+        """Revise a running execution from fresh command-native progress."""
+        values = (elapsed, remaining, valid_for)
+        if any(isinstance(value, bool) or not math.isfinite(value) or value < 0
+               for value in values) or remaining <= 0:
+            return False
+        with self.lock:
+            item = self.pending.get((session, execution))
+            if item is None or item.started is None or item.finished:
+                return False
+            now = self.clock()
+            if item.progress_total is not None and elapsed < item.progress_total - (item.progress_remaining or 0.):
+                return False
+            item.progress_at = now
+            item.progress_remaining = remaining
+            item.progress_valid_until = now + valid_for
+            item.progress_total = elapsed + remaining
+            # Keep the ordinary countdown useful between short-lived progress
+            # samples by translating the live remaining time to this host's
+            # authoritative execution-start clock.
+            item.duration = max(0., now - item.started) + remaining
+            return True
 
     def finish(self, session, execution):
         with self.lock:
@@ -243,7 +270,13 @@ class AdmissionForecaster:
                 conditions = binding[3]() if binding else None
                 if conditions is None or conditions != item.conditions:
                     item.invalid = True
-                remaining = None if item.duration is None else item.duration - (now-item.started)
+                if (item.progress_at is not None and item.progress_remaining is not None
+                        and item.progress_valid_until is not None
+                        and now <= item.progress_valid_until):
+                    remaining = item.progress_remaining - (now - item.progress_at)
+                    reason = 'live_progress'
+                else:
+                    remaining = None if item.duration is None else item.duration - (now-item.started)
                 if item.invalid:
                     remaining, reason = None, 'execution_conditions_changed'
                 elif remaining is None or remaining <= 0:

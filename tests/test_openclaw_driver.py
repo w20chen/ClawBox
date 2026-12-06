@@ -8,6 +8,15 @@ def test_async_kb_bootstrap_requires_explicit_bridge_capability():
     assert 'execution.kb_observation_mode=sync' in command
     assert 'kb_async_ack' not in native_tool_bridge_setup_command(kb_observation_mode='sync')
 
+
+def test_tool_progress_signal_bridge_requires_new_supervisor_capability():
+    from clawbox.experiments.openclaw_driver import native_tool_bridge_setup_command
+    default = native_tool_bridge_setup_command()
+    enabled = native_tool_bridge_setup_command(require_tool_progress_signals=True)
+    assert 'tool_progress_signals' not in default
+    assert 'tool_progress_signals' in enabled
+    assert enabled.index('tool_progress_signals') < enabled.index('nohup env ')
+
 import base64
 import io
 import json

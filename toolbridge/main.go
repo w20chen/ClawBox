@@ -382,6 +382,10 @@ func runCommand(channel ssh.Channel, rawCommand, workdir string, timeout time.Du
 	}
 	digest := sha256.Sum256([]byte(profileCommand))
 	effectiveDigest := sha256.Sum256([]byte(command))
+	// Execute the exact Runtime payload, but choose its progress observer from
+	// the original profile command. Runtime wrappers (env, cd, shell quoting)
+	// otherwise hide pytest/curl/wget from command-native adapters.
+	gateCommand := progress.wrap(command, profileCommand, executionID)
 	record := executionLog{
 		Timestamp:       started.UTC().Format(time.RFC3339Nano),
 		CellID:          os.Getenv("CELL_ID"),
@@ -411,8 +415,14 @@ func runCommand(channel ssh.Channel, rawCommand, workdir string, timeout time.Du
 	cmd.Dir = workdir
 	cmd.Env = append(os.Environ(),
 		"CLAWBOX_TOOL_EXECUTION_ID="+executionID,
-		"CLAWBOX_GATE_COMMAND="+command,
+		"CLAWBOX_GATE_COMMAND="+gateCommand,
 	)
+	if progress != nil && progress.Signals {
+		cmd.Env = append(cmd.Env,
+			"CLAWTUNE_SIGNAL_INGRESS="+strings.TrimRight(progress.URL, "/")+"/v1/signals",
+			"CLAWTUNE_SIGNAL_UPDATE_TOKEN="+progress.Token,
+		)
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// Use an OS pipe instead of assigning the SSH channel directly to Cmd.Stdin.
 	// os/exec does not wait for our copy goroutine, so commands that ignore stdin
@@ -524,7 +534,8 @@ func runCommand(channel ssh.Channel, rawCommand, workdir string, timeout time.Du
 			}
 			collectorBeginStarted := time.Now()
 			response, beginErr := guestCollector.Begin(
-				executionID, profileCommand, command, cgroupPath, cmd.Process.Pid, repo,
+				executionID, profileCommand, gateCommand, command,
+				progress != nil && progress.Signals, cgroupPath, cmd.Process.Pid, repo,
 			)
 			record.CollectorBeginSeconds = time.Since(collectorBeginStarted).Seconds()
 			if beginErr != nil {
@@ -861,7 +872,7 @@ func handleConnection(raw net.Conn, config *ssh.ServerConfig, workdir string, ti
 
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "--self-test" {
-		fmt.Printf("{\"name\":\"clawbox-tool-bridge\",\"version\":%q,\"arch\":%q,\"progress_events\":true,\"collector_drain_zero\":true,\"kb_async_ack\":true}\n", version, runtime.GOARCH)
+		fmt.Printf("{\"name\":\"clawbox-tool-bridge\",\"version\":%q,\"arch\":%q,\"progress_events\":true,\"tool_progress_signals\":true,\"collector_drain_zero\":true,\"kb_async_ack\":true}\n", version, runtime.GOARCH)
 		if runtime.GOARCH != "arm64" {
 			os.Exit(1)
 		}

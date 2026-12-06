@@ -157,7 +157,8 @@ class ServingSimLaunchSpec(StrictFrozenModel):
     cluster_count: int = Field(default=1, ge=1, strict=True)
     scheduling_policy: Literal['native', 'continuum', 'thunderagent'] = 'native'
     collaboration_policy: Literal[
-        'off', 'events', 'prediction', 'joint', 'joint-priority', 'joint-sjf'
+        'off', 'events', 'events-priority', 'prediction', 'prediction-priority',
+        'joint', 'joint-priority', 'joint-sjf'
     ] = 'off'
     collaboration_forecast_horizon_seconds: float = Field(default=120., gt=0, allow_inf_nan=False, strict=True)
     collaboration_event_grace_seconds: float = Field(default=5., gt=0, allow_inf_nan=False, strict=True)
@@ -667,6 +668,10 @@ class ClawTuneSignalsSpec(StrictFrozenModel):
     tool_events: bool = True
     queue_size: int = Field(default=1024, ge=1)
     timeout_seconds: float = Field(default=1., gt=0, allow_inf_nan=False)
+    gpu_scheduler_bridge: bool = False
+    finishing_lead_seconds: float = Field(default=5., gt=0, allow_inf_nan=False)
+    progress_min_interval_seconds: float = Field(default=1., gt=0, allow_inf_nan=False)
+    progress_min_delta_seconds: float = Field(default=.5, gt=0, allow_inf_nan=False)
 
     @field_validator('endpoint')
     @classmethod
@@ -677,6 +682,14 @@ class ClawTuneSignalsSpec(StrictFrozenModel):
                     or url.username is not None or url.password is not None or url.fragment or url.port == 0):
                 raise ValueError('ClawTune signal endpoint must be an HTTP(S) URL without credentials or fragment')
         return value
+
+    @model_validator(mode='after')
+    def one_signal_destination(self):
+        if self.gpu_scheduler_bridge and self.endpoint is not None:
+            raise ValueError(
+                'clawtune_signals.gpu_scheduler_bridge and endpoint are mutually exclusive'
+            )
+        return self
 
     def environment(self):
         import os
@@ -1285,6 +1298,22 @@ class ExperimentSpec(StrictFrozenModel):
         if any(p.consumes_gpu_signals for p in self.policies):
             if self.inference.backend is not InferenceBackend.SERVING_SIM:
                 raise ValueError("GPU signal consumers require inference.backend=serving_sim")
+        if self.execution.clawtune_signals.gpu_scheduler_bridge:
+            if self.inference.backend is not InferenceBackend.SERVING_SIM:
+                raise ValueError(
+                    'clawtune_signals.gpu_scheduler_bridge requires inference.backend=serving_sim'
+                )
+            if self.resources.prediction_mode != 'host-live':
+                raise ValueError(
+                    'clawtune_signals.gpu_scheduler_bridge requires conditions.prediction_source=host-live'
+                )
+            launch = ServingSimLaunchSpec.model_validate(
+                self.inference.configuration.get('serving_sim_launch', {})
+            )
+            if launch.collaboration_policy == 'off':
+                raise ValueError(
+                    'clawtune_signals.gpu_scheduler_bridge requires an enabled collaboration_policy'
+                )
         if self.schema_version == 4:
             if not self.design:
                 raise ValueError('schema 4 requires a six-dimension design, not a legacy suite')

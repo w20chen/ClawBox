@@ -203,7 +203,10 @@ def main() -> int:
     if args.minimum_free_gib <= 0:
         raise SystemExit("--minimum-free-gib must be positive")
     workload = json.loads(args.workload.read_text(encoding="utf-8"))
-    tasks = workload.get("tasks")
+    # SWE-Rebench task sources are ordinarily a top-level list.  Retain the
+    # older {"tasks": [...]} package form for generated corpora, and emit the
+    # refreshed workload in the same shape as the input.
+    tasks = workload if isinstance(workload, list) else workload.get("tasks")
     if not isinstance(tasks, list) or len(tasks) != args.expected_count:
         raise SystemExit(
             f"workload must contain exactly {args.expected_count} tasks; got "
@@ -509,7 +512,8 @@ def main() -> int:
 
     refreshed = copy.deepcopy(workload)
     by_case = {str(item["case_id"]): item for item in records}
-    for task in refreshed["tasks"]:
+    refreshed_tasks = refreshed if isinstance(refreshed, list) else refreshed["tasks"]
+    for task in refreshed_tasks:
         record = by_case[str(task["case_id"])]
         sandbox = task["sandbox"]
         sandbox["template_id"] = record["new_template_id"]

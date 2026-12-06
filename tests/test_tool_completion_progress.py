@@ -256,6 +256,7 @@ def test_completion_releases_memory_before_waiting_for_lifecycle_lock(runtime_en
             boundary_study=None,
         pending_admissions={'next'} if another_pending else set(),
         progress_control=None,
+        managed_store=None, page_prefetch=None,
         dependency_install_gate=None,
         host_rss_samplers={'exec': SimpleNamespace(stop=lambda: {})},
         prediction_buffer=PredictionRecordBuffer(),
@@ -266,6 +267,7 @@ def test_completion_releases_memory_before_waiting_for_lifecycle_lock(runtime_en
         self=SimpleNamespace(_runtime_memory=(SimpleNamespace(
             complete=lambda key: runtime_released.set()) if runtime_enabled else None)),
         events=SimpleNamespace(write=lambda value: None),
+        publish_scheduler_tool_event=lambda *args, **kwargs: None,
     )
     exec(compile(module, str(source), 'exec'), environment)
     request = dict(execution_id='exec', execution_started_at=1, ssh_reaped_at=2,

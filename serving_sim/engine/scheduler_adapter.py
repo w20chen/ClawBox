@@ -86,7 +86,9 @@ class SchedulerAdapter:
         self.cpu_refill_mode = str((sim.cfg.get("cpu_refill") or {}).get("mode", "off"))
         collaboration_mode = str((sim.cfg.get("collaboration") or {}).get("mode", "off"))
         if (self.cpu_refill_mode == "decode-admission-first"
-                or collaboration_mode in {"joint-priority", "joint-sjf"}):
+                or collaboration_mode in {
+                    "events-priority", "prediction-priority", "joint-priority", "joint-sjf",
+                }):
             # vLLM owns ordering and preemption. The adapter supplies only the
             # public policy choice and per-request priorities.
             ecfg["scheduling_policy"] = "priority"

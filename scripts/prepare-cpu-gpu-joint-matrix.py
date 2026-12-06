@@ -18,9 +18,9 @@ ARMS = {
     "C+": dict(scheduler="continuum", collaboration="joint", cpu_gpu=True),
     "T0": dict(scheduler="thunderagent", collaboration="off", cpu_gpu=True),
     "T+": dict(scheduler="thunderagent", collaboration="joint", cpu_gpu=True),
-    "J-P": dict(scheduler="native", collaboration="prediction", cpu_gpu=True),
-    "J-E": dict(scheduler="native", collaboration="events", cpu_gpu=True),
-    "J-PE": dict(scheduler="native", collaboration="joint", cpu_gpu=True),
+    "J-P": dict(scheduler="native", collaboration="prediction-priority", cpu_gpu=True),
+    "J-E": dict(scheduler="native", collaboration="events-priority", cpu_gpu=True),
+    "J-PE": dict(scheduler="native", collaboration="joint-priority", cpu_gpu=True),
 }
 
 
@@ -34,9 +34,10 @@ def main() -> int:
     parser.add_argument("workload", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("--seed", type=int, default=20261206)
-    parser.add_argument("--forecast-horizon-seconds", type=float, default=300.)
-    parser.add_argument("--event-grace-seconds", type=float, default=60.)
-    parser.add_argument("--late-grace-seconds", type=float, default=30.)
+    parser.add_argument("--forecast-horizon-seconds", type=float, default=60.)
+    parser.add_argument("--event-grace-seconds", type=float, default=8.)
+    parser.add_argument("--late-grace-seconds", type=float, default=5.)
+    parser.add_argument("--finishing-lead-seconds", type=float, default=5.)
     parser.add_argument("--measurement-window-seconds", type=float, default=900.)
     args = parser.parse_args()
     if args.out.exists():
@@ -62,6 +63,13 @@ def main() -> int:
             collaboration_forecast_horizon_seconds=args.forecast_horizon_seconds,
             collaboration_event_grace_seconds=args.event_grace_seconds,
             collaboration_late_grace_seconds=args.late_grace_seconds,
+        )
+        signals = value["execution"]["clawtune_signals"]
+        signals.update(
+            gpu_scheduler_bridge=arm["collaboration"] != "off",
+            finishing_lead_seconds=args.finishing_lead_seconds,
+            progress_min_interval_seconds=1.0,
+            progress_min_delta_seconds=0.5,
         )
         if not arm["cpu_gpu"]:
             # Preserve snapshot capacity, but remove GPU-derived reclaim/prewarm.
@@ -98,6 +106,7 @@ def main() -> int:
             forecast_horizon=args.forecast_horizon_seconds,
             event_grace=args.event_grace_seconds,
             late_grace=args.late_grace_seconds,
+            finishing_lead=args.finishing_lead_seconds,
         ),
     )
     (args.out / "matrix.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

@@ -147,3 +147,29 @@ def test_program_fcfs_prefers_a_return_with_a_live_pin(state):
     queue = policy_module._queue_type(BaseQueue)(policy)
     queue.extend((old, returning))
     assert queue.peek_request() is returning
+
+
+def test_collaboration_progress_uses_absolute_due_and_can_shorten_pin(state):
+    policy, scheduler, clock, _ = state
+    req = request('returning')
+    policy.arrive(req)
+    assert finish(policy, req)
+    scheduler._continuum = policy
+    clock.now = 10.
+    from serving_sim.policies.continuum import Continuum
+    adapter = object.__new__(Continuum)
+    config = dict(forecast_horizon_s=60., late_grace_s=2., event_grace_s=5.)
+    first = dict(program_id='returning', event='tool.progress', tool_call_id=1,
+                 observed_at=7., remaining_s=5.)
+    assert adapter.collaboration_signal(scheduler, first, config)
+    assert policy.pins['returning'].deadline == pytest.approx(14.)
+    revised = dict(first, observed_at=9., remaining_s=1.)
+    assert adapter.collaboration_signal(scheduler, revised, config)
+    assert policy.pins['returning'].deadline == pytest.approx(12.)
+    assert policy.counts['collaboration_ttl_shortened'] == 1
+    clock.now = 11.
+    assert adapter.collaboration_signal(scheduler, dict(
+        program_id='returning', event='tool.finished', tool_call_id=1,
+        observed_at=11.,
+    ), config)
+    assert policy.pins['returning'].deadline == pytest.approx(16.)

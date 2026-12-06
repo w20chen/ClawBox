@@ -154,7 +154,7 @@ class PolicyHTTPServer:
             from .knowledge.protocol import PROTOCOL, MAX_BODY_BYTES
             await self._json(send, 200, dict(protocol_versions=[PROTOCOL], max_body_bytes=MAX_BODY_BYTES))
             return
-        routes = {'/v1/runtime/session', '/v1/runtime/completion', '/v1/tool/admit', '/v1/tool/complete', '/v1/tool/start', '/v1/tool/forecast', '/v1/kb/predict', '/v1/kb/preview', '/v1/kb/observe'}
+        routes = {'/v1/runtime/session', '/v1/runtime/completion', '/v1/tool/admit', '/v1/tool/complete', '/v1/tool/start', '/v1/tool/forecast', '/v1/signals', '/v1/kb/predict', '/v1/kb/preview', '/v1/kb/observe'}
         if method != 'POST' or path not in routes:
             await self._json(send, 404, {'error': 'unknown control route'})
             return
@@ -214,6 +214,11 @@ class PolicyHTTPServer:
                     raise ValueError('receipts must be a list of at most 1024 receipt strings')
                 response = await self._forecast(state.session_id, receipts, disconnected, record)
                 record.update(status=200, session_id=state.session_id)
+            elif path == '/v1/signals':
+                response = await self._callback(state.signal_observation, body, record=record)
+                record.update(status=200, session_id=state.session_id,
+                              execution_id=(body.get('identity') or {}).get('execution_id'),
+                              phase=body.get('type'))
             elif path.startswith('/v1/kb/'):
                 if owner.knowledge_manager is None:
                     raise RuntimeError('host KB is not configured')
@@ -280,7 +285,7 @@ class PolicyHTTPServer:
                 owner.requests.append(record)
             if (state is not None and state.request_timing is not None
                     and path in {'/v1/tool/admit', '/v1/tool/start', '/v1/tool/complete', '/v1/runtime/completion',
-                                 '/v1/kb/predict', '/v1/kb/preview', '/v1/kb/observe'}):
+                                 '/v1/signals', '/v1/kb/predict', '/v1/kb/preview', '/v1/kb/observe'}):
                 # Persist compact boundaries as requests finish, including on
                 # an interrupted arm. Do not persist bodies, tokens or errors.
                 fields = ('path', 'request_start', 'request_wall_time_ns', 'response_end',

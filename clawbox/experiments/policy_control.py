@@ -7,6 +7,7 @@ SSH data path.
 from __future__ import annotations
 
 import json
+import math
 import zlib
 import re
 import secrets
@@ -43,6 +44,10 @@ class _Execution:
     admission_completed_monotonic_s: float | None = None
     completion_started_monotonic_s: float | None = None
     completion_completed_monotonic_s: float | None = None
+    signal_sequence: int = 0
+    signal_observed_at: float = 0.
+    progress_elapsed_ms: float = -1.
+    progress_remaining_ms: float | None = None
 
     @property
     def request(self):
@@ -64,9 +69,116 @@ class _Session:
     logical_sessions: set[str] = field(default_factory=set)
     shared_runtime: Callable[[], None] | None = None
     request_timing: Callable[[dict[str, Any]], None] | None = None
+    signal: Callable[[dict[str, Any]], None] | None = None
+    signal_sequences: dict[str, int] = field(default_factory=dict)
     runtime_completed: set[str] = field(default_factory=set)
     runtime_notifications: dict[str, threading.Event] = field(
         default_factory=lambda: {phase: threading.Event() for phase in ('agent', 'subagents')})
+
+    @staticmethod
+    def _finite(value: Any, name: str, *, positive: bool = False) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f'{name} must be a finite number')
+        result = float(value)
+        if not math.isfinite(result) or (positive and result <= 0) or (not positive and result < 0):
+            qualifier = 'positive finite' if positive else 'nonnegative finite'
+            raise ValueError(f'{name} must be {qualifier}')
+        return result
+
+    def signal_observation(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Accept fresh ClawTune progress/session evidence for this physical pair."""
+        if not isinstance(request, dict) or request.get('schema_version') != 'clawtune.signal.v1':
+            raise ValueError('invalid ClawTune signal envelope')
+        kind = request.get('type')
+        identity = request.get('identity')
+        payload = request.get('payload')
+        if not isinstance(identity, dict) or not isinstance(payload, dict):
+            raise ValueError('ClawTune signal identity and payload must be objects')
+        sequence = request.get('sequence')
+        if type(sequence) is not int or sequence < 0:
+            raise ValueError('ClawTune signal sequence must be a nonnegative integer')
+        observed_at = self._finite(request.get('observed_at'), 'observed_at')
+        now = time.time()
+        if observed_at > now + 5.:
+            raise ValueError('ClawTune signal observed_at is ahead of host time')
+
+        callback = None
+        if kind in {'session.state', 'session.handoff_forecast'}:
+            publisher = request.get('publisher_id')
+            if request.get('source') != 'sidecar' or not isinstance(publisher, str) or not publisher:
+                raise ValueError('Session signals require an identified sidecar publisher')
+            with self.condition:
+                if self.lifecycle is SessionLifecycle.CLOSED:
+                    raise RuntimeError('pair is no longer active')
+                previous = self.signal_sequences.get(publisher, 0)
+                if sequence <= previous:
+                    return {'accepted': True, 'duplicate': True, 'type': kind}
+                self.signal_sequences[publisher] = sequence
+                callback = self.signal if kind == 'session.handoff_forecast' else None
+        elif kind in {'execution.started', 'execution.progress'}:
+            if request.get('source') != 'launcher' or request.get('publisher_id') is not None:
+                raise ValueError('Execution progress requires launcher ingress semantics')
+            execution_id = identity.get('execution_id')
+            if not isinstance(execution_id, str) or not _IDENTITY.fullmatch(execution_id):
+                raise ValueError('execution progress has invalid execution_id')
+            expires_at = request.get('expires_at')
+            if kind == 'execution.progress':
+                expires_at = self._finite(expires_at, 'expires_at', positive=True)
+                elapsed_ms = self._finite(payload.get('elapsed_duration_ms'), 'elapsed_duration_ms')
+                remaining_ms = self._finite(
+                    payload.get('remaining_duration_ms'), 'remaining_duration_ms', positive=True,
+                )
+                if not isinstance(payload.get('remaining_source'), str) or not payload['remaining_source']:
+                    raise ValueError('execution progress requires remaining_source')
+                if payload.get('remaining_kind') not in {'estimated', 'exact'}:
+                    raise ValueError('execution progress has invalid remaining_kind')
+            else:
+                if request.get('expires_at') is not None:
+                    raise ValueError('execution.started must not expire')
+                elapsed_ms = -1.
+                remaining_ms = None
+            if kind == 'execution.progress' and expires_at <= now:
+                # An expired observation must not consume the execution's
+                # monotonic sequence or replace its last fresh ETA.
+                return {'accepted': False, 'duplicate': False, 'type': kind,
+                        'reason': 'expired'}
+            with self.condition:
+                execution = self.executions.get(execution_id)
+                if execution is None or execution.admission is None:
+                    raise ValueError('signal has no admitted execution')
+                if (execution.completion is not None or execution.completing
+                        or (kind == 'execution.progress' and execution.guest_finished)):
+                    return {'accepted': False, 'duplicate': False, 'type': kind,
+                            'reason': 'execution_finished'}
+                if sequence <= execution.signal_sequence:
+                    return {'accepted': True, 'duplicate': True, 'type': kind}
+                if observed_at < execution.signal_observed_at:
+                    return {'accepted': False, 'duplicate': False, 'type': kind,
+                            'reason': 'out_of_order'}
+                if kind == 'execution.progress' and elapsed_ms < execution.progress_elapsed_ms:
+                    return {'accepted': False, 'duplicate': False, 'type': kind,
+                            'reason': 'out_of_order'}
+                execution.signal_sequence = sequence
+                execution.signal_observed_at = observed_at
+                if kind == 'execution.progress':
+                    execution.progress_elapsed_ms = elapsed_ms
+                    execution.progress_remaining_ms = remaining_ms
+                callback = self.signal
+            if kind == 'execution.progress' and self.forecaster is not None and execution.forecasted:
+                self.forecaster.progress(
+                    self.session_id, execution_id,
+                    elapsed=elapsed_ms / 1000.,
+                    remaining=max(.001, remaining_ms / 1000. - max(0., now - observed_at)),
+                    valid_for=max(0., expires_at - now),
+                )
+        else:
+            # The Runtime sidecar may share one configured egress for its audit
+            # events. They are acknowledged but never become scheduler input.
+            return {'accepted': False, 'duplicate': False, 'type': kind, 'reason': 'ignored'}
+
+        if callback is not None:
+            callback(dict(request))
+        return {'accepted': True, 'duplicate': False, 'type': kind}
 
     def notify_runtime_completion(self, request: dict[str, Any]) -> dict:
         if not isinstance(request, dict) or request.get('session_id') != self.session_id:
@@ -379,6 +491,7 @@ class PolicyControlServer:
                  start: Callable[[dict[str, Any]], None] | None = None,
                  shared_runtime: Callable[[], None] | None = None,
                  request_timing: Callable[[dict[str, Any]], None] | None = None,
+                 signal: Callable[[dict[str, Any]], None] | None = None,
                  ) -> PolicyControlSession:
         if not _IDENTITY.fullmatch(session_id):
             raise ValueError("invalid session_id")
@@ -387,6 +500,7 @@ class PolicyControlServer:
         state.forecaster = self.forecaster
         state.shared_runtime = shared_runtime
         state.request_timing = request_timing
+        state.signal = signal
         with self._lock:
             if not self._started:
                 raise RuntimeError("PolicyControlServer is not started")
@@ -398,7 +512,8 @@ class PolicyControlServer:
             raise RuntimeError('pair policy callbacks are not attached yet')
         return self.register(session_id, admit=pending, complete=pending)
 
-    def attach(self, session: PolicyControlSession, *, admit, complete, abandon=None, start=None, shared_runtime=None, request_timing=None):
+    def attach(self, session: PolicyControlSession, *, admit, complete, abandon=None, start=None,
+               shared_runtime=None, request_timing=None, signal=None):
         state = self._lookup(session.token)
         if state is None:
             raise RuntimeError('reserved pair binding is no longer active')
@@ -406,6 +521,7 @@ class PolicyControlServer:
             state.admit, state.complete, state.abandon, state.start = admit, complete, abandon, start
             state.shared_runtime = shared_runtime
             state.request_timing = request_timing
+            state.signal = signal
         if len(state.logical_sessions) > 1 and shared_runtime is not None:
             shared_runtime()
         return session

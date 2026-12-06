@@ -19,6 +19,27 @@ def signal(revision=1, event='tool.progress', **fields):
     return value
 
 
+def test_live_tool_progress_is_aged_once_and_crosses_finishing_threshold():
+    from clawbox.experiments.worker import _clawtune_tool_progress_update
+
+    message = {
+        'type': 'execution.progress',
+        'identity': {'execution_id': 'exec-1'},
+        'observed_at': 100., 'expires_at': 103.,
+        'payload': {'remaining_duration_ms': 6000.},
+    }
+    update = _clawtune_tool_progress_update(
+        message, received_at=101., finishing_lead_s=5.,
+    )
+    assert update['remaining_s'] == pytest.approx(5.)
+    assert update['valid_for_s'] == pytest.approx(2.)
+    assert update['finishing'] is True
+    assert _clawtune_tool_progress_update(
+        {**message, 'payload': {'remaining_duration_ms': 7000.}},
+        received_at=101., finishing_lead_s=5.,
+    )['finishing'] is False
+
+
 def test_monotonic_revision_duplicate_and_conflict():
     store = SchedulerSignalStore()
     first = signal(remaining_s=3.0, valid_for_s=1.0)
@@ -187,6 +208,27 @@ def test_prediction_and_event_ablations_consume_only_their_signal_class():
         event_grace_s=5., late_grace_s=2.))
     assert events.observe(signal(event='handoff.forecast', remaining_s=2., valid_for_s=3.), 10.) is False
     assert events.observe(signal(2, event='tool.finished'), 10.) is True
+
+
+@pytest.mark.parametrize('mode,accepted,rejected', [
+    ('events-priority', 'tool.finished', 'handoff.forecast'),
+    ('prediction-priority', 'handoff.forecast', 'tool.finished'),
+])
+def test_priority_ablations_share_one_action_but_keep_signal_classes(
+    mode, accepted, rejected,
+):
+    sim = SimpleNamespace(front=SimpleNamespace(program_worker={'p0': 2}), engines=[])
+    policy = CollaborationPolicy(sim, dict(mode=mode, forecast_horizon_s=30.,
+        event_grace_s=5., late_grace_s=2.))
+    rows = {
+        'tool.finished': signal(event='tool.finished'),
+        'handoff.forecast': signal(event='handoff.forecast', remaining_s=2., valid_for_s=3.),
+    }
+    assert policy.observe(rows[rejected], 10.) is False
+    assert policy.observe(rows[accepted], 10.) is True
+    assert policy.planned_worker('p0', 11.) == 2
+    returning = SimpleNamespace(collaboration_planned=2)
+    assert policy.request_priority(returning) == -1
 
 
 def test_parallel_tool_forecasts_keep_any_live_dependency_until_one_route():

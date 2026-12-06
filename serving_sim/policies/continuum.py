@@ -61,6 +61,7 @@ class Continuum:
         return {overlay.SAMPLING_KEY: call.continuum}
 
     def release(self, scheduler, program: str, completed: bool, last_step: int) -> None:
+        getattr(scheduler._continuum, "_collaboration_deadlines", {}).pop(program, None)
         scheduler._continuum.release_program(program, completed, last_step)
 
     def collaboration_signal(self, scheduler, event: dict, config: dict) -> bool:
@@ -77,18 +78,35 @@ class Continuum:
             if remaining is None:
                 return False
             if remaining > config["forecast_horizon_s"]:
+                getattr(state, "_collaboration_deadlines", {}).pop(program, None)
                 state.release_pin(program, "collaboration_long_released")
             else:
-                # Parallel Tools report independently.  A short later signal
-                # must not discard the longer live dependency's pin window.
-                pin.deadline = max(
-                    pin.deadline,
-                    now + remaining + config["late_grace_s"],
+                deadlines = getattr(state, "_collaboration_deadlines", None)
+                if deadlines is None:
+                    deadlines = state._collaboration_deadlines = {}
+                program_deadlines = deadlines.setdefault(program, {})
+                key = event.get("tool_call_id", kind)
+                # remaining_s is measured at observed_at. Re-adding delivery
+                # age at scheduler receipt systematically retains stale pins.
+                program_deadlines[key] = (
+                    event["observed_at"] + remaining + config["late_grace_s"]
                 )
+                previous = pin.deadline
+                pin.deadline = max(now, *program_deadlines.values())
+                if pin.deadline < previous:
+                    state._count("collaboration_ttl_shortened")
+                elif pin.deadline > previous:
+                    state._count("collaboration_ttl_extended")
                 state._count("collaboration_ttl_updated")
             return True
         if kind in {"tool.finished", "runtime.ready"}:
-            pin.deadline = max(pin.deadline, now + config["event_grace_s"])
+            deadlines = getattr(state, "_collaboration_deadlines", None)
+            if deadlines is None:
+                deadlines = state._collaboration_deadlines = {}
+            program_deadlines = deadlines.setdefault(program, {})
+            key = event.get("tool_call_id", kind)
+            program_deadlines[key] = now + config["event_grace_s"]
+            pin.deadline = max(now, *program_deadlines.values())
             state._count("collaboration_ready_extended")
             return True
         return False
@@ -97,7 +115,10 @@ class Continuum:
     def stats(scheduler) -> dict:
         state = scheduler._continuum
         return dict(continuum=dict(counts=dict(state.counts), live_pins=len(state.pins),
-                                   released_programs=len(state.released_programs)))
+                                   released_programs=len(state.released_programs),
+                                   collaboration_programs=len(getattr(
+                                       state, "_collaboration_deadlines", {},
+                                   ))))
 
     @staticmethod
     def wake_at(scheduler, now: float) -> float | None:

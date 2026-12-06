@@ -89,6 +89,37 @@ from .spec import (
 )
 
 
+def _clawtune_tool_progress_update(
+    message: dict[str, Any], *, received_at: float, finishing_lead_s: float,
+) -> dict[str, Any] | None:
+    """Age one fresh launcher ETA exactly once and classify finishing."""
+    if message.get('type') != 'execution.progress':
+        return None
+    payload = message.get('payload') or {}
+    execution_id = str((message.get('identity') or {}).get('execution_id') or '')
+    remaining_ms = payload.get('remaining_duration_ms')
+    observed_at = message.get('observed_at')
+    if (not execution_id or not isinstance(remaining_ms, (int, float))
+            or isinstance(remaining_ms, bool) or not math.isfinite(float(remaining_ms))
+            or remaining_ms <= 0 or not isinstance(observed_at, (int, float))
+            or isinstance(observed_at, bool) or not math.isfinite(float(observed_at))):
+        return None
+    source_age = max(0., received_at - float(observed_at))
+    remaining = max(.001, float(remaining_ms) / 1000. - source_age)
+    expires_at = message.get('expires_at')
+    valid_for = (max(.05, float(expires_at) - received_at)
+                 if isinstance(expires_at, (int, float))
+                 and not isinstance(expires_at, bool) and math.isfinite(float(expires_at))
+                 else 2.)
+    return {
+        'execution_id': execution_id,
+        'observed_at': float(observed_at),
+        'remaining_s': remaining,
+        'valid_for_s': valid_for,
+        'finishing': remaining <= finishing_lead_s,
+    }
+
+
 def native_ssh_identity_command(route: NativeSSHRoute, session_id: str) -> str:
     """Build the strict identity probe used before Agent Tool execution."""
     identity_file = f"/state/openclaw/{session_id}/ssh/id_ed25519"
@@ -3821,6 +3852,12 @@ class ExperimentWorker:
             arm.inference.configuration, live=arm.inference.backend.value == "api",
         )
         runtime_env: dict[str, str] = arm.execution.clawtune_signals.environment()
+        scheduler_launch = arm.inference.configuration.get('serving_sim_launch', {})
+        gpu_scheduler_bridge = bool(
+            arm.execution.clawtune_signals.gpu_scheduler_bridge
+            and arm.inference.backend.value == 'serving_sim'
+            and scheduler_launch.get('collaboration_policy', 'off') != 'off'
+        )
         runtime_allow_out: list[str] = []
         tool_allow_out: list[str] = []
         route_epoch = 0
@@ -4404,6 +4441,7 @@ class ExperimentWorker:
             scheduler_tools: dict[str, tuple[int, int, str]] = {}
             scheduler_tool_forecasts: dict[str, float] = {}
             scheduler_tool_events: set[tuple[str, str]] = set()
+            scheduler_progress_updates: dict[str, tuple[float, float]] = {}
             scheduler_terminal = False
 
             def publish_scheduler_signal(event: str, **fields: Any) -> dict[str, Any] | None:
@@ -4434,11 +4472,13 @@ class ExperimentWorker:
 
             def publish_scheduler_tool_event(
                 execution_id: str, event: str, *, remaining_s: float | None = None,
+                valid_for_s: float | None = None,
             ) -> None:
                 nonlocal scheduler_tool_sequence
                 with scheduler_signal_lock:
                     marker = (execution_id, event)
-                    if marker in scheduler_tool_events:
+                    repeatable = event == 'tool.progress'
+                    if not repeatable and marker in scheduler_tool_events:
                         return
                     identity = scheduler_tools.get(execution_id)
                     if identity is None:
@@ -4452,9 +4492,67 @@ class ExperimentWorker:
                     )
                     if remaining_s is not None:
                         fields.update(remaining_s=max(0., float(remaining_s)),
-                                      valid_for_s=max(1., float(remaining_s)))
+                                      valid_for_s=max(.05, float(
+                                          remaining_s if valid_for_s is None else valid_for_s
+                                      )))
                     publish_scheduler_signal(event, **fields)
-                    scheduler_tool_events.add(marker)
+                    if not repeatable:
+                        scheduler_tool_events.add(marker)
+
+            def record_clawtune_scheduler_signal(message: dict[str, Any]) -> None:
+                """Translate fresh ClawTune evidence into scheduler protocol 1."""
+                kind = message.get('type')
+                payload = message.get('payload') or {}
+                observed_at = float(message.get('observed_at', time.time()))
+                received_at = time.time()
+                source_age = max(0., received_at - observed_at)
+                expires_at = message.get('expires_at')
+                valid_for = (max(.05, float(expires_at) - received_at)
+                             if isinstance(expires_at, (int, float)) else 2.)
+                if kind == 'session.handoff_forecast':
+                    remaining_ms = payload.get('remaining_ms')
+                    if (isinstance(remaining_ms, (int, float))
+                            and not isinstance(remaining_ms, bool)
+                            and math.isfinite(float(remaining_ms)) and remaining_ms > 0):
+                        publish_scheduler_signal(
+                            'handoff.forecast', turn_id=max(1, scheduler_turn),
+                            remaining_s=max(.001, float(remaining_ms) / 1000. - source_age),
+                            valid_for_s=valid_for,
+                        )
+                elif kind == 'execution.progress':
+                    update = _clawtune_tool_progress_update(
+                        message, received_at=received_at,
+                        finishing_lead_s=arm.execution.clawtune_signals.finishing_lead_seconds,
+                    )
+                    if update is None:
+                        return
+                    execution_id = update['execution_id']
+                    remaining = update['remaining_s']
+                    # remaining has already been aged to receipt time.
+                    due = received_at + remaining
+                    with scheduler_signal_lock:
+                        previous = scheduler_progress_updates.get(execution_id)
+                        publish = (previous is None
+                                   or abs(due - previous[1]) >= arm.execution.clawtune_signals.progress_min_delta_seconds
+                                   or observed_at - previous[0] >= arm.execution.clawtune_signals.progress_min_interval_seconds)
+                        if publish:
+                            scheduler_progress_updates[execution_id] = (observed_at, due)
+                    if publish:
+                        publish_scheduler_tool_event(
+                            execution_id, 'tool.progress', remaining_s=remaining,
+                            valid_for_s=update['valid_for_s'],
+                        )
+                    if update['finishing']:
+                        publish_scheduler_tool_event(
+                            execution_id, 'tool.finishing', remaining_s=remaining,
+                            valid_for_s=update['valid_for_s'],
+                        )
+                events.write({
+                    'event': 'clawtune_scheduler_signal', 'session_id': session_id,
+                    'signal_type': kind, 'observed_at': observed_at,
+                    **({'execution_id': (message.get('identity') or {}).get('execution_id')}
+                       if kind and kind.startswith('execution.') else {}),
+                })
 
             def publish_scheduler_terminal(cancelled: bool, *, completed: bool) -> None:
                 nonlocal scheduler_terminal
@@ -4815,6 +4913,19 @@ class ExperimentWorker:
                 }
                 lifecycle.env_vars.update(kb_env)
                 runtime_lifecycle.env_vars.update(kb_env)
+                if gpu_scheduler_bridge:
+                    scheduler_signal_env = {
+                        'CLAWTUNE_SIGNAL_ENDPOINT': (
+                            policy_session.url.rstrip('/') + '/v1/signals'
+                        ),
+                        'CLAWTUNE_SIGNAL_TOKEN': policy_session.token,
+                        # Session snapshots/forecasts are the only Runtime-side
+                        # egress needed by the GPU bridge. Tool progress enters
+                        # directly from the authoritative Tool VM.
+                        'CLAWTUNE_SIGNAL_TOOL_EVENTS': 'false',
+                    }
+                    runtime_env.update(scheduler_signal_env)
+                    runtime_lifecycle.env_vars.update(scheduler_signal_env)
             if lifetime:
                 coordinator.acquire_capacity(
                     session_id, lifetime, arm.execution.arm_timeout_seconds,
@@ -5023,6 +5134,7 @@ class ExperimentWorker:
                             native_tool_bridge_setup_command(
                                 knowledge_environment=kb_env,
                                 require_progress_events=(arm.policy.runtime_control.adaptive or (arm.resources.prediction_mode == 'host-live' and arm.execution.clawtune_signals.admission_eta)),
+                                require_tool_progress_signals=gpu_scheduler_bridge,
                                 restart=bridge_attempt in (2, 10, 20),
                                 command_timeout_seconds=arm.execution.command_timeout_seconds,
                                 guest_collector_drain_ms=arm.execution.guest_collector_drain_ms,
@@ -5168,6 +5280,15 @@ class ExperimentWorker:
                     command = request.get("command")
                     managed_command = (execution_scope == "agent-tool"
                                        and request.get("operation") != "filesystem")
+                    live_progress_adapter = None
+                    if gpu_scheduler_bridge and managed_command and isinstance(command, str):
+                        from clawbox.clawtune_integration import use_clawtune
+                        use_clawtune()
+                        from clawtune_sidecar.tool_progress import ToolProgress, adapter_for
+                        adapter = adapter_for(command)
+                        if (type(adapter).observe is not ToolProgress.observe
+                                or type(adapter).exact_remaining is not ToolProgress.exact_remaining):
+                            live_progress_adapter = type(adapter).__name__
                     tool_access_profile_key = None
                     if managed_store is not None:
                         from .tool_access import tool_profile_key
@@ -5217,7 +5338,7 @@ class ExperimentWorker:
                             )['predicted_duration_seconds']
                         except ValueError:
                             duration = None
-                    if duration is not None:
+                    if duration is not None and not gpu_scheduler_bridge:
                         scheduler_tool_forecasts[execution_id] = float(duration)
                         publish_scheduler_signal(
                             'handoff.forecast', turn_id=turn_id,
@@ -5490,6 +5611,7 @@ class ExperimentWorker:
                         "admission_memory_tier": admission_memory_tier,
                         "admission_blocked_seconds": admission_wait,
                         "dependency_install_limited": dependency_limited,
+                        "progress_adapter": live_progress_adapter,
                         "endpoint_sandbox_id": route.sandbox_id,
                         "endpoint_epoch": route.epoch,
                         "endpoint_host": route.host,
@@ -5500,6 +5622,8 @@ class ExperimentWorker:
                         "notify_execution_start": bool((managed_command and arm.resources.prediction_mode == 'host-live' and arm.execution.clawtune_signals.admission_eta)
                                                        or (progress_control and arm.policy.runtime_control.adaptive)
                                                        or arm.inference.backend.value == 'serving_sim'),
+                        "signal_progress": live_progress_adapter is not None,
+                        "progress_adapter": live_progress_adapter,
                         "progress_timeout_seconds": arm.execution.policy_progress_timeout_seconds,
                         "local_admitted_memory_mib": local_amount,
                         "admission_memory_tier": admission_memory_tier,
@@ -5512,12 +5636,6 @@ class ExperimentWorker:
                 @trace_callback('tool_completion_timing', events.write, session_id)
                 def complete_openclaw_tool(request: dict[str, Any]) -> dict[str, Any]:
                     execution_id = str(request["execution_id"])
-                    try:
-                        scheduler_tool_publisher = publish_scheduler_tool_event
-                    except NameError:  # standalone callback qualification fixture
-                        scheduler_tool_publisher = None
-                    if scheduler_tool_publisher is not None:
-                        scheduler_tool_publisher(execution_id, 'tool.finishing', remaining_s=0.)
                     logical_identity = {name: request.get(name) for name in (
                         'logical_session_id', 'session_key', 'agent_id', 'tool_call_id', 'run_id')
                         if request.get(name) is not None}
@@ -5731,13 +5849,9 @@ class ExperimentWorker:
                     if phase == 'end':
                         publish_scheduler_tool_event(execution_id, 'tool.finished')
                         scheduler_tool_forecasts.pop(execution_id, None)
+                        scheduler_progress_updates.pop(execution_id, None)
                     else:
                         publish_scheduler_tool_event(execution_id, 'tool.started')
-                        remaining = scheduler_tool_forecasts.get(execution_id)
-                        if remaining is not None:
-                            publish_scheduler_tool_event(
-                                execution_id, 'tool.progress', remaining_s=remaining,
-                            )
                     progress_event('complete' if phase == 'end' else 'start',
                                    execution_id)
                 def protect_shared_runtime():
@@ -5755,7 +5869,7 @@ class ExperimentWorker:
                     complete=complete_openclaw_tool,
                     abandon=abandon_openclaw_tool,
                     start=record_tool_progress, shared_runtime=protect_shared_runtime,
-                    request_timing=events.write,
+                    request_timing=events.write, signal=record_clawtune_scheduler_signal,
                 )
                 # The Tool VM is authoritative for mutable state. Mark the
                 # installed shared SSH runtime as initialized so OpenClaw does
@@ -5771,6 +5885,7 @@ class ExperimentWorker:
                 tool_bridge_result = executor.execute(native_tool_bridge_setup_command(
                                                 knowledge_environment=kb_env,
                     require_progress_events=(arm.policy.runtime_control.adaptive or (arm.resources.prediction_mode == 'host-live' and arm.execution.clawtune_signals.admission_eta)),
+                    require_tool_progress_signals=gpu_scheduler_bridge,
                     command_timeout_seconds=arm.execution.command_timeout_seconds,
                     guest_collector_drain_ms=arm.execution.guest_collector_drain_ms,
                     kb_observation_mode=arm.execution.kb_observation_mode,

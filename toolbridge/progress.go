@@ -24,7 +24,25 @@ type progressControl struct {
 	Token          string           `json:"token"`
 	Request        map[string]any   `json:"request"`
 	TimeoutSeconds float64          `json:"timeout_seconds"`
+	Signals        bool             `json:"signals"`
+	Adapter        string           `json:"adapter"`
 	Timings        []progressTiming `json:"-"`
+}
+
+const progressPython = "/opt/clawtune/venv/bin/python"
+const progressScript = "/opt/clawtune-guest/services/sidecar/src/clawtune_sidecar/tool_signals.py"
+
+func shellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
+}
+
+func (p *progressControl) wrap(command, observerCommand, executionID string) string {
+	if p == nil || !p.Signals {
+		return command
+	}
+	return "exec " + shellQuote(progressPython) + " " + shellQuote(progressScript) +
+		" " + shellQuote(executionID) + " " + shellQuote(command) +
+		" " + shellQuote(observerCommand)
 }
 
 // Offsets are relative to this attempt, measured with the guest monotonic

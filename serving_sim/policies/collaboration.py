@@ -12,7 +12,10 @@ from dataclasses import dataclass, field
 import math
 
 
-MODES = ("off", "events", "prediction", "joint", "joint-priority", "joint-sjf")
+MODES = (
+    "off", "events", "events-priority", "prediction", "prediction-priority",
+    "joint", "joint-priority", "joint-sjf",
+)
 
 
 def configure_collaboration(
@@ -75,15 +78,19 @@ class CollaborationPolicy:
 
     @property
     def predictions(self) -> bool:
-        return self.mode in {"prediction", "joint", "joint-priority", "joint-sjf"}
+        return self.mode in {
+            "prediction", "prediction-priority", "joint", "joint-priority", "joint-sjf",
+        }
 
     @property
     def events(self) -> bool:
-        return self.mode in {"events", "joint", "joint-priority", "joint-sjf"}
+        return self.mode in {
+            "events", "events-priority", "joint", "joint-priority", "joint-sjf",
+        }
 
     @property
     def priority(self) -> bool:
-        return self.mode == "joint-priority"
+        return self.mode in {"events-priority", "prediction-priority", "joint-priority"}
 
     @property
     def sjf(self) -> bool:

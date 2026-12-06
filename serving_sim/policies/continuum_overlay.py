@@ -92,7 +92,8 @@ class ContinuumState:
         self.counts = {"pinned": 0, "expired": 0, "pressure": 0, "replaced": 0, "released": 0,
                        "returns": 0, "returned_pinned": 0,
                        "collaboration_ttl_updated": 0, "collaboration_long_released": 0,
-                       "collaboration_ready_extended": 0, "collaboration_pin_missing": 0}
+                       "collaboration_ready_extended": 0, "collaboration_pin_missing": 0,
+                       "collaboration_ttl_shortened": 0, "collaboration_ttl_extended": 0}
 
     def rank(self, request: Any) -> tuple[bool, float]:
         return request.job_id not in self.pins, self.first_entry[request.job_id]

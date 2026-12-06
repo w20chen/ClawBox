@@ -82,7 +82,8 @@ def main(argv=None):
     parser.add_argument('--scheduling-policy', choices=['native', 'continuum', 'thunderagent'],
                         default='native', help='GPU scheduling arm (default: native)')
     parser.add_argument('--collaboration-policy',
-                        choices=['off', 'events', 'prediction', 'joint', 'joint-priority', 'joint-sjf'],
+                        choices=['off', 'events', 'events-priority', 'prediction',
+                                 'prediction-priority', 'joint', 'joint-priority', 'joint-sjf'],
                         default='off', help='CPU-to-GPU collaboration overlay (default: off)')
     parser.add_argument('--collaboration-forecast-horizon-seconds', type=float, default=120.)
     parser.add_argument('--collaboration-event-grace-seconds', type=float, default=5.)

@@ -328,6 +328,7 @@ def native_ssh_target(host: str, *, port: int = 22, user: str = "executor") -> s
 
 def native_tool_bridge_setup_command(*, restart: bool = False,
                                      require_progress_events: bool = False,
+                                     require_tool_progress_signals: bool = False,
                                      command_timeout_seconds: int = 300,
                                      guest_collector_drain_ms: int = 1,
                                      kb_observation_mode: str = 'sync',
@@ -363,6 +364,10 @@ def native_tool_bridge_setup_command(*, restart: bool = False,
         "/usr/local/bin/tool-bridge --self-test | grep -q '\"progress_events\":true' || "
         "{ echo 'Toolbridge lacks execution progress events; rebuild the Tool image with clawbox experiment images' >&2; exit 1; }; "
     ) if require_progress_events else ""
+    tool_progress_signal_check = (
+        "/usr/local/bin/tool-bridge --self-test | grep -q '\"tool_progress_signals\":true' || "
+        "{ echo 'ToolBridge cannot supervise command-native Tool progress; rebuild the selected Tool images with the current ClawBox source' >&2; exit 1; }; "
+    ) if require_tool_progress_signals else ""
     drain_check = (
         "/usr/local/bin/tool-bridge --self-test | grep -q '\"collector_drain_zero\":true' || "
         "{ echo 'ToolBridge cannot use a zero collector delay; set execution.guest_collector_drain_ms to 1 or rebuild the Tool image with clawbox experiment images --role sandbox' >&2; exit 1; }; "
@@ -400,6 +405,7 @@ def native_tool_bridge_setup_command(*, restart: bool = False,
         "bridge_listening() { awk '$2 ~ /:08AE$/ && $4 == \"0A\" "
         "{ found=1 } END { exit !found }' /proc/net/tcp; }; "
         + progress_check
+        + tool_progress_signal_check
         + drain_check
         + kb_check
         + apt_proxy_setup

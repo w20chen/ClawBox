@@ -57,6 +57,24 @@ def test_wait_is_added_and_execution_clock_starts_at_guest_boundary():
     assert f.snapshot('s', ['tool'])['tools']['tool']['remaining_ms'] is None
 
 
+def test_live_progress_revises_running_countdown_and_survives_sample_expiry():
+    f, now, _, _ = setup_forecaster()
+    begin(f, 'tool', duration=30.)
+    f.start('s', 'tool')
+    now[0] += 4
+    assert f.progress('s', 'tool', elapsed=4., remaining=6., valid_for=2.)
+    value = f.snapshot('s', ['tool'])['tools']['tool']
+    assert value['remaining_ms'] == pytest.approx(6000)
+    assert value['reason'] == 'live_progress'
+    now[0] += 3
+    # The short ingress TTL prevents stale evidence from being called live,
+    # while its revised total still supplies the ordinary execution countdown.
+    value = f.snapshot('s', ['tool'])['tools']['tool']
+    assert value['remaining_ms'] == pytest.approx(3000)
+    assert value['reason'] is None
+    assert not f.progress('s', 'tool', elapsed=3., remaining=20., valid_for=2.)
+
+
 def test_pressure_shift_and_cold_history_are_unknown():
     f, now, load, _ = setup_forecaster()
     begin(f, 'cold')

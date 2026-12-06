@@ -415,6 +415,10 @@ execution:
     tool_events: true
     queue_size: 1024
     timeout_seconds: 1.0
+    gpu_scheduler_bridge: false
+    finishing_lead_seconds: 5.0
+    progress_min_interval_seconds: 1.0
+    progress_min_delta_seconds: 0.5
 ```
 
 Set the named token environment variable in the shell running the experiment;
@@ -425,6 +429,26 @@ Run the normal `experiment validate --baseline baseline.yaml --workload workload
 qualification and launch sequence with a new run ID. Changing only signal
 settings needs no host apply, image rebuild or retraining after the updated
 Runtime is installed. An unset endpoint disables external publication.
+
+For a CPU-to-GPU collaboration experiment, leave `endpoint: null` and set
+`gpu_scheduler_bridge: true`. This gives the per-session capability endpoint to
+the Runtime sidecar and enables command-native Tool progress only for supported
+`curl`, `wget`, `pytest`, `ninja`/`cmake --build`, `rsync --info=progress2`, and
+restricted `ffmpeg` commands. The bridge requires host-live prediction,
+`serving_sim`, and a non-`off` collaboration policy. It is mutually exclusive
+with an external signal receiver. `finishing_lead_seconds` controls the positive
+remaining-time crossing that emits `tool.finishing`; progress is forwarded when
+its due time changes by `progress_min_delta_seconds` or the minimum interval has
+elapsed. Use a new run ID and rebuild the selected Tool templates with the
+current ToolBridge; qualification rejects older bridges that can report start/end
+events but cannot supervise command-native progress.
+
+The trusted supervisor is transparent to clause learning. Whole-call cgroup and
+PMU totals still include the supervisor, while exact clause mapping selects the
+single `/bin/sh -c <payload>` subtree and excludes only the observer process.
+Missing or ambiguous process boundaries fail closed instead of updating the
+online clause KB. This mapping is performed once during post-exit collector
+analysis rather than on the Tool execution hot path.
 
 `admission_eta` (default `true`) includes host admission waiting in Session ETA
 for host-live shell tools. Install the updated Runtime adapter and a Tool image
@@ -1543,7 +1567,7 @@ inference:
       cores: 4
       topology: 8A
       scheduling_policy: native  # native, continuum, or thunderagent
-      collaboration_policy: off  # off, events, prediction, joint, joint-priority, or joint-sjf
+      collaboration_policy: off  # off, events[-priority], prediction[-priority], joint[-priority], or joint-sjf
       collaboration_forecast_horizon_seconds: 120.0
       collaboration_event_grace_seconds: 5.0
       collaboration_late_grace_seconds: 2.0
@@ -1575,8 +1599,11 @@ its Dynamo classifier. A terminal collaboration event releases retained program
 state. With `collaboration_policy: off`, Tool lifecycle and forecast events are
 only validated and audited. `events` uses fresh Tool-finish/runtime-ready
 boundaries, `prediction` uses valid handoff/progress/restore forecasts, and
-`joint` uses both. `joint-priority` additionally gives a causally predicted
-return priority in the selected worker's native vLLM queue. `joint-sjf` keeps
+`joint` uses both. The `events-priority`, `prediction-priority`, and
+`joint-priority` variants use the same signal class as their base mode and
+additionally give a causally identified return priority in the selected
+worker's native vLLM queue. Keeping the action identical makes prediction-only,
+event-only, and joint signal ablations comparable. `joint-sjf` keeps
 ThunderAgent's classifier and worker choice intact, then prioritizes only
 causally returned requests whose declared output budget is at most
 `collaboration_short_output_tokens`. An enabled overlay supplies a planned worker through Dynamo's

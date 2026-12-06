@@ -34,6 +34,23 @@ func TestProgressEnvelopePreservesCommand(t *testing.T) {
 	}
 }
 
+func TestProgressWrapperPreservesOneShellCommandArgument(t *testing.T) {
+	p := &progressControl{Signals: true}
+	wrapped := p.wrap("printf '%s' \"a b\"; exit 7", "pytest 'test file.py' -vv", "exec'quoted")
+	if !strings.Contains(wrapped, progressPython) || !strings.Contains(wrapped, progressScript) {
+		t.Fatal(wrapped)
+	}
+	if !strings.Contains(wrapped, `'"'"'`) {
+		t.Fatal("single quotes were not escaped for the gate shell")
+	}
+	if !strings.Contains(wrapped, `pytest '"'"'test file.py'"'"' -vv`) {
+		t.Fatal("observer command was not passed separately")
+	}
+	if got := (&progressControl{}).wrap("printf untouched", "pytest -q", "e"); got != "printf untouched" {
+		t.Fatal(got)
+	}
+}
+
 func TestProgressDeliveryAndFailure(t *testing.T) {
 	var phases []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

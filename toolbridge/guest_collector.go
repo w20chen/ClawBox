@@ -47,7 +47,7 @@ type guestCollectorResponse struct {
 }
 
 type guestCollectorAPI interface {
-	Begin(executionID, command, executionCommand, cgroupPath string, trustedRootPID int, repo string) (guestCollectorResponse, error)
+	Begin(executionID, command, executionCommand, mappingCommand string, transparentSupervisor bool, cgroupPath string, trustedRootPID int, repo string) (guestCollectorResponse, error)
 	Finish(executionID string, returnCode int) (guestCollectorResponse, error)
 	Abort(executionID string) error
 	PMUBegin(executionID string, trustedRootPID int) (guestCollectorResponse, error)
@@ -100,15 +100,17 @@ func (c *guestCollectorClient) requestWithTimeout(values map[string]any, timeout
 	return response, nil
 }
 
-func (c *guestCollectorClient) Begin(executionID, command, executionCommand, cgroupPath string, trustedRootPID int, repo string) (guestCollectorResponse, error) {
+func (c *guestCollectorClient) Begin(executionID, command, executionCommand, mappingCommand string, transparentSupervisor bool, cgroupPath string, trustedRootPID int, repo string) (guestCollectorResponse, error) {
 	return c.request(map[string]any{
-		"op":                "begin",
-		"execution_id":      executionID,
-		"command":           command,
-		"execution_command": executionCommand,
-		"cgroup_path":       cgroupPath,
-		"trusted_root_pid":  trustedRootPID,
-		"repo":              repo,
+		"op":                     "begin",
+		"execution_id":           executionID,
+		"command":                command,
+		"execution_command":      executionCommand,
+		"mapping_command":        mappingCommand,
+		"transparent_supervisor": transparentSupervisor,
+		"cgroup_path":            cgroupPath,
+		"trusted_root_pid":       trustedRootPID,
+		"repo":                   repo,
 	})
 }
 

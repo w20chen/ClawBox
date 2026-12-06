@@ -180,10 +180,12 @@ def ssh_config_dump(runtime, ssh: NativeSSHConfig, identity: str,
 
 def policy_ssh_call(runtime, ssh: NativeSSHConfig, identity: str, known_hosts: str,
                     session, execution_id: str, remote_command: str, *, cancel: bool = False):
-    envelope = ENVELOPE + json.dumps(
+    metadata = json.dumps(
         {"v": 1, "execution_id": execution_id, "tool_name": "exec"},
         separators=(",", ":"),
-    ) + "\n" + remote_command
+    ).encode()
+    encoded = base64.urlsafe_b64encode(metadata).decode().rstrip("=")
+    envelope = ENVELOPE + "b64:" + encoded + "\n" + remote_command
     command = (
         "export "
         f"CLAWBOX_POLICY_CONTROL_URL={shlex.quote(session.url)} "
@@ -246,25 +248,13 @@ def validate_tool_artifacts(tool, policy_session, expected_ids: set[str]) -> dic
         )
     if any(len(items) != 1 for items in by_id.values()):
         raise AssertionError("Tool bridge contains duplicate runtime-envelope execution IDs")
+    eligibility: dict[str, dict[str, bool]] = {}
     for execution_id in sorted(expected_ids):
         record = by_id[execution_id][0]
         if record.get("telemetry_state") != "complete":
             raise AssertionError(
                 f"{execution_id}: incomplete Tool telemetry: "
                 f"{json.dumps(record, sort_keys=True)}"
-            )
-        if record.get("telemetry_collection_validity") != "valid":
-            telemetry_detail = None
-            artifact_path = str(record.get("telemetry_artifact") or "")
-            if artifact_path.startswith(ARTIFACT_ROOT):
-                try:
-                    telemetry_detail = json.loads(tool.files.read(artifact_path))
-                except Exception as exc:
-                    telemetry_detail = {"read_error": f"{type(exc).__name__}: {exc}"}
-            raise AssertionError(
-                f"{execution_id}: invalid Tool telemetry collection: "
-                f"record={json.dumps(record, sort_keys=True)} "
-                f"artifact={json.dumps(telemetry_detail, sort_keys=True)}"
             )
         if record.get("telemetry_cleanup") != "ok":
             raise AssertionError(f"{execution_id}: Tool telemetry cleanup failed")
@@ -280,10 +270,20 @@ def validate_tool_artifacts(tool, policy_session, expected_ids: set[str]) -> dic
         if not artifact_path.startswith(ARTIFACT_ROOT):
             raise AssertionError(f"{execution_id}: unsafe telemetry path")
         telemetry = json.loads(tool.files.read(artifact_path))
+        if record.get("telemetry_collection_validity") != "valid":
+            raise AssertionError(
+                f"{execution_id}: invalid Tool telemetry collection: "
+                f"record={json.dumps(record, sort_keys=True)} "
+                f"artifact={json.dumps(telemetry, sort_keys=True)}"
+            )
         _validate_clause(telemetry, execution_id)
         calls = telemetry.get("calls") or []
         if len(calls) != 1 or calls[0].get("tool_call_id") != execution_id:
             raise AssertionError(f"{execution_id}: invalid telemetry call identity")
+        eligibility[execution_id] = {
+            "bridge": record.get("telemetry_eligible_for_kb") is True,
+            "clause": calls[0].get("eligible_for_kb") is True,
+        }
     policy_records = policy_session.records()
     if {item["request"]["execution_id"] for item in policy_records} != expected_ids:
         raise AssertionError("policy and expected execution IDs differ")
@@ -294,6 +294,11 @@ def validate_tool_artifacts(tool, policy_session, expected_ids: set[str]) -> dic
         "execution_ids": sorted(expected_ids),
         "bridge_runtime_envelope_records": len(agent_records),
         "telemetry_loss_total": 0,
+        "collector_timings": {
+            execution_id: by_id[execution_id][0].get("collector_timings") or {}
+            for execution_id in sorted(expected_ids)
+        },
+        "eligible_for_kb": eligibility,
         "duplicate_tool_execution_count": 0,
     }
 
@@ -312,6 +317,8 @@ def main() -> int:
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--cancel-probe", action="store_true",
                         help="Also verify cancellation and telemetry after process-group termination")
+    parser.add_argument("--tool-progress-probe", action="store_true",
+                        help="Also verify command-native pytest progress through the real Tool VM")
     args = parser.parse_args()
     if not args.control_host:
         parser.error("--control-host or CLAWBOX_CONTROL_HOST is required")
@@ -356,7 +363,9 @@ def main() -> int:
         tool_holder["sandbox"] = tool
         tool_id = tool.sandbox_id
         setup_result = tool.commands.run(
-            native_tool_bridge_setup_command(), timeout=30, cwd="/workspace",
+            native_tool_bridge_setup_command(
+                require_tool_progress_signals=args.tool_progress_probe,
+            ), timeout=30, cwd="/workspace",
         )
         if setup_result.exit_code != 0:
             raise RuntimeError(
@@ -415,6 +424,9 @@ def main() -> int:
         if args.policy_port == 0:
             server.advertised_port = server.actual_port
         with server:
+            progress_signals: list[dict] = []
+            progress_execution_ids: set[str] = set()
+
             def admit(request: dict) -> dict:
                 nonlocal restore_count
                 current_tool = tool_holder["sandbox"]
@@ -438,12 +450,22 @@ def main() -> int:
                     "host": route.host, "port": route.port,
                 }
                 admission_routes.append(rendered)
-                return {"decision": "ADMIT", "restore_count": restore_count, **rendered}
+                progress = str(request.get("execution_id") or "") in progress_execution_ids
+                return {
+                    "decision": "ADMIT", "restore_count": restore_count, **rendered,
+                    "notify_execution_start": progress,
+                    "signal_progress": progress,
+                    "progress_adapter": "PytestProgress" if progress else None,
+                    "progress_timeout_seconds": 1.0,
+                }
 
             def complete(_request: dict) -> dict:
                 return {"status": "COMPLETED"}
 
-            policy_session = server.register(session_id, admit=admit, complete=complete)
+            policy_session = server.register(
+                session_id, admit=admit, complete=complete,
+                start=lambda _request: None, signal=progress_signals.append,
+            )
             before_id = f"{session_id}-before-{uuid.uuid4().hex}"
             after_id = f"{session_id}-after-{uuid.uuid4().hex}"
             expected_ids.add(before_id)
@@ -453,8 +475,94 @@ def main() -> int:
             )
             if result.exit_code != 0 or result.stdout.strip() != tool_id:
                 raise AssertionError(f"native SSH reached the wrong Tool before pause: {result}")
+            progress_validation = None
+            progress_id = None
+            progress_baseline_id = None
+            if args.tool_progress_probe:
+                test_source = (
+                    "import time\n"
+                    "def test_01(): time.sleep(0.7)\n"
+                    "def test_02(): time.sleep(0.7)\n"
+                    "def test_03(): time.sleep(0.7)\n"
+                    "def test_04(): time.sleep(0.7)\n"
+                    "def test_05(): time.sleep(0.7)\n"
+                    "def test_06(): time.sleep(0.7)\n"
+                )
+                encoded_test = base64.b64encode(test_source.encode()).decode()
+                created = tool.commands.run(
+                    "mkdir -p /tmp/clawbox-progress-qualification; "
+                    f"printf %s {shlex.quote(encoded_test)} | base64 -d > "
+                    "/tmp/clawbox-progress-qualification/test_progress.py",
+                    timeout=30, cwd="/workspace",
+                )
+                if created.exit_code != 0:
+                    raise AssertionError(f"progress probe setup failed: {created.stderr}")
+                progress_command = (
+                    "/opt/conda/envs/testbed/bin/python -m pytest "
+                    "/tmp/clawbox-progress-qualification/test_progress.py -vv -s"
+                )
+                progress_baseline_id = "exec-progress-baseline-" + uuid.uuid4().hex
+                expected_ids.add(progress_baseline_id)
+                baseline_started = time.monotonic()
+                baseline_result = policy_ssh_call(
+                    runtime, initial_ssh, identity, known_hosts, policy_session,
+                    progress_baseline_id, progress_command,
+                )
+                baseline_seconds = time.monotonic() - baseline_started
+                if baseline_result.exit_code != 0:
+                    raise AssertionError(
+                        f"pytest progress baseline failed: {baseline_result.stderr}"
+                    )
+                progress_id = "exec-progress-" + uuid.uuid4().hex
+                progress_execution_ids.add(progress_id)
+                expected_ids.add(progress_id)
+                supervised_started = time.monotonic()
+                result = policy_ssh_call(
+                    runtime, initial_ssh, identity, known_hosts, policy_session,
+                    progress_id, progress_command,
+                )
+                supervised_seconds = time.monotonic() - supervised_started
+                if result.exit_code != 0:
+                    raise AssertionError(f"pytest progress probe failed: {result.stderr}")
+                matching = [row for row in progress_signals
+                            if (row.get("identity") or {}).get("execution_id") == progress_id]
+                progress_rows = [row for row in matching if row.get("type") == "execution.progress"]
+                if not matching or matching[0].get("type") != "execution.started":
+                    raise AssertionError(f"progress probe lacks execution.started: {matching}")
+                if len(progress_rows) < 2:
+                    raise AssertionError(
+                        "progress probe produced fewer than two revisions: "
+                        f"signals={matching} stdout={result.stdout!r} stderr={result.stderr!r}"
+                    )
+                remainings = [row["payload"]["remaining_duration_ms"] for row in progress_rows]
+                if any(value <= 0 for value in remainings):
+                    raise AssertionError(f"progress probe emitted nonpositive remaining time: {remainings}")
+                overhead_seconds = supervised_seconds - baseline_seconds
+                overhead_fraction = overhead_seconds / baseline_seconds
+                if overhead_seconds > max(.1, baseline_seconds * .05):
+                    raise AssertionError(
+                        "progress supervision overhead exceeds qualification bound: "
+                        f"baseline={baseline_seconds:.6f}s supervised={supervised_seconds:.6f}s"
+                    )
+                progress_validation = {
+                    "adapter": "PytestProgress", "started": 1,
+                    "progress_updates": len(progress_rows),
+                    "remaining_ms_first": remainings[0],
+                    "remaining_ms_last": remainings[-1],
+                    "positive_remaining": True,
+                    "overhead_screen": {
+                        "baseline_seconds": baseline_seconds,
+                        "supervised_seconds": supervised_seconds,
+                        "overhead_seconds": overhead_seconds,
+                        "overhead_fraction": overhead_fraction,
+                        "single_measurement_each": True,
+                        "acceptance": "delta <= max(0.1 seconds, 5 percent)",
+                    },
+                }
             pre_pause_validation = validate_tool_artifacts(
-                tool, policy_session, {before_id},
+                tool, policy_session,
+                {before_id, progress_baseline_id, progress_id}
+                if args.tool_progress_probe else {before_id},
             )
             unwrapped = unwrapped_ssh_call(
                 runtime, initial_ssh, identity, known_hosts, policy_session,
@@ -531,11 +639,15 @@ def main() -> int:
             )
             if result.exit_code != 0 or result.stdout.strip() != tool_id:
                 raise AssertionError(f"native SSH reached the wrong Tool after restore: {result}")
-            if len(admission_routes) != 2:
-                raise AssertionError(f"expected two admission endpoint resolutions: {admission_routes}")
-            if admission_routes[0]["sandbox_id"] != tool_id or admission_routes[1]["sandbox_id"] != tool_id:
+            expected_routes = 4 if args.tool_progress_probe else 2
+            if len(admission_routes) != expected_routes:
+                raise AssertionError(
+                    f"expected {expected_routes} admission endpoint resolutions: "
+                    f"{admission_routes}"
+                )
+            if any(route["sandbox_id"] != tool_id for route in admission_routes):
                 raise AssertionError(f"admission endpoint identity mismatch: {admission_routes}")
-            if int(admission_routes[1]["epoch"]) <= int(admission_routes[0]["epoch"]):
+            if int(admission_routes[-1]["epoch"]) <= int(admission_routes[0]["epoch"]):
                 raise AssertionError(f"endpoint epoch did not advance after restore: {admission_routes}")
             timings["tool_restore_seconds"] = restore_seconds[-1]
             require_state(tool_id, "running", "Tool after demand restore")
@@ -584,6 +696,23 @@ def main() -> int:
                 if completed["completion"]["exit_code"] != 130:
                     raise AssertionError(f"wrong cancellation completion: {completed}")
             validation = validate_tool_artifacts(tool, policy_session, expected_ids)
+            if progress_validation is not None and progress_id is not None:
+                analysis = validation["collector_timings"][progress_id]
+                transparent = analysis.get("transparent_supervisor_mapping") or {}
+                progress_validation["clause_mapping_seconds"] = transparent.get("seconds")
+                if (not isinstance(progress_validation["clause_mapping_seconds"], (int, float))
+                        or progress_validation["clause_mapping_seconds"] > .1):
+                    raise AssertionError(
+                        "transparent clause mapping exceeded 100 ms: "
+                        f"{progress_validation['clause_mapping_seconds']!r}"
+                    )
+                eligibility = validation["eligible_for_kb"][progress_id]
+                if eligibility != {"bridge": True, "clause": True}:
+                    raise AssertionError(
+                        "transparent progress call is not eligible for the online clause KB: "
+                        f"{eligibility}"
+                    )
+                progress_validation["eligible_for_kb"] = True
             policy_json = json.dumps(server.requests, sort_keys=True)
             if any(secret in policy_json for secret in (tool_id, "should-not-run")):
                 raise AssertionError("policy control records contain command/output data")
@@ -611,6 +740,7 @@ def main() -> int:
                 "pre_pause_telemetry": pre_pause_validation,
                 "exact_id_validation": True,
                 "cancellation_verified": args.cancel_probe,
+                "tool_progress": progress_validation,
                 "ebpf_resource_probe": resource,
             }
             if args.output is not None:
