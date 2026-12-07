@@ -5,7 +5,8 @@ from types import SimpleNamespace
 import pytest
 
 from clawbox.experiments.worker import (
-    ArmInfrastructureError, collect_session_results, classify_arm_failure,
+    ArmInfrastructureError, _ignore_scheduler_cleanup_conflict,
+    collect_session_results, classify_arm_failure,
 )
 from clawbox.experiments.results import FailureCategory
 
@@ -89,3 +90,18 @@ def test_unknown_local_error_is_not_reported_as_shared_infrastructure_failure():
         ValueError("bad response"), session_failure=True,
         infrastructure_error=ArmInfrastructureError("cleanup failed"),
     ) == FailureCategory.INFRASTRUCTURE
+
+
+@pytest.mark.parametrize(("status", "policy", "session_failed", "expected"), [
+    (409, "off", True, True),
+    (409, "joint", True, False),
+    (409, "off", False, False),
+    (500, "off", True, False),
+])
+def test_only_off_policy_failed_session_cleanup_ignores_terminal_conflict(
+        status, policy, session_failed, expected):
+    error = RuntimeError("scheduler rejected terminal signal")
+    error.response = SimpleNamespace(status_code=status)
+    assert _ignore_scheduler_cleanup_conflict(
+        error, collaboration_policy=policy, session_failed=session_failed,
+    ) is expected

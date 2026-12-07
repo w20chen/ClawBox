@@ -371,6 +371,17 @@ class ArmInfrastructureError(RuntimeError):
     """Shared controls or session cleanup can no longer preserve arm isolation."""
 
 
+def _ignore_scheduler_cleanup_conflict(
+        exc: Exception, *, collaboration_policy: str, session_failed: bool) -> bool:
+    """Whether an off-policy terminal conflict is irrelevant to failed-session cleanup."""
+    response = getattr(exc, 'response', None)
+    return (
+        session_failed
+        and collaboration_policy == 'off'
+        and getattr(response, 'status_code', None) == 409
+    )
+
+
 def collect_session_results(futures, *, timeout, sessions, failures, events,
                             arm_id, check_health):
     """Drain independent outcomes; only shared failures escape to arm cleanup."""
@@ -6494,10 +6505,33 @@ class ExperimentWorker:
                     cleanup_errors.append(f"{label}: {type(exc).__name__}: {exc}")
                     return None
 
+            def cancel_scheduler_after_failure() -> None:
+                nonlocal scheduler_terminal
+                try:
+                    publish_scheduler_terminal(True, completed=False)
+                except Exception as exc:
+                    if not _ignore_scheduler_cleanup_conflict(
+                            exc,
+                            collaboration_policy=arm.inference.configuration.get(
+                                'serving_sim_launch', {}).get(
+                                    'collaboration_policy', 'off'),
+                            session_failed=session_error is not None):
+                        raise
+                    events.write({
+                        'event': 'gpu_scheduler_terminal_conflict_ignored',
+                        'session_id': session_id,
+                        'signal': 'program.cancelled',
+                        'status_code': 409,
+                        'collaboration_policy': 'off',
+                        'error_type': type(exc).__name__,
+                        'error': str(exc),
+                    })
+                    scheduler_terminal = True
+
             if locals().get('scheduler_terminal') is False:
                 cleanup_step(
                     'GPU scheduler cancellation signal',
-                    lambda: publish_scheduler_terminal(True, completed=False),
+                    cancel_scheduler_after_failure,
                 )
 
             if policy_events.preparation is not None:
