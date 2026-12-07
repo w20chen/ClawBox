@@ -178,7 +178,7 @@ class Sim:
         req = Call(self.uid, s.rid, s, step, pkeys, whole, P, st.output_tokens, st.func, self.t,
                    self.t + self.frontend_s(P), chars, reasoning_output_tokens=st.reasoning_output_tokens)
         req.history_tokens = st.history_tokens
-        if self.cfg.get('scheduling_policy') == 'continuum':
+        if any('continuum' in card.get('overlays', ()) for card in self.cfg['layout']):
             # The current response's tool identity is attached at admission for transport, but Continuum consumes it
             # only from its finish hook. It therefore cannot affect this turn before the response is complete.
             tools = [st.func] if isinstance(st.func, str) and st.func else []

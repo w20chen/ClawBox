@@ -481,7 +481,7 @@ class Service:
                         now + self.sim.frontend_s(len(ids)), reasoning_output_tokens=ref.reasoning_tokens)
             call.request_id = rid
             call.final = scheduler['final'] and self.cfg.get('scheduling_policy') == 'thunderagent'
-            if self.cfg.get('scheduling_policy') == 'continuum':
+            if any('continuum' in card.get('overlays', ()) for card in self.cfg['layout']):
                 call.continuum = dict(job_id=scheduler['program_id'], is_last_step=scheduler['final'],
                                       this_func_calls=scheduler['tool_names'], step_index=scheduler['turn_id'])
             # TraceLab source tokens; the rendered prompt is longer by its messages' template tokens

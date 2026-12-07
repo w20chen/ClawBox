@@ -10,11 +10,12 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, field
 import math
+from pathlib import Path
 
 
 MODES = (
     "off", "events", "events-priority", "prediction", "prediction-priority",
-    "joint", "joint-priority", "joint-sjf",
+    "joint", "joint-priority", "joint-sjf", "joint-kv",
 )
 
 
@@ -43,6 +44,15 @@ def configure_collaboration(
     )
     cfg["collaboration_policy"] = mode
     cfg["validity"]["collaboration_policy"] = mode
+    if mode == "joint-kv":
+        if cfg.get("scheduling_policy") != "thunderagent":
+            raise ValueError("joint-kv requires thunderagent")
+        from serving_sim.policies.config import install_continuum_overlay
+        profile = (Path(__file__).resolve().parents[1] / "params" / "continuum"
+                   / "qwen36-r2-sim-prefill.json")
+        cfg["policy"]["collaboration_kv_retention"] = install_continuum_overlay(
+            cfg, profile,
+        )
     # A placement-only preview proves whether our hint changed the stock
     # Dynamo choice.  ThunderAgent cannot preview without entering its native
     # classifier, so its applied planned-worker hint is counted separately.
@@ -80,12 +90,14 @@ class CollaborationPolicy:
     def predictions(self) -> bool:
         return self.mode in {
             "prediction", "prediction-priority", "joint", "joint-priority", "joint-sjf",
+            "joint-kv",
         }
 
     @property
     def events(self) -> bool:
         return self.mode in {
             "events", "events-priority", "joint", "joint-priority", "joint-sjf",
+            "joint-kv",
         }
 
     @property

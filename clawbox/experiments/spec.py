@@ -158,7 +158,7 @@ class ServingSimLaunchSpec(StrictFrozenModel):
     scheduling_policy: Literal['native', 'continuum', 'thunderagent'] = 'native'
     collaboration_policy: Literal[
         'off', 'events', 'events-priority', 'prediction', 'prediction-priority',
-        'joint', 'joint-priority', 'joint-sjf'
+        'joint', 'joint-priority', 'joint-sjf', 'joint-kv'
     ] = 'off'
     collaboration_forecast_horizon_seconds: float = Field(default=120., gt=0, allow_inf_nan=False, strict=True)
     collaboration_event_grace_seconds: float = Field(default=5., gt=0, allow_inf_nan=False, strict=True)

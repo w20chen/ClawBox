@@ -1570,7 +1570,7 @@ inference:
       cores: 4
       topology: 8A
       scheduling_policy: native  # native, continuum, or thunderagent
-      collaboration_policy: off  # off, events[-priority], prediction[-priority], joint[-priority], or joint-sjf
+      collaboration_policy: off  # off, events[-priority], prediction[-priority], joint[-priority], joint-sjf, or joint-kv
       collaboration_forecast_horizon_seconds: 120.0
       collaboration_event_grace_seconds: 5.0
       collaboration_late_grace_seconds: 2.0

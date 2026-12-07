@@ -8,6 +8,18 @@ from pathlib import Path
 POLICIES = ('native', 'continuum', 'thunderagent')
 
 
+def install_continuum_overlay(cfg: dict, profile: Path) -> dict:
+    """Attach Continuum's per-card KV retention without replacing the router."""
+    profile = Path(profile).expanduser().resolve()
+    digest = hashlib.sha256(profile.read_bytes()).hexdigest()
+    for card in cfg['layout']:
+        if 'continuum' not in card['overlays']:
+            card['overlays'] = [*card['overlays'], 'continuum']
+        card['continuum_profile'] = str(profile)
+        card['continuum_profile_sha256'] = digest
+    return dict(profile=str(profile), profile_sha256=digest, mode='prefill')
+
+
 def configure_policy(cfg: dict, name: str, continuum_profile: Path | None = None) -> None:
     if name not in POLICIES:
         raise ValueError(f"scheduling_policy must be one of {POLICIES}")
@@ -32,14 +44,9 @@ def configure_policy(cfg: dict, name: str, continuum_profile: Path | None = None
     elif name == 'continuum':
         if {card['role'] for card in cfg['layout']} != {'A'}:
             raise ValueError('continuum requires aggregated A-role cards')
-        profile = Path(continuum_profile).expanduser().resolve()
-        digest = hashlib.sha256(profile.read_bytes()).hexdigest()
-        for card in cfg['layout']:
-            card['overlays'] = [*card['overlays'], 'continuum']
-            card['continuum_profile'] = str(profile)
-            card['continuum_profile_sha256'] = digest
+        overlay = install_continuum_overlay(cfg, continuum_profile)
         receipt.update(implementation='Continuum 316a587 policy plus paper TTL estimator',
-                       profile=str(profile), profile_sha256=digest, mode='prefill')
+                       **overlay)
     else:
         receipt['implementation'] = 'native vLLM 0.31 scheduler and Dynamo KV router'
     cfg['policy'] = receipt

@@ -17,7 +17,7 @@ ARMS = {
     "C0": dict(scheduler="continuum", collaboration="off", cpu_gpu=True),
     "C+": dict(scheduler="continuum", collaboration="joint", cpu_gpu=True),
     "T0": dict(scheduler="thunderagent", collaboration="off", cpu_gpu=True),
-    "T+": dict(scheduler="thunderagent", collaboration="joint", cpu_gpu=True),
+    "T+": dict(scheduler="thunderagent", collaboration="joint-kv", cpu_gpu=True),
     "J-P": dict(scheduler="native", collaboration="prediction-priority", cpu_gpu=True),
     "J-E": dict(scheduler="native", collaboration="events-priority", cpu_gpu=True),
     "J-PE": dict(scheduler="native", collaboration="joint-priority", cpu_gpu=True),

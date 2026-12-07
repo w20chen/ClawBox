@@ -190,6 +190,18 @@ def test_collaboration_configuration_is_public_and_preserves_thunder_classifier(
     assert thunder['router_policy'] == 'thunderagent'
     assert not thunder.get('router_scores')
 
+    thunder_kv = policy_cfg()
+    configure_policy(thunder_kv, 'thunderagent')
+    configure_collaboration(thunder_kv, 'joint-kv')
+    assert thunder_kv['router_policy'] == 'thunderagent'
+    assert all(card['overlays'] == ['continuum'] for card in thunder_kv['layout'])
+    assert thunder_kv['policy']['collaboration_kv_retention']['mode'] == 'prefill'
+
+    native_kv = policy_cfg()
+    configure_policy(native_kv, 'native')
+    with pytest.raises(ValueError, match='requires thunderagent'):
+        configure_collaboration(native_kv, 'joint-kv')
+
 
 def test_joint_collaboration_applies_forecast_and_event_to_next_route():
     forwarded = []
