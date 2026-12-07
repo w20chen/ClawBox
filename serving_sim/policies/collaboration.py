@@ -148,8 +148,24 @@ class CollaborationPolicy:
             state.tool_finished_at = now
             self.counts["ready_events"] += 1
 
+        # A joint-kv update is meaningful only on the worker that most
+        # recently served this program: that is where its reusable KV lives
+        # and where ThunderAgent's session affinity will send the return.
+        # Broadcasting to every card makes the other cards scan for a pin
+        # that cannot exist, consuming the single-core simulator loop without
+        # adding any retention benefit.
+        engines = self.sim.engines
+        if self.mode == "joint-kv":
+            engine = getattr(self.sim.front, "engine", {}).get(target)
+            if engine is None:
+                self.counts["overlay_no_target"] += 1
+                engines = ()
+            else:
+                self.counts["overlay_targeted"] += 1
+                engines = (engine,)
+
         forwarded = 0
-        for engine in self.sim.engines:
+        for engine in engines:
             forwarded += int(engine.collaboration_signal(dict(event), self.config))
         self.counts["overlay_dispatches"] += forwarded
         self.counts["applied"] += 1

@@ -226,6 +226,33 @@ def test_joint_collaboration_applies_forecast_and_event_to_next_route():
     assert policy.planned_worker('p0', 22.) is None
 
 
+def test_joint_kv_sends_retention_update_only_to_current_worker():
+    forwarded = [[], [], []]
+    engines = [
+        SimpleNamespace(collaboration_signal=lambda event, config, i=i:
+                        forwarded[i].append((event, config)) or True)
+        for i in range(3)
+    ]
+    front = SimpleNamespace(
+        program_worker={'p0': 1},
+        engine={i: engine for i, engine in enumerate(engines)},
+    )
+    sim = SimpleNamespace(front=front, engines=engines)
+    policy = CollaborationPolicy(sim, dict(mode='joint-kv', forecast_horizon_s=30.,
+        event_grace_s=5., late_grace_s=2.))
+
+    forecast = signal(event='handoff.forecast', remaining_s=8., valid_for_s=10.)
+    assert policy.observe(forecast, 10.) is True
+    assert [len(rows) for rows in forwarded] == [0, 1, 0]
+    counts = policy.stats()['counts']
+    assert counts['overlay_targeted'] == counts['overlay_dispatches'] == 1
+
+    front.program_worker.clear()
+    assert policy.observe(signal(2, event='tool.finished', observed_at=18.), 18.) is True
+    assert [len(rows) for rows in forwarded] == [0, 1, 0]
+    assert policy.stats()['counts']['overlay_no_target'] == 1
+
+
 def test_joint_priority_marks_only_causally_planned_returns():
     cfg = policy_cfg()
     configure_policy(cfg, 'native')
