@@ -131,6 +131,14 @@ def _scheduler_forecast_at_admission(
     return forecast, not live_bridge
 
 
+def _scheduler_signal_required(collaboration_policy: str, event: str) -> bool:
+    """Exclude lifecycle notices that have no joint-KV consumer."""
+    return not (
+        collaboration_policy == 'joint-kv'
+        and event in {'turn.started', 'tool.started'}
+    )
+
+
 @lru_cache(maxsize=4)
 def _tool_runtime_overlay_bytes(path: str, expected_sha256: str,
                                 max_bytes: int) -> bytes:
@@ -4350,6 +4358,11 @@ class ExperimentWorker:
 
             def publish_scheduler_signal(event: str, **fields: Any) -> dict[str, Any] | None:
                 if arm.inference.backend.value != 'serving_sim':
+                    return None
+                collaboration_policy = scheduler_launch.get(
+                    'collaboration_policy', 'off'
+                )
+                if not _scheduler_signal_required(collaboration_policy, event):
                     return None
                 result = self.serving_sim.scheduler_signal(
                     trace_id=simulator_binding['trace_id'], program_id=session_id,

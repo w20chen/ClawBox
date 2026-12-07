@@ -253,6 +253,20 @@ def test_joint_kv_sends_retention_update_only_to_current_worker():
     assert policy.stats()['counts']['overlay_no_target'] == 1
 
 
+def test_joint_kv_bridge_omits_lifecycle_notices_without_a_consumer():
+    from clawbox.experiments.worker import _scheduler_signal_required
+
+    assert not _scheduler_signal_required('joint-kv', 'turn.started')
+    assert not _scheduler_signal_required('joint-kv', 'tool.started')
+    for event in (
+        'handoff.forecast', 'tool.progress', 'tool.finishing',
+        'tool.finished', 'runtime.restore_eta', 'runtime.ready',
+        'program.finished', 'program.cancelled',
+    ):
+        assert _scheduler_signal_required('joint-kv', event)
+    assert _scheduler_signal_required('joint', 'turn.started')
+
+
 def test_joint_priority_marks_only_causally_planned_returns():
     cfg = policy_cfg()
     configure_policy(cfg, 'native')
