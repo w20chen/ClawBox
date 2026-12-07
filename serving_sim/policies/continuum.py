@@ -165,17 +165,13 @@ class ContinuumRetention(Continuum):
             def allocate(request, *a, **kw):
                 blocks = original_allocate(request, *a, **kw)
                 if blocks is None and state.pins:
-                    running = request.status.name == "RUNNING"
-                    if (running and len(scheduler.running) <= 1) or not scheduler.running:
+                    # Joint retention is strictly opportunistic: a pin may
+                    # save later prefill work, but must never reduce native
+                    # ThunderAgent/vLLM admission capacity under pressure.
+                    while blocks is None and state.pins:
                         job = max(state.pins, key=lambda j: state.pins[j].deadline)
                         state.release_pin(job, "pressure")
-                        if running:
-                            while blocks is None:
-                                blocks = original_allocate(request, *a, **kw)
-                                if blocks is not None or not state.pins:
-                                    break
-                                job = max(state.pins, key=lambda j: state.pins[j].deadline)
-                                state.release_pin(job, "pressure")
+                        blocks = original_allocate(request, *a, **kw)
                 if blocks is not None and request.status.name != "RUNNING":
                     state.estimator.request_admitted(
                         request, retained=request.job_id in state.pins,
