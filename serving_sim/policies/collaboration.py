@@ -174,6 +174,31 @@ class CollaborationPolicy:
         self.counts["causal_return_marked"] += 1
         return True
 
+    def thunderagent_rescue(self, call, now: float) -> bool:
+        """Rescue only a short exact return that ThunderAgent actually held.
+
+        The normal classifier always runs first.  Bypassing it only after an
+        observed deferral avoids perturbing the lifecycle and capacity model
+        for the large majority of requests that ThunderAgent admits normally.
+        """
+        if not self.sjf:
+            return False
+        state = self.states.get(call.job)
+        exact_ready = (
+            state is not None
+            and not state.terminal
+            and state.tool_finished_at is not None
+            and now - state.tool_finished_at <= self.config["event_grace_s"]
+        )
+        if not exact_ready:
+            self.counts["ta_rescue_not_ready"] += 1
+            return False
+        if call.O > self.config["short_output_tokens"]:
+            self.counts["ta_rescue_long_return"] += 1
+            return False
+        self.counts["ta_rescue_requests"] += 1
+        return True
+
     def planned_worker(self, program: str, now: float) -> int | None:
         self.counts["route_considered"] += 1
         if self.sjf:

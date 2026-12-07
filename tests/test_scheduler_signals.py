@@ -254,6 +254,48 @@ def test_joint_sjf_marks_causal_short_returns_without_worker_hint():
     assert counts['short_return_requests'] == counts['long_return_requests'] == 1
 
 
+def test_joint_sjf_rescues_only_short_exact_returns_after_a_hold():
+    sim = SimpleNamespace(front=SimpleNamespace(program_worker={'p0': 3}), engines=[])
+    policy = CollaborationPolicy(sim, dict(mode='joint-sjf', forecast_horizon_s=30.,
+        event_grace_s=5., late_grace_s=2., short_output_tokens=128))
+    short = SimpleNamespace(job='p0', O=96)
+    long = SimpleNamespace(job='p0', O=256)
+
+    # Forecasts still drive priority, but only exact readiness can rescue a hold.
+    assert policy.observe(signal(event='handoff.forecast', remaining_s=1.,
+                                 valid_for_s=2.), 10.) is True
+    assert policy.thunderagent_rescue(short, 11.) is False
+
+    assert policy.observe(signal(2, event='tool.finished', observed_at=11.), 11.) is True
+    assert policy.thunderagent_rescue(long, 12.) is False
+    assert policy.thunderagent_rescue(short, 12.) is True
+    assert policy.thunderagent_rescue(short, 17.) is False
+    counts = policy.stats()['counts']
+    assert counts['ta_rescue_requests'] == 1
+    assert counts['ta_rescue_long_return'] == 1
+
+
+def test_thunderagent_rescue_uses_no_classifier_lifecycle():
+    from serving_sim.routers.dynamo import DynamoRouter
+    from serving_sim.workload.call import Call
+
+    seen = []
+    native = SimpleNamespace(route=lambda *args: seen.append(args) or (2, 64, 4))
+    router = object.__new__(DynamoRouter)
+    router.ta = False
+    router.scores = False
+    router._now = lambda: 12.
+    router._tokens = lambda call: b'prompt'
+    router._session = lambda call: ('p0', False)
+    call = Call(7, 'p0', SimpleNamespace(), 1, (), None,
+                1, 1, None, 0., 0.)
+
+    assert router._route(native, call, '7', 'aggregated',
+                         bypass_classifier=True) == (2, 64, 4)
+    assert seen[0][3] == 'prefill'
+    assert seen[0][-1] == ('p0', False)
+
+
 def test_prediction_and_event_ablations_consume_only_their_signal_class():
     sim = SimpleNamespace(front=SimpleNamespace(program_worker={'p0': 2}), engines=[])
     prediction = CollaborationPolicy(sim, dict(mode='prediction', forecast_horizon_s=30.,

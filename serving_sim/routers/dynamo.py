@@ -178,8 +178,13 @@ class DynamoRouter(Frontend):
         """The call's session headers (X-Dynamo-Session-ID, X-Dynamo-Session-Final), session stack only."""
         return (r.job, r.final)
 
-    def _route(self, rt, r, rid: str, phase: str, decode_override: bool=False, pinned: int | None=None):
-        res = rt.route(self._now(), rid, self._tokens(r), phase, decode_override, pinned, self._session(r))
+    def _route(self, rt, r, rid: str, phase: str, decode_override: bool=False,
+               pinned: int | None=None, bypass_classifier: bool=False):
+        # A prefill lifecycle uses the same aggregated router selection and
+        # booking but does not enter ThunderAgent's request classifier.
+        wire_phase = 'prefill' if bypass_classifier and phase == 'aggregated' else phase
+        res = rt.route(self._now(), rid, self._tokens(r), wire_phase,
+                       decode_override, pinned, self._session(r))
         if self.ta and self.tick_ms is None:
             origin = rt.classifier_origin()
             if origin is None:
@@ -253,10 +258,12 @@ class DynamoRouter(Frontend):
                           counterfactual=getattr(call, 'collaboration_counterfactual', None),
                           causal_returned=getattr(call, 'collaboration_returned', False))
 
-    def _admit(self, rt, r, pool, decode_override: bool=False, pinned: int | None=None):
+    def _admit(self, rt, r, pool, decode_override: bool=False,
+               pinned: int | None=None, bypass_classifier: bool=False):
         """Admit r on rt: (its engine, cached tokens), the selected engine and cached token count."""
         phase = 'aggregated' if pool is self.pool['A'] else 'decode'
-        res = self._route(rt, r, str(r.uid), phase, decode_override, pinned)
+        res = self._route(rt, r, str(r.uid), phase, decode_override, pinned,
+                          bypass_classifier)
         if res is None:
             self.held[r.uid] = r
             return (None, None)
@@ -289,6 +296,18 @@ class DynamoRouter(Frontend):
         if self.pool['A']:
             planned, _ = self._collaboration_plan(self.agg, r)
             e = self._admit(self.agg, r, self.pool['A'], pinned=planned)[0]
+            policy = getattr(self.sim, 'collaboration', None)
+            rescue = bool(
+                e is None and self.ta and policy is not None
+                and policy.thunderagent_rescue(r, self.sim.t)
+            )
+            if rescue:
+                self.agg.finish(self._now(), str(r.uid), None)
+                self.held.pop(r.uid, None)
+                e = self._admit(self.agg, r, self.pool['A'], pinned=planned,
+                                bypass_classifier=True)[0]
+                if e is None:
+                    raise RuntimeError('ThunderAgent rescue remained classified')
             if e is not None:
                 self._collaboration_routed(r, e.idx)
                 e.submit(r, 'agg')
@@ -323,6 +342,7 @@ class DynamoRouter(Frontend):
 
     def on_release(self, program: str) -> None:
         self.program_worker.pop(program, None)
+
 
     def layout_results(self) -> tuple[dict, dict]:
         if self.ta:
