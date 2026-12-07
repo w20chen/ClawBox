@@ -1707,163 +1707,6 @@ def summarize_tool_execution_observations(
     }
 
 
-def dependency_install_command(command: object) -> bool:
-    """Return whether a shell command uses a shared package download path."""
-    if not isinstance(command, str) or not command.strip():
-        return False
-    try:
-        tokens = shlex.split(command, posix=True)
-    except ValueError:
-        return False
-
-    segments: list[list[str]] = [[]]
-    for token in tokens:
-        if token in {"&&", "||", ";", "|"}:
-            if segments[-1]:
-                segments.append([])
-        else:
-            segments[-1].append(token)
-
-    def is_assignment(token: str) -> bool:
-        name, separator, _ = token.partition("=")
-        return bool(separator and name.isidentifier())
-
-    def executable_index(segment: list[str]) -> int | None:
-        index = 0
-        while index < len(segment):
-            while index < len(segment) and is_assignment(segment[index]):
-                index += 1
-            if index >= len(segment):
-                return None
-            executable = os.path.basename(segment[index]).lower()
-            if executable not in {"sudo", "env", "command", "time", "nohup"}:
-                return index
-            index += 1
-            while index < len(segment) and (
-                segment[index].startswith("-") or is_assignment(segment[index])
-            ):
-                index += 1
-        return None
-
-    for segment in segments:
-        index = executable_index(segment)
-        if index is None:
-            continue
-        executable = os.path.basename(segment[index]).lower()
-        arguments = [item.lower() for item in segment[index + 1:]]
-        if executable in {"apt", "apt-get"} and any(
-            action in {"update", "install", "upgrade", "dist-upgrade", "full-upgrade"}
-            for action in arguments
-        ):
-            return True
-        pip_executable = executable == "pip" or (
-            executable.startswith("pip")
-            and executable[3:].replace(".", "").isdigit()
-        )
-        if pip_executable and "install" in arguments:
-            return True
-        python_executable = executable == "python" or (
-            executable.startswith("python")
-            and executable[6:].replace(".", "").isdigit()
-        )
-        if python_executable:
-            for offset in range(len(arguments) - 2):
-                if (
-                    arguments[offset] == "-m"
-                    and arguments[offset + 1].startswith("pip")
-                    and arguments[offset + 2] == "install"
-                ):
-                    return True
-        if executable in {"bash", "sh"}:
-            for offset, argument in enumerate(arguments[:-1]):
-                if argument in {"-c", "-lc"} and dependency_install_command(
-                    segment[index + 2 + offset]
-                ):
-                    return True
-    return False
-
-
-class DependencyInstallGate:
-    """Arm-wide permit gate held for the full package command execution."""
-
-    def __init__(self, limit: int, emit: Callable[[dict[str, Any]], None]) -> None:
-        self.limit = limit
-        self.emit = emit
-        self.semaphore = Semaphore(limit)
-        self.lock = Lock()
-        self.active: dict[str, tuple[str, float]] = {}
-
-    def acquire(
-        self, execution_id: str, session_id: str, *, timeout_seconds: float,
-    ) -> float:
-        with self.lock:
-            if execution_id in self.active:
-                raise RuntimeError(
-                    f"dependency install permit already active for {execution_id}"
-                )
-        started = time.monotonic()
-        self.emit({
-            "event": "dependency_install_gate_wait_started",
-            "session_id": session_id,
-            "execution_id": execution_id,
-            "limit": self.limit,
-        })
-        if not self.semaphore.acquire(timeout=timeout_seconds):
-            waited = time.monotonic() - started
-            self.emit({
-                "event": "dependency_install_gate_wait_timed_out",
-                "session_id": session_id,
-                "execution_id": execution_id,
-                "limit": self.limit,
-                "wait_seconds": waited,
-            })
-            raise TimeoutError(
-                "dependency install concurrency wait exceeded "
-                f"{timeout_seconds:.3f} seconds"
-            )
-        acquired = time.monotonic()
-        with self.lock:
-            self.active[execution_id] = (session_id, acquired)
-        waited = acquired - started
-        self.emit({
-            "event": "dependency_install_gate_acquired",
-            "session_id": session_id,
-            "execution_id": execution_id,
-            "limit": self.limit,
-            "wait_seconds": waited,
-        })
-        return waited
-
-    def release(self, execution_id: str, *, reason: str) -> bool:
-        with self.lock:
-            entry = self.active.pop(execution_id, None)
-        if entry is None:
-            return False
-        session_id, acquired = entry
-        self.semaphore.release()
-        self.emit({
-            "event": "dependency_install_gate_released",
-            "session_id": session_id,
-            "execution_id": execution_id,
-            "limit": self.limit,
-            "held_seconds": time.monotonic() - acquired,
-            "reason": reason,
-        })
-        return True
-
-    def release_session(self, session_id: str, *, reason: str) -> int:
-        with self.lock:
-            execution_ids = [
-                execution_id
-                for execution_id, (owner, _) in self.active.items()
-                if owner == session_id
-            ]
-        return sum(
-            self.release(execution_id, reason=reason)
-            for execution_id in execution_ids
-        )
-
-
 class ArmActivityTracker:
     """In-memory task/queue state derived from existing transition events."""
 
@@ -1874,8 +1717,6 @@ class ArmActivityTracker:
         'sandbox_prepare_gate_acquired', 'sandbox_prepare_gate_released',
         'sandbox_create_gate_wait_started', 'sandbox_create_gate_acquired',
         'pair_ready', 'agent_runnable', 'model_wait_started', 'model_response_ready',
-        'dependency_install_gate_wait_started', 'dependency_install_gate_acquired',
-        'dependency_install_gate_released', 'dependency_install_gate_wait_timed_out',
         'tool_admission_queued', 'tool_admitted', 'tool_progress_timing',
         'tool_completed', 'tool_admission_abandoned', 'tool_admission_failed',
         'session_complete', 'session_failed',
@@ -1894,8 +1735,6 @@ class ArmActivityTracker:
         self.activated: set[str] = set()
         self.ever_activated: set[str] = set()
         self.llm_waiting: dict[str, float] = {}
-        self.dependency_install_waiting: dict[str, tuple[str, float]] = {}
-        self.dependency_install_active: dict[str, tuple[str, float]] = {}
         self.tool_admission_waiting: dict[str, tuple[str, float]] = {}
         self.tool_admitted_waiting_start: dict[str, tuple[str, float]] = {}
         self.tool_executing: dict[str, tuple[str, float]] = {}
@@ -1914,8 +1753,6 @@ class ArmActivityTracker:
 
     def _drop_session_operations(self, session_id: str) -> None:
         for operations in (
-            self.dependency_install_waiting,
-            self.dependency_install_active,
             self.tool_admission_waiting,
             self.tool_admitted_waiting_start,
             self.tool_executing,
@@ -1973,17 +1810,6 @@ class ArmActivityTracker:
                 self.llm_waiting[session_id] = now
             elif name == "model_response_ready":
                 self.llm_waiting.pop(session_id, None)
-            elif name == "dependency_install_gate_wait_started" and execution_id:
-                self.dependency_install_waiting[execution_id] = (session_id, now)
-            elif name == "dependency_install_gate_acquired" and execution_id:
-                self.dependency_install_waiting.pop(execution_id, None)
-                self.dependency_install_active[execution_id] = (session_id, now)
-            elif name in {
-                "dependency_install_gate_released",
-                "dependency_install_gate_wait_timed_out",
-            } and execution_id:
-                self.dependency_install_waiting.pop(execution_id, None)
-                self.dependency_install_active.pop(execution_id, None)
             elif name == "tool_admission_queued" and execution_id:
                 self.tool_admission_waiting[execution_id] = (session_id, now)
             elif name == "tool_admitted" and execution_id:
@@ -2060,21 +1886,6 @@ class ArmActivityTracker:
                 "activated_running_sessions": len(active),
                 "idle_at_llm_sessions": len(set(self.llm_waiting) & active),
                 "agent_active_sessions": len(active - set(self.llm_waiting)),
-                "dependency_install_waiting_operations": len(
-                    self.dependency_install_waiting
-                ),
-                "dependency_install_waiting_tasks": len({
-                    value[0] for value in self.dependency_install_waiting.values()
-                }),
-                "dependency_install_wait_oldest_seconds": self._oldest(
-                    self.dependency_install_waiting.values(), now
-                ),
-                "dependency_install_active_operations": len(
-                    self.dependency_install_active
-                ),
-                "dependency_install_active_tasks": len({
-                    value[0] for value in self.dependency_install_active.values()
-                }),
                 "tool_admission_waiting_operations": len(
                     self.tool_admission_waiting
                 ),
@@ -2934,13 +2745,6 @@ class ExperimentWorker:
         # It never occupies a create slot until its reservation is ready, and
         # at most create_limit reservations can queue ahead of the workers.
         sandbox_prepare_gate = Semaphore(create_limit)
-        dependency_install_gate = (
-            DependencyInstallGate(
-                arm.execution.dependency_install_concurrency, events.write,
-            )
-            if arm.execution.dependency_install_concurrency is not None
-            else None
-        )
         self._runtime_memory = None
         self._priority_domain = None
         self._tool_placement_catalog = None
@@ -3173,7 +2977,6 @@ class ExperimentWorker:
                     creation_preparation_release=preparation_release,
                     offered_offset_seconds=offer_offsets[index],
                     telemetry_warmup_pool=telemetry_warmup_pool,
-                    dependency_install_gate=dependency_install_gate,
                     page_prefetch=page_prefetch,
                     managed_store=managed_store,
                     arm_cancel=arm_cancel, session_binding=binding,
@@ -3825,7 +3628,6 @@ class ExperimentWorker:
                      creation_preparation_release=None,
                       offered_offset_seconds: float | None = None,
                       telemetry_warmup_pool: ThreadPoolExecutor | None = None,
-                      dependency_install_gate: DependencyInstallGate | None = None,
                      page_prefetch: Any = None,
                      managed_store: Any = None,
                       arm_cancel: Event | None = None,
@@ -5438,20 +5240,15 @@ class ExperimentWorker:
                     admission_memory_tier = "local"
                     reservation_acquired = False
                     cpu_placement_acquired = False
-                    dependency_permit_acquired = False
-                    dependency_limited = bool(
-                        managed_command
-                        and dependency_install_gate is not None
-                        and dependency_install_command(command)
-                    )
                     if arm.resources.prediction_mode == 'host-live' and arm.execution.clawtune_signals.admission_eta:
                         from .priority import tool_duration_prediction
                         try:
                             duration = tool_duration_prediction(prediction, source='lattice')['predicted_duration_seconds']
                         except ValueError:
                             duration = None
-                        self.policy_control.forecaster.predicted(session_id, execution_id,
-                            duration=duration, memory=amount, dependency_limited=dependency_limited)
+                        self.policy_control.forecaster.predicted(
+                            session_id, execution_id, duration=duration, memory=amount,
+                        )
                     else:
                         from .priority import tool_duration_prediction
                         try:
@@ -5489,33 +5286,6 @@ class ExperimentWorker:
                                   'operation': request.get('operation'),
                                   **logical_identity})
                     control_marks["prediction_and_queue"] = time.monotonic()
-                    if dependency_limited:
-                        try:
-                            progress_event('dependency_wait', execution_id)
-                            dependency_install_gate.acquire(
-                                execution_id,
-                                session_id,
-                                timeout_seconds=arm.execution.arm_timeout_seconds,
-                            )
-                            dependency_permit_acquired = True
-                            control_marks["dependency_install_gate"] = time.monotonic()
-                        except Exception as exc:
-                            progress_event('complete', execution_id)
-                            with reservation_lock:
-                                pending_admissions.discard(execution_id)
-                            events.write({
-                                "event": "tool_admission_failed",
-                                "session_id": session_id,
-                                "execution_id": execution_id,
-                                "error_type": type(exc).__name__,
-                                "error": str(exc),
-                                "reservation_acquired": False,
-                                "cpu_placement_acquired": False,
-                                "dependency_install_gate": True,
-                            })
-                            raise
-                        finally:
-                            progress_event('dependency_ready', execution_id)
                     if snapshot_preparation is not None:
                         snapshot_preparation.tool_demand()
                     with wait_lock:
@@ -5678,10 +5448,6 @@ class ExperimentWorker:
                                     session_id, local_amount,
                                     total_mib=accounted_amount,
                                 )
-                            if dependency_permit_acquired:
-                                dependency_install_gate.release(
-                                    execution_id, reason="admission_failed",
-                                )
                             with reservation_lock:
                                 coordinator.set_tool_active(
                                     session_id,
@@ -5744,7 +5510,6 @@ class ExperimentWorker:
                         "local_admitted_memory_mib": local_amount,
                         "admission_memory_tier": admission_memory_tier,
                         "admission_blocked_seconds": admission_wait,
-                        "dependency_install_limited": dependency_limited,
                         "progress_adapter": live_progress_adapter,
                         "endpoint_sandbox_id": route.sandbox_id,
                         "endpoint_epoch": route.epoch,
@@ -5863,10 +5628,6 @@ class ExperimentWorker:
                             ),
                         )
 
-                    if dependency_install_gate is not None:
-                        dependency_install_gate.release(
-                            execution_id, reason="completed",
-                        )
                     # Another active/pending request retains the existing active
                     # mark and owns the eventual idle transition. Do not wait for
                     # its routing/restore merely to publish True again.
@@ -5926,10 +5687,6 @@ class ExperimentWorker:
                         if execution_id in active_cpu_placements:
                             priority_domain.release_tool_call(execution_id)
                             active_cpu_placements.remove(execution_id)
-                    if dependency_install_gate is not None:
-                        dependency_install_gate.release(
-                            execution_id, reason="admission_abandoned",
-                        )
                     with wait_lock, reservation_lock:
                         coordinator.set_tool_active_if_registered(
                             session_id,
@@ -6623,13 +6380,6 @@ class ExperimentWorker:
                     "role": "runtime", "service_seconds": runtime_destroy_s,
                     "lifecycle_timing": runtime_lifecycle.timings[-1],
                 }))
-            if dependency_install_gate is not None:
-                cleanup_step(
-                    "dependency install permits",
-                    lambda: dependency_install_gate.release_session(
-                        session_id, reason="session_cleanup",
-                    ),
-                )
             study = locals().get('boundary_study')
             if study is not None and not discard_failed_policy_session:
                 cleanup_step('tool placement snapshots', study.release_snapshots)

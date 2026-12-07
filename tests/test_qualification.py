@@ -552,7 +552,6 @@ def test_receipt_reuses_capability_across_scheduling_and_same_image_template_cha
         }),
         "execution": spec.execution.model_copy(update={
             "sandbox_create_concurrency": 4,
-            "dependency_install_concurrency": 8,
         }),
     })
     assert validate_receipt(transfer_tuned, path)["status"] == "succeeded"

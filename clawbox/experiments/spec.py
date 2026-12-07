@@ -804,9 +804,6 @@ class ExecutionSpec(StrictFrozenModel):
     # Limit only concurrent VM-pair creation. Once a pair is ready, its
     # session releases this slot and remains active at offered concurrency.
     sandbox_create_concurrency: int = Field(default=8, ge=1)
-    # Optionally bound concurrent package-manager commands across an arm. This
-    # protects the shared outbound package path without limiting other tools.
-    dependency_install_concurrency: int | None = Field(default=None, ge=1)
     # Optional host-local apt-cacher-ng endpoint installed into Tool VMs only.
     # It changes package transport, not the recorded trace command or package
     # source identity.

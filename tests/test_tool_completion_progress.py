@@ -257,7 +257,6 @@ def test_completion_releases_memory_before_waiting_for_lifecycle_lock(runtime_en
         pending_admissions={'next'} if another_pending else set(),
         progress_control=None,
         managed_store=None, page_prefetch=None,
-        dependency_install_gate=None,
         host_rss_samplers={'exec': SimpleNamespace(stop=lambda: {})},
         prediction_buffer=PredictionRecordBuffer(),
         lifecycle=SimpleNamespace(complete_first_tool_after_restore=lambda *args, **kwargs: None),

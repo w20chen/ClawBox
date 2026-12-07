@@ -25,7 +25,7 @@ def setup_forecaster():
 
 def begin(f, execution, duration=10.):
     f.begin('s', {'execution_id': execution, 'prediction_receipt': execution})
-    f.predicted('s', execution, duration=duration, memory=100, dependency_limited=False)
+    f.predicted('s', execution, duration=duration, memory=100)
 
 
 def train(f, now, waits=(10., 10., 10.)):
@@ -141,7 +141,7 @@ def test_pending_long_waits_are_censored_not_dropped():
 def test_wait_radius_pruning_keeps_boundary_neighbors(delta, expected, monkeypatch):
     from clawbox.experiments.admission_forecast import Waiting
     f = AdmissionForecaster(clock=lambda:100.)
-    category = ('domain', False, False)
+    category = ('domain', False)
     sample = (90., (1., 2.+delta, *(0.,)*8), ())
     for _ in range(3):
         f.history.append((category, (sample,), 99.))

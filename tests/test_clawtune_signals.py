@@ -225,7 +225,9 @@ def test_queued_host_admission_reaches_session_eta_over_http(tmp_path):
         server.knowledge_manager = manager
 
         def admit(body):
-            forecaster.predicted('s', body['execution_id'], duration=10., memory=100, dependency_limited=False)
+            forecaster.predicted(
+                's', body['execution_id'], duration=10., memory=100,
+            )
             queued.set()
             assert release.wait(15)
             return dict(decision='ADMIT', sandbox_id='vm', epoch=1)

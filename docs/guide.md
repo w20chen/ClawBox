@@ -566,11 +566,6 @@ For a target rate of `lambda` sessions/second and `N > 1` sessions, use an
 expected window of `(N - 1) / lambda` seconds. Set the arm timeout beyond arrival
 and execution time. The default arm timeout is 3600 seconds.
 
-`execution.dependency_install_concurrency` belongs to the baseline and defaults
-to `null` (unlimited). An explicitly saved positive limit is preserved. A small
-limit can serialize package installation independently of VM or Tool admission;
-`describe` shows the effective setting.
-
 For a corpus scan, set `tasks.session_assignment: unique`, set
 `submission.concurrency_levels` to the number of cases, and set
 `submission.max_active_sessions: 32` to run at most 32 live VM pairs at once.

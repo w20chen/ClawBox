@@ -63,7 +63,7 @@ class AdmissionForecaster:
                 self.pending[key] = item
                 self.receipts[(session, receipt)] = item
 
-    def predicted(self, session, execution, *, duration, memory, dependency_limited):
+    def predicted(self, session, execution, *, duration, memory):
         with self.lock:
             item = self.pending.get((session, execution))
             if item is None or item.category is not None:
@@ -72,7 +72,7 @@ class AdmissionForecaster:
             domain = domain() if callable(domain) else domain
             item.duration = duration
             item.memory = memory
-            item.category = (domain, not resident(), dependency_limited)
+            item.category = (domain, not resident())
         self._observe(item)
 
     def _observe(self, item):

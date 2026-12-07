@@ -5,7 +5,6 @@ from experiment_fixtures import policy as fixture_policy
 import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Event, Thread
 from types import SimpleNamespace
 
 import pytest
@@ -15,8 +14,8 @@ from pydantic import ValidationError
 from clawbox.experiments import ExperimentSpec, expand_matrix, load_experiment, spec_digest
 from clawbox.replay.trace import load_trace
 from clawbox.experiments.worker import (
-    ArmActivityTracker, DependencyInstallGate, EventWriter, ExperimentWorker,
-    _execute_idempotent, dependency_install_command,
+    ArmActivityTracker, EventWriter, ExperimentWorker,
+    _execute_idempotent,
     _runtime_network_deny_out, build_time_spans,
     WatermarkController, policy_event_workers, policy_operation_headroom_mib,
     policy_progress_budget_mib,
@@ -861,15 +860,9 @@ def test_event_writer_tracks_low_cost_queue_and_task_activity(tmp_path: Path) ->
     writer.write({"event": "model_response_ready", "session_id": session})
     writer.write({"event": "tool_admission_queued", "session_id": session,
                   "execution_id": "exec-1"})
-    writer.write({"event": "dependency_install_gate_wait_started",
-                  "session_id": session, "execution_id": "exec-1"})
     snapshot = tracker.snapshot()
     assert snapshot["tool_admission_waiting_tasks"] == 1
-    assert snapshot["dependency_install_waiting_tasks"] == 1
     assert snapshot["offered_not_activated_sessions"] == 0
-    writer.write({"event": "dependency_install_gate_acquired",
-                  "session_id": session, "execution_id": "exec-1"})
-    assert tracker.snapshot()["dependency_install_active_operations"] == 1
     writer.write({"event": "tool_admitted", "session_id": session,
                   "execution_id": "exec-1"})
     writer.write({"event": "tool_progress_timing", "session_id": session,
@@ -877,9 +870,6 @@ def test_event_writer_tracks_low_cost_queue_and_task_activity(tmp_path: Path) ->
     assert tracker.snapshot()["tool_executing_tasks"] == 1
     writer.write({"event": "tool_progress_timing", "session_id": session,
                   "execution_id": "exec-1", "phase": "end"})
-    writer.write({"event": "dependency_install_gate_released",
-                  "session_id": session, "execution_id": "exec-1"})
-    assert tracker.snapshot()["dependency_install_active_operations"] == 0
     writer.write({"event": "session_complete", "session_id": session, "valid": True})
     snapshot = tracker.snapshot()
     assert snapshot["completed_sessions"] == 1
@@ -1205,13 +1195,6 @@ def test_cube_capacity_retry_budget_is_public_and_non_negative() -> None:
         ExecutionSpec(cube_create_capacity_retry_seconds=-1)
 
 
-def test_dependency_install_concurrency_is_optional_and_positive() -> None:
-    assert ExecutionSpec().dependency_install_concurrency is None
-    assert ExecutionSpec(dependency_install_concurrency=8).dependency_install_concurrency == 8
-    with pytest.raises(ValidationError, match="dependency_install_concurrency"):
-        ExecutionSpec(dependency_install_concurrency=0)
-
-
 @pytest.mark.parametrize("configured_access", [True, False])
 def test_global_tool_network_policy_preserves_case_vm_identity(
     configured_access: bool,
@@ -1267,62 +1250,6 @@ def test_pypi_cache_index_is_optional_and_requires_devpi_simple_url() -> None:
     ):
         with pytest.raises(ValidationError, match="pypi_cache_index_url"):
             ExecutionSpec(pypi_cache_index_url=invalid)
-
-
-@pytest.mark.parametrize("command", [
-    "apt-get update && apt-get install -y pytest",
-    "cd /testbed && sudo -n apt install python3-pip",
-    "DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get -qq install git",
-    "pip3 install pytest",
-    "/opt/venv/bin/python3 -m pip install -e .",
-    "bash -lc 'python -m pip install numpy'",
-])
-def test_dependency_install_command_matches_package_downloads(command: str) -> None:
-    assert dependency_install_command(command)
-
-
-@pytest.mark.parametrize("command", [
-    "pytest -q",
-    "echo apt-get install pytest",
-    "python -m pytest",
-    "pip list",
-    "apt-cache show pytest",
-])
-def test_dependency_install_command_ignores_other_tools(command: str) -> None:
-    assert not dependency_install_command(command)
-
-
-def test_dependency_install_gate_holds_permit_until_release() -> None:
-    records: list[dict] = []
-    second_waiting = Event()
-    second_acquired = Event()
-
-    def emit(event: dict) -> None:
-        records.append(event)
-        if (event["event"] == "dependency_install_gate_wait_started"
-                and event["execution_id"] == "exec-2"):
-            second_waiting.set()
-
-    gate = DependencyInstallGate(1, emit)
-    gate.acquire("exec-1", "session-1", timeout_seconds=1)
-
-    def acquire_second() -> None:
-        gate.acquire("exec-2", "session-2", timeout_seconds=1)
-        second_acquired.set()
-
-    thread = Thread(target=acquire_second)
-    thread.start()
-    assert second_waiting.wait(1)
-    assert not second_acquired.is_set()
-    assert gate.release("exec-1", reason="completed")
-    assert second_acquired.wait(1)
-    assert gate.release("exec-2", reason="completed")
-    thread.join(timeout=1)
-    assert not thread.is_alive()
-    assert sum(
-        event["event"] == "dependency_install_gate_acquired"
-        for event in records
-    ) == 2
 
 
 def test_worker_thread_scheduling_is_configured_and_restored():

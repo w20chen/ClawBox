@@ -32,7 +32,6 @@ mechanisms:
   coordination: {action_selection: context-first}
 execution:
   sandbox_create_concurrency: 8
-  dependency_install_concurrency: null
   arm_timeout_seconds: 300
   command_timeout_seconds: 60
 measurement:

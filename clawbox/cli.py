@@ -69,14 +69,6 @@ def positive_int(value: str) -> int:
 def emit_overview(value: dict[str, Any]) -> None:
     if 'dimensions' in value:
         print(f"Experiment: {value['experiment_id']} | baseline: {value['arms'][0]['name']} | trials: {value['arm_count']}")
-        dependency_limit = value["execution"].get(
-            "dependency_install_concurrency"
-        )
-        print(
-            "Dependency installs: unlimited"
-            if dependency_limit is None
-            else f"Dependency installs: max {dependency_limit} active (explicit gate)"
-        )
         print('Arm | Admission | Runtime | Placement | Idle reclaim | Shared memory | Checkpoint | Deployment | Coordination')
         print('Fixed conditions: ' + json.dumps(value['conditions'], sort_keys=True))
         for arm in value['arms']:

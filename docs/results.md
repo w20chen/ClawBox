@@ -156,7 +156,6 @@ snapshots; the older lock-wait/hold fields remain zero.
 | Resource preparation | `sandbox_prepare_gate_*` | Waiting to enter bounded preparation, before memory admission |
 | Actual VM creation | `sandbox_create_gate_*` | Prepared sessions waiting for a creation slot |
 | Memory admission | Memory samples by `create`, `restore`, `tool_admission` | Capacity decisions and last-observed blockers |
-| Dependency installation | `dependency_install_gate_*` | Optional limit held until the SSH install command is reaped |
 | Lifecycle transfer | Lifecycle timing spans | Configured operation slots, not free-memory waits |
 
 Memory samples report queued tasks and resident VMs separately, including oldest

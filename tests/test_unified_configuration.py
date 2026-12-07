@@ -152,10 +152,11 @@ def test_non_file_source_reference_is_preserved(tmp_path):
     assert spec.workload.cases[0].source_reference == 'generator:marker-v1'
 
 
-def test_saved_install_limit_is_not_reset():
+def test_dependency_install_limit_is_rejected():
     b, w = documents()
     b['execution']['dependency_install_concurrency'] = 3
-    assert compile_pair(b, w).execution.dependency_install_concurrency == 3
+    with pytest.raises(ValueError, match='dependency_install_concurrency'):
+        compile_pair(b, w)
 
 
 def test_old_separate_template_cache_is_rejected():

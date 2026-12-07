@@ -128,9 +128,8 @@ levels can still produce multiple trials using that same policy.
 | baseline.yaml | `kind: clawbox-baseline`, `name`, `environment`, `agent`, `inference`, `conditions`, `mechanisms`, `evidence`, `execution`, `measurement` |
 | workload.yaml | `kind: clawbox-workload`, `name`, `tasks`, `submission`, `validation` |
 
-`execution.dependency_install_concurrency` defaults to `null` and preserves any
-explicit positive limit. `describe` reports it. Relative input/evidence paths
-resolve against the owning YAML, manifest trace paths against the manifest.
+Relative input/evidence paths resolve against the owning YAML, manifest trace
+paths against the manifest.
 Linux host storage paths must be absolute. Model and endpoint selection must
 come from the baseline or its explicit ClawTune configuration reference;
 OPENCLAW_MODEL_REF/OPENCLAW_BASE_URL no longer supply hidden defaults.
@@ -760,7 +759,6 @@ Fields below are under baseline `execution` except the rows explicitly prefixed
 | `submission.concurrency_levels` | `[1]` | Positive offered session counts |
 | `submission.max_active_sessions` | `null` | Optional positive limit on simultaneously live sessions (Runtime/Tool VM pairs). All offered sessions still run; freed slots admit the next session. Host quota and storage preflight use the largest possible active set. A new run ID is required; no host apply, image rebuild, or retraining. |
 | `sandbox_create_concurrency` | 8 | Independent preparation and actual-create limits, each in VM pairs; a pair can issue two concurrent creates, subject to lifecycle limits |
-| `dependency_install_concurrency` | `null` | Optional arm-wide bound on active apt/apt-get/pip installs |
 | `apt_cache_proxy_url` | `null` | Explicit Tool-only `http://host:port` APT proxy, with either internet policy. Requires a reachable proxy; change requires a new run ID, no image rebuild. |
 | `pypi_cache_index_url` | `null` | Explicit Tool-only `http://host:port/.../+simple/` pip index, with either internet policy. Requires a reachable cache; change requires a new run ID, no image rebuild. |
 | `cube_request_timeout_seconds` | 130 | Per-request Cube HTTP deadline, total resume retry budget, and additional observation window after an ambiguous pause timeout, seconds. Pause observation requires PAUSED plus complete native metadata and never reissues Pause. A new run ID is required; no image rebuild or retraining. The native timeout fix requires the updated host Cubelet (240-second work budget). |
