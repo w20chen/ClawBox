@@ -129,3 +129,95 @@ class Continuum:
             return None
         deadlines = [pin.deadline for job, pin in state.pins.items() if job not in waiting and pin.deadline > now]
         return min(deadlines) if deadlines else None
+
+
+class ContinuumRetention(Continuum):
+    """Continuum KV lifetime management without its queue or victim policy.
+
+    ThunderAgent already chooses the worker and vLLM's native FCFS scheduler
+    already controls card-local admission.  The joint policy must therefore
+    consume CPU signals only through KV pin lifetime, rather than silently
+    replacing either of those mature scheduling decisions.
+    """
+
+    def install(self, scheduler_cls) -> None:
+        from vllm.v1.request import RequestStatus
+
+        original_init = scheduler_cls.__init__
+        original_add = scheduler_cls.add_request
+        original_finish = scheduler_cls._free_request
+        original_free = scheduler_cls._free_blocks
+        original_schedule = scheduler_cls.schedule
+        make_estimator = self._estimator
+        vt = self.vt
+
+        def init(scheduler, *args, **kwargs):
+            original_init(scheduler, *args, **kwargs)
+            if scheduler.scheduler_config.policy != "fcfs":
+                raise ValueError("KV retention overlay requires native FCFS")
+            if not scheduler.cache_config.enable_prefix_caching:
+                raise ValueError("KV retention overlay requires prefix caching")
+            scheduler._continuum = state = overlay.ContinuumState(
+                scheduler, make_estimator(scheduler), clock=vt.monotonic,
+            )
+            original_allocate = scheduler.kv_cache_manager.allocate_slots
+
+            def allocate(request, *a, **kw):
+                blocks = original_allocate(request, *a, **kw)
+                if blocks is None and state.pins:
+                    running = request.status.name == "RUNNING"
+                    if (running and len(scheduler.running) <= 1) or not scheduler.running:
+                        job = max(state.pins, key=lambda j: state.pins[j].deadline)
+                        state.release_pin(job, "pressure")
+                        if running:
+                            while blocks is None:
+                                blocks = original_allocate(request, *a, **kw)
+                                if blocks is not None or not state.pins:
+                                    break
+                                job = max(state.pins, key=lambda j: state.pins[j].deadline)
+                                state.release_pin(job, "pressure")
+                if blocks is not None and request.status.name != "RUNNING":
+                    state.estimator.request_admitted(
+                        request, retained=request.job_id in state.pins,
+                    )
+                return blocks
+
+            scheduler.kv_cache_manager.allocate_slots = allocate
+            if scheduler.connector is not None:
+                lookup = scheduler.connector.get_num_new_matched_tokens
+
+                def matched(request, *a, **kw):
+                    result = lookup(request, *a, **kw)
+                    if result[0] is None:
+                        state.estimator.request_queue_resumed(request)
+                    return result
+
+                scheduler.connector.get_num_new_matched_tokens = matched
+            print("[continuum-retention] KV retention enabled; native queue preserved",
+                  file=overlay.sys.stderr, flush=True)
+
+        def add(scheduler, request):
+            active = scheduler._continuum.arrive(request)
+            original_add(scheduler, request)
+            if not active:
+                scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+
+        def finish(scheduler, request, *a, **kw):
+            scheduler._continuum.finished(request)
+            return original_finish(scheduler, request, *a, **kw)
+
+        def free(scheduler, request):
+            if scheduler._continuum.retain(request):
+                del scheduler.requests[request.request_id]
+            else:
+                original_free(scheduler, request)
+
+        def schedule(scheduler, *args, **kwargs):
+            scheduler._continuum.expire()
+            return original_schedule(scheduler, *args, **kwargs)
+
+        scheduler_cls.__init__ = init
+        scheduler_cls.add_request = add
+        scheduler_cls._free_request = finish
+        scheduler_cls._free_blocks = free
+        scheduler_cls.schedule = schedule

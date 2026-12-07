@@ -194,8 +194,9 @@ def test_collaboration_configuration_is_public_and_preserves_thunder_classifier(
     configure_policy(thunder_kv, 'thunderagent')
     configure_collaboration(thunder_kv, 'joint-kv')
     assert thunder_kv['router_policy'] == 'thunderagent'
-    assert all(card['overlays'] == ['continuum'] for card in thunder_kv['layout'])
+    assert all(card['overlays'] == ['continuum-retention'] for card in thunder_kv['layout'])
     assert thunder_kv['policy']['collaboration_kv_retention']['mode'] == 'prefill'
+    assert thunder_kv['policy']['collaboration_kv_retention']['retention_only'] is True
 
     native_kv = policy_cfg()
     configure_policy(native_kv, 'native')

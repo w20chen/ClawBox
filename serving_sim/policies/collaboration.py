@@ -51,7 +51,7 @@ def configure_collaboration(
         profile = (Path(__file__).resolve().parents[1] / "params" / "continuum"
                    / "qwen36-r2-sim-prefill.json")
         cfg["policy"]["collaboration_kv_retention"] = install_continuum_overlay(
-            cfg, profile,
+            cfg, profile, retention_only=True,
         )
     # A placement-only preview proves whether our hint changed the stock
     # Dynamo choice.  ThunderAgent cannot preview without entering its native

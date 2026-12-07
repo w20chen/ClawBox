@@ -361,5 +361,6 @@ class SchedulerAdapter:
         return stats
 
 
-from serving_sim.policies.continuum import Continuum
+from serving_sim.policies.continuum import Continuum, ContinuumRetention
 OVERLAYS["continuum"] = Continuum
+OVERLAYS["continuum-retention"] = ContinuumRetention

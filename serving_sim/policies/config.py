@@ -8,16 +8,20 @@ from pathlib import Path
 POLICIES = ('native', 'continuum', 'thunderagent')
 
 
-def install_continuum_overlay(cfg: dict, profile: Path) -> dict:
-    """Attach Continuum's per-card KV retention without replacing the router."""
+def install_continuum_overlay(
+    cfg: dict, profile: Path, *, retention_only: bool = False,
+) -> dict:
+    """Attach Continuum per card, optionally retaining only its KV lifetime logic."""
     profile = Path(profile).expanduser().resolve()
     digest = hashlib.sha256(profile.read_bytes()).hexdigest()
+    overlay = 'continuum-retention' if retention_only else 'continuum'
     for card in cfg['layout']:
-        if 'continuum' not in card['overlays']:
-            card['overlays'] = [*card['overlays'], 'continuum']
+        if overlay not in card['overlays']:
+            card['overlays'] = [*card['overlays'], overlay]
         card['continuum_profile'] = str(profile)
         card['continuum_profile_sha256'] = digest
-    return dict(profile=str(profile), profile_sha256=digest, mode='prefill')
+    return dict(profile=str(profile), profile_sha256=digest, mode='prefill',
+                retention_only=retention_only)
 
 
 def configure_policy(cfg: dict, name: str, continuum_profile: Path | None = None) -> None:
