@@ -29,6 +29,17 @@ type progressControl struct {
 	Timings        []progressTiming `json:"-"`
 }
 
+type progressDeliveryError struct {
+	message string
+}
+
+func (e progressDeliveryError) Error() string { return e.message }
+
+func isProgressDeliveryError(err error) bool {
+	var delivery *progressDeliveryError
+	return errors.As(err, &delivery)
+}
+
 const progressPython = "/opt/clawtune/venv/bin/python"
 const progressScript = "/opt/clawtune-guest/services/sidecar/src/clawtune_sidecar/tool_signals.py"
 
@@ -192,5 +203,8 @@ func (p *progressControl) report(phase string) error {
 		cause = "timeout"
 	}
 	// Do not include the URL or capability token in guest error evidence.
-	return fmt.Errorf("progress %s delivery failed: %s after %d attempts (%.3fs)", phase, cause, attempts, time.Since(started).Seconds())
+	return &progressDeliveryError{message: fmt.Sprintf(
+		"progress %s delivery failed: %s after %d attempts (%.3fs)",
+		phase, cause, attempts, time.Since(started).Seconds(),
+	)}
 }

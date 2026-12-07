@@ -369,6 +369,7 @@ func runCommand(channel ssh.Channel, rawCommand, workdir string, timeout time.Du
 	var finalStats *resourceStats
 	var observation map[string]any
 	progressError := ""
+	progressPolicyError := false
 	executionID := envelopeExecutionID
 	if !enveloped || executionID == "" {
 		executionID = randomID()
@@ -566,9 +567,12 @@ func runCommand(channel ssh.Channel, rawCommand, workdir string, timeout time.Du
 		_ = gateWrite.Close()
 		if progressErr := progress.report("start"); progressErr != nil {
 			progressError = progressErr.Error()
-			select {
-			case aborted <- struct{}{}:
-			default:
+			if !isProgressDeliveryError(progressErr) {
+				progressPolicyError = true
+				select {
+				case aborted <- struct{}{}:
+				default:
+				}
 			}
 		}
 		completion := <-completed
@@ -583,6 +587,9 @@ func runCommand(channel ssh.Channel, rawCommand, workdir string, timeout time.Du
 		}
 		if progressErr := progress.report("end"); progressErr != nil {
 			progressError = progressErr.Error()
+			if !isProgressDeliveryError(progressErr) {
+				progressPolicyError = true
+			}
 		}
 		// Read counting FDs immediately at the authoritative process exit. This
 		// is independent of the eBPF drain below; its local RPC is bounded and
@@ -670,8 +677,14 @@ func runCommand(channel ssh.Channel, rawCommand, workdir string, timeout time.Du
 	record.StderrBytes = stderr.total
 	record.OutputTruncated = stdout.truncated || stderr.truncated
 	if progressError != "" {
-		record.TelemetryError = progressError
-		record.ExitCode = 125
+		if record.TelemetryError == "" {
+			record.TelemetryError = progressError
+		} else {
+			record.TelemetryError += "; progress: " + progressError
+		}
+		if progressPolicyError {
+			record.ExitCode = 125
+		}
 	}
 	if progress != nil {
 		record.ProgressTimings = progress.Timings

@@ -56,6 +56,11 @@ htmlcov/
 /.codex-tmp-*/
 /_pytemp/
 /_pytest_base*/
+# Root-level paper analysis scratch inputs and generated summaries.
+/.paper-*
+/.scale-active*.yaml
+/.snap-*.yaml
+/.tplus-*.json
 /deploy/rec-a-*.inspect.jsonl
 *.bundle
 *.log

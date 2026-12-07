@@ -669,6 +669,7 @@ class ClawTuneSignalsSpec(StrictFrozenModel):
     queue_size: int = Field(default=1024, ge=1)
     timeout_seconds: float = Field(default=1., gt=0, allow_inf_nan=False)
     gpu_scheduler_bridge: bool = False
+    runtime_session_signals: bool = False
     finishing_lead_seconds: float = Field(default=5., gt=0, allow_inf_nan=False)
     progress_min_interval_seconds: float = Field(default=1., gt=0, allow_inf_nan=False)
     progress_min_delta_seconds: float = Field(default=.5, gt=0, allow_inf_nan=False)
@@ -688,6 +689,10 @@ class ClawTuneSignalsSpec(StrictFrozenModel):
         if self.gpu_scheduler_bridge and self.endpoint is not None:
             raise ValueError(
                 'clawtune_signals.gpu_scheduler_bridge and endpoint are mutually exclusive'
+            )
+        if self.runtime_session_signals and not self.gpu_scheduler_bridge:
+            raise ValueError(
+                'clawtune_signals.runtime_session_signals requires gpu_scheduler_bridge'
             )
         return self
 

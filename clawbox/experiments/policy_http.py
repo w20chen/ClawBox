@@ -44,6 +44,13 @@ class PolicyHTTPServer:
         self.server_address = self.socket.getsockname()
         self.admissions = ThreadPoolExecutor(max_workers=admission_workers, thread_name_prefix='policy-admit')
         self.boundaries = CallbackPool(64, 'policy-boundary')
+        # High-rate best-effort ClawTune observations must not queue the
+        # authoritative Tool start/end acknowledgements behind them.
+        # Session forecasts are high-rate and may synchronously publish a GPU
+        # scheduler update.  Keep launcher execution progress on its own lane
+        # so an expiring Tool ETA is never queued behind those forecasts.
+        self.signals = CallbackPool(32, 'policy-session-signal')
+        self.execution_signals = CallbackPool(16, 'policy-execution-signal')
         self.admission_dispatch = CallbackPool(1, 'policy-admission-dispatch')
         # Forecasts are optional observations, not command boundaries. Never
         # queue them behind one another after their caller/estimate has expired.
@@ -79,9 +86,12 @@ class PolicyHTTPServer:
         self.admission_dispatch.shutdown(wait=False, cancel_futures=True)
         self.admissions.shutdown(wait=False, cancel_futures=True)
         self.boundaries.shutdown(wait=False, cancel_futures=True)
+        self.signals.shutdown(wait=False, cancel_futures=True)
+        self.execution_signals.shutdown(wait=False, cancel_futures=True)
         self.forecasts.shutdown(wait=False, cancel_futures=True)
 
-    async def _callback(self, function, *args, admission=False, record=None):
+    async def _callback(self, function, *args, admission=False, signal=False,
+                        execution_signal=False, record=None):
         submitted = time.monotonic()
 
         def run():
@@ -99,7 +109,9 @@ class PolicyHTTPServer:
             # ThreadPoolExecutor's global lock. Do that away from HTTP intake.
             future = await loop.run_in_executor(self.admission_dispatch, self.admissions.submit, run)
             return await asyncio.wrap_future(future)
-        return await loop.run_in_executor(self.boundaries, run)
+        pool = (self.execution_signals if execution_signal else
+                self.signals if signal else self.boundaries)
+        return await loop.run_in_executor(pool, run)
 
     async def _forecast(self, session_id, receipts, disconnected, record):
         unavailable = {'tools': {receipt: {'phase': 'unavailable', 'remaining_ms': None,
@@ -215,7 +227,11 @@ class PolicyHTTPServer:
                 response = await self._forecast(state.session_id, receipts, disconnected, record)
                 record.update(status=200, session_id=state.session_id)
             elif path == '/v1/signals':
-                response = await self._callback(state.signal_observation, body, record=record)
+                execution_signal = str(body.get('type', '')).startswith('execution.')
+                response = await self._callback(
+                    state.signal_observation, body, signal=not execution_signal,
+                    execution_signal=execution_signal, record=record,
+                )
                 record.update(status=200, session_id=state.session_id,
                               execution_id=(body.get('identity') or {}).get('execution_id'),
                               phase=body.get('type'))

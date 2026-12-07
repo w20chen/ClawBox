@@ -416,6 +416,7 @@ execution:
     queue_size: 1024
     timeout_seconds: 1.0
     gpu_scheduler_bridge: false
+    runtime_session_signals: false
     finishing_lead_seconds: 5.0
     progress_min_interval_seconds: 1.0
     progress_min_delta_seconds: 0.5
@@ -431,8 +432,7 @@ settings needs no host apply, image rebuild or retraining after the updated
 Runtime is installed. An unset endpoint disables external publication.
 
 For a CPU-to-GPU collaboration experiment, leave `endpoint: null` and set
-`gpu_scheduler_bridge: true`. This gives the per-session capability endpoint to
-the Runtime sidecar and enables command-native Tool progress only for supported
+`gpu_scheduler_bridge: true`. This enables command-native Tool progress only for supported
 `curl`, `wget`, `pytest`, `ninja`/`cmake --build`, `rsync --info=progress2`, and
 restricted `ffmpeg` commands. The bridge requires host-live prediction,
 `serving_sim`, and a non-`off` collaboration policy. It is mutually exclusive
@@ -441,7 +441,12 @@ remaining-time crossing that emits `tool.finishing`; progress is forwarded when
 its due time changes by `progress_min_delta_seconds` or the minimum interval has
 elapsed. Use a new run ID and rebuild the selected Tool templates with the
 current ToolBridge; qualification rejects older bridges that can report start/end
-events but cannot supervise command-native progress.
+events but cannot supervise command-native progress. Keep
+`runtime_session_signals: false` for large-concurrency runs: historical Tool
+prediction plus exact start/end and supported Tool progress remain enabled,
+without one high-rate Session stream per Runtime VM. Set it to `true` only when
+the experiment explicitly studies Runtime Session forecasts; that change needs
+a new run ID but no image rebuild.
 
 The trusted supervisor is transparent to clause learning. Whole-call cgroup and
 PMU totals still include the supervisor, while exact clause mapping selects the
@@ -1085,7 +1090,10 @@ For replay, verify the [recorded tool behavior](workloads.md#import-replay-trace
 and case-specific Tool images before launch. `execution.policy_progress_timeout_seconds`
 sets the total start/end acknowledgement deadline (30 seconds by default).
 Use matching Runtime and Tool bridge images when changing that capability;
-the deadline retries notifications only. Changes to images, replay behavior or
+the deadline retries notifications only. Transport exhaustion is reported as
+telemetry without replacing the Tool exit code; an explicit policy rejection
+remains authoritative and fails the Tool.
+Changes to images, replay behavior or
 sampling settings require a new run ID and fresh qualification when requested
 by `launch`.
 

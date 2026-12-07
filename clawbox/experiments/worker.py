@@ -4543,6 +4543,7 @@ class ExperimentWorker:
             scheduler_tool_forecasts: dict[str, float] = {}
             scheduler_tool_events: set[tuple[str, str]] = set()
             scheduler_progress_updates: dict[str, tuple[float, float]] = {}
+            scheduler_handoff_update: tuple[float, float] | None = None
             scheduler_terminal = False
 
             def publish_scheduler_signal(event: str, **fields: Any) -> dict[str, Any] | None:
@@ -4602,6 +4603,7 @@ class ExperimentWorker:
 
             def record_clawtune_scheduler_signal(message: dict[str, Any]) -> None:
                 """Translate fresh ClawTune evidence into scheduler protocol 1."""
+                nonlocal scheduler_handoff_update
                 kind = message.get('type')
                 payload = message.get('payload') or {}
                 observed_at = float(message.get('observed_at', time.time()))
@@ -4615,11 +4617,22 @@ class ExperimentWorker:
                     if (isinstance(remaining_ms, (int, float))
                             and not isinstance(remaining_ms, bool)
                             and math.isfinite(float(remaining_ms)) and remaining_ms > 0):
-                        publish_scheduler_signal(
-                            'handoff.forecast', turn_id=max(1, scheduler_turn),
-                            remaining_s=max(.001, float(remaining_ms) / 1000. - source_age),
-                            valid_for_s=valid_for,
-                        )
+                        remaining = max(.001, float(remaining_ms) / 1000. - source_age)
+                        due = received_at + remaining
+                        with scheduler_signal_lock:
+                            previous = scheduler_handoff_update
+                            publish = (
+                                previous is None
+                                or abs(due - previous[1]) >= arm.execution.clawtune_signals.progress_min_delta_seconds
+                                or observed_at - previous[0] >= arm.execution.clawtune_signals.progress_min_interval_seconds
+                            )
+                            if publish:
+                                scheduler_handoff_update = (observed_at, due)
+                        if publish:
+                            publish_scheduler_signal(
+                                'handoff.forecast', turn_id=max(1, scheduler_turn),
+                                remaining_s=remaining, valid_for_s=valid_for,
+                            )
                 elif kind == 'execution.progress':
                     update = _clawtune_tool_progress_update(
                         message, received_at=received_at,
@@ -5014,15 +5027,17 @@ class ExperimentWorker:
                 }
                 lifecycle.env_vars.update(kb_env)
                 runtime_lifecycle.env_vars.update(kb_env)
-                if gpu_scheduler_bridge:
+                if (gpu_scheduler_bridge
+                        and arm.execution.clawtune_signals.runtime_session_signals):
                     scheduler_signal_env = {
                         'CLAWTUNE_SIGNAL_ENDPOINT': (
                             policy_session.url.rstrip('/') + '/v1/signals'
                         ),
                         'CLAWTUNE_SIGNAL_TOKEN': policy_session.token,
-                        # Session snapshots/forecasts are the only Runtime-side
-                        # egress needed by the GPU bridge. Tool progress enters
-                        # directly from the authoritative Tool VM.
+                        # Runtime Session snapshots are optional because one
+                        # sidecar per VM can otherwise create a high-rate host
+                        # control stream. Tool progress enters independently
+                        # from the authoritative Tool VM.
                         'CLAWTUNE_SIGNAL_TOOL_EVENTS': 'false',
                     }
                     runtime_env.update(scheduler_signal_env)

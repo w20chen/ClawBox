@@ -159,6 +159,16 @@ def test_signal_configuration_passes_only_named_receiver_credential(monkeypatch)
             ClawTuneSignalsSpec(endpoint=endpoint)
 
 
+def test_runtime_session_signals_are_explicit_and_require_gpu_bridge():
+    assert ClawTuneSignalsSpec().runtime_session_signals is False
+    with pytest.raises(ValueError, match='requires gpu_scheduler_bridge'):
+        ClawTuneSignalsSpec(runtime_session_signals=True)
+    settings = ClawTuneSignalsSpec(
+        gpu_scheduler_bridge=True, runtime_session_signals=True,
+    )
+    assert settings.runtime_session_signals is True
+
+
 def test_signal_settings_survive_public_baseline_and_frozen_run(tmp_path):
     from test_unified_configuration import documents, compile_pair
     from clawbox.experiments.configuration import dump_experiment

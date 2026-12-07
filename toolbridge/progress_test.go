@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -196,5 +197,28 @@ func TestProgressDeadlineIsBoundedAndDoesNotLeakCredentials(t *testing.T) {
 	encoded, _ := json.Marshal(p.Timings)
 	if strings.Contains(string(encoded), p.Token) || strings.Contains(string(encoded), server.URL) {
 		t.Fatal("timing leaked credentials or endpoint")
+	}
+}
+
+func TestProgressTransportFailurePreservesCommandResult(t *testing.T) {
+	workdir := t.TempDir()
+	t.Setenv("TOOL_BRIDGE_LOG_PATH", filepath.Join(workdir, "bridge.jsonl"))
+	header, _ := json.Marshal(map[string]any{
+		"v": 1, "execution_id": "progress-transport-failure",
+		"progress_control": map[string]any{
+			"url": "http://127.0.0.1:1", "token": "private", "timeout_seconds": .09,
+			"request": map[string]any{
+				"session_id": "s", "execution_id": "progress-transport-failure",
+			},
+		},
+	})
+	raw := clawboxExecEnvelopePrefix + "b64:" + base64.RawURLEncoding.EncodeToString(header) +
+		"\nprintf payload-ran; exit 7"
+	record := runCommand(&execTestChannel{}, raw, workdir, time.Second, 1024)
+	if record.ExitCode != 7 {
+		t.Fatalf("progress transport failure replaced payload exit code: %+v", record)
+	}
+	if !strings.Contains(record.TelemetryError, "progress end delivery failed") {
+		t.Fatalf("progress transport failure was not retained: %+v", record)
 	}
 }

@@ -98,6 +98,46 @@ def test_live_progress_signal_is_authenticated_ordered_and_forwarded():
         _post(session, '/v1/tool/complete', 'exec-progress')
 
 
+def test_execution_progress_is_not_queued_behind_session_forecast():
+    from clawtune_sidecar.signal_protocol import envelope
+    forecast_entered, release_forecast = Event(), Event()
+
+    def forward(message):
+        if message['type'] == 'session.handoff_forecast':
+            forecast_entered.set()
+            release_forecast.wait(5)
+
+    with PolicyControlServer(advertise_host='127.0.0.1', advertised_port=0,
+                             bind_host='127.0.0.1', bind_port=0) as server:
+        session = server.register('signal-priority', admit=lambda _: {}, complete=lambda _: {},
+                                  start=lambda _: None, signal=forward)
+        _post(session, '/v1/tool/admit', 'exec-priority', receipt='receipt')
+        _post(session, '/v1/tool/start', 'exec-priority')
+        forecast = envelope(
+            'session.handoff_forecast', {'remaining_ms': 5000.}, source='sidecar',
+            identity={}, publisher_id='sidecar-1', sequence=1,
+            observed_at=time.time(), expires_at=time.time() + 5.,
+        )
+        blocked = Thread(target=_post_json, args=(session, '/v1/signals', forecast))
+        blocked.start()
+        assert forecast_entered.wait(2)
+        progress = envelope(
+            'execution.progress', {
+                'elapsed_duration_ms': 1000., 'remaining_duration_ms': 4000.,
+                'remaining_source': 'test', 'remaining_kind': 'estimated',
+            }, source='launcher', identity={'execution_id': 'exec-priority'}, sequence=1,
+            observed_at=time.time(), expires_at=time.time() + 2.,
+        )
+        started = time.monotonic()
+        assert _post_json(session, '/v1/signals', progress)['accepted']
+        assert time.monotonic() - started < 1.
+        release_forecast.set()
+        blocked.join(2)
+        assert not blocked.is_alive()
+        _post(session, '/v1/tool/start', 'exec-priority', phase='end')
+        _post(session, '/v1/tool/complete', 'exec-priority')
+
+
 def test_request_timing_persists_outer_progress_wait_without_credentials(monkeypatch):
     rows = []
     saved = Event()

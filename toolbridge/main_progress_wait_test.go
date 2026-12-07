@@ -37,7 +37,8 @@ func TestStartAckDoesNotDelayProcessLifetime(t *testing.T) {
 		{name: "policy-rejected", command: "sleep .05", timeout: 2 * time.Second,
 			ackDelay: 450 * time.Millisecond, maxExecutionMS: 300, rejectStart: true},
 		{name: "policy-rejected-running", command: "sleep 30", timeout: 2 * time.Second,
-			ackDelay: 450 * time.Millisecond, maxExecutionMS: 900, rejectStart: true, runningUntilRejection: true},
+			ackDelay: 450 * time.Millisecond, maxExecutionMS: 900, rejectStart: true,
+			runningUntilRejection: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			workdir := t.TempDir()

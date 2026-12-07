@@ -234,6 +234,7 @@ execution:
     tool_events: true
     queue_size: 1024
     timeout_seconds: 1.0
+    runtime_session_signals: false
   kb_scope_policy: pair
   retain_clause_telemetry_artifacts: false
   kb_http_timeout_seconds: 30.0
@@ -255,7 +256,7 @@ execution:
   prediction_record_detail: compact
   model_request_content_retention: failures
   sandbox_create_concurrency: 16
-  dependency_install_concurrency: 8
+  dependency_install_concurrency: null
   apt_cache_proxy_url: http://193.124.7.2:3142
   pypi_cache_index_url: http://193.124.7.2:3141/root/pypi/+simple/
   cube_request_timeout_seconds: 130.0
