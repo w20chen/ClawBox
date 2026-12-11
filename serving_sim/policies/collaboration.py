@@ -45,14 +45,16 @@ def configure_collaboration(
     cfg["collaboration_policy"] = mode
     cfg["validity"]["collaboration_policy"] = mode
     if mode == "joint-kv":
-        if cfg.get("scheduling_policy") != "thunderagent":
-            raise ValueError("joint-kv requires thunderagent")
-        from serving_sim.policies.config import install_continuum_overlay
-        profile = (Path(__file__).resolve().parents[1] / "params" / "continuum"
-                   / "qwen36-r2-sim-prefill.json")
-        cfg["policy"]["collaboration_kv_retention"] = install_continuum_overlay(
-            cfg, profile, retention_only=True,
-        )
+        scheduling = cfg.get("scheduling_policy")
+        if scheduling not in {"thunderagent", "continuum"}:
+            raise ValueError("joint-kv requires thunderagent or continuum")
+        if scheduling == "thunderagent":
+            from serving_sim.policies.config import install_continuum_overlay
+            profile = (Path(__file__).resolve().parents[1] / "params" / "continuum"
+                       / "qwen36-r2-sim-prefill.json")
+            cfg["policy"]["collaboration_kv_retention"] = install_continuum_overlay(
+                cfg, profile, retention_only=True,
+            )
     # A placement-only preview proves whether our hint changed the stock
     # Dynamo choice.  ThunderAgent cannot preview without entering its native
     # classifier, so its applied planned-worker hint is counted separately.
@@ -229,7 +231,7 @@ class CollaborationPolicy:
 
     def planned_worker(self, program: str, now: float) -> int | None:
         self.counts["route_considered"] += 1
-        if self.sjf:
+        if self.sjf or self.mode == "joint-kv":
             self.counts["route_hint_disabled"] += 1
             return None
         state = self.states.get(program)

@@ -1,4 +1,5 @@
 import hashlib
+from pathlib import Path
 import pytest
 from types import SimpleNamespace
 
@@ -198,9 +199,17 @@ def test_collaboration_configuration_is_public_and_preserves_thunder_classifier(
     assert thunder_kv['policy']['collaboration_kv_retention']['mode'] == 'prefill'
     assert thunder_kv['policy']['collaboration_kv_retention']['retention_only'] is True
 
+    continuum_kv = policy_cfg()
+    continuum_profile = (Path(__file__).parents[1] / 'serving_sim' / 'params'
+                         / 'continuum' / 'qwen36-r2-sim-prefill.json')
+    configure_policy(continuum_kv, 'continuum', continuum_profile)
+    configure_collaboration(continuum_kv, 'joint-kv')
+    assert all(card['overlays'] == ['continuum'] for card in continuum_kv['layout'])
+    assert 'collaboration_kv_retention' not in continuum_kv['policy']
+
     native_kv = policy_cfg()
     configure_policy(native_kv, 'native')
-    with pytest.raises(ValueError, match='requires thunderagent'):
+    with pytest.raises(ValueError, match='requires thunderagent or continuum'):
         configure_collaboration(native_kv, 'joint-kv')
 
 
@@ -246,6 +255,8 @@ def test_joint_kv_sends_retention_update_only_to_current_worker():
     assert [len(rows) for rows in forwarded] == [0, 1, 0]
     counts = policy.stats()['counts']
     assert counts['overlay_targeted'] == counts['overlay_dispatches'] == 1
+    assert policy.planned_worker('p0', 18.) is None
+    assert policy.stats()['counts']['route_hint_disabled'] == 1
 
     front.program_worker.clear()
     assert policy.observe(signal(2, event='tool.finished', observed_at=18.), 18.) is True

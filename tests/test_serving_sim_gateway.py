@@ -101,6 +101,8 @@ def simulator(mode="success", *, clock_offset_s=0., info_override=None):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             if self.path == "/v1/scheduler/signals":
                 state.scheduler_signals.append(body)
+                if state.mode == 'scheduler_delay':
+                    time.sleep(.25)
                 terminal = body['event'] in {'program.finished', 'program.cancelled'}
                 terminal_attempts = sum(
                     row['event'] in {'program.finished', 'program.cancelled'}
@@ -268,6 +270,34 @@ def test_scheduler_collaboration_signals_are_ordered_and_routed(client_factory):
     assert server.scheduler_signals[0]['program_id'] == 'session'
     assert server.scheduler_signals[1]['tool_names'] == ['exec']
     assert all(row['observed_at'] >= 0 for row in server.scheduler_signals)
+
+
+def test_scheduler_signal_submission_does_not_block_producer(client_factory):
+    with simulator(mode='scheduler_delay') as server, client_factory(server) as client:
+        started = time.monotonic()
+        future = client.submit_scheduler_signal(
+            trace_id='trace', program_id='session', event='tool.finished',
+            turn_id=1, tool_call_id=1,
+        )
+        assert time.monotonic() - started < .1
+        assert future.result(2)['accepted'] is True
+
+
+def test_expired_queued_forecast_is_not_retimestamped(client_factory):
+    with simulator(mode='scheduler_delay') as server, client_factory(server) as client:
+        first = client.submit_scheduler_signal(
+            trace_id='trace', program_id='session', event='tool.finished',
+            turn_id=1, tool_call_id=1,
+        )
+        stale = client.submit_scheduler_signal(
+            trace_id='trace', program_id='session', event='tool.progress',
+            turn_id=1, tool_call_id=2, remaining_s=.1, valid_for_s=.05,
+        )
+        assert first.result(2)['accepted'] is True
+        result = stale.result(2)
+        assert result['accepted'] is False
+        assert result['reason'] == 'expired_before_send'
+    assert [row['event'] for row in server.scheduler_signals] == ['tool.finished']
 
 
 def test_scheduler_signal_uses_conservative_clock_alignment(client_factory):

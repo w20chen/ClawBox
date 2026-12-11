@@ -1650,6 +1650,29 @@ accepts the matching `--decode-time-scale` or `--tpot-ms` option. A speed change
 requires a new run ID and qualification, but no host apply, VM image rebuild or
 retraining. Keep the same explicit speed setting across compared arms.
 
+For the five-method CPU/GPU comparison, generate explicit reviewed inputs with
+`scripts/prepare_gpu_method_comparison.py`. `native`, `T0`, and `C0` disable both
+directions of the project coordination: they use wait-aware snapshot reclaim,
+response-pending Runtime checkpointing, LRU idle-victim selection and reactive
+restore. The managed store keeps its single supported `next-use` residency
+mode, while `clawtune_signals.gpu_response_forecasts: false` prevents it from
+receiving GPU deadlines and selects its unknown-next-use fallback. `T+` and
+`C+` retain the selected GPU-forecast CPU policy and use
+`joint-kv`. In this mode the side channel changes only KV retention on the
+worker that owns reusable state; it supplies no route hint and no queue priority.
+ThunderAgent keeps its classifier and worker selection. Continuum keeps its own
+program ordering and estimator, with fresh external evidence revising only the
+corresponding pin deadline. The generated screening workload preserves the exact
+prefix of the frozen Full1280 arrival offsets and sets a fixed observation window.
+Every method still requires a new run ID and qualification.
+
+Scheduler collaboration delivery is ordered per program in the background.
+Tool start/completion callbacks enqueue the observation and do not wait for the
+GPU HTTP acknowledgement. The terminal program event is the delivery barrier;
+any earlier transport/protocol failure invalidates the arm. A numeric forecast
+keeps its observation timestamp while queued and is dropped if its validity has
+already expired before transmission. Actual lifecycle facts are never dropped.
+
 Current sim-release records lag measurements without the former fixed-threshold
 warning verdict. Inspect `lag` in each cluster's `validity.json` and the retained
 `correctness.gpu_validity` reports; successful finalization alone does not establish

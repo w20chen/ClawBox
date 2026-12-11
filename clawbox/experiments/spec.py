@@ -669,6 +669,7 @@ class ClawTuneSignalsSpec(StrictFrozenModel):
     queue_size: int = Field(default=1024, ge=1)
     timeout_seconds: float = Field(default=1., gt=0, allow_inf_nan=False)
     gpu_scheduler_bridge: bool = False
+    gpu_response_forecasts: bool = True
     runtime_session_signals: bool = False
     finishing_lead_seconds: float = Field(default=5., gt=0, allow_inf_nan=False)
     progress_min_interval_seconds: float = Field(default=1., gt=0, allow_inf_nan=False)
@@ -1208,14 +1209,17 @@ class PolicySpec(StrictFrozenModel):
     snapshot_victim_order: Literal['lru', 'next_use'] = 'lru'
     snapshot_timing: SnapshotTimingSpec | None = None
     gpu_signals: bool = False
+    gpu_response_forecasts: bool = True
 
     @property
     def consumes_gpu_signals(self) -> bool:
-        return (self.gpu_signals or self.gpu_prewarm == 'eta'
-                or self.runtime_checkpoint == 'amortized'
-                or self.snapshot_victim_order == 'next_use'
-                or self.eviction is EvictionPolicy.GPU_AWARE_PRESSURE
-                or self.snapshot_next_use_residency)
+        return self.gpu_response_forecasts and (
+            self.gpu_signals or self.gpu_prewarm == 'eta'
+            or self.runtime_checkpoint == 'amortized'
+            or self.snapshot_victim_order == 'next_use'
+            or self.eviction is EvictionPolicy.GPU_AWARE_PRESSURE
+            or self.snapshot_next_use_residency
+        )
     resource_overrides: dict[str, Any] = Field(default_factory=dict)
     execution_overrides: dict[str, Any] = Field(default_factory=dict)
     mechanisms: dict[str, Any] = Field(default_factory=dict)
@@ -1228,6 +1232,15 @@ class PolicySpec(StrictFrozenModel):
 
     @model_validator(mode="after")
     def valid_tuple(self) -> "PolicySpec":
+        if not self.gpu_response_forecasts and (
+                self.gpu_signals or self.gpu_prewarm == 'eta'
+                or self.runtime_checkpoint == 'amortized'
+                or self.snapshot_victim_order == 'next_use'
+                or self.eviction is EvictionPolicy.GPU_AWARE_PRESSURE
+                or self.snapshot_next_use_residency):
+            raise ValueError(
+                'GPU response forecasts are disabled but a GPU forecast consumer is enabled'
+            )
         if self.snapshot_victim_order == 'next_use' and self.eviction is not EvictionPolicy.WAIT_AWARE_PRESSURE:
             raise ValueError('idle_reclaim.order=next_use requires idle_reclaim.policy=wait')
         if self.runtime_checkpoint != 'always' and (

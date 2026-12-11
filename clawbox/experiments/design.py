@@ -299,9 +299,13 @@ def lower_arm(design, name, m):
              snapshot_victim_order=idle['order'],
              snapshot_timing=m['restore']['timing'],
              gpu_signals=False,
+             gpu_response_forecasts=design.execution.clawtune_signals.gpu_response_forecasts,
              template_aware_placement=pl['template_affinity'],
              snapshot_aware_residency=snapshots and ck['residency'] == 'value',
-             snapshot_next_use_residency=snapshots and design.inference.backend == 'serving_sim',
+             snapshot_next_use_residency=(
+                 snapshots and design.inference.backend == 'serving_sim'
+                 and design.execution.clawtune_signals.gpu_response_forecasts
+             ),
              snapshot_restore_promotion=m['restore']['promotion'],
              mechanisms=m, resource_overrides=r,
              execution_overrides={key: x[key] for key in (*PLACEMENT_FIELDS, 'placement_policy')})

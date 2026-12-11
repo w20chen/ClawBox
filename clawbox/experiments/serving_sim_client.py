@@ -61,6 +61,8 @@ class ServingSimClient(ModelHTTPTransport):
         self.error = None
         self.stopping = False
         self.model_io = None
+        self.scheduler_signal_futures: set[concurrent.futures.Future] = set()
+        self.scheduler_signal_futures_lock = threading.Lock()
         self.compact_diagnostics = configuration.get('serving_sim_diagnostic_detail') == 'compact'
 
     def __enter__(self):
@@ -385,28 +387,37 @@ class ServingSimClient(ModelHTTPTransport):
             future.cancel()
             raise TimeoutError('simulator Tool outcome audit timed out') from None
 
-    def scheduler_signal(
+    def submit_scheduler_signal(
         self, *, trace_id: str, program_id: str, event: str,
         turn_id: int | None = None, tool_call_id: int | None = None,
         tool_names: list[str] | None = None, remaining_s: float | None = None,
         valid_for_s: float | None = None, completed: bool | None = None,
         timeout_s: float = 10.,
-    ) -> dict[str, Any]:
-        """Publish one ordered CPU-to-GPU collaboration event."""
+        fatal: bool = True,
+    ) -> concurrent.futures.Future:
+        """Queue one ordered CPU-to-GPU event without blocking its producer."""
         self.check()
         cluster_id = self.trace_clusters.get(trace_id)
         if cluster_id is None:
             raise RuntimeError(f'serving_sim trace has no cluster assignment: {trace_id}')
+        clock = self.infos[cluster_id]['clock']
+        observed_at = self.clock_virtual_lower_bounds_s[cluster_id] + max(
+            0., time.monotonic()-self.clock_monotonic_anchors_s[cluster_id],
+        ) * float(clock['k'])
 
         async def publish():
             key = (cluster_id, program_id)
             lock = self.scheduler_signal_locks.setdefault(key, asyncio.Lock())
             async with lock:
-                revision = self.scheduler_revisions.get(key, 0) + 1
-                clock = self.infos[cluster_id]['clock']
-                observed_at = self.clock_virtual_lower_bounds_s[cluster_id] + max(
+                current = self.clock_virtual_lower_bounds_s[cluster_id] + max(
                     0., time.monotonic()-self.clock_monotonic_anchors_s[cluster_id],
                 ) * float(clock['k'])
+                if (remaining_s is not None and valid_for_s is not None
+                        and current >= observed_at + valid_for_s):
+                    return dict(accepted=False, program_id=program_id, revision=None,
+                                reason='expired_before_send', observed_at=observed_at,
+                                expired_at=observed_at + valid_for_s)
+                revision = self.scheduler_revisions.get(key, 0) + 1
                 body: dict[str, Any] = dict(
                     protocol=1, event=event, program_id=program_id,
                     revision=revision, observed_at=observed_at,
@@ -512,6 +523,29 @@ class ServingSimClient(ModelHTTPTransport):
                 return result
 
         future = asyncio.run_coroutine_threadsafe(publish(), self.loop)
+        with self.scheduler_signal_futures_lock:
+            self.scheduler_signal_futures.add(future)
+
+        def finished(done: concurrent.futures.Future) -> None:
+            with self.scheduler_signal_futures_lock:
+                self.scheduler_signal_futures.discard(done)
+            if done.cancelled() or not fatal:
+                return
+            error = done.exception()
+            if error is not None and not self.stopping:
+                self.error = error
+                self.diagnostics.write(
+                    'scheduler_signal_failure', event_name=event,
+                    program_id=program_id, error=exception_record(error),
+                )
+
+        future.add_done_callback(finished)
+        return future
+
+    def scheduler_signal(self, **signal: Any) -> dict[str, Any]:
+        """Publish one ordered event synchronously for tests and final barriers."""
+        timeout_s = float(signal.get('timeout_s', 10.))
+        future = self.submit_scheduler_signal(**signal, fatal=False)
         try:
             return future.result(2. * timeout_s + 1.)
         except concurrent.futures.TimeoutError:
@@ -520,6 +554,16 @@ class ServingSimClient(ModelHTTPTransport):
 
     async def _close(self):
         self.stopping = True
+        with self.scheduler_signal_futures_lock:
+            pending_signals = list(self.scheduler_signal_futures)
+        if pending_signals:
+            try:
+                await asyncio.wait_for(asyncio.gather(*(
+                    asyncio.wrap_future(future) for future in pending_signals
+                ), return_exceptions=True), 20.)
+            except asyncio.TimeoutError:
+                for future in pending_signals:
+                    future.cancel()
         tasks = list(self.requests.values())
         if hasattr(self, "signal_tasks"):
             tasks.extend(self.signal_tasks)

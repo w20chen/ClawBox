@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import csv
 import hashlib
 import ipaddress
@@ -4359,7 +4360,9 @@ class ExperimentWorker:
             scheduler_handoff_update: tuple[float, float] | None = None
             scheduler_terminal = False
 
-            def publish_scheduler_signal(event: str, **fields: Any) -> dict[str, Any] | None:
+            def publish_scheduler_signal(
+                event: str, *, wait: bool = False, **fields: Any,
+            ) -> dict[str, Any] | concurrent.futures.Future | None:
                 if arm.inference.backend.value != 'serving_sim':
                     return None
                 collaboration_policy = scheduler_launch.get(
@@ -4367,17 +4370,40 @@ class ExperimentWorker:
                 )
                 if not _scheduler_signal_required(collaboration_policy, event):
                     return None
-                result = self.serving_sim.scheduler_signal(
+                method = (self.serving_sim.scheduler_signal if wait
+                          else self.serving_sim.submit_scheduler_signal)
+                queued_at = time.monotonic()
+                result = method(
                     trace_id=simulator_binding['trace_id'], program_id=session_id,
                     event=event, **fields,
                 )
-                events.write({
-                    'event': 'gpu_scheduler_signal', 'session_id': session_id,
-                    'signal': event, 'revision': result['revision'],
-                    **{name: value for name, value in fields.items()
-                       if name in {'turn_id', 'tool_call_id', 'tool_names',
-                                   'remaining_s', 'valid_for_s', 'completed'}},
-                })
+                def record(delivery: dict[str, Any]) -> None:
+                    accepted = delivery.get('accepted') is True
+                    events.write({
+                        'event': ('gpu_scheduler_signal' if accepted
+                                  else 'gpu_scheduler_signal_dropped'),
+                        'session_id': session_id, 'signal': event,
+                        'revision': delivery.get('revision'),
+                        'delivery_seconds': time.monotonic() - queued_at,
+                        **({'reason': delivery.get('reason')} if not accepted else {}),
+                        **{name: value for name, value in fields.items()
+                           if name in {'turn_id', 'tool_call_id', 'tool_names',
+                                       'remaining_s', 'valid_for_s', 'completed'}},
+                    })
+                if wait:
+                    record(result)
+                else:
+                    def completed(future: concurrent.futures.Future) -> None:
+                        try:
+                            record(future.result())
+                        except Exception as exc:
+                            events.write({
+                                'event': 'gpu_scheduler_signal_failed',
+                                'session_id': session_id, 'signal': event,
+                                'delivery_seconds': time.monotonic() - queued_at,
+                                'error_type': type(exc).__name__, 'error': str(exc),
+                            })
+                    result.add_done_callback(completed)
                 return result
 
             def scheduler_tool_identity(execution_id: str, tool_name: str) -> tuple[int, int, str]:
@@ -4496,7 +4522,7 @@ class ExperimentWorker:
                         fields['turn_id'] = scheduler_turn
                     publish_scheduler_signal(
                         'program.cancelled' if cancelled else 'program.finished',
-                        **fields,
+                        wait=True, **fields,
                     )
                     scheduler_terminal = True
 
