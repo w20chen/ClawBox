@@ -25,7 +25,9 @@ def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def method_baseline(source: dict[str, Any], method: str) -> dict[str, Any]:
+def method_baseline(source: dict[str, Any], method: str, *,
+                    tool_runtime_overlay: str | None = None,
+                    tool_runtime_overlay_sha256: str | None = None) -> dict[str, Any]:
     scheduling, collaboration, enhanced = METHODS[method]
     result = copy.deepcopy(source)
     result['name'] = f"{source['name']}-{method}"
@@ -34,6 +36,21 @@ def method_baseline(source: dict[str, Any], method: str) -> dict[str, Any]:
     signals = result['execution']['clawtune_signals']
     signals.update(gpu_scheduler_bridge=enhanced, gpu_response_forecasts=enhanced,
                    runtime_session_signals=False)
+    if bool(tool_runtime_overlay) != bool(tool_runtime_overlay_sha256):
+        raise ValueError('Tool runtime overlay path and SHA256 are required together')
+    if tool_runtime_overlay:
+        if not tool_runtime_overlay.startswith('/'):
+            raise ValueError('Tool runtime overlay must be an absolute host path')
+        if len(tool_runtime_overlay_sha256 or '') != 64:
+            raise ValueError('Tool runtime overlay SHA256 must contain 64 hex characters')
+        try:
+            int(tool_runtime_overlay_sha256, 16)
+        except ValueError as exc:
+            raise ValueError('Tool runtime overlay SHA256 must contain 64 hex characters') from exc
+        result['execution']['tool_runtime_overlay'] = {
+            'path': tool_runtime_overlay,
+            'sha256': tool_runtime_overlay_sha256,
+        }
     idle = result['mechanisms']['idle_reclaim']
     checkpoint = result['mechanisms']['checkpoint']
     restore = result['mechanisms']['restore']
@@ -85,6 +102,8 @@ def main() -> int:
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--screen-concurrency', type=int, default=256)
     parser.add_argument('--screen-seconds', type=float, default=240.)
+    parser.add_argument('--tool-runtime-overlay')
+    parser.add_argument('--tool-runtime-overlay-sha256')
     args = parser.parse_args()
     if args.output.exists():
         raise FileExistsError(f'refusing to overwrite {args.output}')
@@ -94,7 +113,10 @@ def main() -> int:
     written = {}
     for method in METHODS:
         path = args.output / f'baseline-{method}.yaml'
-        path.write_text(yaml.safe_dump(method_baseline(baseline, method), sort_keys=False),
+        path.write_text(yaml.safe_dump(method_baseline(
+            baseline, method,
+            tool_runtime_overlay=args.tool_runtime_overlay,
+            tool_runtime_overlay_sha256=args.tool_runtime_overlay_sha256), sort_keys=False),
                         encoding='utf-8')
         written[path.name] = digest(path)
     screen = args.output / 'workload-screen.yaml'
@@ -111,6 +133,9 @@ def main() -> int:
                     for name, values in METHODS.items()},
         'screen': {'concurrency': args.screen_concurrency, 'seconds': args.screen_seconds,
                    'arrivals': 'unchanged prefix of frozen Full1280 offsets'},
+        'tool_runtime_overlay': (
+            {'path': args.tool_runtime_overlay, 'sha256': args.tool_runtime_overlay_sha256}
+            if args.tool_runtime_overlay else None),
         'files': written,
     }
     (args.output / 'manifest.json').write_text(json.dumps(manifest, indent=2), encoding='utf-8')

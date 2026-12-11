@@ -25,7 +25,11 @@ def baseline():
 
 def test_five_methods_change_only_declared_coordination_contract():
     source = baseline()
-    rows = {name: methods.method_baseline(source, name) for name in methods.METHODS}
+    overlay = '/data/tool-runtime-overlay.tar.gz'
+    overlay_sha256 = 'a' * 64
+    rows = {name: methods.method_baseline(
+        source, name, tool_runtime_overlay=overlay,
+        tool_runtime_overlay_sha256=overlay_sha256) for name in methods.METHODS}
     assert source == baseline()
     assert [(rows[name]['inference']['configuration']['serving_sim_launch']['scheduling_policy'],
              rows[name]['inference']['configuration']['serving_sim_launch']['collaboration_policy'])
@@ -46,6 +50,28 @@ def test_five_methods_change_only_declared_coordination_contract():
         assert rows[name]['mechanisms'] == source['mechanisms']
         assert rows[name]['execution']['clawtune_signals']['gpu_scheduler_bridge'] is True
         assert rows[name]['execution']['clawtune_signals']['gpu_response_forecasts'] is True
+    assert {(
+        row['execution']['tool_runtime_overlay']['path'],
+        row['execution']['tool_runtime_overlay']['sha256']) for row in rows.values()
+    } == {(overlay, overlay_sha256)}
+
+
+def test_tool_runtime_overlay_requires_an_absolute_digest_pinned_pair():
+    source = baseline()
+    for kwargs in (
+        {'tool_runtime_overlay': '/data/overlay.tar.gz'},
+        {'tool_runtime_overlay_sha256': 'a' * 64},
+        {'tool_runtime_overlay': 'relative.tar.gz',
+         'tool_runtime_overlay_sha256': 'a' * 64},
+        {'tool_runtime_overlay': '/data/overlay.tar.gz',
+         'tool_runtime_overlay_sha256': 'not-a-digest'},
+    ):
+        try:
+            methods.method_baseline(source, 'tplus', **kwargs)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f'accepted invalid overlay settings: {kwargs}')
 
 
 def test_screen_uses_exact_frozen_arrival_prefix():
