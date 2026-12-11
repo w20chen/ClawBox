@@ -267,6 +267,12 @@ def test_joint_kv_sends_retention_update_only_to_current_worker():
 def test_joint_kv_bridge_omits_lifecycle_notices_without_a_consumer():
     from clawbox.experiments.worker import _scheduler_signal_required
 
+    for event in (
+        'turn.started', 'tool.started', 'handoff.forecast', 'tool.progress',
+        'tool.finishing', 'tool.finished', 'runtime.restore_eta', 'runtime.ready',
+        'program.finished', 'program.cancelled',
+    ):
+        assert not _scheduler_signal_required('off', event)
     assert not _scheduler_signal_required('joint-kv', 'turn.started')
     assert not _scheduler_signal_required('joint-kv', 'tool.started')
     for event in (

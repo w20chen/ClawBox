@@ -134,6 +134,8 @@ def _scheduler_forecast_at_admission(
 
 def _scheduler_signal_required(collaboration_policy: str, event: str) -> bool:
     """Exclude lifecycle notices that have no joint-KV consumer."""
+    if collaboration_policy == 'off':
+        return False
     return not (
         collaboration_policy == 'joint-kv'
         and event in {'turn.started', 'tool.started'}
