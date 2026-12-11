@@ -702,7 +702,13 @@ class ClawTuneSignalsSpec(StrictFrozenModel):
         if self.token_env and not token:
             raise ValueError(f'set {self.token_env} before running the experiment: ClawTune signal receiver token is missing')
         return {
-            'CLAWBOX_ADMISSION_ETA': str(self.admission_eta).lower(),
+            # This is the Runtime's polling switch, not the host's execution
+            # accounting switch. Polling without a Session signal destination
+            # only refreshes an unconsumed local cache and loads the same HTTP
+            # intake used by authoritative Tool boundaries.
+            'CLAWBOX_ADMISSION_ETA': str(self.admission_eta and bool(
+                self.endpoint or self.runtime_session_signals,
+            )).lower(),
             'CLAWTUNE_SIGNAL_ENDPOINT': self.endpoint or '',
             'CLAWTUNE_SIGNAL_TOKEN': token,
             'CLAWTUNE_SIGNAL_TOOL_EVENTS': str(self.tool_events).lower(),

@@ -21,7 +21,7 @@ import sys
 import textwrap
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +73,17 @@ def annotation_metadata(request: dict[str, Any]) -> dict[str, Any]:
 class Pin:
     request: Any
     deadline: float
+    base_deadline: float = field(init=False)
+
+    def __post_init__(self):
+        self.base_deadline = self.deadline
+
+
+@dataclass
+class CollaborationDeadline:
+    observed: float
+    deadline: float
+    expires: float
 
 
 class ContinuumState:
@@ -87,13 +98,48 @@ class ContinuumState:
         self.pins: dict[str, Pin] = {}
         self.latest_finished: dict[str, int] = {}
         self.released_programs: set[str] = set()
+        self.collaboration_turns: dict[str, int] = {}
+        self._collaboration_deadlines: dict[str, dict[Any, CollaborationDeadline]] = {}
+        self._collaboration_completed: dict[str, dict[Any, float]] = {}
         # returns: later turns that arrived; returned_pinned: of those, the ones whose pin was still
         # alive at arrival. "expired" also counts pins outlived by a turn that came back in time.
         self.counts = {"pinned": 0, "expired": 0, "pressure": 0, "replaced": 0, "released": 0,
                        "returns": 0, "returned_pinned": 0,
                        "collaboration_ttl_updated": 0, "collaboration_long_released": 0,
                        "collaboration_ready_extended": 0, "collaboration_pin_missing": 0,
-                       "collaboration_ttl_shortened": 0, "collaboration_ttl_extended": 0}
+                       "collaboration_ttl_shortened": 0, "collaboration_ttl_extended": 0,
+                       "collaboration_forecast_expired": 0, "collaboration_old_turn": 0,
+                       "collaboration_completed_ignored": 0, "collaboration_forecast_replaced": 0,
+                       "collaboration_turn_cleared": 0, "collaboration_saved_expired": 0,
+                       "collaboration_old_observation": 0}
+
+    def collaboration_turn(self, program: str, turn: int) -> bool:
+        current = self.collaboration_turns.get(program, 0)
+        if turn < current or program in self.released_programs:
+            self._count("collaboration_old_turn")
+            return False
+        if turn > current:
+            if self._collaboration_deadlines.pop(program, None):
+                self._count("collaboration_turn_cleared")
+            self._collaboration_completed.pop(program, None)
+            self.collaboration_turns[program] = turn
+            if program in self.pins:
+                self.pins[program].deadline = self.pins[program].base_deadline
+        return True
+
+    def refresh_collaboration_pin(self, program: str, now: float) -> None:
+        records = self._collaboration_deadlines.get(program)
+        if records is None:
+            return
+        for key, record in list(records.items()):
+            if now >= record.expires:
+                del records[key]
+                self._count("collaboration_saved_expired")
+        pin = self.pins.get(program)
+        if pin is not None:
+            pin.deadline = max(r.deadline for r in records.values()) if records else pin.base_deadline
+        if not records:
+            self._collaboration_deadlines.pop(program, None)
 
     def rank(self, request: Any) -> tuple[bool, float]:
         return request.job_id not in self.pins, self.first_entry[request.job_id]
@@ -120,6 +166,7 @@ class ContinuumState:
             self._count("returns")
             if request.job_id in self.pins:
                 self._count("returned_pinned")
+        self.collaboration_turn(request.job_id, request.continuum_step_index)
         self.first_entry.setdefault(request.job_id, request.arrival_time)
         self.estimator.request_arrives(request, turn_index=request.continuum_step_index)
         return True
@@ -133,6 +180,7 @@ class ContinuumState:
 
     def release_pin(self, job_id: str, reason: str) -> None:
         pin = self.pins.pop(job_id)
+        self._collaboration_deadlines.pop(job_id, None)
         # Keeps the engine's in-flight GPU-write fence and reverse-order freeing.
         self.scheduler._free_request_blocks(pin.request)
         self._count(reason)
@@ -144,6 +192,7 @@ class ContinuumState:
                   (self.scheduler.waiting, self.scheduler.skipped_waiting))
         waiting = {r.job_id for q in queues for r in q}
         for job_id, pin in list(self.pins.items()):
+            self.refresh_collaboration_pin(job_id, now)
             # A return already in the queue keeps its retained priority until
             # admission. arrive() expires idle pins before enqueuing a new turn.
             if now >= pin.deadline and job_id not in waiting:
@@ -185,6 +234,9 @@ class ContinuumState:
         from vllm.v1.request import RequestStatus
 
         self.released_programs.add(job_id)
+        self._collaboration_deadlines.pop(job_id, None)
+        self._collaboration_completed.pop(job_id, None)
+        self.collaboration_turns.pop(job_id, None)
         active = []
         for request in self.scheduler.requests.values():
             if request.job_id == job_id:

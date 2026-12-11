@@ -1088,6 +1088,12 @@ Use matching Runtime and Tool bridge images when changing that capability;
 the deadline retries notifications only. Transport exhaustion is reported as
 telemetry without replacing the Tool exit code; an explicit policy rejection
 remains authoritative and fails the Tool.
+For Tool-only GPU progress, keep `runtime_session_signals: false` and leave
+`clawtune_signals.endpoint` unset. The Runtime then makes no background host
+Session-ETA polls, even when `admission_eta` is true. Tool prediction and
+start/end accounting continue normally. To consume host-corrected Session ETA,
+configure an external `endpoint`, or enable `runtime_session_signals` with the
+GPU bridge. This change takes effect in a new run without rebuilding images.
 Changes to images, replay behavior or
 sampling settings require a new run ID and fresh qualification when requested
 by `launch`.
@@ -1617,6 +1623,20 @@ hints, planned-worker uses, counterfactual route changes where preview is
 supported, and Continuum pin updates in `validity.json`. Changing collaboration
 mode or timing requires a new run ID and qualification, but no guest image
 rebuild or retraining.
+
+For Continuum KV retention (including `joint-kv`), numeric forecasts are usable
+only before `observed_at + valid_for_s`. Actual request turn IDs retire the
+previous turn's forecast state; `joint-kv` does not need extra `turn.started`
+traffic. Tool completion replaces that Tool's forecast, and Runtime readiness
+replaces its restore forecast while preserving other outstanding dependencies.
+When all numeric forecasts expire, the pin returns to its original base deadline,
+without renewing that deadline. Readiness events keep the configured event grace.
+`runtime.restore_eta` estimates only the Runtime's remaining queue, restore and
+post-restore readiness costs. The pair preparation budget and safety margin still
+control when preparation starts. Without a Runtime cost estimate, only the ready
+event is sent. After deploying this host/simulator update, use the normal
+`experiment launch --baseline ... --workload ... --run-id NEW_ID` sequence with
+fresh qualification; no host apply, template rebuild or retraining is needed.
 
 Leave both speed fields `null` for calibrated timing. To study a different GPU
 decode speed explicitly, set **one** field: `decode_time_scale: 2.0` multiplies

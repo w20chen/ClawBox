@@ -332,6 +332,22 @@ class PolicyCoordinator:
             if key is not None:
                 self.snapshot_costs.observe(key, 'ready', seconds)
 
+    def runtime_restore_forecast(self, session_id: str) -> dict | None:
+        """Remaining Runtime queue, restore and post-restore readiness at publication."""
+        with self._condition:
+            state = self._sessions.get(session_id)
+            if self.snapshot_costs is None or state is None or state.runtime_lifecycle is None:
+                return None
+            if state.runtime_lifecycle.resident:
+                return None
+            key = self.snapshot_cost_key(session_id, 'runtime')
+            estimates = {op: self.snapshot_costs.estimate(key, op)
+                         for op in ('queue', 'restore', 'ready')}
+            return {'remaining_s': sum(value[0] for value in estimates.values()),
+                    'target': 'runtime.ready', 'role': 'runtime', 'tier': key[-1],
+                    'seconds': {op: value[0] for op, value in estimates.items()},
+                    'samples': {op: value[1] for op, value in estimates.items()}}
+
     def _snapshot_budget(self, state: SessionState, *, reclaim=False) -> dict:
         config = self.policy.snapshot_timing
         if config is None:

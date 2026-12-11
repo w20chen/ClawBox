@@ -752,6 +752,29 @@ def worker_prewarm_environment(*, reclaim="gpu_aware_pressure", runtime_snapshot
     return environment, restored, events, executor
 
 
+@pytest.mark.parametrize('with_estimate', [False, True])
+def test_worker_runtime_restore_publishes_runtime_cost_then_ready(with_estimate):
+    from clawbox.experiments.spec import SnapshotTimingSpec
+    timing = SnapshotTimingSpec(initial_checkpoint_seconds=1., initial_restore_seconds=3., initial_queue_seconds=2.,
+                               prewarm_memory_budget_mib=32) if with_estimate else None
+    env, restored, events, executor = worker_prewarm_environment(timing=timing)
+    sent = []
+    env.update(scheduler_turn=1,
+               publish_scheduler_signal=lambda kind, **fields: sent.append((kind, fields)))
+    try:
+        with env['wait_lock']:
+            env['restore_runtime_for_model_wait_locked']({'request_id': 'request'}, phase='response')
+        assert restored == ['runtime']
+        assert [kind for kind, _ in sent] == (
+            ['runtime.restore_eta', 'runtime.ready'] if with_estimate else ['runtime.ready'])
+        if with_estimate:
+            assert sent[0][1]['remaining_s'] == 5.
+            diagnostic = next(e for e in events if e['event'] == 'runtime_restore_forecast')
+            assert diagnostic['seconds'] == {'queue': 2., 'restore': 3., 'ready': 0.}
+    finally:
+        executor.close()
+
+
 @pytest.mark.parametrize("signal_event,runtime_resident,tool_resident,expected", [
     ("response_forecast", False, False, ["runtime", "tool"]),
     ("response_forecast", True, False, ["tool"]),

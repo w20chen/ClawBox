@@ -32,6 +32,42 @@ def test_observed_quantiles_replace_priors_and_do_not_cross_tiers():
         costs.observe(('tool', 'cold'), 'restore', float('nan'))
 
 
+def test_runtime_forecast_excludes_tool_and_pair_safety_margin():
+    c = coordinator(runtime_snapshot=True)
+    waiting(c)
+    state = c._sessions['session']
+    state.lifecycle.resident = state.runtime_lifecycle.resident = False
+    for role, values in [('runtime', (2., 3., 4.)), ('tool', (20., 30., 40.))]:
+        key = c.snapshot_cost_key('session', role)
+        for op, value in zip(('queue', 'restore', 'ready'), values):
+            c.snapshot_costs.observe(key, op, value)
+    signal(c, remaining_s=100.)
+    original_budget = c.prewarm_plan('session', 'request')['lead_seconds']
+    estimate = c.runtime_restore_forecast('session')
+    assert estimate['remaining_s'] == 9.
+    assert estimate['seconds'] == {'queue': 2., 'restore': 3., 'ready': 4.}
+    assert estimate['samples'] == {'queue': 1, 'restore': 1, 'ready': 1}
+    assert original_budget == 99.5
+    c.snapshot_costs.observe(c.snapshot_cost_key('session', 'tool'), 'restore', 100.)
+    c.policy = c.policy.model_copy(update={'snapshot_timing':
+        c.policy.snapshot_timing.model_copy(update={'safety_margin_seconds': 10.})})
+    assert c.runtime_restore_forecast('session') == estimate
+    assert c.prewarm_plan('session', 'request')['lead_seconds'] > original_budget
+
+
+def test_runtime_forecast_uses_configured_prior_and_declines_missing_or_resident():
+    c = coordinator()
+    waiting(c)
+    assert c.runtime_restore_forecast('session') is None
+    c._sessions['session'].runtime_lifecycle.resident = False
+    estimate = c.runtime_restore_forecast('session')
+    assert estimate['remaining_s'] == c.policy.snapshot_timing.initial_restore_seconds + c.policy.snapshot_timing.initial_queue_seconds
+    assert set(estimate['samples'].values()) == {0}
+    assert c.runtime_restore_forecast('missing') is None
+    c.snapshot_costs = None
+    assert c.runtime_restore_forecast('session') is None
+
+
 def test_reclaim_accounts_for_pair_checkpoint_and_actual_restore_readiness():
     c = coordinator()
     waiting(c)

@@ -160,7 +160,7 @@ def test_collaboration_progress_uses_absolute_due_and_can_shorten_pin(state):
     adapter = object.__new__(Continuum)
     config = dict(forecast_horizon_s=60., late_grace_s=2., event_grace_s=5.)
     first = dict(program_id='returning', event='tool.progress', tool_call_id=1,
-                 observed_at=7., remaining_s=5.)
+                 turn_id=1, observed_at=7., remaining_s=5., valid_for_s=10.)
     assert adapter.collaboration_signal(scheduler, first, config)
     assert policy.pins['returning'].deadline == pytest.approx(14.)
     revised = dict(first, observed_at=9., remaining_s=1.)
@@ -170,6 +170,136 @@ def test_collaboration_progress_uses_absolute_due_and_can_shorten_pin(state):
     clock.now = 11.
     assert adapter.collaboration_signal(scheduler, dict(
         program_id='returning', event='tool.finished', tool_call_id=1,
-        observed_at=11.,
+        turn_id=1, observed_at=11.,
     ), config)
     assert policy.pins['returning'].deadline == pytest.approx(16.)
+
+
+def collaboration_case(state):
+    from serving_sim.policies.continuum import Continuum
+    policy, scheduler, clock, freed = state
+    req = request('p')
+    policy.arrive(req)
+    assert finish(policy, req)
+    scheduler._continuum = policy
+    adapter = object.__new__(Continuum)
+    config = dict(forecast_horizon_s=60., late_grace_s=2., event_grace_s=5.)
+
+    def send(kind='tool.progress', **fields):
+        event = dict(program_id='p', turn_id=1, event=kind, observed_at=clock.now)
+        if kind.startswith('tool.'):
+            event['tool_call_id'] = 1
+        if kind not in {'runtime.ready', 'tool.finished'}:
+            event.update(remaining_s=10., valid_for_s=20.)
+        event.update(fields)
+        return adapter.collaboration_signal(scheduler, event, config)
+    return send
+
+
+@pytest.mark.parametrize('remaining', [1., 100.])
+def test_expired_forecast_cannot_update_or_release_pin(state, remaining):
+    send = collaboration_case(state)
+    policy, _, clock, freed = state
+    original = policy.pins['p'].deadline
+    clock.now = 1.
+    assert not send(observed_at=0., remaining_s=remaining, valid_for_s=1.)
+    assert policy.pins['p'].deadline == original
+    assert not freed
+    assert policy.counts['collaboration_forecast_expired'] == 1
+
+
+def test_forecast_horizon_uses_remaining_at_consumption(state):
+    send = collaboration_case(state)
+    policy, _, clock, _ = state
+    clock.now = 20.
+    assert send(observed_at=0., remaining_s=70., valid_for_s=30.)
+    assert policy.pins['p'].deadline == 72.
+    assert send(remaining_s=61.)
+    assert 'p' not in policy.pins
+    assert 'p' not in policy._collaboration_deadlines
+
+
+def test_saved_forecast_expiry_restores_original_base_without_renewal(state):
+    send = collaboration_case(state)
+    policy, _, clock, freed = state
+    original = policy.pins['p'].deadline
+    assert send(remaining_s=50., valid_for_s=1.)
+    clock.now = 1.
+    policy.expire()
+    assert policy.pins['p'].deadline == original
+    assert not policy._collaboration_deadlines
+    clock.now = original
+    policy.expire()
+    assert freed == ['p-1']
+
+
+def test_ready_replaces_only_corresponding_dependency(state):
+    send = collaboration_case(state)
+    policy, _, clock, _ = state
+    assert send(remaining_s=20.)
+    assert send('runtime.restore_eta', remaining_s=40.)
+    clock.now = 1.
+    assert send('runtime.ready')
+    assert policy.pins['p'].deadline == 22.  # Tool is still outstanding.
+    assert send('tool.finished')
+    assert policy.pins['p'].deadline == 6.
+    assert not send(observed_at=0., remaining_s=50.)
+    assert not send('runtime.restore_eta', observed_at=0., remaining_s=50.)
+    assert policy.pins['p'].deadline == 6.
+    clock.now = 2.
+    assert send('runtime.restore_eta', remaining_s=10.)  # A new restore in the same turn.
+    assert policy.pins['p'].deadline == 14.
+
+
+def test_ready_without_pin_still_prevents_late_tool_forecast(state):
+    send = collaboration_case(state)
+    policy, _, clock, _ = state
+    policy.release_pin('p', 'pressure')
+    clock.now = 1.
+    assert not send('tool.finished')
+    assert policy._collaboration_completed['p'][('tool', 1)] == 1.
+    assert not send(observed_at=0.)
+    assert policy.counts['collaboration_completed_ignored'] == 1
+    assert not policy.pins
+
+
+def test_actual_request_clears_old_turn_without_releasing_queued_kv(state):
+    send = collaboration_case(state)
+    policy, scheduler, clock, freed = state
+    assert send(remaining_s=50.)
+    clock.now = 1.
+    followup = request('p', 2)
+    policy.arrive(followup)
+    scheduler.waiting.append(followup)
+    assert not policy._collaboration_deadlines
+    assert not send(remaining_s=100.)
+    assert not send('tool.finished')
+    clock.now = 3.
+    policy.expire()
+    assert not freed
+    assert finish(policy, followup)
+    assert send(turn_id=2, tool_call_id=2, remaining_s=1.)
+    assert policy.pins['p'].deadline == 6.
+    assert freed == ['p-1']
+
+
+def test_ready_with_old_timestamp_cannot_cancel_new_runtime_restore(state):
+    send = collaboration_case(state)
+    policy, _, clock, _ = state
+    clock.now = 2.
+    assert send('runtime.restore_eta')
+    assert not send('runtime.ready', observed_at=1.)
+    assert policy.pins['p'].deadline == 14.
+
+
+def test_expiry_wakes_scheduler_before_extended_deadline(state):
+    from serving_sim.policies.continuum import Continuum
+    send = collaboration_case(state)
+    policy, scheduler, _, _ = state
+    assert send(remaining_s=50., valid_for_s=1.)
+    scheduler.waiting.append(SimpleNamespace(job_id='other'))
+    assert Continuum.wake_at(scheduler, 0.) == 1.
+    policy.release_program('p', False, 1)
+    assert not policy._collaboration_deadlines
+    assert not policy._collaboration_completed
+    assert not policy.collaboration_turns

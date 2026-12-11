@@ -169,6 +169,25 @@ def test_runtime_session_signals_are_explicit_and_require_gpu_bridge():
     assert settings.runtime_session_signals is True
 
 
+@pytest.mark.parametrize('options, polling', [
+    ({}, False),
+    ({'gpu_scheduler_bridge': True}, False),
+    ({'gpu_scheduler_bridge': True, 'runtime_session_signals': True}, True),
+    ({'endpoint': 'http://192.0.2.1:9000/signals'}, True),
+    ({'endpoint': 'http://192.0.2.1:9000/signals', 'admission_eta': False}, False),
+    ({'gpu_scheduler_bridge': True, 'runtime_session_signals': True,
+      'admission_eta': False}, False),
+])
+def test_runtime_admission_polling_requires_a_session_consumer(monkeypatch, options, polling):
+    settings = ClawTuneSignalsSpec(**options)
+    for key, value in settings.environment().items():
+        monkeypatch.setenv(key, value)
+    # Exercise the config consumed by the existing guest adapter, without an
+    # image change or disabling host-side Tool accounting.
+    assert HostSidecarConfig.from_env().admission_eta is polling
+    assert settings.admission_eta is options.get('admission_eta', True)
+
+
 def test_signal_settings_survive_public_baseline_and_frozen_run(tmp_path):
     from test_unified_configuration import documents, compile_pair
     from clawbox.experiments.configuration import dump_experiment
@@ -205,6 +224,46 @@ def test_native_state_uses_current_predictor_and_monitor(tmp_path):
         response = client.post('/v1/decisions/tool', json=example('tool-before-request.json'))
         assert response.status_code == 200, response.text
         validate(response.json(), 'tool-decision.schema.json')
+
+
+def test_disabled_session_destination_does_not_poll_active_tools(tmp_path):
+    from clawbox.experiments.knowledge.session_forecast import install_host_session_forecasts
+    from clawtune_sidecar.signal_protocol import envelope
+    manager = setup_manager(tmp_path)()
+    manager.reserve('s', 'repo')
+    settings = ClawTuneSignalsSpec(gpu_scheduler_bridge=True)
+    with PolicyControlServer(advertise_host='127.0.0.1', advertised_port=0,
+                             bind_host='127.0.0.1', bind_port=0) as server:
+        server.knowledge_manager = manager
+        session = server.register('s', admit=lambda _: {}, complete=lambda _: {})
+        state = build_state(HostSidecarConfig(trace_dir=tmp_path / 'traces',
+            admission_eta=settings.environment()['CLAWBOX_ADMISSION_ETA'] == 'true',
+            host_kb_endpoint=session.url, host_kb_token=session.token, host_kb_session_id='s',
+            tool_resource_repo='repo', tool_resource_ebpf_enabled=False, pmu_enabled=False))
+        app = create_app(state)
+        install_host_session_forecasts(app, state)
+        request = example('tool-before-request.json')
+        request.update(raw_params={'command': 'sleep 1'}, repo='repo',
+                       session_id='openclaw-session', run_id='run')
+        owner = {k: request[k] for k in ('gateway_id', 'runtime_id', 'session_id', 'run_id')}
+        message = envelope('session.observation', dict(revision=1, observer_id='observer',
+            observer_started_at=time.time()-1, session_key='key', parent_session_key=None,
+            active_child_session_keys=[], wait=None, run_status='active', model_call_id=None,
+            batch=dict(batch_id='batch', execution_mode='parallel', mode_source='observed_overlap',
+                tools=[dict(tool_call_id=request['tool_call_id'], started=True, settled=False,
+                            foreground=True, predicted_duration_ms=1000, prediction_source='lattice')])),
+            source='plugin', identity=owner)
+        with TestClient(app) as client:
+            decision = client.post('/v1/decisions/tool', json=request)
+            assert decision.status_code == 200, decision.text
+            assert decision.json()['placement']['host_kb']['prediction_receipt']
+            assert client.post('/v1/signals', json=message).status_code == 200
+            assert client.get('/v1/sessions').json()['sessions'][0]['payload']['phase'] == 'TOOLS'
+            # An outstanding predicted command used to trigger one host poll
+            # per second even though its Session updates had no destination.
+            time.sleep(1.2)
+            assert not any(r['path'] == '/v1/tool/forecast' for r in server.requests)
+        session.discard()
 
 
 def test_queued_host_admission_reaches_session_eta_over_http(tmp_path):

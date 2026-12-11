@@ -598,9 +598,10 @@ def test_slow_forecasts_cannot_starve_tool_boundaries() -> None:
         return {"tools": {r: {"remaining_ms": None} for r in receipts}, "valid_for_ms": 2000}
 
     server.forecaster.snapshot = slow_forecast
+    timings = []
     with server:
         session = server.register("forecast-load", admit=lambda _: {"epoch": 1, "sandbox_id": "tool"},
-                                  complete=lambda _: {}, start=lambda _: None)
+                                  complete=lambda _: {}, start=lambda _: None, request_timing=timings.append)
         body = {"session_id": session.session_id, "execution_id": "exec-a",
                 "command_sha256": "a" * 64, "endpoint_epoch": 1, "endpoint_sandbox_id": "tool"}
 
@@ -627,6 +628,9 @@ def test_slow_forecasts_cannot_starve_tool_boundaries() -> None:
                 future.result()
         assert entered == 4  # Overflow never queues stale work for later.
         assert session.close(timeout=1)
+    # Forecast traffic must be visible alongside boundaries, including the
+    # capacity-busy response. Otherwise HTTP totals hide the polling load.
+    assert len([row for row in timings if row['path'] == '/v1/tool/forecast']) == 5
 
 
 def test_observation_lock_does_not_block_other_sessions() -> None:

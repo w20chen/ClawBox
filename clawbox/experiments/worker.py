@@ -4278,13 +4278,16 @@ class ExperimentWorker:
                     return
                 started = time.time()
                 resume_started_monotonic = time.monotonic()
-                prewarm = coordinator.prewarm_plan(session_id, str(event.get("request_id")))
                 try:
                     scheduler_publisher = publish_scheduler_signal
                 except NameError:  # standalone callback qualification fixture
                     scheduler_publisher = None
-                if prewarm is not None and scheduler_publisher is not None:
-                    eta = max(0., float(prewarm.get('lead_seconds', 0.)))
+                runtime_forecast = coordinator.runtime_restore_forecast(session_id)
+                if runtime_forecast is not None and scheduler_publisher is not None:
+                    eta = runtime_forecast['remaining_s']
+                    events.write({'event': 'runtime_restore_forecast', 'session_id': session_id,
+                                  'request_id': event.get('request_id'),
+                                  'turn_id': max(1, scheduler_turn), **runtime_forecast})
                     scheduler_publisher(
                         'runtime.restore_eta', turn_id=max(1, scheduler_turn),
                         remaining_s=eta, valid_for_s=max(1., eta),

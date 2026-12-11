@@ -300,7 +300,7 @@ class PolicyHTTPServer:
             with owner._lock:
                 owner.requests.append(record)
             if (state is not None and state.request_timing is not None
-                    and path in {'/v1/tool/admit', '/v1/tool/start', '/v1/tool/complete', '/v1/runtime/completion',
+                    and path in {'/v1/tool/admit', '/v1/tool/start', '/v1/tool/complete', '/v1/tool/forecast', '/v1/runtime/completion',
                                  '/v1/signals', '/v1/kb/predict', '/v1/kb/preview', '/v1/kb/observe'}):
                 # Persist compact boundaries as requests finish, including on
                 # an interrupted arm. Do not persist bodies, tokens or errors.

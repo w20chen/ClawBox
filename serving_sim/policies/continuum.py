@@ -67,49 +67,66 @@ class Continuum:
     def collaboration_signal(self, scheduler, event: dict, config: dict) -> bool:
         state = scheduler._continuum
         program = event["program_id"]
+        kind = event["event"]
+        forecast = kind in {"handoff.forecast", "tool.progress", "tool.finishing", "runtime.restore_eta"}
+        ready = kind in {"tool.finished", "runtime.ready"}
+        if not (forecast or ready):
+            return False
+        if forecast and event.get("remaining_s") is None:
+            return False
+        now = state.clock()
+        observed = event["observed_at"]
+        if forecast and now >= observed + event["valid_for_s"]:
+            state._count("collaboration_forecast_expired")
+            return False
+        if not state.collaboration_turn(program, event["turn_id"]):
+            return False
+        key = ("tool", event["tool_call_id"]) if "tool_call_id" in event else (
+            "runtime" if kind.startswith("runtime.") else "handoff")
+        completed = state._collaboration_completed.setdefault(program, {})
+        if forecast and key in completed:
+            # Tools have unique call IDs. A Runtime can restore again in the
+            # same turn, but a delayed forecast from its previous restore cannot.
+            if key != "runtime" or observed <= completed[key]:
+                state._count("collaboration_completed_ignored")
+                return False
+        state.refresh_collaboration_pin(program, now)
+        records = state._collaboration_deadlines.get(program, {})
+        previous_record = records.get(key)
+        if (previous_record is not None and observed < previous_record.observed
+                or ready and observed < completed.get(key, -float("inf"))):
+            state._count("collaboration_old_observation")
+            return False
+        if ready:
+            completed[key] = observed
+            replaced = records.pop(key, None)
+            if replaced is not None and replaced.expires != float("inf"):
+                state._count("collaboration_forecast_replaced")
         pin = state.pins.get(program)
-        if pin is None:
+        if pin is None or pin.request.continuum_step_index != event["turn_id"]:
             state.counts["collaboration_pin_missing"] += 1
             return False
-        kind = event["event"]
-        now = state.clock()
-        if kind in {"handoff.forecast", "tool.progress", "tool.finishing", "runtime.restore_eta"}:
-            remaining = event.get("remaining_s")
-            if remaining is None:
-                return False
-            if remaining > config["forecast_horizon_s"]:
-                getattr(state, "_collaboration_deadlines", {}).pop(program, None)
+        previous = pin.deadline
+        if forecast:
+            remaining = event["remaining_s"]
+            if max(0., observed + remaining - now) > config["forecast_horizon_s"]:
                 state.release_pin(program, "collaboration_long_released")
-            else:
-                deadlines = getattr(state, "_collaboration_deadlines", None)
-                if deadlines is None:
-                    deadlines = state._collaboration_deadlines = {}
-                program_deadlines = deadlines.setdefault(program, {})
-                key = event.get("tool_call_id", kind)
-                # remaining_s is measured at observed_at. Re-adding delivery
-                # age at scheduler receipt systematically retains stale pins.
-                program_deadlines[key] = (
-                    event["observed_at"] + remaining + config["late_grace_s"]
-                )
-                previous = pin.deadline
-                pin.deadline = max(now, *program_deadlines.values())
-                if pin.deadline < previous:
-                    state._count("collaboration_ttl_shortened")
-                elif pin.deadline > previous:
-                    state._count("collaboration_ttl_extended")
-                state._count("collaboration_ttl_updated")
-            return True
-        if kind in {"tool.finished", "runtime.ready"}:
-            deadlines = getattr(state, "_collaboration_deadlines", None)
-            if deadlines is None:
-                deadlines = state._collaboration_deadlines = {}
-            program_deadlines = deadlines.setdefault(program, {})
-            key = event.get("tool_call_id", kind)
-            program_deadlines[key] = now + config["event_grace_s"]
-            pin.deadline = max(now, *program_deadlines.values())
+                return True
+            record = overlay.CollaborationDeadline(
+                observed, observed + remaining + config["late_grace_s"],
+                observed + event["valid_for_s"],
+            )
+        else:
+            record = overlay.CollaborationDeadline(observed, now + config["event_grace_s"], float("inf"))
             state._count("collaboration_ready_extended")
-            return True
-        return False
+        state._collaboration_deadlines.setdefault(program, {})[key] = record
+        state.refresh_collaboration_pin(program, now)
+        if pin.deadline < previous:
+            state._count("collaboration_ttl_shortened")
+        elif pin.deadline > previous:
+            state._count("collaboration_ttl_extended")
+        state._count("collaboration_ttl_updated")
+        return True
 
     @staticmethod
     def stats(scheduler) -> dict:
@@ -128,6 +145,9 @@ class Continuum:
         if not waiting:
             return None
         deadlines = [pin.deadline for job, pin in state.pins.items() if job not in waiting and pin.deadline > now]
+        deadlines.extend(record.expires for job, records in state._collaboration_deadlines.items()
+                         if job in state.pins and job not in waiting for record in records.values()
+                         if now < record.expires < float("inf"))
         return min(deadlines) if deadlines else None
 
 
