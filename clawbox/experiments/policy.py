@@ -1357,6 +1357,25 @@ class PolicyCoordinator:
                 return True
         return False
 
+    def _restore_position(self, queued):
+        """Keep restore FIFO and leave one waiting Tool between restores."""
+        timing = self.policy.snapshot_timing
+        if not timing or not timing.interleave_restores:
+            return len(queued)
+        position = len(queued)
+        for i, ticket in enumerate(queued):
+            request = self._waiter_requests[ticket]
+            if request.wait_class == 'restore':
+                position = len(queued)
+            elif (position == len(queued) and request.wait_class == 'tool_admission'
+                  and ticket in self._progress_waiters):
+                position = i + 1
+        return position
+
+    def _with_prospective_restore(self, queued, ticket):
+        position = self._restore_position(queued)
+        return (*queued[:position], ticket, *queued[position:])
+
     @operation('admission.queue_head')
     def _admission_head_locked(
         self, physical_observation: tuple[int, int] | None = None,
@@ -1373,7 +1392,8 @@ class PolicyCoordinator:
             snapshot = tuple(self._waiters)
             first = None
             retry = False
-            for ticket in (snapshot + (prospective[0],) if prospective else snapshot):
+            for ticket in (self._with_prospective_restore(snapshot, prospective[0])
+                           if prospective else snapshot):
                 request = (prospective[1] if prospective and ticket is prospective[0]
                            else self._waiter_requests.get(ticket))
                 if request is None:
@@ -1437,7 +1457,8 @@ class PolicyCoordinator:
         local_bytes = 0
         total_bytes = 0
         progress_count = 0
-        for queued in ((*self._waiters, prospective[0]) if prospective else self._waiters):
+        for queued in (self._with_prospective_restore(tuple(self._waiters), prospective[0])
+                       if prospective else self._waiters):
             request = (prospective[1] if prospective and queued is prospective[0]
                        else self._waiter_requests[queued])
             if (request.session_id, request.wait_class) in self.demand.claims \
@@ -1458,7 +1479,7 @@ class PolicyCoordinator:
         return None
 
     def restore_queue_observation(self, session_id: str, amount_mib: int) -> dict:
-        """Observe the existing admission rules for a restore appended now.
+        """Observe the existing admission rules for a restore submitted now.
 
         The prospective ticket is private to these reads: it is never inserted
         into the live queue, signalled, or granted a memory claim.
@@ -1550,7 +1571,10 @@ class PolicyCoordinator:
         blocked_head_since = None
         ticket = object()
         with timed_lock(entrance, 'admission.reservation_condition'):
-            self._waiters.append(ticket)
+            if wait_class == 'restore':
+                self._waiters.insert(self._restore_position(self._waiters), ticket)
+            else:
+                self._waiters.append(ticket)
             self._waiter_requests[ticket] = AdmissionRequest(
                 session_id=session_id,
                 amount_bytes=amount,

@@ -106,6 +106,26 @@ def test_runtime_can_require_a_window_before_pair_preparation(remaining, expecte
     assert decision['threshold_seconds'] == 10.5
 
 
+def test_restore_interleaving_preserves_tool_progress_and_prospective_charges():
+    from clawbox.experiments.policy import AdmissionRequest
+    c = setup('amortized')
+    for name in ('a', 'b', 'c'):
+        c._waiters.append(name)
+        c._waiter_requests[name] = AdmissionRequest(name, 1024**2, 'tool_admission', False)
+        c._progress_waiters.add(name)
+    assert c._restore_position(c._waiters) == 3
+    timing = c.policy.snapshot_timing.model_copy(update={'interleave_restores': True})
+    c.policy = c.policy.model_copy(update={'snapshot_timing': timing})
+    assert c._restore_position(c._waiters) == 1
+    assert c.restore_queue_observation('session', 2)['progress_prefix_local_bytes'] == 3*1024**2
+    for name in ('r1', 'r2'):
+        c._waiters.insert(c._restore_position(c._waiters), name)
+        c._waiter_requests[name] = AdmissionRequest(name, 1024**2, 'restore', False)
+        c._progress_waiters.add(name)
+    assert tuple(c._waiters) == ('a', 'r1', 'b', 'r2', 'c')
+    assert c._restore_position(c._waiters) == 5
+
+
 def test_profiling_preserves_explicit_pair_checkpoint():
     c = setup('amortized')
     signal(c, remaining_s=1)

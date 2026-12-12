@@ -955,6 +955,12 @@ consume VM memory. To test the Runtime decision separately, enable
 Qualify each configuration and use a fresh run ID. With an existing tiered
 host, these changes need no host apply, template rebuild or retraining.
 
+If `sandbox_restored.materialization_reservation_wait_seconds` dominates
+`service_seconds`, test `mechanisms.restore.timing.interleave_restores: true`
+in a separate arm. It places new restores between queued Tool requests while
+preserving the order of earlier restores. Check Tool wait times and throughput
+alongside the restore queue. All memory and transfer limits continue to apply.
+
 For the default policy, edit `environment.resources.managed_snapshot`.
 
 ```yaml
