@@ -25,7 +25,10 @@ def test_summarize_uses_only_the_explicit_window(tmp_path):
         {'event': 'tool_completed', 'monotonic_time_ns': 12_000_000_000},
         {'event': 'model_response_ready', 'monotonic_time_ns': 13_000_000_000},
         {'event': 'gpu_scheduler_signal', 'signal': 'tool.finished',
-         'delivery_seconds': .2, 'monotonic_time_ns': 14_000_000_000},
+         'delivery_seconds': .2, 'client_timing': {
+             'loop_queue_seconds': .01, 'program_lock_wait_seconds': .02,
+             'http_seconds': .15,
+         }, 'monotonic_time_ns': 14_000_000_000},
         {'event': 'measurement_window_closed', 'monotonic_time_ns': 20_000_000_000,
          'observed_end_monotonic_s': 20., 'actual_observed_seconds': 10.,
          'reason': 'cutoff', 'cutoff_reached': True, 'all_futures_terminal': False},
@@ -45,5 +48,7 @@ def test_summarize_uses_only_the_explicit_window(tmp_path):
     assert result['window_counts']['turns'] == 1
     assert result['throughput']['tools_per_second'] == .2
     assert result['host_scheduler_signals_in_window']['outcomes'] == {'accepted': 1}
+    assert result['host_scheduler_signals_in_window']['client_timing_seconds'][
+        'http_seconds']['p50'] == .15
     assert result['gpu_scheduler_signals']['events'] == {'tool.finished': 1}
     assert result['terminal_failure'] == 'one future unfinished'

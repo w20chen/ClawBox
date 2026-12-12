@@ -288,6 +288,59 @@ def test_scheduler_signal_submission_does_not_block_producer(client_factory):
         assert timing['http_seconds'] >= .2
 
 
+def test_gpu_signal_reader_and_scheduler_sender_do_not_wait_for_policy_callback(
+        client_factory):
+    callback_started = Event()
+    callback_release = Event()
+    second_callback = Event()
+    records = []
+
+    def callback(record):
+        records.append(record)
+        if len(records) == 1:
+            callback_started.set()
+            assert callback_release.wait(2)
+        else:
+            second_callback.set()
+
+    with simulator() as server, client_factory(server) as client:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(complete, client, callback)
+            try:
+                assert callback_started.wait(2)
+                server.signals.put(("signal", "epoch:2", dict(
+                    event="response_forecast", role="A", engine_id="card-0",
+                    session_id="session", request_id="request",
+                    wall_t=time.time(), t=1., phase="decode",
+                    remaining_s=.5, valid_for_s=2.,
+                )))
+                async def wait_until_reader_enqueues_second_signal():
+                    for _ in range(100):
+                        if client.signal_callback_queue.qsize() >= 1:
+                            return
+                        await asyncio.sleep(.01)
+                    raise TimeoutError('GPU signal reader did not enqueue the second signal')
+
+                asyncio.run_coroutine_threadsafe(
+                    wait_until_reader_enqueues_second_signal(), client.loop,
+                ).result(2)
+                sent_before = time.monotonic()
+                result = client.submit_scheduler_signal(
+                    trace_id='trace', program_id='session', event='tool.finished',
+                    turn_id=1, tool_call_id=1, tool_names=['exec'],
+                ).result(1)
+                assert result['accepted'] is True
+                assert time.monotonic() - sent_before < .5
+                callback_release_wall = time.time()
+            finally:
+                callback_release.set()
+                server.finish.set()
+            pending.result(timeout=2)
+            assert second_callback.wait(2)
+    assert len(records) == 2
+    assert records[1]['received_unix_s'] <= callback_release_wall
+
+
 def test_expired_queued_forecast_is_not_retimestamped(client_factory):
     with simulator(mode='scheduler_delay') as server, client_factory(server) as client:
         first = client.submit_scheduler_signal(

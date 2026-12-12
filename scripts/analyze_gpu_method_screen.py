@@ -71,6 +71,11 @@ def signal_summary(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
     types: Counter[str] = Counter()
     drop_reasons: Counter[str] = Counter()
     delivery: list[float] = []
+    client_timing: dict[str, list[float]] = {
+        'loop_queue_seconds': [],
+        'program_lock_wait_seconds': [],
+        'http_seconds': [],
+    }
     for row in rows:
         outcome = SIGNAL_EVENTS.get(str(row.get('event')))
         if outcome is None:
@@ -82,6 +87,12 @@ def signal_summary(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
         value = row.get('delivery_seconds')
         if isinstance(value, (int, float)) and math.isfinite(float(value)):
             delivery.append(float(value))
+        timing = row.get('client_timing')
+        if isinstance(timing, dict):
+            for name, values in client_timing.items():
+                value = timing.get(name)
+                if isinstance(value, (int, float)) and math.isfinite(float(value)):
+                    values.append(float(value))
     return {
         'outcomes': dict(sorted(outcomes.items())),
         'types': dict(sorted(types.items())),
@@ -92,6 +103,16 @@ def signal_summary(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
             'p90': percentile(delivery, .90),
             'p99': percentile(delivery, .99),
             'max': max(delivery) if delivery else None,
+        },
+        'client_timing_seconds': {
+            name: {
+                'count': len(values),
+                'p50': percentile(values, .50),
+                'p90': percentile(values, .90),
+                'p99': percentile(values, .99),
+                'max': max(values) if values else None,
+            }
+            for name, values in client_timing.items()
         },
     }
 

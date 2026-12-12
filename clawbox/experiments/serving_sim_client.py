@@ -55,6 +55,14 @@ class ServingSimClient(ModelHTTPTransport):
         self.credential, self.output = credential, output
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self.loop.run_forever, name="serving-sim", daemon=True)
+        self.scheduler_loop = asyncio.new_event_loop()
+        self.scheduler_thread = threading.Thread(
+            target=self.scheduler_loop.run_forever,
+            name="serving-sim-scheduler", daemon=True,
+        )
+        self.callback_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="serving-sim-callback",
+        )
         self.callbacks = {}
         self.requests = {}
         self.cancelled_requests = set()
@@ -63,13 +71,18 @@ class ServingSimClient(ModelHTTPTransport):
         self.model_io = None
         self.scheduler_signal_futures: set[concurrent.futures.Future] = set()
         self.scheduler_signal_futures_lock = threading.Lock()
+        self.signal_log_lock = threading.Lock()
         self.compact_diagnostics = configuration.get('serving_sim_diagnostic_detail') == 'compact'
 
     def __enter__(self):
         self.output.mkdir(parents=True, exist_ok=True)
         self.thread.start()
+        self.scheduler_thread.start()
         try:
             asyncio.run_coroutine_threadsafe(self._start(), self.loop).result(30)
+            asyncio.run_coroutine_threadsafe(
+                self._start_scheduler(), self.scheduler_loop,
+            ).result(30)
         except BaseException:
             self.__exit__(None, None, None)
             raise
@@ -222,6 +235,8 @@ class ServingSimClient(ModelHTTPTransport):
         self.scheduler_revisions: dict[tuple[int, str], int] = {}
         self.scheduler_observed_at: dict[tuple[int, str], float] = {}
         self.scheduler_signal_locks: dict[tuple[int, str], asyncio.Lock] = {}
+        self.signal_callback_queue: asyncio.Queue = asyncio.Queue()
+        self.signal_callback_task = asyncio.create_task(self._signal_callbacks())
         self.signal_ready = [asyncio.Event() for _ in self.bases]
         self.signal_tasks = [
             asyncio.create_task(self._signals(cluster_id))
@@ -236,6 +251,87 @@ class ServingSimClient(ModelHTTPTransport):
             from .model_io_process import ModelIOProcess
             self.model_io = ModelIOProcess(self.configuration, self.credential,
                 self.output / 'model-io', self.bases, self.trace_clusters)
+
+    async def _start_scheduler(self):
+        """Own outbound collaboration HTTP on a loop independent of GPU SSE."""
+        self.scheduler_client = httpx.AsyncClient(
+            trust_env=False,
+            headers={"Authorization": "Bearer " + self.credential}
+            if self.credential else {},
+            timeout=httpx.Timeout(20, read=None),
+            limits=httpx.Limits(
+                max_connections=64, max_keepalive_connections=32,
+                keepalive_expiry=float(self.configuration.get(
+                    'serving_sim_keepalive_expiry_seconds', 2.,
+                )),
+            ),
+        )
+
+    def _write_signal_log(self, record: dict[str, Any]) -> None:
+        encoded = json.dumps(record, separators=(",", ":")) + "\n"
+        with self.signal_log_lock:
+            self.signal_log.write(encoded)
+
+    async def _signal_callbacks(self):
+        """Apply GPU observations in order without blocking either network loop."""
+        try:
+            while True:
+                record, binding, queued_at = await self.signal_callback_queue.get()
+                try:
+                    callback_error = None
+                    callback_queue_seconds = 0.
+                    callback_seconds = 0.
+                    if binding:
+                        session_id, callback = binding
+                        if record.get("session_id") != session_id:
+                            raise RuntimeError("simulator signal session identity mismatch")
+                        if callback is not None:
+                            def invoke():
+                                started = time.monotonic()
+                                error = None
+                                try:
+                                    callback(record)
+                                except Exception as exc:  # re-raised on the owner loop
+                                    error = exc
+                                return started, time.monotonic() - started, error
+
+                            started, callback_seconds, callback_error = await (
+                                asyncio.get_running_loop().run_in_executor(
+                                    self.callback_executor, invoke,
+                                )
+                            )
+                            callback_queue_seconds = max(0., started - queued_at)
+                    record['callback_queue_seconds'] = callback_queue_seconds
+                    record['callback_seconds'] = callback_seconds
+                    log_signal = bool(record.pop("_clawbox_log_signal", True))
+                    suppressed = record.pop(
+                        "_clawbox_queued_observations_suppressed", 0,
+                    )
+                    logged = ({k: record[k] for k in (
+                        'event', 'session_id', 'request_id', 'cluster_id', 'engine_id', 'role', 'source',
+                        'signal_sequence', 't', 'wall_t', 'queued_since', 'est_wait_s', 'layer',
+                        'forecast_protocol', 'phase', 'remaining_s', 'valid_for_s', 'unavailable_reason',
+                        'target', 'output_length_source', 'output_tokens', 'rate_s_per_token',
+                        'adapter_emit_unix_s', 'received_unix_s', 'signal_age_seconds',
+                        'callback_queue_seconds', 'callback_seconds')
+                        if k in record} if self.compact_diagnostics else record)
+                    if log_signal:
+                        if suppressed:
+                            logged["queued_observations_suppressed"] = int(suppressed)
+                        self._write_signal_log(logged)
+                    if callback_error is not None:
+                        raise callback_error
+                finally:
+                    self.signal_callback_queue.task_done()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.error = exc
+            self.diagnostics.write(
+                'signal_callback_failure', error=exception_record(exc),
+            )
+            for task in list(self.requests.values()):
+                task.cancel()
 
     async def _signals(self, cluster_id: int):
         base = self.bases[cluster_id]
@@ -261,33 +357,9 @@ class ServingSimClient(ModelHTTPTransport):
                                       - self.clock_offsets_s[cluster_id]
                                       + self.clock_uncertainties_s[cluster_id]))
                     binding = self.callbacks.get(record.get("request_id"))
-                    callback_started = time.monotonic()
-                    try:
-                        if binding:
-                            session_id, callback = binding
-                            if record.get("session_id") != session_id:
-                                raise RuntimeError("simulator signal session identity mismatch")
-                            if callback is not None:
-                                callback(record)
-                    finally:
-                        record['callback_seconds'] = time.monotonic() - callback_started
-                        log_signal = bool(record.pop("_clawbox_log_signal", True))
-                        suppressed = record.pop(
-                            "_clawbox_queued_observations_suppressed", 0,
-                        )
-                        logged = ({k: record[k] for k in (
-                            'event', 'session_id', 'request_id', 'cluster_id', 'engine_id', 'role', 'source',
-                            'signal_sequence', 't', 'wall_t', 'queued_since', 'est_wait_s', 'layer',
-                            'forecast_protocol', 'phase', 'remaining_s', 'valid_for_s', 'unavailable_reason',
-                            'target', 'output_length_source', 'output_tokens', 'rate_s_per_token',
-                            'adapter_emit_unix_s', 'received_unix_s', 'signal_age_seconds', 'callback_seconds')
-                            if k in record} if self.compact_diagnostics else record)
-                        if log_signal:
-                            if suppressed:
-                                logged["queued_observations_suppressed"] = int(suppressed)
-                            self.signal_log.write(
-                                json.dumps(logged, separators=(",", ":")) + "\n"
-                            )
+                    self.signal_callback_queue.put_nowait((
+                        record, binding, time.monotonic(),
+                    ))
                 if not self.stopping:
                     raise RuntimeError("simulator signal stream disconnected")
         except asyncio.CancelledError:
@@ -442,7 +514,7 @@ class ServingSimClient(ModelHTTPTransport):
                 transport_retry = None
                 http_started = time.monotonic()
                 try:
-                    response = await self.client.post(
+                    response = await self.scheduler_client.post(
                         self.bases[cluster_id] + '/v1/scheduler/signals',
                         json=body, timeout=timeout_s,
                     )
@@ -457,7 +529,7 @@ class ServingSimClient(ModelHTTPTransport):
                         'error': str(exc),
                         'revision': revision,
                     }
-                    response = await self.client.post(
+                    response = await self.scheduler_client.post(
                         self.bases[cluster_id] + '/v1/scheduler/signals',
                         json=body, timeout=timeout_s,
                     )
@@ -508,7 +580,7 @@ class ServingSimClient(ModelHTTPTransport):
                         )
                     else:
                         break
-                    response = await self.client.post(
+                    response = await self.scheduler_client.post(
                         self.bases[cluster_id] + '/v1/scheduler/signals',
                         json=body, timeout=timeout_s,
                     )
@@ -532,10 +604,10 @@ class ServingSimClient(ModelHTTPTransport):
                     record['terminal_revision_resync'] = terminal_revision_resync
                 if transport_retry is not None:
                     record['transport_retry'] = transport_retry
-                self.signal_log.write(json.dumps(record, separators=(',', ':')) + '\n')
+                self._write_signal_log(record)
                 return dict(result, client_timing=client_timing)
 
-        future = asyncio.run_coroutine_threadsafe(publish(), self.loop)
+        future = asyncio.run_coroutine_threadsafe(publish(), self.scheduler_loop)
         with self.scheduler_signal_futures_lock:
             self.scheduler_signal_futures.add(future)
 
@@ -577,11 +649,23 @@ class ServingSimClient(ModelHTTPTransport):
             except asyncio.TimeoutError:
                 for future in pending_signals:
                     future.cancel()
-        tasks = list(self.requests.values())
+        signal_tasks = []
         if hasattr(self, "signal_tasks"):
-            tasks.extend(self.signal_tasks)
+            signal_tasks.extend(self.signal_tasks)
         elif hasattr(self, "signal_task"):
-            tasks.append(self.signal_task)
+            signal_tasks.append(self.signal_task)
+        for task in signal_tasks:
+            task.cancel()
+        await asyncio.gather(*signal_tasks, return_exceptions=True)
+        if hasattr(self, 'signal_callback_queue'):
+            try:
+                await asyncio.wait_for(self.signal_callback_queue.join(), 20.)
+            except asyncio.TimeoutError:
+                pass
+        if hasattr(self, 'signal_callback_task'):
+            self.signal_callback_task.cancel()
+            await asyncio.gather(self.signal_callback_task, return_exceptions=True)
+        tasks = list(self.requests.values())
         if hasattr(self, 'sample_task'):
             tasks.append(self.sample_task)
         for task in tasks:
@@ -597,9 +681,23 @@ class ServingSimClient(ModelHTTPTransport):
         if hasattr(self, 'diagnostics'):
             self.diagnostics.close()
 
+    async def _close_scheduler(self):
+        if hasattr(self, 'scheduler_client'):
+            await self.scheduler_client.aclose()
+
     def __exit__(self, *args):
-        if self.loop.is_running():
-            asyncio.run_coroutine_threadsafe(self._close(), self.loop).result(20)
-            self.loop.call_soon_threadsafe(self.loop.stop)
-            self.thread.join(5)
-        self.loop.close()
+        try:
+            if self.loop.is_running():
+                asyncio.run_coroutine_threadsafe(self._close(), self.loop).result(45)
+                self.loop.call_soon_threadsafe(self.loop.stop)
+                self.thread.join(5)
+        finally:
+            if self.scheduler_loop.is_running():
+                asyncio.run_coroutine_threadsafe(
+                    self._close_scheduler(), self.scheduler_loop,
+                ).result(20)
+                self.scheduler_loop.call_soon_threadsafe(self.scheduler_loop.stop)
+                self.scheduler_thread.join(5)
+            self.callback_executor.shutdown(wait=True, cancel_futures=True)
+            self.loop.close()
+            self.scheduler_loop.close()
