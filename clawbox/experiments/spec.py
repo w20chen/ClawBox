@@ -976,6 +976,10 @@ class PressureControlSpec(StrictFrozenModel):
 class ManagedSnapshotSpec(StrictFrozenModel):
     """Idle snapshot policy; restored pages belong to VM running-memory budgets."""
     library: str = '/usr/local/lib/clawbox/libclawbox-snapshot.so'
+    private_storage: Literal['predictive', 'raw', 'tool_warm'] = 'predictive'
+    tool_warm_seconds: float = Field(default=30., gt=0, allow_inf_nan=False)
+    tool_return_history: bool = False
+    raw_restore_io: Literal['direct', 'buffered'] = 'direct'
     access_sample_every: int = Field(default=8, ge=1)
     access_sample_pages: int = Field(default=4096, ge=1)
     access_max_windows: int = Field(default=1, ge=1, le=64)
@@ -992,6 +996,10 @@ class ManagedSnapshotSpec(StrictFrozenModel):
 
     @model_validator(mode='after')
     def ordered_watermarks(self):
+        if self.tool_return_history and self.private_storage != 'tool_warm':
+            raise ValueError('tool_return_history requires managed_snapshot.private_storage=tool_warm')
+        if self.raw_restore_io == 'buffered' and self.private_storage != 'raw':
+            raise ValueError('buffered restore requires managed_snapshot.private_storage=raw')
         if self.shared_low >= self.shared_high:
             raise ValueError('snapshot shared_low must be below shared_high')
         return self
@@ -1175,6 +1183,7 @@ class SnapshotTimingSpec(StrictFrozenModel):
     admission_mode: Literal['idle_only', 'queued'] = 'idle_only'
     safety_margin_seconds: float = Field(default=.5, ge=0, allow_inf_nan=False)
     minimum_released_seconds: float = Field(default=1., ge=0, allow_inf_nan=False)
+    runtime_respect_prewarm: bool = False
     sample_window: int = Field(default=32, ge=1, le=1024)
     quantile: float = Field(default=.9, gt=0, le=1, allow_inf_nan=False)
     max_concurrent_prewarms: int = Field(default=2, ge=1, le=64)
@@ -1230,6 +1239,9 @@ class PolicySpec(StrictFrozenModel):
 
     @model_validator(mode="after")
     def valid_tuple(self) -> "PolicySpec":
+        if (self.snapshot_timing and self.snapshot_timing.runtime_respect_prewarm
+                and (self.runtime_checkpoint != 'amortized' or self.gpu_prewarm != 'eta')):
+            raise ValueError('runtime_respect_prewarm requires amortized Runtime and ETA prewarm')
         if not self.gpu_response_forecasts and (
                 self.gpu_signals or self.gpu_prewarm == 'eta'
                 or self.runtime_checkpoint == 'amortized'

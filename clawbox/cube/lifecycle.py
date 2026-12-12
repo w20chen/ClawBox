@@ -160,6 +160,8 @@ class CubeSandboxLifecycle:
         self.restore_promotion = restore_promotion
         self._snapshot_next_use_monotonic_s: float | None = None
         self._snapshot_next_use_revision = 0
+        self._tool_paused_at = None
+        self._placement_basis = None
         self._snapshot_next_use_expires_at: float | None = None
         self._snapshot_next_use_lock = Lock()
         self.snapshot_reservation_bytes = snapshot_reservation_bytes
@@ -544,6 +546,21 @@ class CubeSandboxLifecycle:
                 )
                 raise
 
+    @property
+    def uses_tool_warm(self):
+        return (self.role == 'tool'
+                and getattr(self.managed_snapshot_store, 'private_storage', None) == 'tool_warm')
+
+    def _managed_checkpoint_tier(self):
+        if self.uses_tool_warm:
+            with self._snapshot_next_use_lock:
+                warm, self._placement_basis = self.managed_snapshot_store.tool_return_soon(
+                    self._snapshot_next_use_monotonic_s,
+                    self._snapshot_next_use_expires_at, time.monotonic())
+            if warm:
+                return SnapshotTier.WARM
+        return SnapshotTier.COLD
+
     @contextmanager
     def reserve_checkpoint(self, *, tier: SnapshotTier | None = None):
         """Reserve WARM capacity before any member of an idle VM pair pauses.
@@ -638,7 +655,7 @@ class CubeSandboxLifecycle:
             if tier is None:
                 tier = self.default_snapshot_tier
             if self.managed_snapshot_store is not None:
-                tier = SnapshotTier.COLD  # native staging; page placement is independent
+                tier = self._managed_checkpoint_tier()
             if self.snapshot_storage == "warm-only":
                 if tier is SnapshotTier.COLD:
                     raise ValueError("COLD snapshots are disabled by warm-only storage")
@@ -703,7 +720,10 @@ class CubeSandboxLifecycle:
                                 self.configured_memory_bytes
                                 or self.snapshot_reservation_bytes
                             )
-                            if key not in self._pending_snapshot_keys:
+                            if self.uses_tool_warm:
+                                # No tier copies or peer evictions on the pause path.
+                                self.snapshot_pool.reserve_without_spill(key, self.snapshot_reservation_bytes)
+                            elif key not in self._pending_snapshot_keys:
                                 self.snapshot_pool.reserve_for_admission(
                                     key, self.snapshot_reservation_bytes,
                                     timeout_s=0 if predecessor is not None or self.default_snapshot_tier is not None else 120,
@@ -715,6 +735,8 @@ class CubeSandboxLifecycle:
                         except WarmCapacityError:
                             if self.snapshot_storage == "warm-only":
                                 raise
+                            if self.uses_tool_warm:
+                                self._placement_basis = 'capacity'
                             tier = SnapshotTier.COLD
                     root = (self.warm_snapshot_root if tier is SnapshotTier.WARM
                             else self.cold_snapshot_root)
@@ -767,6 +789,8 @@ class CubeSandboxLifecycle:
                         manifest, key=key, parent=lineage_parent, tier=tier,
                     )
                     manifest = self._commit_managed_snapshot(manifest, path)
+                    if self.uses_tool_warm:
+                        manifest['placement_basis'] = self._placement_basis
                     if self.snapshot_compression == "zstd-page":
                         from .snapshot_compression import (
                             apply_compression_accounting,
@@ -850,6 +874,8 @@ class CubeSandboxLifecycle:
                     # Native pause destroys the VM and returns its pooled
                     # cgroup. Settle accounting without migrating a reused leaf.
                     self.numa_borrower.checkpoint_destroyed(self.sandbox_id)
+                if self.uses_tool_warm:
+                    self._tool_paused_at = time.monotonic()
                 return self._record("checkpoint", before, self._state,
                                     started_wall, started_mono,
                                     host_memory_before=host_memory_before,
@@ -1947,6 +1973,10 @@ class CubeSandboxLifecycle:
                     self._snapshot_tier = None
                 self._tier = SnapshotTier.LOCAL
                 self._state = SandboxState.RUNNING
+                if self.uses_tool_warm and self._tool_paused_at is not None:
+                    with self.managed_snapshot_store.lock:
+                        self.managed_snapshot_store.tool_gaps.append(started_mono - self._tool_paused_at)
+                    self._tool_paused_at = None
                 # Native success makes the target hardlinks authoritative. Drop
                 # source names only now; target/successor inode references remain.
                 self._release_peer_retired_warm_paths()

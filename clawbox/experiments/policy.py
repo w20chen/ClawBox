@@ -537,6 +537,13 @@ class PolicyCoordinator:
             result["should_prewarm"] = due and not wait.gpu_prewarm_complete
             result["prewarm_trigger"] = "response_forecast" if due else None
             pair_remaining = self._pair_response_remaining(state, now)
+            if getattr(state.lifecycle, 'uses_tool_warm', False):
+                # Protection from eviction does not erase the storage deadline.
+                # Estimate the next restore dispatch, including the pair's queue.
+                times = [self._gpu_response_remaining(w, now) for w in state.model_waits.values()]
+                if times and None not in times:
+                    lead = self._snapshot_budget(state, reclaim=True)['lead_seconds']
+                    pair_remaining = max(0., min(times) - lead)
             next_use_deadline = now + pair_remaining if pair_remaining is not None else None
             expires_at = min(
                 (w.gpu_response_observed_monotonic_s + w.gpu_response_valid_for_s
@@ -2129,9 +2136,18 @@ class PolicyCoordinator:
                        for op in ('checkpoint', 'restore', 'ready'))
             config = self.policy.snapshot_timing
             threshold = cost + config.safety_margin_seconds + config.minimum_released_seconds
+            if config.runtime_respect_prewarm:
+                # Tool is already paused. Price only the additional checkpoint,
+                # but use the same pair preparation lead as the ETA dispatcher.
+                lead = self._snapshot_budget(state, reclaim=True)['lead_seconds']
+                checkpoint = self.snapshot_costs.estimate(key, 'checkpoint')[0]
+                threshold = checkpoint + lead + config.minimum_released_seconds
+                decision.update(restore_lead_seconds=lead)
             decision.update(remaining_seconds=remaining, threshold_seconds=threshold)
             if remaining is None:
                 decision['reason'] = 'forecast_unavailable'
+                if config.runtime_respect_prewarm:
+                    decision['checkpoint'] = False
             elif remaining <= threshold:
                 decision.update(checkpoint=False, reason='insufficient_residency_window')
         return decision

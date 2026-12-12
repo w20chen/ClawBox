@@ -30,14 +30,18 @@ def probe(spec, artifact_root, node=None):
         with (artifact_root/'store-events.jsonl').open('a') as stream:
             stream.write(json.dumps(event)+'\n')
     store = SnapshotStore.for_experiment(spec.resources, artifact_root, probe_id, pool=pool, emit=emit)
+    buffered = spec.resources.managed_snapshot.raw_restore_io == 'buffered'
     domain = _native_probe_domain(spec, node)
     failure = None
     try:
         store.start()
         for role, sandbox in (('tool', spec.sandbox), ('runtime', spec.runtime)):
+            store.private_storage = spec.resources.managed_snapshot.private_storage
             vm = CubeSandboxLifecycle(client, template=sandbox.template, node_name=spec.resources.target_node,
                 ownership=Ownership(probe_id, 'qualification', probe_id, spec.experiment_id, role, 'unified'),
                 role=role, cold_snapshot_root=spec.resources.cold_snapshot_root,
+                warm_snapshot_root=spec.resources.warm_snapshot_root,
+                snapshot_reservation_bytes=(sandbox.memory_mib + 256)*1024**2,
                 snapshot_pool=pool, managed_snapshot_store=store,
                 snapshot_home_node=spec.resources.local_numa_node,
                 snapshot_hot_prefetch_bytes=spec.resources.managed_snapshot.hot_prefetch_mib*1024**2,
@@ -120,7 +124,9 @@ time.sleep(600)
             if not set(raw_sources) <= mapped_sources:
                 raise RuntimeError('raw private increments did not enter the native pager')
             raw_cached_after = sum(file_resident_bytes(source) for source in raw_sources)
-            if raw_cached_after:
+            if buffered and not raw_cached_after:
+                raise RuntimeError('buffered raw restore did not populate page cache; check snapshot library')
+            if not buffered and raw_cached_after:
                 raise RuntimeError(
                     f'raw COLD restore populated {raw_cached_after} page-cache bytes')
             raw_io_proofs.append(dict(
@@ -133,6 +139,8 @@ time.sleep(600)
                 shared_bytes=store.used, tier='ssd_raw', private_restore_verified=True))
             expected = digest('USR2')
 
+            # Independently exercise all relocation primitives even in a raw-only arm.
+            store.private_storage = 'predictive'
             for generation, tier in enumerate(
                     ('shared_raw', 'shared_compressed', 'local_compressed', 'ssd'), 2):
                 # Qualification deliberately exercises managed encoding and all
@@ -199,6 +207,19 @@ time.sleep(600)
                 proofs.append(dict(role=role, generation=generation, digest=actual,
                     shared_bytes=store.used, tier=tier, private_restore_verified=True))
                 expected = digest('USR2')
+            if spec.resources.managed_snapshot.private_storage == 'tool_warm':
+                store.private_storage = 'tool_warm'
+                now = time.monotonic()
+                vm.set_snapshot_next_use(now, revision=6, expires_at=now + 30)
+                vm.checkpoint_and_evict()
+                target = 'warm' if role == 'tool' else 'cold'
+                if vm._snapshot_tier.value != target:
+                    raise RuntimeError(f'{role} expected raw {target} placement')
+                vm.restore()
+                if digest('USR1') != expected:
+                    raise RuntimeError(f'{role} raw {target} restore RAM digest mismatch')
+                proofs.append(dict(role=role, generation=6, digest=expected,
+                    shared_bytes=pool.committed_bytes, tier=target+'_raw', private_restore_verified=True))
             vm.close()
     except BaseException as exc:
         failure = exc
@@ -229,7 +250,8 @@ time.sleep(600)
         cold_relocation_verified=failure is None,
         direct_cold_checkpoint_verified=direct_io_verified,
         cold_direct_io_verified=direct_io_verified,
-        raw_cold_direct_io_verified=failure is None,
+        raw_cold_direct_io_verified=failure is None and not buffered,
+        raw_buffered_restore_verified=failure is None and buffered,
         private_restore_verified=failure is None, original_template_path_verified=failure is None,
         raw_io_proofs=raw_io_proofs, cold_io_proofs=cold_io_proofs, proofs=proofs,
         failure=str(failure) if failure else None)

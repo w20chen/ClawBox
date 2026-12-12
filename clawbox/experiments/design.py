@@ -193,6 +193,10 @@ def lower_arm(design, name, m):
     x['placement_policy'] = m['placement']['policy']
     a, rt, pl, idle, shared, ck = (m[key] for key in DIMENSIONS)
     snapshots = idle['policy'] != 'off'
+    if (r['managed_snapshot']['private_storage'] == 'tool_warm'
+            and (not snapshots or ck['storage'] != 'tiered'
+                 or m['restore']['prewarm'] != 'eta' or not m['restore']['timing'])):
+        raise ValueError(f'{name}: tool_warm requires tiered snapshots and timed ETA prewarm')
     coordination = m['coordination']
     os_deployment = m['deployment']['mode'] == 'os-default'
     if m['restore']['prewarm'] == 'eta' and not snapshots:

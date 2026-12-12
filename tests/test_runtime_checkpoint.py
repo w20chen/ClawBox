@@ -93,6 +93,19 @@ def test_expired_forecast_does_not_prevent_runtime_reclaim():
     assert c._sessions['session'].runtime_lifecycle.pauses == 1
 
 
+@pytest.mark.parametrize('remaining,expected', [(None, False), (8, False), (20, True)])
+def test_runtime_can_require_a_window_before_pair_preparation(remaining, expected):
+    c = setup('amortized')
+    timing = c.policy.snapshot_timing.model_copy(update={'runtime_respect_prewarm': True})
+    c.policy = c.policy.model_copy(update={'gpu_prewarm': 'eta', 'snapshot_timing': timing})
+    for role in ('tool', 'runtime'):
+        c.snapshot_costs.observe(c.snapshot_cost_key('session', role), 'queue', 3.)
+    signal(c, remaining_s=remaining)
+    decision = c._runtime_checkpoint_decision_locked(c._sessions['session'])
+    assert decision['checkpoint'] is expected
+    assert decision['threshold_seconds'] == 10.5
+
+
 def test_profiling_preserves_explicit_pair_checkpoint():
     c = setup('amortized')
     signal(c, remaining_s=1)

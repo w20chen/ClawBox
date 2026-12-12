@@ -270,6 +270,9 @@ class SnapshotStore:
             restore_rate=settings.ssd_restore_mib_per_second*1024**2,
             metrics_interval=settings.metrics_interval_seconds,
             placement_interval=settings.placement_interval_seconds)
+        result.private_storage = settings.private_storage
+        result.tool_warm_seconds = settings.tool_warm_seconds
+        result.tool_return_history = settings.tool_return_history
         result.attach_tracker(resources.cubelet_storage_root, settings.access_sample_every,
                               settings.access_sample_pages, settings.access_max_windows,
                               settings.access_window_seconds)
@@ -281,6 +284,9 @@ class SnapshotStore:
                  reclaim_rate=1024*1024**2, restore_rate=512*1024**2, metrics_interval=5.,
                  placement_interval=1.):
         self.native = NativeStore(library)
+        self.private_storage = 'predictive'
+        self.tool_return_history = False
+        self.tool_gaps = deque(maxlen=32)
         self.root, self.shared, self.cold = map(Path, (root, shared_root, cold_root))
         self.registry = self.root/'objects'
         self.local_roots = {int(n): Path(p) for n, p in (local_roots or {}).items()}
@@ -389,6 +395,19 @@ class SnapshotStore:
                 if record is not None and token is not None:
                     self._lineage_pins.setdefault(token, set()).add(key)
                 return record
+
+    def tool_return_soon(self, deadline, expiry, now):
+        if deadline is not None and expiry is not None and now < expiry:
+            return deadline - now <= self.tool_warm_seconds, 'forecast'
+        if self.tool_return_history:
+            with self.lock:
+                gaps = list(self.tool_gaps)
+            # Estimate the probability of a near return from recent Tool
+            # restores only. Do not assume reuse before observing it.
+            if len(gaps) >= 4:
+                near = sum(gap <= self.tool_warm_seconds for gap in gaps)
+                return 2 * near > len(gaps), 'tool_history'
+        return False, 'unknown'
 
     def _cost(self, stored, data):
         with self.lock:
@@ -718,6 +737,8 @@ class SnapshotStore:
             remaining = None if deadline is None else deadline-submitted
             if deadline is None:
                 reason = 'next_use_unknown'
+            elif self.private_storage != 'predictive':
+                reason = 'raw_only'
             elif expiry is not None and expiry <= submitted:
                 reason = 'next_use_stale'
             elif remaining < estimate:

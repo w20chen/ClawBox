@@ -310,7 +310,13 @@ void *cb_store_open_raw(const char *source) {
     struct object *o=calloc(1,sizeof(*o));struct stat st;
     if(!o){fail("raw snapshot open allocation failed");return NULL;}
     o->source=-1;
+#ifdef CB_BUFFERED_RAW_RESTORE
+    /* Matched control: only the private raw demand reader uses the page cache. */
+    o->source=open(source,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+    if(o->source<0){fail("open raw snapshot %s: %s",source,strerror(errno));goto error;}
+#else
     o->source=tier_fd(source,O_RDONLY);if(o->source<0)goto error;
+#endif
     if(fstat(o->source,&st)||!S_ISREG(st.st_mode)||st.st_size<=0
         ||st.st_size%CB_STORE_ALIGN||(uint64_t)st.st_size>(1ULL<<40)) {
         fail("raw snapshot must be a nonempty 4 KiB aligned regular file");goto error;

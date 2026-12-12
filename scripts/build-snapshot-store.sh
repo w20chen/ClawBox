@@ -2,8 +2,14 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 OUTPUT=${1:-/usr/local/lib/clawbox}
+flags=()
+case "${2:-direct}" in
+  direct) ;;
+  buffered) flags+=(-DCB_BUFFERED_RAW_RESTORE) ;;
+  *) echo 'expected direct or buffered' >&2; exit 2 ;;
+esac
 mkdir -p "$OUTPUT"
-gcc -O2 -g -std=gnu11 -Wall -Wextra -Werror -fPIC -shared \
+gcc -O2 -g -std=gnu11 -Wall -Wextra -Werror -fPIC -shared "${flags[@]}" \
   "$ROOT/native/snapshot_store.c" -pthread -Wl,-l:libzstd.so.1 -Wl,-l:libnuma.so.1 \
   -o "$OUTPUT/libclawbox-snapshot.so"
 gcc -O2 -g -std=gnu11 -Wall -Wextra -Werror -DCB_STORE_MAIN \

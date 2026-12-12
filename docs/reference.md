@@ -567,6 +567,10 @@ Under `environment.resources.managed_snapshot`:
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `library` | `/usr/local/lib/clawbox/libclawbox-snapshot.so` | Native codec and per-VM private missing-page handler |
+| `private_storage` | `predictive` | Forecast-gated background encoding. `raw` keeps raw SSD increments. `tool_warm` places eligible raw Tool increments directly on shared tmpfs, falling back to SSD without spilling peers. Requires tiered snapshots, GPU forecasts and ETA prewarm with timing. Both raw modes bypass background encoding. |
+| `tool_warm_seconds` | 30 seconds | Positive maximum estimated wait until restore dispatch for `tool_warm`. Uses earliest fresh response minus pair preparation lead, including queue time. Missing or expired forecasts use SSD by default. |
+| `tool_return_history` | `false` | Only for `tool_warm`. When no valid forecast exists, use the last 32 observed Tool pause-to-restore gaps in this run. Require at least four observations and a strict majority within `tool_warm_seconds` to request WARM. Outstanding pauses are absent from this estimate. |
+| `raw_restore_io` | `direct` | `buffered` requires `private_storage: raw` and a separate library built with `bash scripts/build-snapshot-store.sh OUTPUT_DIR buffered`. Only raw private restore reads use Linux page cache. Direct is the default build. |
 | `access_max_windows` | 1 | Maximum background Tool observation tasks across the run, integer 1-64. At capacity, execute without sampling, record `snapshot_tool_access_skipped`, and retry sampling at the next window. Bounds physical tracking work and contention; coverage is partial. Requires qualification and a new run ID; no image rebuild or retraining. |
 | `access_window_seconds` | 0.1 | Maximum observation duration after arming, in seconds, > 0 and <= 10. Release the slot at Tool completion or this deadline. Long calls are sampled for a bounded interval; late arming is discarded. Requires qualification and a new run ID, no host apply, image rebuild or retraining. |
 | `metrics_interval_seconds` | 5 | Positive interval in seconds between backing-residency observations. Reports allocated and cached bytes and active-reader retention; larger values reduce monitoring work. Requires a new run ID; no host apply, image rebuild or retraining. |
@@ -582,14 +586,17 @@ Under `environment.resources.managed_snapshot`:
 
 `snapshot_compression` is `block-zstd`: independent checksummed 64 KiB Zstd-1
 blocks, raw blocks when compression saves no space, and explicit zero blocks.
-Original templates are never converted. Disk-backed private objects require
-aligned `O_DIRECT` for packing, copying and restore; tmpfs tiers use ordinary
+Changes to these storage controls require qualification and a new run ID.
+No host apply, template rebuild or retraining is needed on a configured tiered
+host. Original templates are never converted. Except for the explicit buffered
+control, disk-backed private objects require aligned `O_DIRECT` for packing,
+copying and restore. The tmpfs tiers use ordinary
 memory-file I/O. After durable SSD publication the controller additionally issues
 targeted `POSIX_FADV_DONTNEED`, without changing global cache limits. Qualification
 checks COLD residency with `mincore` before and after restore. Native restore writes
 private anonymous VM pages charged to compute-node running memory.
 
-Checkpoint completes at durable native-lineage publication. Managed block encoding
+With `predictive`, checkpoint completes at durable native-lineage publication. Managed block encoding
 uses one background worker only when a fresh next-use forecast leaves enough time
 for the initial 180-second service estimate or the recent successful p90, and the
 worker is idle. Unknown, stale, near-use and busy cases record
@@ -1235,6 +1242,7 @@ one already in progress.
 | `initial_checkpoint_seconds` | required, positive seconds | Per-VM bootstrap checkpoint budget; not a measured value. |
 | `initial_restore_seconds` | required, positive seconds | Per-VM bootstrap restore budget; include expected readiness work until samples are available. |
 | `initial_queue_seconds` | 0 seconds | Per-VM bootstrap admission wait; nonnegative. |
+| `runtime_respect_prewarm` | `false` | Requires `amortized` and ETA prewarm. After Tool pause, retain Runtime unless a fresh forecast exceeds Runtime checkpoint time plus the pair's restore lead (queue, restore, readiness, margin) plus minimum released seconds. Requalify and use a new run ID. No host apply, image rebuild or retraining. |
 | `admission_mode` | `idle_only` | `idle_only` defers preparation while the compute domain has admission waiters. `queued` allows due forecasts to enter the ordinary restore queue before model demand; memory is charged only at admission, while prewarm concurrency and speculative memory budgets cover the queued preparation. Existing admission order, pressure relief and memory checks still apply. Earlier speculation can delay later demand; this is an experimental scheduling choice, not a demonstrated throughput benefit. A response reuses committed work; session/arm shutdown cancels a pending memory admission. Requires a new run ID and qualification; no host apply, image rebuild or retraining. |
 | `safety_margin_seconds` | 0.5 seconds | Nonnegative pair-level prediction margin. |
 | `minimum_released_seconds` | 1 second | Minimum estimated interval after subtracting checkpoint, restore/readiness and margin. Admission queue time affects the restore lead separately. |

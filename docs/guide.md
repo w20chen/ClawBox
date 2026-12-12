@@ -889,8 +889,8 @@ can also reclaim eligible snapshot storage before committing its reservation.
 
 The VM restores selected hot ranges before execution and handles other misses in
 native code. Restored pages use local running-memory budgets. There is no Python
-page service or shared decoded-page cache. Private COLD objects use aligned
-`O_DIRECT` I/O; original templates and ordinary files retain Linux page-cache
+page service or shared decoded-page cache. By default, private COLD objects use aligned
+`O_DIRECT` I/O. Original templates and ordinary files retain Linux page-cache
 sharing. The store adds idle compression, explicit placement and capacity lending;
 performance benefits still require measurement.
 
@@ -923,7 +923,39 @@ only for planned pages present in the bounded address sample, with unobserved
 pages reported separately. These fields support comparison between Tool
 categories without treating partial sampling as whole-VM accuracy.
 
-Edit `environment.resources.managed_snapshot`:
+For a storage ablation, keep the workload, memory budgets and hot-page hints
+fixed. Build two private libraries under distinct absolute directories on the
+experiment host. Leave the installed library unchanged.
+
+```bash
+bash scripts/build-snapshot-store.sh "$PWD/build/direct" direct
+bash scripts/build-snapshot-store.sh "$PWD/build/buffered" buffered
+```
+
+In `environment.resources.managed_snapshot`, select `private_storage: raw`,
+`raw_restore_io: direct` and the absolute path to the direct build's
+`libclawbox-snapshot.so` as `library`. For the cache control, switch
+`raw_restore_io` and the library directory to `buffered`. This changes only raw
+private reads. Checkpoint publication still discards the written file's cache.
+Qualification verifies the observed behavior using real restores.
+
+For the placement comparison, return to the direct library and direct reads,
+set `private_storage: tool_warm` and enable timed ETA prewarming. A Tool with a
+fresh forecast of restore dispatch within `tool_warm_seconds` (default 30)
+can write its increment straight to the shared tmpfs. A failed free-space
+reservation or a distant return selects SSD. Missing forecasts use SSD by
+default. With `tool_return_history: true`, the controller can also learn from
+recent Tool restores when forecasts arrive too late. Check `placement_basis`
+in the checkpoint's snapshot metrics for the decision source. Runtime
+increments stay on SSD. Check `sandbox_paused.lifecycle_timing.tier_to` and
+the pool's committed bytes for native WARM placement. The encoder's
+`snapshot_storage_usage` excludes raw files. Restored private pages still
+consume VM memory. To test the Runtime decision separately, enable
+`mechanisms.restore.timing.runtime_respect_prewarm` with amortized Runtime.
+Qualify each configuration and use a fresh run ID. With an existing tiered
+host, these changes need no host apply, template rebuild or retraining.
+
+For the default policy, edit `environment.resources.managed_snapshot`.
 
 ```yaml
 library: /usr/local/lib/clawbox/libclawbox-snapshot.so

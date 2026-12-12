@@ -876,6 +876,54 @@ def test_lifecycle_preserves_id_across_pause_restore_and_executor(tmp_path) -> N
     assert sandbox_id not in _Sandbox.items
 
 
+@pytest.mark.parametrize('role,remaining,ttl,capacity,expected', [
+    ('tool', 10, 2, 65536, SnapshotTier.WARM),
+    ('tool', 60, 2, 65536, SnapshotTier.COLD),
+    ('tool', 1, -1, 65536, SnapshotTier.COLD),
+    ('tool', 1, 2, 4096, SnapshotTier.COLD),
+    ('runtime', 1, 2, 65536, SnapshotTier.COLD),
+])
+def test_direct_tool_placement(tmp_path, role, remaining, ttl, capacity, expected):
+    from clawbox.cube.managed_snapshot import SnapshotStore
+    _Sandbox.items = {}
+    pool = WarmSnapshotPool(capacity)
+    store = SimpleNamespace(private_storage='tool_warm', tool_warm_seconds=30, used=0,
+                            tool_gaps=[], tool_return_history=False, lock=threading.RLock(),
+                            register_lineage_async=lambda *a, **kw: False,
+                            update_next_use=lambda *a, **kw: None,
+                            release_owner=lambda *a: None, check=lambda: None)
+    store.tool_return_soon = lambda *args: SnapshotStore.tool_return_soon(store, *args)
+    vm = CubeSandboxLifecycle(CubeSandboxClient(sandbox_class=_Sandbox),
+        template='tpl', node_name='node-a', ownership=_owner(), role=role,
+        warm_snapshot_root=str(tmp_path/'warm'), cold_snapshot_root=str(tmp_path/'cold'),
+        managed_snapshot_store=store, snapshot_pool=pool, snapshot_reservation_bytes=8192)
+    vm.start()
+    now = time.monotonic()
+    vm.set_snapshot_next_use(now + remaining, revision=1, expires_at=now + ttl)
+    with vm.reserve_checkpoint():
+        vm.checkpoint_and_evict()
+    assert vm.tier is expected
+    vm.restore()
+    assert bool(pool.committed_bytes) == (expected is SnapshotTier.WARM)
+    vm.close()
+    assert pool.reserved_bytes == pool.committed_bytes == 0
+
+
+def test_tool_return_history_replaces_only_missing_or_expired_deadlines():
+    from clawbox.cube.managed_snapshot import SnapshotStore
+    store = SimpleNamespace(tool_gaps=[1, 2, 3], tool_warm_seconds=30,
+                            tool_return_history=True, lock=threading.RLock())
+    def pick(deadline=None, expiry=None):
+        return SnapshotStore.tool_return_soon(store, deadline, expiry, now=10)
+    assert pick() == (False, 'unknown')
+    store.tool_gaps.append(80)
+    assert pick() == (True, 'tool_history')
+    assert pick(110, 9) == (True, 'tool_history')
+    assert pick(110, 11) == (False, 'forecast')
+    store.tool_gaps[:] = [1, 2, 40, 50]
+    assert pick() == (False, 'tool_history')
+
+
 @pytest.mark.parametrize('accepted', [True, False])
 def test_managed_checkpoint_reports_whether_encoding_was_accepted(tmp_path, accepted) -> None:
     _Sandbox.items = {}
