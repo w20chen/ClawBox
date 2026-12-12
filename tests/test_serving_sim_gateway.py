@@ -280,7 +280,12 @@ def test_scheduler_signal_submission_does_not_block_producer(client_factory):
             turn_id=1, tool_call_id=1,
         )
         assert time.monotonic() - started < .1
-        assert future.result(2)['accepted'] is True
+        result = future.result(2)
+        assert result['accepted'] is True
+        timing = result['client_timing']
+        assert timing['loop_queue_seconds'] >= 0
+        assert timing['program_lock_wait_seconds'] >= 0
+        assert timing['http_seconds'] >= .2
 
 
 def test_expired_queued_forecast_is_not_retimestamped(client_factory):
@@ -297,6 +302,8 @@ def test_expired_queued_forecast_is_not_retimestamped(client_factory):
         result = stale.result(2)
         assert result['accepted'] is False
         assert result['reason'] == 'expired_before_send'
+        assert result['client_timing']['program_lock_wait_seconds'] >= .2
+        assert result['client_timing']['http_seconds'] == 0
     assert [row['event'] for row in server.scheduler_signals] == ['tool.finished']
 
 

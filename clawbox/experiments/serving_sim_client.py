@@ -397,18 +397,27 @@ class ServingSimClient(ModelHTTPTransport):
     ) -> concurrent.futures.Future:
         """Queue one ordered CPU-to-GPU event without blocking its producer."""
         self.check()
+        submitted_monotonic = time.monotonic()
         cluster_id = self.trace_clusters.get(trace_id)
         if cluster_id is None:
             raise RuntimeError(f'serving_sim trace has no cluster assignment: {trace_id}')
         clock = self.infos[cluster_id]['clock']
         observed_at = self.clock_virtual_lower_bounds_s[cluster_id] + max(
-            0., time.monotonic()-self.clock_monotonic_anchors_s[cluster_id],
+            0., submitted_monotonic-self.clock_monotonic_anchors_s[cluster_id],
         ) * float(clock['k'])
 
         async def publish():
+            coroutine_started = time.monotonic()
             key = (cluster_id, program_id)
             lock = self.scheduler_signal_locks.setdefault(key, asyncio.Lock())
+            lock_started = time.monotonic()
             async with lock:
+                lock_acquired = time.monotonic()
+                client_timing = dict(
+                    loop_queue_seconds=coroutine_started-submitted_monotonic,
+                    program_lock_wait_seconds=lock_acquired-lock_started,
+                    http_seconds=0.,
+                )
                 current = self.clock_virtual_lower_bounds_s[cluster_id] + max(
                     0., time.monotonic()-self.clock_monotonic_anchors_s[cluster_id],
                 ) * float(clock['k'])
@@ -416,7 +425,8 @@ class ServingSimClient(ModelHTTPTransport):
                         and current >= observed_at + valid_for_s):
                     return dict(accepted=False, program_id=program_id, revision=None,
                                 reason='expired_before_send', observed_at=observed_at,
-                                expired_at=observed_at + valid_for_s)
+                                expired_at=observed_at + valid_for_s,
+                                client_timing=client_timing)
                 revision = self.scheduler_revisions.get(key, 0) + 1
                 body: dict[str, Any] = dict(
                     protocol=1, event=event, program_id=program_id,
@@ -430,6 +440,7 @@ class ServingSimClient(ModelHTTPTransport):
                     if value is not None:
                         body[name] = value
                 transport_retry = None
+                http_started = time.monotonic()
                 try:
                     response = await self.client.post(
                         self.bases[cluster_id] + '/v1/scheduler/signals',
@@ -501,6 +512,7 @@ class ServingSimClient(ModelHTTPTransport):
                         self.bases[cluster_id] + '/v1/scheduler/signals',
                         json=body, timeout=timeout_s,
                     )
+                client_timing['http_seconds'] = time.monotonic() - http_started
                 response.raise_for_status()
                 result = response.json()
                 if (result.get('accepted') is not True
@@ -512,6 +524,7 @@ class ServingSimClient(ModelHTTPTransport):
                 record = dict(
                     event='scheduler_signal_sent', cluster_id=cluster_id,
                     body=body, acknowledgement=result, sent_unix_s=time.time(),
+                    client_timing=client_timing,
                 )
                 if terminal_clock_fallback is not None:
                     record['terminal_clock_fallback'] = terminal_clock_fallback
@@ -520,7 +533,7 @@ class ServingSimClient(ModelHTTPTransport):
                 if transport_retry is not None:
                     record['transport_retry'] = transport_retry
                 self.signal_log.write(json.dumps(record, separators=(',', ':')) + '\n')
-                return result
+                return dict(result, client_timing=client_timing)
 
         future = asyncio.run_coroutine_threadsafe(publish(), self.loop)
         with self.scheduler_signal_futures_lock:

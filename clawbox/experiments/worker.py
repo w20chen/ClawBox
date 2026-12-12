@@ -4387,6 +4387,8 @@ class ExperimentWorker:
                         'session_id': session_id, 'signal': event,
                         'revision': delivery.get('revision'),
                         'delivery_seconds': time.monotonic() - queued_at,
+                        **({'client_timing': delivery['client_timing']}
+                           if isinstance(delivery.get('client_timing'), dict) else {}),
                         **({'reason': delivery.get('reason')} if not accepted else {}),
                         **{name: value for name, value in fields.items()
                            if name in {'turn_id', 'tool_call_id', 'tool_names',
