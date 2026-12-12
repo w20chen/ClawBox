@@ -314,7 +314,6 @@ class Service:
         self.clock = PacedClock(v0, k, time.monotonic(), *(warmup or (None, None)))
         from serving_sim.policies.collaboration import CollaborationPolicy
         self.collaboration = CollaborationPolicy(self.sim, cfg['collaboration'])
-        self.sim.collaboration = self.collaboration
         from serving_sim.signals.scheduler_signals import SchedulerSignalStore
         self.scheduler_signals = SchedulerSignalStore()
         self.epoch0 = time.time()
@@ -348,7 +347,7 @@ class Service:
         result = self.scheduler_signals.observe(body, now)
         if not result['duplicate']:
             event = dict(body)
-            self.sim.push(now, 'call', lambda: self.collaboration.observe(event, now))
+            self.sim.push(now, 'call', lambda: self.collaboration.observe(event))
             self.wake.set()
         if result.get('terminal') and not result['duplicate']:
             program = result['program_id']
@@ -363,7 +362,6 @@ class Service:
         if program in self.released_programs:
             return
         self.released_programs.add(program)
-        self.collaboration.release(program)
         self.sim.front.release(program, completed, last_step)
 
     async def drive(self) -> None:
@@ -606,7 +604,6 @@ def create_app(out: Path, topology: str | dict, trace_catalog: Path, *, v0: floa
                scheduling_policy: str = 'native', continuum_profile: Path | None = None,
                collaboration_policy: str = 'off', collaboration_forecast_horizon_s: float = 120.,
                collaboration_event_grace_s: float = 5., collaboration_late_grace_s: float = 2.,
-               collaboration_short_output_tokens: int = 128,
                cpu_refill_mode: str = 'off', cpu_refill_feedback_interval_seconds: float = 1.,
                cpu_refill_activation_floor_utilization: float = 0.,
                cpu_refill_enter_utilization: float = .90, cpu_refill_exit_utilization: float = .95,
@@ -640,8 +637,7 @@ def create_app(out: Path, topology: str | dict, trace_catalog: Path, *, v0: floa
         configure_collaboration(cfg, collaboration_policy,
                                 forecast_horizon_s=collaboration_forecast_horizon_s,
                                 event_grace_s=collaboration_event_grace_s,
-                                late_grace_s=collaboration_late_grace_s,
-                                short_output_tokens=collaboration_short_output_tokens)
+                                late_grace_s=collaboration_late_grace_s)
         from serving_sim.engine.cpu_refill import configuration as cpu_refill_configuration
         cfg['cpu_refill'] = cpu_refill_configuration(
             mode=cpu_refill_mode,

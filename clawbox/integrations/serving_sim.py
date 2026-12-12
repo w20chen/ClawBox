@@ -81,15 +81,11 @@ def main(argv=None):
     parser.add_argument('--topology', default='8A')
     parser.add_argument('--scheduling-policy', choices=['native', 'continuum', 'thunderagent'],
                         default='native', help='GPU scheduling arm (default: native)')
-    parser.add_argument('--collaboration-policy',
-                        choices=['off', 'events', 'events-priority', 'prediction',
-                                 'prediction-priority', 'joint', 'joint-priority', 'joint-sjf',
-                                 'joint-kv'],
+    parser.add_argument('--collaboration-policy', choices=['off', 'joint-kv'],
                         default='off', help='CPU-to-GPU collaboration overlay (default: off)')
     parser.add_argument('--collaboration-forecast-horizon-seconds', type=float, default=120.)
     parser.add_argument('--collaboration-event-grace-seconds', type=float, default=5.)
     parser.add_argument('--collaboration-late-grace-seconds', type=float, default=2.)
-    parser.add_argument('--collaboration-short-output-tokens', type=int, default=128)
     speed = parser.add_mutually_exclusive_group()
     speed.add_argument('--decode-time-scale', type=float,
                        help='positive finite decode-time multiplier; non-physical, default: calibrated timing')
@@ -120,6 +116,11 @@ def main(argv=None):
                     raise ValueError(f'--{name.replace("_", "-")} applies to serve only')
                 if not math.isfinite(value) or value <= 0:
                     raise ValueError(f'{name} must be positive and finite')
+        if args.collaboration_policy == 'joint-kv':
+            if args.command != 'serve':
+                raise ValueError('--collaboration-policy applies to serve only')
+            if args.scheduling_policy == 'native':
+                raise ValueError('joint-kv requires --scheduling-policy thunderagent or continuum')
         require_host()
         if (not all(math.isfinite(v) and v > 0 for v in (args.forecast_interval_seconds,
                 args.forecast_window_seconds, args.forecast_validity_seconds))
@@ -198,7 +199,6 @@ def main(argv=None):
                              collaboration_forecast_horizon_s=args.collaboration_forecast_horizon_seconds,
                              collaboration_event_grace_s=args.collaboration_event_grace_seconds,
                              collaboration_late_grace_s=args.collaboration_late_grace_seconds,
-                             collaboration_short_output_tokens=args.collaboration_short_output_tokens,
                              continuum_profile=(bundled_continuum_profile()
                                                 if args.scheduling_policy == 'continuum' else None),
                              api_keys=[key] if key else None)

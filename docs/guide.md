@@ -435,7 +435,7 @@ For a CPU-to-GPU collaboration experiment, leave `endpoint: null` and set
 `gpu_scheduler_bridge: true`. This enables command-native Tool progress only for supported
 `curl`, `wget`, `pytest`, `ninja`/`cmake --build`, `rsync --info=progress2`, and
 restricted `ffmpeg` commands. The bridge requires host-live prediction,
-`serving_sim`, and a non-`off` collaboration policy. It is mutually exclusive
+`serving_sim`, and `collaboration_policy: joint-kv` with ThunderAgent or Continuum. It is mutually exclusive
 with an external signal receiver. `finishing_lead_seconds` controls the positive
 remaining-time crossing that emits `tool.finishing`; progress is forwarded when
 its due time changes by `progress_min_delta_seconds` or the minimum interval has
@@ -1576,11 +1576,10 @@ inference:
       cores: 4
       topology: 8A
       scheduling_policy: native  # native, continuum, or thunderagent
-      collaboration_policy: off  # off, events[-priority], prediction[-priority], joint[-priority], joint-sjf, or joint-kv
+      collaboration_policy: "off"  # "off" or joint-kv (ThunderAgent or Continuum)
       collaboration_forecast_horizon_seconds: 120.0
       collaboration_event_grace_seconds: 5.0
       collaboration_late_grace_seconds: 2.0
-      collaboration_short_output_tokens: 128
       decode_time_scale: null
       tpot_ms: null
       cluster_count: 1
@@ -1596,33 +1595,19 @@ Use three separate runs with otherwise identical baselines and
 Continuum automatically uses the
 bundled qwen36-r2 prefill profile; ThunderAgent automatically uses the bundled
 Dynamo policy and 1,800-second soft affinity. Do not combine these comparisons
-with CPU-refill controls. ClawBox publishes protocol-1 scheduler events for turn
-start, Tool start/finish, available Tool-duration forecasts, and program
-finish/cancellation. Revisions are monotonic per Session, and both the CPU
-observation log and GPU `scheduler-signals.jsonl` retain the exchange.
-Every model request also carries the causal fields the policies actually need:
-`program_id`, `turn_id`, the final-turn bit, and the Tool names recovered from
-the recorded response. Continuum consumes those fields for program ordering and
-Tool-boundary KV retention; ThunderAgent consumes program/final-turn identity in
-its Dynamo classifier. A terminal collaboration event releases retained program
-state. With `collaboration_policy: off`, Tool lifecycle and forecast events are
-only validated and audited. `events` uses fresh Tool-finish/runtime-ready
-boundaries, `prediction` uses valid handoff/progress/restore forecasts, and
-`joint` uses both. The `events-priority`, `prediction-priority`, and
-`joint-priority` variants use the same signal class as their base mode and
-additionally give a causally identified return priority in the selected
-worker's native vLLM queue. Keeping the action identical makes prediction-only,
-event-only, and joint signal ablations comparable. `joint-sjf` keeps
-ThunderAgent's classifier and worker choice intact, then prioritizes only
-causally returned requests whose declared output budget is at most
-`collaboration_short_output_tokens`. An enabled overlay supplies a planned worker through Dynamo's
-normal classifier lifecycle and updates Continuum pin deadlines; `joint-sjf`
-is the exception and deliberately supplies no worker hint. The overlay does not
-replace the selected GPU policy. Each service records received/applied/expired
-hints, planned-worker uses, counterfactual route changes where preview is
-supported, and Continuum pin updates in `validity.json`. Changing collaboration
-mode or timing requires a new run ID and qualification, but no guest image
-rebuild or retraining.
+with CPU-refill controls. Each model request carries `program_id`, `turn_id`, the
+final-turn flag and Tool names from the recorded response. Continuum uses this
+metadata for program ordering and KV retention. ThunderAgent uses it for
+classification and worker selection.
+
+With `collaboration_policy: "off"`, ClawBox skips CPU scheduler publication.
+With `joint-kv`, the worker that most recently served the program receives
+forecasts and readiness events to adjust KV retention. The original scheduler
+still selects workers and orders requests. Terminal events release program
+state. Check the GPU service's `scheduler-signals.jsonl` for accepted messages
+and `validity.json` for dispatch counts. A dispatch alone does not prove a
+deadline changed. Changing the policy or timing requires fresh qualification
+and a new run ID. Reuse compatible Tool templates without retraining.
 
 For Continuum KV retention (including `joint-kv`), numeric forecasts are usable
 only before `observed_at + valid_for_s`. Actual request turn IDs retire the
@@ -1665,6 +1650,22 @@ program ordering and estimator, with fresh external evidence revising only the
 corresponding pin deadline. The generated screening workload preserves the exact
 prefix of the frozen Full1280 arrival offsets and sets a fixed observation window.
 Every method still requires a new run ID and qualification.
+
+To isolate one direction, copy the indicated generated baseline under a new
+name and keep the same workload, scheduler and resource budgets. Edit
+`collaboration_policy` under `inference.configuration.serving_sim_launch`
+and the signal fields under `execution.clawtune_signals`.
+
+| Direction | Start from | `collaboration_policy` | `gpu_scheduler_bridge` | `gpu_response_forecasts` |
+|---|---|---|---|---|
+| GPU to CPU only | `tplus` or `cplus` | `"off"` | `false` | `true` |
+| CPU to GPU only | `t0` or `c0` | `joint-kv` | `true` | `false` |
+
+Keep `runtime_session_signals: false`. Starting from the indicated baseline
+preserves the matching VM reclaim, checkpoint and restore settings. The bridge
+adds live Tool progress to `joint-kv`. To disable CPU feedback completely,
+select `"off"` and disable the bridge together. Run `clawbox experiment validate
+--baseline FILE --workload WORKLOAD` before qualification.
 
 Scheduler collaboration delivery is ordered per program in the background.
 Tool start/completion callbacks enqueue the observation and do not wait for the

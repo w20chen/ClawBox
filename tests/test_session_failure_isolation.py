@@ -94,7 +94,7 @@ def test_unknown_local_error_is_not_reported_as_shared_infrastructure_failure():
 
 @pytest.mark.parametrize(("status", "policy", "session_failed", "expected"), [
     (409, "off", True, True),
-    (409, "joint", True, False),
+    (409, "joint-kv", True, False),
     (409, "off", False, False),
     (500, "off", True, False),
 ])

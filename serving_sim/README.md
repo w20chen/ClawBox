@@ -64,11 +64,11 @@ but switching to this branch requires `./sim setup` once so the native shim incl
 not inherited any old Full1280 qualification: run `./sim check`, a new small smoke, then real-VM qualification
 before a formal Full1280 comparison. Policy comparisons require CPU refill to remain off.
 
-Online ClawBox runs also expose an orthogonal collaboration overlay:
-`--collaboration-policy off|events|prediction|joint|joint-priority`. `off` is the policy-only
-control. The other modes consume CPU Tool/readiness events and/or forecasts,
-forward a bounded planned-worker hint through Dynamo, and update Continuum pin
-deadlines. The timing knobs are `--collaboration-forecast-horizon-seconds`,
+Online ClawBox runs use `clawbox-serving-sim serve --collaboration-policy off`
+by default. Select `joint-kv` with `--scheduling-policy thunderagent` or
+`continuum` to update KV retention deadlines from CPU forecasts and readiness
+events. The scheduler retains its own worker selection and queue ordering.
+The timing knobs are `--collaboration-forecast-horizon-seconds`,
 `--collaboration-event-grace-seconds`, and `--collaboration-late-grace-seconds`,
 all in seconds. Decision counts are persisted in `validity.json`.
 

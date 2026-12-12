@@ -179,11 +179,8 @@ class DynamoRouter(Frontend):
         return (r.job, r.final)
 
     def _route(self, rt, r, rid: str, phase: str, decode_override: bool=False,
-               pinned: int | None=None, bypass_classifier: bool=False):
-        # A prefill lifecycle uses the same aggregated router selection and
-        # booking but does not enter ThunderAgent's request classifier.
-        wire_phase = 'prefill' if bypass_classifier and phase == 'aggregated' else phase
-        res = rt.route(self._now(), rid, self._tokens(r), wire_phase,
+               pinned: int | None=None):
+        res = rt.route(self._now(), rid, self._tokens(r), phase,
                        decode_override, pinned, self._session(r))
         if self.ta and self.tick_ms is None:
             origin = rt.classifier_origin()
@@ -230,40 +227,14 @@ class DynamoRouter(Frontend):
             call.router_hold = self.sim.t - call.engine_arrival
             call.engine_arrival = self.sim.t
             self.book[call.uid] = (self.agg, rid, call)
-            self._collaboration_routed(call, worker)
+            self.program_worker[call.job] = worker
             self.engine[worker].submit(call, 'agg')
 
-    def _collaboration_plan(self, rt, call) -> tuple[int | None, int | None]:
-        policy = getattr(self.sim, 'collaboration', None)
-        if policy is None:
-            return None, None
-        causal_returned = policy.causal_return(call.job, self.sim.t) if policy.sjf else False
-        planned = None if policy.sjf else policy.planned_worker(call.job, self.sim.t)
-        counterfactual = None
-        if planned is not None and self.scores and not self.ta:
-            counterfactual, _ = rt.placement_preview(
-                self._now(), str(call.uid), self._tokens(call), self._session(call))
-        call.collaboration_planned = planned
-        call.collaboration_counterfactual = counterfactual
-        call.collaboration_returned = causal_returned
-        return planned, counterfactual
-
-    def _collaboration_routed(self, call, worker: int) -> None:
-        self.program_worker[call.job] = worker
-        policy = getattr(self.sim, 'collaboration', None)
-        if policy is not None:
-            policy.routed(program=call.job,
-                          planned=getattr(call, 'collaboration_planned', None),
-                          chosen=worker,
-                          counterfactual=getattr(call, 'collaboration_counterfactual', None),
-                          causal_returned=getattr(call, 'collaboration_returned', False))
-
     def _admit(self, rt, r, pool, decode_override: bool=False,
-               pinned: int | None=None, bypass_classifier: bool=False):
+               pinned: int | None=None):
         """Admit r on rt: (its engine, cached tokens), the selected engine and cached token count."""
         phase = 'aggregated' if pool is self.pool['A'] else 'decode'
-        res = self._route(rt, r, str(r.uid), phase, decode_override, pinned,
-                          bypass_classifier)
+        res = self._route(rt, r, str(r.uid), phase, decode_override, pinned)
         if res is None:
             self.held[r.uid] = r
             return (None, None)
@@ -294,22 +265,9 @@ class DynamoRouter(Frontend):
             return
         t = self._now()
         if self.pool['A']:
-            planned, _ = self._collaboration_plan(self.agg, r)
-            e = self._admit(self.agg, r, self.pool['A'], pinned=planned)[0]
-            policy = getattr(self.sim, 'collaboration', None)
-            rescue = bool(
-                e is None and self.ta and policy is not None
-                and policy.thunderagent_rescue(r, self.sim.t)
-            )
-            if rescue:
-                self.agg.finish(self._now(), str(r.uid), None)
-                self.held.pop(r.uid, None)
-                e = self._admit(self.agg, r, self.pool['A'], pinned=planned,
-                                bypass_classifier=True)[0]
-                if e is None:
-                    raise RuntimeError('ThunderAgent rescue remained classified')
+            e, _ = self._admit(self.agg, r, self.pool['A'])
             if e is not None:
-                self._collaboration_routed(r, e.idx)
+                self.program_worker[r.job] = e.idx
                 e.submit(r, 'agg')
             return
         if self.arm in ('prefix', 'local'):

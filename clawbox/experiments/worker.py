@@ -134,12 +134,7 @@ def _scheduler_forecast_at_admission(
 
 def _scheduler_signal_required(collaboration_policy: str, event: str) -> bool:
     """Exclude lifecycle notices that have no joint-KV consumer."""
-    if collaboration_policy == 'off':
-        return False
-    return not (
-        collaboration_policy == 'joint-kv'
-        and event in {'turn.started', 'tool.started'}
-    )
+    return collaboration_policy == 'joint-kv' and event not in {'turn.started', 'tool.started'}
 
 
 @lru_cache(maxsize=4)
@@ -3770,7 +3765,7 @@ class ExperimentWorker:
         gpu_scheduler_bridge = bool(
             arm.execution.clawtune_signals.gpu_scheduler_bridge
             and arm.inference.backend.value == 'serving_sim'
-            and scheduler_launch.get('collaboration_policy', 'off') != 'off'
+            and scheduler_launch.get('collaboration_policy', 'off') == 'joint-kv'
         )
         runtime_allow_out: list[str] = []
         tool_allow_out: list[str] = []
@@ -5311,10 +5306,7 @@ class ExperimentWorker:
                     if scheduler_forecast is not None:
                         # Keep the historical duration even when the live
                         # ClawTune bridge is enabled.  Live progress is a
-                        # refinement, not a replacement: most commands have
-                        # no command-native progress adapter, and dropping the
-                        # baseline here leaves prediction-only collaboration
-                        # with no usable signal at all.
+                        # refinement. Most commands have no native progress adapter.
                         scheduler_tool_forecasts[execution_id] = scheduler_forecast
                     if publish_forecast_now:
                         publish_scheduler_signal(

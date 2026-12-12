@@ -118,16 +118,44 @@ def test_forecast_parameters_reach_managed_service(tmp_path):
         assert float(command[command.index('--' + name.replace('_', '-')) + 1]) == value
 
 
-def test_joint_sjf_threshold_reaches_managed_service(tmp_path):
+@pytest.mark.parametrize('scheduler', ['thunderagent', 'continuum'])
+def test_joint_kv_settings_reach_managed_service(tmp_path, scheduler):
     config = configuration()
     config['serving_sim_launch'].update(
-        scheduling_policy='thunderagent', collaboration_policy='joint-sjf',
-        collaboration_short_output_tokens=128,
+        scheduling_policy=scheduler, collaboration_policy='joint-kv',
+        collaboration_forecast_horizon_seconds=40., collaboration_event_grace_seconds=7.,
+        collaboration_late_grace_seconds=3.,
     )
     service = ServingSimProcess(config, tmp_path)
     command = service._command(service.layouts[0])
-    assert command[command.index('--collaboration-policy') + 1] == 'joint-sjf'
-    assert command[command.index('--collaboration-short-output-tokens') + 1] == '128'
+    assert command[command.index('--collaboration-policy') + 1] == 'joint-kv'
+    for key, value in [('forecast-horizon', 40.), ('event-grace', 7.), ('late-grace', 3.)]:
+        assert float(command[command.index(f'--collaboration-{key}-seconds') + 1]) == value
+    assert '--collaboration-short-output-tokens' not in command
+
+
+@pytest.mark.parametrize('invalid', [
+    {'collaboration_policy': 'joint-kv'},  # native
+    {'collaboration_policy': 'joint'},
+    {'collaboration_short_output_tokens': 128},
+])
+def test_launch_rejects_invalid_collaboration(invalid):
+    config = configuration()
+    config['serving_sim_launch'].update(invalid)
+    with pytest.raises(ValueError, match='collaboration|joint-kv'):
+        InferenceSpec(backend='serving_sim', configuration=config)
+
+
+def test_manual_service_rejects_removed_settings_and_native_joint_kv(capsys):
+    from clawbox.integrations.serving_sim import main
+    for flag, value in [('--collaboration-policy', 'joint-sjf'),
+                        ('--collaboration-short-output-tokens', '128')]:
+        with pytest.raises(SystemExit) as error:
+            main(['serve', flag, value])
+        assert error.value.code == 2
+        assert flag in capsys.readouterr().err
+    assert main(['serve', '--collaboration-policy', 'joint-kv']) == 2
+    assert '--scheduling-policy thunderagent or continuum' in capsys.readouterr().err
 
 
 def test_removed_refill_fields_rejected_and_no_flags_forwarded(tmp_path):

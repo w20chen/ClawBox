@@ -750,7 +750,7 @@ Fields below are under baseline `execution` except the rows explicitly prefixed
 | `clawtune_signals.tool_events` | `true` | Publish tool/model signals as well as Session snapshots. `false` publishes Session snapshots only; internal measurement and learning remain active. |
 | `clawtune_signals.queue_size` | 1024 | Positive maximum pending tool/model messages per sidecar. Session delivery separately retains the latest snapshot per session. |
 | `clawtune_signals.timeout_seconds` | 1.0 | Positive finite timeout per delivery attempt, seconds. Session attempts use the smaller of this value and 0.2 seconds. |
-| `clawtune_signals.gpu_scheduler_bridge` | `false` | Route supported Tool-VM command-native progress into the managed GPU scheduler; Runtime Session forecasts are separately controlled by `runtime_session_signals`. Requires host-live prediction, `serving_sim`, an enabled collaboration policy, and ToolBridge capability `tool_progress_signals`; mutually exclusive with `endpoint`. Only commands with a ClawTune progress adapter are wrapped. The trusted supervisor is transparent to exact clause mapping: whole-call totals retain its cost, while the clause mapper selects the unique payload subtree and fails closed if that boundary is missing or ambiguous. Rebuild the selected Tool templates with current source, qualify them, and use a new run ID. |
+| `clawtune_signals.gpu_scheduler_bridge` | `false` | Route supported Tool-VM command-native progress into the managed GPU scheduler; Runtime Session forecasts are separately controlled by `runtime_session_signals`. Requires host-live prediction, `serving_sim`, `collaboration_policy: joint-kv`, and ToolBridge capability `tool_progress_signals`; mutually exclusive with `endpoint`. Only commands with a ClawTune progress adapter are wrapped. The trusted supervisor is transparent to exact clause mapping: whole-call totals retain its cost, while the clause mapper selects the unique payload subtree and fails closed if that boundary is missing or ambiguous. Rebuild the selected Tool templates with current source, qualify them, and use a new run ID. |
 | `clawtune_signals.gpu_response_forecasts` | `true` | Allow serving_sim response forecasts to drive configured CPU-side reclaim, Runtime checkpoint, snapshot next-use placement and ETA prewarm. Set `false` only with non-GPU reclaim, non-amortized checkpointing, LRU victim order and reactive restore; managed snapshots then use the unknown-next-use fallback. This is independent of the CPU-to-GPU `gpu_scheduler_bridge`. A change requires a new run ID and qualification, but no host apply, image rebuild or retraining. |
 | `clawtune_signals.runtime_session_signals` | `false` | Also connect each Runtime sidecar's coalesced Session state/forecast stream to the GPU bridge. Requires `gpu_scheduler_bridge`. Leave disabled at large concurrency to retain prediction, exact Tool boundaries and supported Tool progress without one Session HTTP stream per Runtime VM. A change needs a new run ID; no host apply, image rebuild or retraining. |
 | `clawtune_signals.finishing_lead_seconds` | 5.0 seconds | Positive remaining-time threshold for the one-shot pre-completion `tool.finishing` scheduler signal. It is never synthesized at process exit. |
@@ -1000,11 +1000,10 @@ repeat it when changing the simulator listener range.
 | `cpu_affinity`, `cores` | Required | Distinct real logical CPU IDs and their count; this is the total real CPU budget across all clusters. IDs must be outside configured VM compute CPU sets and within supervisor affinity. With multiple clusters, each process gets one CPU and assignments wrap round-robin. |
 | `topology` | Required | Native simulated GPU topology for each independent cluster, e.g. `8A`; separate from real CPU budget. |
 | `scheduling_policy` | `native` | GPU scheduling arm: `native`, `continuum`, or `thunderagent`. Continuum uses the bundled qwen36-r2 prefill profile; ThunderAgent uses the bundled Dynamo policy. Keep all other inputs equal and use a new run ID for each arm. |
-| `collaboration_policy` | `off` | CPU-to-GPU overlay: `off` audits only; `events`, `prediction`, and `joint` consume readiness events, ETA forecasts, or both. Their `-priority` variants additionally prioritize the causal return. `joint-sjf` prioritizes short returns. `joint-kv` requires ThunderAgent, preserves its classifier/worker selection, and uses the same CPU signals to update per-card Continuum KV-retention deadlines. Changing it requires qualification and a new run ID; no image rebuild or retraining. |
-| `collaboration_forecast_horizon_seconds` | 120 seconds | Positive finite maximum forecasted gap eligible for planned-worker routing or Continuum pin retention. Longer forecasts release an existing Continuum pin instead of occupying KV for the entire gap. |
-| `collaboration_event_grace_seconds` | 5 seconds | Positive finite lifetime for a Tool-finished or Runtime-ready route hint, and minimum ready-boundary Continuum pin extension. |
-| `collaboration_late_grace_seconds` | 2 seconds | Positive finite tolerance after a forecasted handoff. For KV retention this does not extend forecast validity: numeric forecasts expire at `observed_at + valid_for_s`; absent valid evidence, the pin uses its original base deadline. Router hints retain their existing grace eligibility. |
-| `collaboration_short_output_tokens` | 128 tokens | Positive integer declared-output threshold used only by `joint-sjf`. Eligible CPU-return requests at or below it receive one native queue priority level; longer returns and first requests keep the GPU policy's normal order. |
+| `collaboration_policy` | `"off"` | Use `"off"` to disable CPU feedback or `joint-kv` with `thunderagent` or `continuum` to adjust KV retention on the owning worker. Native requires `"off"`. Policy and timing changes require fresh qualification and a new run ID. No host apply, template rebuild or retraining is needed for compatible templates. |
+| `collaboration_forecast_horizon_seconds` | 120 seconds | Positive finite maximum remaining gap for KV retention. A longer valid forecast releases an existing pin. |
+| `collaboration_event_grace_seconds` | 5 seconds | Positive finite pin grace after Tool completion or Runtime readiness. |
+| `collaboration_late_grace_seconds` | 2 seconds | Positive finite tolerance after a forecasted handoff. Forecasts still expire at `observed_at + valid_for_s`. With no valid evidence, the pin uses its original base deadline. |
 | `decode_time_scale` | `null` (calibrated timing) | Positive finite multiplier for the decode part of each native step. Excludes `tpot_ms`; requires the upstream hybrid step model. Non-physical; prefill and block copy/zero work remain unchanged. Manual `serve`: `--decode-time-scale`. |
 | `tpot_ms` | `null` (calibrated timing) | Positive finite target milliseconds per output token, replacing the decode part of each step. Excludes `decode_time_scale`; requires the upstream hybrid step model. Non-physical; queueing, prefill, maintenance and transport still affect observed timing. Manual `serve`: `--tpot-ms`. |
 | `forecast_interval_seconds` | 0.5 seconds | Minimum interval between same-phase response forecasts; positive and smaller than validity. Manual `serve`: `--forecast-interval-seconds`. |
@@ -1023,14 +1022,13 @@ repeat it when changing the simulator listener range.
 Scheduler collaboration protocol 1 attaches `program_id`, `turn_id`, `final`,
 and response-derived `tool_names` to each model request. Continuum consumes this
 metadata for program FCFS and KV pin lifetime; ThunderAgent consumes it for the
-Dynamo program classifier. The side channel accepts ordered Tool lifecycle,
-handoff-forecast and terminal events. Terminal events release program state;
-with `collaboration_policy: off` the other side-channel events are strict retained
-audit inputs. Enabled collaboration modes can update Continuum pin deadlines and
-send a short-lived planned worker through Dynamo. `joint-sjf` is the exception:
-it sends no placement hint, so ThunderAgent's native classifier and worker
-selector remain the complete routing path. Native-off
-receives the same request metadata and events as the comparison control.
+Dynamo program classifier. With `joint-kv`, the CPU sends handoff and restore
+forecasts, Tool updates, readiness and terminal events in program order. The
+GPU updates existing KV pins and releases program state at termination.
+ThunderAgent retains its native classifier and worker selection. Continuum
+retains its program ordering. With `"off"`, the managed worker skips scheduler
+publication and the simulator ignores nonterminal side-channel inputs.
+GPU-to-CPU response forecasts are configured independently.
 
 Managed launch requires explicit `base_url`, `model` and optional `api_key_env`,
 using local HTTP on `127.0.0.1` or `localhost`; `clawtune_config` cannot override
@@ -1134,7 +1132,7 @@ changes do not require host apply, image rebuilding, or retraining by themselves
 | `--cores` | 4 real logical CPUs selected from allowed affinity; prefix with `taskset -c CPU_LIST` on a shared host |
 | `--topology` | `8A`; simulated GPU topology, independent of real CPU count |
 | `--scheduling-policy` | `native`; choose `native`, `continuum`, or `thunderagent`. Continuum profile and ThunderAgent YAML are bundled. |
-| `--collaboration-policy` | `off`; choose `off`, `events`, `prediction`, `joint`, or `joint-priority`. The matching horizon/event/late-grace options are positive seconds and default to 120/5/2. |
+| `--collaboration-policy` | `"off"` by default. For `serve`, `joint-kv` requires `--scheduling-policy thunderagent` or `continuum`. The matching horizon/event/late-grace options are positive seconds and default to 120/5/2. |
 | `--trace-catalog` | Required by serve; use the prepared bundle's catalog |
 | `--out` | Required new directory for serve/smoke; preserve completed outputs |
 | `--persistence` | `native` (default) or `final`: both preserve the current simulator's incremental input writes, periodic flush/step release and final summaries at graceful shutdown. Stop with Ctrl-C/SIGTERM and verify `clawbox-persistence.json` has both `finalized: true` and `native_close_succeeded: true`. Abrupt termination leaves incomplete reports. |

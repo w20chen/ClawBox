@@ -2,6 +2,10 @@ from copy import deepcopy
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
+import yaml
+
+from clawbox.experiments.configuration import BaselineConfig, WorkloadConfig, compile_configuration
+
 
 path = Path(__file__).parents[1] / 'scripts' / 'prepare_gpu_method_comparison.py'
 spec = spec_from_file_location('gpu_methods', path)
@@ -72,6 +76,32 @@ def test_tool_runtime_overlay_requires_an_absolute_digest_pinned_pair():
             pass
         else:
             raise AssertionError(f'accepted invalid overlay settings: {kwargs}')
+
+
+def test_full1280_five_methods_and_one_way_controls_compile():
+    root = path.parents[1] / 'configs/experiments/full1280/kunpeng'
+    source = yaml.safe_load((root / 'baseline.yaml').read_text(encoding='utf-8'))
+    raw = yaml.safe_load((root / 'workload.yaml').read_text(encoding='utf-8'))
+    # Inline two cases so compilation never opens the host-only dataset.
+    raw['tasks']['cases'] = [
+        dict(case_id=name, source='swe_rebench', source_reference=name) for name in ('a', 'b')
+    ]
+    workload = WorkloadConfig.model_validate(raw)
+    for name, (scheduler, mode, enhanced) in methods.METHODS.items():
+        row = methods.method_baseline(source, name)
+        spec = compile_configuration(BaselineConfig.model_validate(row), workload)
+        launch = spec.inference.configuration['serving_sim_launch']
+        assert (launch['scheduling_policy'], launch['collaboration_policy']) == (scheduler, mode)
+        assert spec.policies[0].consumes_gpu_signals is enhanced
+        assert spec.execution.clawtune_signals.gpu_scheduler_bridge is enhanced
+
+    for control, mode, forecasts in [('t0', 'joint-kv', False), ('tplus', 'off', True)]:
+        row = methods.method_baseline(source, control)
+        row['inference']['configuration']['serving_sim_launch']['collaboration_policy'] = mode
+        row['execution']['clawtune_signals']['gpu_scheduler_bridge'] = mode == 'joint-kv'
+        spec = compile_configuration(BaselineConfig.model_validate(row), workload)
+        assert spec.policies[0].consumes_gpu_signals is forecasts
+        assert spec.execution.clawtune_signals.gpu_scheduler_bridge is not forecasts
 
 
 def test_screen_uses_exact_frozen_arrival_prefix():

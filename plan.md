@@ -1,3 +1,5 @@
+> 历史实验计划，已归档。当前 CPU-GPU 协同实验采用[五方法配置](scripts/prepare_gpu_method_comparison.py)，单向消融设置见[实验指南](docs/guide.md)。下文仅用于解读早期实验记录。
+
 可以。正式实验改为“每个配置只跑一次”。这样能保留完整的因果对照和机制证据，但必须接受一个边界：**无法估计跨运行方差，也不能把 session bootstrap 包装成 run-level 置信区间**。论文中会明确这是相同输入、固定窗口下的单次匹配实验。
 
 当前主线干净，最新筛选运行已有 10,027 次 Tool 完成，可直接用于正式实验前调参。CPU→GPU 信号目前除 terminal 外还不改变调度；ThunderAgent 的 Python→native 路径已经支持 planned/pinned worker，因此大概率无需重编 ARM Rust，只需在聚合路由入口接上动态预测。
