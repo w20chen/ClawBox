@@ -1778,6 +1778,8 @@ class CubeSandboxLifecycle:
                 raise
 
     def restore(self, *, tool_profile_key=None) -> float:
+        stage_seconds: dict[str, float] = _StageSeconds()
+        preparation_start = None
         if self.managed_snapshot_store is not None:
             if hasattr(self.managed_snapshot_store, 'wait_lineage'):
                 self.managed_snapshot_store.wait_lineage(
@@ -1785,15 +1787,16 @@ class CubeSandboxLifecycle:
                 )
             self.managed_snapshot_store.check()
             if hasattr(self.managed_snapshot_store, 'tracker'):
-                self.managed_snapshot_store.prefetch(
-                    self, self.snapshot_hot_prefetch_bytes, tool_profile_key)
+                preparation_start = time.time(), time.monotonic()
+                with self._measure_stage(stage_seconds, 'prefetch_plan_s'):
+                    self.managed_snapshot_store.prefetch(
+                        self, self.snapshot_hot_prefetch_bytes, tool_profile_key)
         self._promote_cold_snapshot_if_fit()
         with self._snapshot_access():
             if self.sandbox_id is None or self._state is not SandboxState.SWAPPED:
                 raise LifecycleError("CubeSandbox is not swapped out")
             before = self._state
-            started_wall, started_mono = time.time(), time.monotonic()
-            stage_seconds: dict[str, float] = _StageSeconds()
+            started_wall, started_mono = preparation_start or (time.time(), time.monotonic())
             restore_snapshot_metrics = None
             storage_observations: dict[str, Any] = {}
             with self._measure_stage(stage_seconds, "physical_observation_before_s"):

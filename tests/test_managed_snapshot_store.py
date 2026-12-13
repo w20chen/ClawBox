@@ -568,6 +568,33 @@ def test_prefetch_includes_unencoded_private_increment_but_not_template(store):
     assert json.loads(Path(str(snapshot)+'.managed-hot.json').read_text()) == [[4096, 4096]]
 
 
+def test_prefetch_respects_split_blocks_and_checks_template_once(store, monkeypatch):
+    from types import SimpleNamespace
+    from clawbox.cube import managed_snapshot
+    service, disk, _ = store
+    snapshot = disk/'split'
+    layers = Path(str(snapshot)+'.layers')
+    layers.mkdir()
+    template = disk/'base'
+    for path in (template, layers/'older', layers/'newer'):
+        path.write_bytes(bytes(65536))
+    Path(str(snapshot)+'.lineage.json').write_text(json.dumps(dict(
+        schema_version=2, logical_bytes=65536, layers=[
+            dict(name='base', external_path=str(template), ranges=[dict(gpa=0, offset=0, length=65536)]),
+            dict(name='older', ranges=[dict(gpa=8192, offset=8192, length=16384)]),
+            dict(name='newer', ranges=[dict(gpa=12288, offset=0, length=4096)]),
+        ])))
+    checked = []
+    monkeypatch.setattr(managed_snapshot, 'source_key', lambda p: checked.append(p) or 'base')
+    service.tracker = SimpleNamespace(profile=lambda *_: {0: 1, 4096: 1, 8192: 4},
+        profile_source=lambda *_: 'vm_history', register_prefetch=lambda *a, **k: None,
+        close=lambda: None)
+    vm = SimpleNamespace(_replica_memory_path=str(snapshot), sandbox_id='vm')
+    service.prefetch(vm, 65536)
+    assert checked == [template]
+    assert json.loads(Path(str(snapshot)+'.managed-hot.json').read_text()) == [[8192,4096],[16384,8192]]
+
+
 def test_restore_faults_use_authoritative_offsets_and_isolate_roles(store):
     import struct
     from types import SimpleNamespace

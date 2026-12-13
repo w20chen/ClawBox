@@ -89,21 +89,15 @@ def _cover(covered: list[tuple[int, int]], start: int, stop: int) -> None:
     covered[:] = [(left, right) for left, right in merged]
 
 
-def resolve_lineage_ranges(
-    snapshot: Path, *, chunk_bytes: int, cancel: Event | None = None,
-    candidate_gpas=None,
-) -> tuple[tuple[FileRange, ...], dict[str, int]]:
-    """Return only authoritative physical chunks from the current lineage."""
+def authoritative_ranges(snapshot: Path, document: dict, cancel: Event | None = None):
+    """Resolve overlapping layers once before looking up candidate GPAs."""
     sidecar = Path(str(snapshot) + ".lineage.json")
-    document = json.loads(sidecar.read_text(encoding="utf-8"))
     logical = document.get("logical_bytes")
     layers = document.get("layers")
     if (document.get("schema_version") not in {1, 2}
             or type(logical) is not int or logical <= 0
             or not isinstance(layers, list) or not layers):
         raise RuntimeError(f"invalid native RAM lineage for page preparation: {sidecar}")
-    if chunk_bytes < PAGE or chunk_bytes % PAGE:
-        raise ValueError("snapshot page candidate chunk must be 4 KiB aligned")
 
     intervals = []
     boundaries = set()
@@ -121,7 +115,7 @@ def resolve_lineage_ranges(
             identities[path] = (stat.st_dev, stat.st_ino)
         for item in layer.get("ranges") or []:
             if cancel is not None and cancel.is_set():
-                return (), {"candidate_resolution_cancelled": True}
+                return (), None
             if not isinstance(item, Mapping):
                 raise RuntimeError(f"invalid lineage range in {sidecar}")
             gpa, offset, length = item.get("gpa"), item.get("offset"), item.get("length")
@@ -148,7 +142,7 @@ def resolve_lineage_ranges(
     authoritative: list[FileRange] = []
     for left, right in zip(points, points[1:]):
         if cancel is not None and cancel.is_set():
-            return (), {"candidate_resolution_cancelled": True}
+            return (), None
         while cursor < len(intervals) and intervals[cursor][0] <= left:
             start, end, layer_index, path, offset = intervals[cursor]
             heapq.heappush(active, (-layer_index, start, cursor, end))
@@ -170,6 +164,20 @@ def resolve_lineage_ranges(
             authoritative.append(FileRange(path, physical_offset, right-left,
                 layer_index, left, identities[path]))
 
+    return authoritative, listed_bytes
+
+
+def resolve_lineage_ranges(
+    snapshot: Path, *, chunk_bytes: int, cancel: Event | None = None,
+    candidate_gpas=None,
+) -> tuple[tuple[FileRange, ...], dict[str, int]]:
+    """Return only authoritative physical chunks from the current lineage."""
+    if chunk_bytes < PAGE or chunk_bytes % PAGE:
+        raise ValueError("snapshot page candidate chunk must be 4 KiB aligned")
+    document = json.loads(Path(str(snapshot) + ".lineage.json").read_text(encoding="utf-8"))
+    authoritative, listed_bytes = authoritative_ranges(snapshot, document, cancel)
+    if listed_bytes is None:
+        return (), {"candidate_resolution_cancelled": True}
     # Resolve current ownership first, then intersect the small observed set.
     # Never enumerate every page of a multi-GiB VM to prepare a few MiB.
     eligible = authoritative

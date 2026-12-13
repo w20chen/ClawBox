@@ -1114,7 +1114,8 @@ class SnapshotStore:
         path = vm._replica_memory_path
         if not path:
             return
-        from clawbox.experiments.page_prefetch import resolve_lineage_ranges
+        from bisect import bisect_right
+        from clawbox.experiments.page_prefetch import authoritative_ranges
         # Demand restore already reads/decodes a full 64 KiB object block. Once
         # one historically hot 4 KiB page selects that block, materialize the
         # other authoritative private pages from the same block while budget
@@ -1129,43 +1130,56 @@ class SnapshotStore:
             learned = {page: hits for page, hits in frequencies.items() if hits >= 2}
             if learned:
                 hot = dict(Counter(hot) + Counter(learned))
-        hot_ranges, _ = resolve_lineage_ranges(snapshot, chunk_bytes=ALIGN,
-            candidate_gpas=sorted(hot)) if hot and budget_bytes else ((), {})
-        private_layers = {
-            index for index, layer in enumerate(document['layers'])
-            if not layer.get('external_path') or layer.get('managed')
-        }
-        def private(item):
-            # Encoded objects are tagged. An unencoded private increment has
-            # no tag, but the native raw backend can prefetch it through the
-            # same direct-I/O pager. Original template layers stay excluded.
-            return (source_key(item.path) in self.records
-                    or item.layer_index in private_layers)
+        # Query each layer's identity at most once. Both passes must see
+        # the same authoritative owner, even across a block split by a delta.
+        ranges, _ = authoritative_ranges(snapshot, document) if hot and budget_bytes else ((), 0)
+        starts = [item.gpa for item in ranges]
+        private = {}
 
-        hot_ranges = tuple(item for item in hot_ranges if private(item))
-        hot_blocks = {(item.path, item.offset // BLOCK) for item in hot_ranges}
-        expanded_gpas = set()
-        for item in hot_ranges:
-            first = item.gpa - item.offset % BLOCK
-            expanded_gpas.update(range(max(0, first), first + BLOCK, ALIGN))
-        expanded, _ = resolve_lineage_ranges(snapshot, chunk_bytes=ALIGN,
-            candidate_gpas=sorted(expanded_gpas)) if expanded_gpas else ((), {})
+        def locate(gpa):
+            if type(gpa) is not int or gpa < 0 or gpa % ALIGN:
+                raise ValueError('candidate GPAs must be nonnegative chunk-aligned integers')
+            index = bisect_right(starts, gpa) - 1
+            if index < 0:
+                return None
+            item = ranges[index]
+            if gpa >= item.gpa + item.length:
+                return None
+            if item.layer_index not in private:
+                layer = document['layers'][item.layer_index]
+                private[item.layer_index] = (not layer.get('external_path') or layer.get('managed')
+                                              or source_key(item.path) in self.records)
+            if private[item.layer_index]:
+                return item.path, item.offset + gpa - item.gpa
+            return None
+
         blocks = {}
-        for item in expanded:
-            key = item.path, item.offset // BLOCK
-            if key in hot_blocks and private(item):
-                blocks.setdefault(key, []).append(item)
-        ranked = sorted(blocks.values(), key=lambda items: (
-            -sum(hot.get(gpa, 0) for item in items
-                 for gpa in range(item.gpa, item.gpa+item.length, ALIGN))
-             / sum(item.length for item in items),
-            min(item.gpa for item in items)))
+        private_hot_pages = set()
+        expanded_gpas = set()
+        if ranges:
+            for gpa in hot:
+                location = locate(gpa)
+                if location is None:
+                    continue
+                source, offset = location
+                private_hot_pages.add(gpa)
+                blocks.setdefault((source, offset // BLOCK), [])
+                first = gpa - offset % BLOCK
+                expanded_gpas.update(range(max(0, first), first + BLOCK, ALIGN))
+        for gpa in sorted(expanded_gpas):
+            location = locate(gpa)
+            if location is None:
+                continue
+            source, offset = location
+            pages = blocks.get((source, offset // BLOCK))
+            if pages is not None:
+                pages.append(gpa)
+        ranked = sorted(blocks.values(), key=lambda pages: (
+            -sum(hot.get(gpa, 0) for gpa in pages) / len(pages), pages[0]))
         selected_pages = set()
         selected_blocks = 0
         loaded = 0
-        for items in ranked:
-            pages = sorted({gpa for item in items
-                            for gpa in range(item.gpa, item.gpa+item.length, ALIGN)})
+        for pages in ranked:
             remaining = budget_bytes-loaded
             if len(pages)*ALIGN <= remaining:
                 chosen = pages
@@ -1185,8 +1199,6 @@ class SnapshotStore:
                 selected[-1] = (selected[-1][0], selected[-1][1]+ALIGN)
             else:
                 selected.append((gpa, ALIGN))
-        private_hot_pages = {gpa for item in hot_ranges
-                             for gpa in range(item.gpa, item.gpa+item.length, ALIGN)}
         atomic_json(Path(path+'.managed-hot.json'), selected)
         if self.restore_fault_history:
             self._arm_fault_windows(vm, snapshot, document['layers'])
