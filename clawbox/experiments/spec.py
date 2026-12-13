@@ -1212,6 +1212,7 @@ class PolicySpec(StrictFrozenModel):
     deployment: Literal["managed", "os-default"] = "managed"
     admission: AdmissionPolicy
     defer_tool_reclaim: bool = False
+    reuse_paused_capacity: bool = False
     runtime_control: RuntimeControl = RuntimeControl.OFF
     reclamation: ReclamationPolicy
     eviction: EvictionPolicy

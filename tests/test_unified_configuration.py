@@ -302,6 +302,17 @@ def test_defer_tool_reclaim_requires_joint_pressure_and_predictor():
     assert compile_pair(b, w).policies[0].defer_tool_reclaim
 
 
+def test_reuse_paused_capacity_is_opt_in_and_requires_reclaim():
+    b, w = documents()
+    assert not compile_pair(b, w).policies[0].reuse_paused_capacity
+    b['mechanisms']['admission']['reuse_paused_capacity'] = True
+    b['mechanisms']['idle_reclaim']['policy'] = 'off'
+    with pytest.raises(ValueError, match='reuse_paused_capacity'):
+        compile_pair(b, w)
+    b['mechanisms']['idle_reclaim']['policy'] = 'wait'
+    assert compile_pair(b, w).policies[0].reuse_paused_capacity
+
+
 def test_context_first_borrow_only_does_not_require_action_costs():
     b, w = documents()
     b['mechanisms']['shared_memory']['borrow'] = 'pressure'

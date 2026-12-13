@@ -61,6 +61,7 @@ def subset(name, source, fields, **extra):
 
 Admission = subset('Admission', ResourcesSpec, RESOURCE_FIELDS['admission'],
                    defer_tool_reclaim=(bool, False),
+                   reuse_paused_capacity=(bool, False),
                    tool=(Literal['off', 'fixed', 'predicted'], 'off'))
 Runtime = subset('Runtime', ResourcesSpec, RESOURCE_FIELDS['runtime'],
                  proactive_memory_reclaim=(bool, False),
@@ -196,6 +197,8 @@ def lower_arm(design, name, m):
     snapshots = idle['policy'] != 'off'
     if a['restore_growth_margin_mib'] is not None and not snapshots:
         raise ValueError(f'{name}: restore_growth_margin_mib requires idle reclaim')
+    if a['reuse_paused_capacity'] and not snapshots:
+        raise ValueError(f'{name}: reuse_paused_capacity requires idle reclaim')
     if a['defer_tool_reclaim'] and (
             a['tool'] != 'predicted' or shared['borrow'] != 'pressure'):
         raise ValueError(f'{name}: defer_tool_reclaim requires predicted Tool admission and pressure borrowing')
@@ -295,6 +298,7 @@ def lower_arm(design, name, m):
     adaptive = rt['memory_protection'] or rt['cpu_release_boost'] or idle_cpu
     p = dict(name=name, deployment=m['deployment']['mode'], admission=a['tool'],
              defer_tool_reclaim=a['defer_tool_reclaim'],
+             reuse_paused_capacity=a['reuse_paused_capacity'],
              runtime_control='explicit' if adaptive else 'off',
              memory_protection=rt['memory_protection'], cpu_release_boost=rt['cpu_release_boost'],
              idle_release_ranking=False, runtime_snapshot=idle['scope'] == 'agent_and_tool',

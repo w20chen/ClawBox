@@ -977,6 +977,13 @@ restore and storage settings. Requalify and run with a new ID. Count
 `tool_admission_recheck` decisions and compare total pauses, throughput and
 restore waits. This option needs no host apply, rebuild or retraining.
 
+If new sessions stall during memory pressure while GPU capacity is available,
+set `mechanisms.admission.reuse_paused_capacity: true` with idle reclaim enabled.
+The default is false. Check `session_placement.after_pause_session` for new
+placements, along with GPU queue time and completed Agent tools. More active
+sessions can increase GPU contention. Requalify and use a new run ID.
+No host apply, rebuild or retraining is needed.
+
 To test whether demand restores stall at the ordinary LOCAL budget, set
 `mechanisms.restore.timing.demand_restore_headroom: true` in a copy of the
 baseline with restore timing enabled. Leave interleaving off for this comparison.

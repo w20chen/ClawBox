@@ -331,7 +331,10 @@ attempt at HIGH. If borrowing fails, Tool growth is checked against the LOCAL
 capacity (MiB) with outstanding claims, operation headroom, global limits and
 the emergency floor. Blocked admission and the watermark controller can still
 trigger reclamation when enabled. Creation and prewarm retain their own limits.
-During HIGH-to-LOW hysteresis, a completed pressure pause while the victim
+Requalify and use a new run ID. No host apply, rebuild or retraining is needed.
+
+`mechanisms.admission.reuse_paused_capacity` defaults to false and requires
+idle reclaim. When enabled during HIGH-to-LOW hysteresis, a completed pressure pause while the victim
 is waiting permits one new pair to compete at the ordinary limit. The
 opportunity expires on demand or restore of the victim and does not stack.
 `session_placement.after_pause_session` records the pause used. Requalify

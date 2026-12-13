@@ -2211,7 +2211,8 @@ class PolicyCoordinator:
             paused = sum(v is not None for v in (tool_elapsed, runtime_elapsed))
             with self._condition:
                 self.pause_count += paused
-                if paused and self._new_session_admission_blocked and not victim.response_ready:
+                if (paused and self.policy.reuse_paused_capacity
+                        and self._new_session_admission_blocked and not victim.response_ready):
                     self._paused_for_creation = victim.session_id
                 self.pause_service_seconds += sum(v for v in (tool_elapsed, runtime_elapsed) if v is not None)
             if paused and self.on_pressure_pause is not None:

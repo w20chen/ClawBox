@@ -601,9 +601,10 @@ def test_high_watermark_proactively_evicts_a_safe_waiting_pair(include_runtime) 
     assert coordinator.evict_one_for_watermark() is False
 
 
-def test_paused_capacity_allows_only_one_fitting_creation_during_hysteresis():
+@pytest.mark.parametrize('reuse', [False, True])
+def test_paused_capacity_allows_only_one_fitting_creation_during_hysteresis(reuse):
     policy = PolicySpec(name='pause', admission='predicted', reclamation='snapshot_pause',
-                        eviction='wait_aware_pressure', restore='reactive')
+                        eviction='wait_aware_pressure', restore='reactive', reuse_paused_capacity=reuse)
     c = PolicyCoordinator(policy, budget_mib=32, emergency_free_mib=0, operation_headroom_mib=0)
     c.register('waiting', Lifecycle())
     c.begin_model_wait('waiting', 'turn')
@@ -611,6 +612,10 @@ def test_paused_capacity_allows_only_one_fitting_creation_during_hysteresis():
     assert c.evict_one_for_watermark()
     with pytest.raises(AdmissionTimeout):
         c.acquire('large', 33, 0, wait_class='create')
+    if not reuse:
+        with pytest.raises(AdmissionTimeout):
+            c.acquire('fits', 2, 0, wait_class='create')
+        return
     details = {}
     c.acquire('fits', 2, 0, wait_class='create', admission_info=details)
     assert details['after_pause_session'] == 'waiting'
