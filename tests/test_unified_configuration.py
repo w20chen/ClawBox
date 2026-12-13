@@ -56,6 +56,32 @@ def test_local_codec_reservation_keeps_applied_cgroup_limit():
     assert adjusted.physical_live_limit_mib == resources.physical_live_limit_mib
 
 
+def test_restore_reservation_is_per_vm_and_independent_of_gpu_signals():
+    baseline, workload = documents()
+    baseline['mechanisms']['idle_reclaim'] = {'policy': 'wait'}
+    baseline['mechanisms']['restore'] = {'timing': {
+        'initial_checkpoint_seconds': 2, 'initial_restore_seconds': 3,
+        'prewarm_memory_budget_mib': 4096, 'demand_restore_headroom': True,
+    }}
+    baseline['environment']['resources']['local_memory_cgroup'] = '/sys/fs/cgroup/vms'
+    baseline.setdefault('execution', {}).setdefault('clawtune_signals', {})['gpu_response_forecasts'] = False
+    vm = SimpleNamespace(checkpoint_charge_bytes=300 * 2**20 + 1)
+    original = expand_matrix(compile_pair(baseline, workload))[0]
+    assert not original.policy.consumes_gpu_signals
+    assert original.resources.lifecycle_reservation_mib(3072, restoring=vm) == 3072
+    admission = baseline['mechanisms'].setdefault('admission', {})
+    admission['restore_growth_margin_mib'] = 256
+    resources = expand_matrix(compile_pair(baseline, workload))[0].resources
+    assert resources.lifecycle_reservation_mib(1024, 3072) == 4096
+    assert resources.lifecycle_reservation_mib(3072, restoring=vm) == 557
+    for value in (None, 0, 900 * 2**20):
+        vm.checkpoint_charge_bytes = value
+        assert resources.lifecycle_reservation_mib(1024, restoring=vm) == 1024
+    baseline['environment']['resources']['local_memory_cgroup'] = None
+    with pytest.raises(ValueError, match='restore_growth_margin_mib'):
+        compile_pair(baseline, workload)
+
+
 def test_default_configuration_keeps_selected_kb_and_opt_in_snapshot_policies():
     baseline, workload = documents()
     spec = compile_pair(baseline, workload)

@@ -91,6 +91,7 @@ class CubeSandboxLifecycle:
                  snapshot_compression_binary: str = "clawbox-zstd-page-snapshot",
                  snapshot_storage: str = "tiered", numa_borrower: Any = None,
                  configured_memory_bytes: int | None = None,
+                 charge_sample: Callable[[], int] | None = None,
                  cgroup_token: str | None = None,
                  verify_cgroup: Callable[[str], Any] | None = None,
                  prepare_cgroup: Callable[[], Any] | None = None,
@@ -167,6 +168,8 @@ class CubeSandboxLifecycle:
         self.snapshot_reservation_bytes = snapshot_reservation_bytes
         self.numa_borrower = numa_borrower
         self.configured_memory_bytes = configured_memory_bytes
+        self.charge_sample = charge_sample
+        self.checkpoint_charge_bytes: int | None = None
         self.sandbox = None
         self.sandbox_id: str | None = None
         self._state = SandboxState.NEW
@@ -672,6 +675,10 @@ class CubeSandboxLifecycle:
                     self._stop_snapshot_page_profile(
                         f"checkpoint_g{self._generation + 1}"
                     )
+            # Read the verified VM leaf while it is still live. Include pages on
+            # every NUMA node because a borrowed VM resumes on LOCAL memory.
+            if self.charge_sample is not None:
+                self.checkpoint_charge_bytes = self.charge_sample()
             self._state = SandboxState.CHECKPOINTING
             with self._measure_stage(stage_seconds, 'physical_observation_before_s'):
                 host_memory_before = self._observe_physical()

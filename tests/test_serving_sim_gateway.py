@@ -838,7 +838,7 @@ def worker_prewarm_environment(*, reclaim="gpu_aware_pressure", runtime_snapshot
         EvictionPolicy=EvictionPolicy,
         arm=SimpleNamespace(
             policy=policy,
-            resources=SimpleNamespace(lifecycle_reservation_mib=lambda memory_mib: memory_mib),
+            resources=SimpleNamespace(lifecycle_reservation_mib=lambda amount, *, restoring: amount),
             sandbox=SimpleNamespace(memory_mib=4),
             runtime=SimpleNamespace(memory_mib=4),
         ),

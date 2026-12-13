@@ -1026,6 +1026,7 @@ class ResourcesSpec(StrictFrozenModel):
     emergency_free_memory_mib: int = Field(ge=1)
     startup_headroom_mib: int = Field(default=256, ge=0)
     admission_margin_mib: int = Field(default=256, ge=0)
+    restore_growth_margin_mib: int | None = Field(default=None, ge=1)
     checkpoint_restore_headroom_mib: int = Field(default=1024, ge=0)
     static_tool_memory_mib: int | None = Field(default=None, ge=1)
     non_command_tool_memory_mib: int | None = Field(default=None, ge=1)
@@ -1063,8 +1064,14 @@ class ResourcesSpec(StrictFrozenModel):
         """Static ledgers use capacity; measured admission uses HIGH."""
         return node.memory_capacity_mib if self.resident_capacity_accounting else node.high_watermark_mib
 
-    def lifecycle_reservation_mib(self, configured_mib: int, *other_vm_mib: int) -> int:
-        """A scheduling promise, never a measurement of resident RAM."""
+    def lifecycle_reservation_mib(self, configured_mib: int, *other_vm_mib: int,
+                                  restoring=None) -> int:
+        """Creation reserves configured capacity. Lazy restore may use this VM's last charge."""
+        if restoring is not None and self.restore_growth_margin_mib is not None:
+            charge = restoring.checkpoint_charge_bytes
+            if charge is not None and charge > 0:
+                configured_mib = min(configured_mib,
+                    math.ceil(charge / 2**20) + self.restore_growth_margin_mib)
         return (sum(math.ceil(value * self.lifecycle_reservation_scale)
                     for value in (configured_mib, *other_vm_mib))
                 if self.lifecycle_admission == "configured-capacity" else 0)
@@ -1110,6 +1117,10 @@ class ResourcesSpec(StrictFrozenModel):
                 "resident shared-memory accounting requires tiered or disk snapshots, "
                 "not warm-only"
             )
+        if self.restore_growth_margin_mib is not None and (
+                not self.local_memory_cgroup or not self.lazy_restore
+                or self.resident_capacity_accounting or self.lifecycle_admission != 'configured-capacity'):
+            raise ValueError('restore_growth_margin_mib requires managed lazy restore with local_memory_cgroup')
         if self.lifecycle_reservation_scale != 1 and not self.resident_capacity_accounting:
             raise ValueError("discounted lifecycle reservations require resident capacity accounting")
         if self.resident_capacity_accounting and self.lifecycle_admission != "configured-capacity":
@@ -1267,8 +1278,9 @@ class PolicySpec(StrictFrozenModel):
         if self.snapshot_timing is not None and (
                 self.reclamation is not ReclamationPolicy.SNAPSHOT_PAUSE
                 or not (self.snapshot_cost_aware_reclaim or self.gpu_prewarm == 'eta'
-                        or self.runtime_checkpoint == 'amortized')):
-            raise ValueError('restore.timing requires snapshot pause and cost-aware reclaim, amortized runtime checkpoint or ETA prewarm')
+                        or self.runtime_checkpoint == 'amortized'
+                        or self.snapshot_timing.demand_restore_headroom)):
+            raise ValueError('restore.timing requires snapshot pause and cost-aware reclaim, amortized runtime checkpoint, demand restore headroom or ETA prewarm')
         if self.idle_release_ranking or self.runtime_control.coordinates_release:
             raise ValueError("CPU-side model-wait runtime prediction is unsupported; use GPU response forecasts or wait_aware_pressure, without idle_release_ranking or release-cost runtime control")
         if self.deployment == "os-default" and (

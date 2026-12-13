@@ -19,7 +19,7 @@ GROUPS = DIMENSIONS + ('restore', 'deployment', 'coordination')
 # environment; decision parameters can vary by arm. No arbitrary resource patch
 # is accepted from the public format.
 RESOURCE_FIELDS = {
-    'admission': ('startup_headroom_mib', 'admission_margin_mib',
+    'admission': ('startup_headroom_mib', 'admission_margin_mib', 'restore_growth_margin_mib',
                   'static_tool_memory_mib', 'non_command_tool_memory_mib',
                   'prediction_reservation_scale',
                   'small_tool_admission_bypass_mib'),
@@ -194,6 +194,8 @@ def lower_arm(design, name, m):
     x['placement_policy'] = m['placement']['policy']
     a, rt, pl, idle, shared, ck = (m[key] for key in DIMENSIONS)
     snapshots = idle['policy'] != 'off'
+    if a['restore_growth_margin_mib'] is not None and not snapshots:
+        raise ValueError(f'{name}: restore_growth_margin_mib requires idle reclaim')
     if a['defer_tool_reclaim'] and (
             not snapshots or a['tool'] != 'predicted' or shared['borrow'] != 'pressure'):
         raise ValueError(f'{name}: defer_tool_reclaim requires predicted Tool admission, '

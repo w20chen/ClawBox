@@ -21,7 +21,7 @@ def callback_environment(tmp_path, *, failure=None):
     scheduler, ledger, events, binding, source = pair()
     calls = []
     resources = Settings(
-        lifecycle_reservation_mib=lambda amount: amount,
+        lifecycle_reservation_mib=lambda amount, *, restoring: amount,
         snapshot_scheduling_storage=Settings(
             local_roots={'n0': str(tmp_path), 'n1': str(tmp_path)},
             restore_costs=Settings(provenance='calibration', resource_wait_seconds=10.,
@@ -96,7 +96,7 @@ def callback_environment(tmp_path, *, failure=None):
 def test_worker_stages_both_roles_then_restores_runtime_and_moves_authority(tmp_path):
     env, scheduler, ledger, events, binding, calls = callback_environment(tmp_path)
     original = env['coordinator']._sessions['session']
-    result = env['resume_peer_pair']('runtime')
+    result = env['resume_peer_pair']('runtime', speculative=False, admission_info={})
     assert result['elapsed'] == .1
     assert binding.current == 'n1' and binding.epoch == 1
     assert env['coordinator'] is scheduler.domains['n1'].coordinator
@@ -108,7 +108,7 @@ def test_worker_stages_both_roles_then_restores_runtime_and_moves_authority(tmp_
                      ('bind', 'runtime'), ('bind', 'tool'), ('restore', 'runtime')]
     assert not ledger.claims
     # Tool restore uses the committed destination and the same CPU pair lease.
-    assert env['resume_peer_pair']('tool') is None
+    assert env['resume_peer_pair']('tool', speculative=False, admission_info={}) is None
     assert len(calls) == 7
     assert scheduler.sessions['session'][0] == 'n1'
     assert any(event['event'] == 'session_migration_committed' for event in events)
@@ -121,7 +121,7 @@ def test_worker_stages_both_roles_then_restores_runtime_and_moves_authority(tmp_
 def test_worker_failed_migration_never_resumes_source_implicitly(tmp_path, failure, transition):
     env, _, ledger, _, binding, calls = callback_environment(tmp_path, failure=failure)
     with pytest.raises(ConnectionError):
-        env['resume_peer_pair']('runtime')
+        env['resume_peer_pair']('runtime', speculative=False, admission_info={})
     assert binding.current == 'n0'
     assert binding.transition == transition
     assert not ledger.claims
@@ -129,14 +129,14 @@ def test_worker_failed_migration_never_resumes_source_implicitly(tmp_path, failu
         [('restore', 'runtime')] if failure == 'native' else [])
     if failure == 'native':
         with pytest.raises(RuntimeError, match='unknown'):
-            env['resume_peer_pair']('runtime')
+            env['resume_peer_pair']('runtime', speculative=False, admission_info={})
 
 
 def test_worker_pending_tool_request_keeps_pair_home(tmp_path):
     env, scheduler, _, events, binding, calls = callback_environment(tmp_path)
     scheduler.release('other')
     env['pending_admissions'].add('tool-request')
-    assert env['resume_peer_pair']('runtime') is None
+    assert env['resume_peer_pair']('runtime', speculative=False, admission_info={}) is None
     assert binding.current == 'n0' and not calls
     assert scheduler.sessions['session'][0] == 'n0'
     assert any(event.get('reason') == 'pending_tool_admission' for event in events)

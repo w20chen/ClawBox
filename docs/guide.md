@@ -978,6 +978,25 @@ Count `promoted_on_response: true` separately. These requests started as
 prewarms but needed demand admission once a model response was ready.
 No host apply, rebuild or retraining is needed.
 
+To use the previous VM footprint for restore admission, start with a managed
+lazy snapshot baseline with idle reclaim and verified per-VM cgroups. In
+`mechanisms.admission`, set `restore_growth_margin_mib: 256` for a 256 MiB
+allowance above each VM's pre-checkpoint charge. The default `null` reserves
+the full configured capacity. Keep Tool predictions active. With pressure
+borrowing and a tiered pool, a positive
+`mechanisms.shared_memory.shared_memory_resident_headroom_mib` reserves
+additional growth space over observed shared residency while borrowed VMs
+are present. For example, 16384 reserves 16 GiB in a 100 GiB pool. Account
+for existing external occupancy before choosing this value.
+
+Keep these settings fixed when comparing storage or GPU policies. Reactive
+restore can keep `restore.timing.demand_restore_headroom: true` even with
+GPU forecasts off. Requalify and run with a new ID. No host apply, rebuild
+or retraining is needed. Check restore queue time, VM charges before and
+after restore, memory pressure and the number of restores that exceeded
+their reservation. A successful admission does not guarantee the working
+set will fit after execution resumes.
+
 For the default policy, edit `environment.resources.managed_snapshot`.
 
 ```yaml

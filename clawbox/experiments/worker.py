@@ -3748,7 +3748,13 @@ class ExperimentWorker:
                 if progress_control and (session_id, role) in progress_control.vms:
                     progress_control.transition(session_id, role)
                 priority_domain.prepare(index, role)
+            def charge_sample():
+                # Resolve on each read, including after a restore or NUMA handoff.
+                leaf = priority_domain.leaves[index, role]
+                return int((leaf / 'memory.current').read_text())
             return {'cgroup_token': priority_domain.token(index, role), 'verify_cgroup': verify,
+                    'charge_sample': (charge_sample if arm.resources.restore_growth_margin_mib is not None
+                                      else None),
                     'prepare_cgroup': prepare}
         session_started = time.monotonic()
         session_started_wall = time.time()
@@ -3989,7 +3995,7 @@ class ExperimentWorker:
             session_placement.suspend_pair(session_id, tool=lifecycle, runtime=runtime_lifecycle)
             policy = arm.execution.resume_policy
             candidates = session_placement.resume_candidates(session_id, speculative=speculative,
-                memory_mib=arm.resources.lifecycle_reservation_mib(arm.runtime.memory_mib))
+                memory_mib=arm.resources.lifecycle_reservation_mib(arm.runtime.memory_mib, restoring=runtime_lifecycle))
             if policy == 'home':
                 selected, decision = choose_resume(binding.current, candidates,
                     policy=policy, threshold_seconds=arm.execution.migration_threshold_seconds)
@@ -4113,7 +4119,7 @@ class ExperimentWorker:
                 if peer_cpu is not None:
                     peer_cpu.handoff(session_id, selected)
                 events.write(binding.event('session_migration_restore_started'))
-                reservation = arm.resources.lifecycle_reservation_mib(arm.runtime.memory_mib)
+                reservation = arm.resources.lifecycle_reservation_mib(arm.runtime.memory_mib, restoring=runtime_lifecycle)
                 native_attempted = True
                 elapsed, waited = destination.coordinator.restore(session_id, reservation,
                     runtime_lifecycle.restore, arm.execution.arm_timeout_seconds,
@@ -4583,7 +4589,7 @@ class ExperimentWorker:
                     for vm, memory_mib in ((runtime_lifecycle, arm.runtime.memory_mib),
                                            (lifecycle, arm.sandbox.memory_mib)):
                         if not vm.resident and coordinator.restore_queue_observation(
-                                session_id, arm.resources.lifecycle_reservation_mib(memory_mib))['blocked']:
+                                session_id, arm.resources.lifecycle_reservation_mib(memory_mib, restoring=vm))['blocked']:
                             return
                 # Do not hold wait_lock while an already-claimed checkpoint finishes.
                 if not coordinator.wait_for_gpu_prewarm(session_id, request_id):
@@ -4615,7 +4621,7 @@ class ExperimentWorker:
                     restore_runtime_for_model_wait_locked(event, phase=operation, speculative=True)
                     if not lifecycle.resident:
                         reservation_mib = arm.resources.lifecycle_reservation_mib(
-                            arm.sandbox.memory_mib
+                            arm.sandbox.memory_mib, restoring=lifecycle,
                         )
                         admission = (None if queued_admission else coordinator.restore_queue_observation(
                             session_id, reservation_mib,
@@ -6496,9 +6502,8 @@ class ExperimentWorker:
         admission_info = {'speculative': speculative}
         peer_result = (resume_handler(role, speculative=speculative, admission_info=admission_info)
                        if resume_handler is not None else None)
-        reservation_mib = arm.resources.lifecycle_reservation_mib(
-            arm.runtime.memory_mib if role == "runtime" else arm.sandbox.memory_mib
-        )
+        configured_mib = arm.runtime.memory_mib if role == "runtime" else arm.sandbox.memory_mib
+        reservation_mib = arm.resources.lifecycle_reservation_mib(configured_mib, restoring=lifecycle)
         if peer_result is not None:
             elapsed = peer_result['elapsed']
             reservation_wait = peer_result['reservation_wait']
@@ -6509,6 +6514,10 @@ class ExperimentWorker:
                 lambda: lifecycle.restore(tool_profile_key=tool_profile_key),
                 arm.execution.arm_timeout_seconds, speculative=speculative, admission_info=admission_info,
             )
+        if arm.resources.restore_growth_margin_mib is not None:
+            admission_info.update(configured_mib=configured_mib,
+                checkpoint_charge_bytes=lifecycle.checkpoint_charge_bytes,
+                restored_charge_bytes=lifecycle.charge_sample())
         if cost_key is not None:
             coordinator.observe_restore_cost(session_id, role, cost_key,
                 max(elapsed, time.monotonic() - resume_started - reservation_wait), reservation_wait)

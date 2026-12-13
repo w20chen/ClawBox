@@ -839,6 +839,23 @@ def test_warm_only_never_falls_back_to_cold():
     lifecycle.close()
 
 
+def test_checkpoint_charge_follows_this_vm_across_generations(tmp_path):
+    _Sandbox.items = {}
+    charges = iter([123, 456])
+    vm = CubeSandboxLifecycle(CubeSandboxClient(sandbox_class=_Sandbox),
+        template="tpl", node_name="node-a", ownership=_owner(),
+        cold_snapshot_root=str(tmp_path / "cold"), charge_sample=lambda: next(charges))
+    vm.start()
+    assert vm.checkpoint_charge_bytes is None
+    vm.checkpoint_and_evict()
+    assert vm.checkpoint_charge_bytes == 123
+    assert vm.checkpoint_and_evict() is None
+    vm.restore()
+    vm.checkpoint_and_evict()
+    assert vm.checkpoint_charge_bytes == 456
+    vm.close()
+
+
 def test_lifecycle_preserves_id_across_pause_restore_and_executor(tmp_path) -> None:
     _Sandbox.items = {}
     calls=[]
