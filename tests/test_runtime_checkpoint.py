@@ -133,10 +133,10 @@ def test_restore_interleaving_preserves_tool_progress_and_prospective_charges():
     (True, False, 497, True),
     (True, False, 498, False),
 ])
-def test_demand_restore_progress_budget(enabled, speculative, used, allowed):
+def test_demand_restore_headroom_budget(enabled, speculative, used, allowed):
     from clawbox.experiments.policy import AdmissionTimeout, MIB
     policy = setup('amortized').policy
-    timing = policy.snapshot_timing.model_copy(update={'demand_restore_progress': enabled})
+    timing = policy.snapshot_timing.model_copy(update={'demand_restore_headroom': enabled})
     c = PolicyCoordinator(policy.model_copy(update={'snapshot_timing': timing}),
         budget_mib=480, progress_budget_mib=500, emergency_free_mib=1,
         operation_headroom_mib=0, physical_sample=lambda: (used*MIB, 16*MIB))
@@ -155,6 +155,34 @@ def test_demand_restore_progress_budget(enabled, speculative, used, allowed):
         c.acquire('new', 1, .01, wait_class='create')
     assert not c.demand.claims
     assert not c._waiters
+
+
+@pytest.mark.parametrize('other,expected', [(6, True), (25, False)])
+def test_restore_counts_pending_growth_before_crossing_normal_budget(other, expected):
+    from clawbox.experiments.policy import AdmissionTimeout, MIB
+    policy = setup('amortized').policy
+    timing = policy.snapshot_timing.model_copy(update={'demand_restore_headroom': True})
+    c = PolicyCoordinator(policy.model_copy(update={'snapshot_timing': timing}),
+        budget_mib=480, progress_budget_mib=500, emergency_free_mib=1,
+        operation_headroom_mib=0, physical_sample=lambda: (472*MIB, 28*MIB))
+    # Existing claims may overlap restore even while physical usage is below 480.
+    c.acquire('other', 6, .1)
+    if other > 6:
+        with c._condition:
+            c.demand.add(('external', 'restore'), scope=c.demand_scope,
+                         amount=(other-6)*MIB, local_amount=(other-6)*MIB)
+    with pytest.raises(AdmissionTimeout):
+        c.restore('eta', 4, lambda: .1, .01, speculative=True)
+    details = {}
+    if expected:
+        c.restore('needed', 4, lambda: .1, .1, admission_info=details)
+    else:
+        with pytest.raises(AdmissionTimeout):
+            c.restore('needed', 4, lambda: .1, .01, admission_info=details)
+    assert details['checked_request_bytes'] == 4*MIB
+    assert details['pending_upper_bound'] == expected
+    assert details['checked_charge_bytes'] == (472+other+4)*MIB
+    assert details['effective_budget_bytes'] == 500*MIB
 
 
 def test_profiling_preserves_explicit_pair_checkpoint():

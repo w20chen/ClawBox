@@ -1185,7 +1185,7 @@ class SnapshotTimingSpec(StrictFrozenModel):
     minimum_released_seconds: float = Field(default=1., ge=0, allow_inf_nan=False)
     runtime_respect_prewarm: bool = False
     interleave_restores: bool = False
-    demand_restore_progress: bool = False
+    demand_restore_headroom: bool = False
     sample_window: int = Field(default=32, ge=1, le=1024)
     quantile: float = Field(default=.9, gt=0, le=1, allow_inf_nan=False)
     max_concurrent_prewarms: int = Field(default=2, ge=1, le=64)

@@ -380,7 +380,7 @@ class SessionPlacement:
                 sampled_at, used, pending, reasons = self._placement_memory(key, memory_mib)
                 # Restore does not allocate the one-time creation headroom.
                 reasons = c._pressure_reasons(memory_mib*MIB,
-                    existing_progress=c.uses_progress_budget('restore', speculative))
+                    restore_headroom=c.restore_headroom('restore', speculative))
                 queue = c.restore_queue_observation(session_id, memory_mib, speculative=speculative)
                 waits = c._lifecycle_wait_samples['restore']
                 # Historical admitted restore waits provide a causal estimate.

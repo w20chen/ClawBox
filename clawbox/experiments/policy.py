@@ -1030,21 +1030,23 @@ class PolicyCoordinator:
             )
         return physical, global_sample
 
+    def _local_budget(self, used: int, existing_progress: bool, restore_headroom: bool) -> int:
+        # Pending growth can fill the ordinary budget before RSS reaches it.
+        # Count all pending claims against the hard limit for demand restores.
+        if restore_headroom or (existing_progress and (
+                used >= self.budget_bytes or not self._reservations)):
+            return self.progress_budget_bytes
+        return self.budget_bytes
+
     def _pending_observation_needed(
         self, additional_bytes: int, total_bytes: int, *,
-        existing_progress: bool,
+        existing_progress: bool, restore_headroom: bool = False,
         physical_observation: tuple[int, int],
         global_observation: tuple[int, int],
     ) -> bool:
         """Return an unlocked prefetch hint; the later locked check is final."""
         used = physical_observation[0]
-        effective_budget = (
-            self.progress_budget_bytes
-            if existing_progress and (
-                used >= self.budget_bytes or not self._reservations
-            )
-            else self.budget_bytes
-        )
+        effective_budget = self._local_budget(used, existing_progress, restore_headroom)
         base_local = (
             used + additional_bytes
             + self.operation_headroom_bytes
@@ -1089,7 +1091,7 @@ class PolicyCoordinator:
 
     def _admission_snapshot(
         self, additional_bytes: int, total_bytes: int, *,
-        existing_progress: bool,
+        existing_progress: bool, restore_headroom: bool = False,
     ) -> tuple[tuple[int, int] | None, tuple[int, int] | None, dict | None]:
         physical, global_sample = self._admission_observations()
         if physical is None or global_sample is None:
@@ -1107,13 +1109,13 @@ class PolicyCoordinator:
         )
         needs_exact = queued_creation or self._pending_observation_needed(
             additional_bytes, total_bytes,
-            existing_progress=existing_progress,
+            existing_progress=existing_progress, restore_headroom=restore_headroom,
             physical_observation=physical,
             global_observation=global_sample,
         )
         if not needs_exact:
             return physical, global_sample, None
-        pending = self.demand.pending_observation(progress=existing_progress)
+        pending = self.demand.pending_observation(progress=existing_progress or restore_headroom)
         physical, global_sample = self._admission_observations()
         return physical, global_sample, pending
 
@@ -1172,12 +1174,10 @@ class PolicyCoordinator:
                 + self.operation_headroom_bytes
             ) > limit_bytes
 
-    def uses_progress_budget(self, wait_class: str, speculative: bool = False) -> bool:
+    def restore_headroom(self, wait_class: str, speculative: bool) -> bool:
         timing = self.policy.snapshot_timing
-        return wait_class == 'tool_admission' or (
-            wait_class == 'restore' and not speculative
-            and timing is not None and timing.demand_restore_progress
-        )
+        return (wait_class == 'restore' and not speculative
+                and timing is not None and timing.demand_restore_headroom)
 
     def blocked_demand_pressure(self) -> bool:
         """Include the next runnable blocked admission in pressure detection."""
@@ -1199,7 +1199,8 @@ class PolicyCoordinator:
                 amount += self.startup_headroom_bytes
             return bool(self._pressure_reasons(
                 amount, capacity_claim=request.capacity_claim,
-                existing_progress=self.uses_progress_budget(request.wait_class, request.speculative),
+                existing_progress=request.wait_class == 'tool_admission',
+                restore_headroom=self.restore_headroom(request.wait_class, request.speculative),
                 physical_observation=physical,
                 global_observation=global_sample,
                 pending_observation=pending,
@@ -1225,18 +1226,21 @@ class PolicyCoordinator:
             request = self._waiter_requests[head]
             reasons = self._pressure_reasons(request.amount_bytes,
                 capacity_claim=request.capacity_claim,
-                existing_progress=self.uses_progress_budget(request.wait_class, request.speculative),
+                existing_progress=request.wait_class == 'tool_admission',
+                restore_headroom=self.restore_headroom(request.wait_class, request.speculative),
                 physical_observation=physical,
                 global_observation=global_sample,
                 pending_observation=pending)
             memory_reasons = set(reasons) - {'execution_already_inflight'}
             extra = request.amount_bytes+self.operation_headroom_bytes
-            upper_deficit = used+self.demand.pending_upper_bound(self.demand_scope)+extra-self.budget_bytes
+            limit = (self.progress_budget_bytes if self.restore_headroom(
+                request.wait_class, request.speculative) else self.budget_bytes)
+            upper_deficit = used+self.demand.pending_upper_bound(self.demand_scope)+extra-limit
             deficit = 0
             if upper_deficit > 0:
                 _, pending = self.demand.pending_breakdown_without_condition(self.demand_scope)
                 used, available = self._physical_sample_locked()
-                deficit = max(0, used + pending + extra - self.budget_bytes)
+                deficit = max(0, used + pending + extra - limit)
             return {'memory_blocked': bool(memory_reasons), 'scope': self.demand_scope,
                     'waiters': len(self._waiters), 'reasons': list(reasons),
                     'local_used_bytes': used, 'local_available_bytes': available,
@@ -1246,6 +1250,7 @@ class PolicyCoordinator:
     def _pressure_reasons(self, additional_bytes: int = 0, *,
                           capacity_claim: bool = False,
                           existing_progress: bool = False,
+                          restore_headroom: bool = False,
                           admission_info: dict | None = None,
                           total_bytes: int | None = None,
                           first_budget_blocker_only: bool = False,
@@ -1266,13 +1271,7 @@ class PolicyCoordinator:
         capacity = sum(self._capacity_claims.values())
         if capacity_claim:
             capacity += additional_bytes
-        effective_budget = (
-            self.progress_budget_bytes
-            if existing_progress and (
-                used >= self.budget_bytes or not self._reservations
-            )
-            else self.budget_bytes
-        )
+        effective_budget = self._local_budget(used, existing_progress, restore_headroom)
         global_used, global_available = (
             global_observation
             if global_observation is not None else self._global_sample_locked()
@@ -1310,8 +1309,9 @@ class PolicyCoordinator:
         # shared physical budget, per-claim cgroup reads cannot change the
         # decision. Avoid serializing O(active claims) filesystem reads under
         # the global admission lock in this common, low-pressure case.
-        if (local_charge_upper <= effective_budget
-                and global_charge_upper <= self.demand.capacity):
+        upper_bound_fits = (local_charge_upper <= effective_budget
+                            and global_charge_upper <= self.demand.capacity)
+        if upper_bound_fits:
             incremental = local_upper
             global_pending = global_upper
             self.demand.pending_upper_bound_fast_path_count += 1
@@ -1336,19 +1336,16 @@ class PolicyCoordinator:
                 capacity += additional_bytes
             if pending_observation is None:
                 global_used, global_available = self._global_sample_locked()
-            effective_budget = (
-                self.progress_budget_bytes
-                if existing_progress and (
-                    used >= self.budget_bytes or not self._reservations
-                )
-                else self.budget_bytes
-            )
+            effective_budget = self._local_budget(used, existing_progress, restore_headroom)
         if not capacity_claim:
             incremental += additional_bytes
         charged = max(used, capacity) + incremental + self.operation_headroom_bytes
         reasons = []
         if admission_info is not None:
             admission_info.update(local_used_bytes=used, checked_charge_bytes=charged,
+                                  checked_request_bytes=additional_bytes,
+                                  pending_upper_bound=upper_bound_fits,
+                                  operation_headroom_bytes=self.operation_headroom_bytes,
                                   ordinary_budget_bytes=self.budget_bytes,
                                   effective_budget_bytes=effective_budget)
         if charged > effective_budget and not (existing_progress and additional_bytes == 0):
@@ -1515,7 +1512,7 @@ class PolicyCoordinator:
                 elif prefix is not None:
                     reasons = self._pressure_reasons(
                         prefix[0], total_bytes=prefix[1], first_budget_blocker_only=True,
-                        existing_progress=self.uses_progress_budget('restore', speculative))
+                        restore_headroom=self.restore_headroom('restore', speculative))
                 else:
                     reasons = ()
                 # Pressure observations can release the shared condition. Do
@@ -1561,7 +1558,8 @@ class PolicyCoordinator:
         cancelled = admission_cancellation()
         if cancelled is not None and cancelled():
             raise AdmissionCancelled(f"preparation stopped before admission for {session_id}")
-        existing_progress = self.uses_progress_budget(wait_class, speculative)
+        existing_progress = wait_class == 'tool_admission'
+        restore_headroom = self.restore_headroom(wait_class, speculative)
         amount = amount_mib * MIB
         total = (amount_mib if total_mib is None else total_mib) * MIB
         if self.os_managed_lifecycle and wait_class == "create":
@@ -1581,7 +1579,7 @@ class PolicyCoordinator:
         physical_observation, global_observation, pending_observation = (
             self._admission_snapshot(
                 amount, total,
-                existing_progress=existing_progress,
+                existing_progress=existing_progress, restore_headroom=restore_headroom,
             ) if _observations is None else _observations
         )
         deadline = None if timeout_s is None else started + timeout_s
@@ -1642,7 +1640,7 @@ class PolicyCoordinator:
                                   if wait_class == "create"
                                   and self._startup_headroom_needed(session_id) else 0),
                         capacity_claim=capacity_claim,
-                        existing_progress=existing_progress,
+                        existing_progress=existing_progress, restore_headroom=restore_headroom,
                         total_bytes=checked_total + (
                             self.startup_headroom_bytes
                             if wait_class == "create"
@@ -1762,7 +1760,7 @@ class PolicyCoordinator:
                             pending_observation,
                         ) = self._admission_snapshot(
                             amount, total,
-                            existing_progress=existing_progress,
+                            existing_progress=existing_progress, restore_headroom=restore_headroom,
                         )
                     finally:
                         self._condition._acquire_restore(lock_state)
