@@ -3962,7 +3962,7 @@ class ExperimentWorker:
             return {'tool_admission': MemoryChargeSample(lambda: (role_charge_plan('tool'),)),
                     'create': pair_charge, 'restore': pair_charge}
 
-        def resume_peer_pair(role):
+        def resume_peer_pair(role, *, speculative, admission_info):
             """Called under wait_lock before the ordinary restore reservation."""
             nonlocal arm, coordinator, watermark_controller, numa_borrower
             if session_binding is None:
@@ -3980,7 +3980,7 @@ class ExperimentWorker:
                 return None
             session_placement.suspend_pair(session_id, tool=lifecycle, runtime=runtime_lifecycle)
             policy = arm.execution.resume_policy
-            candidates = session_placement.resume_candidates(session_id,
+            candidates = session_placement.resume_candidates(session_id, speculative=speculative,
                 memory_mib=arm.resources.lifecycle_reservation_mib(arm.runtime.memory_mib))
             if policy == 'home':
                 selected, decision = choose_resume(binding.current, candidates,
@@ -4108,7 +4108,8 @@ class ExperimentWorker:
                 reservation = arm.resources.lifecycle_reservation_mib(arm.runtime.memory_mib)
                 native_attempted = True
                 elapsed, waited = destination.coordinator.restore(session_id, reservation,
-                    runtime_lifecycle.restore, arm.execution.arm_timeout_seconds)
+                    runtime_lifecycle.restore, arm.execution.arm_timeout_seconds,
+                    speculative=speculative, admission_info=admission_info)
                 binding.commit(epoch, transaction, memory_samples=current_memory_samples())
                 coordinator = destination.coordinator
                 # Retain the case-specific Runtime/Tool fields; only domain
@@ -4270,7 +4271,7 @@ class ExperimentWorker:
                 gateway_session.invalidate_pending_delivery()
 
             def restore_runtime_for_model_wait_locked(
-                event: dict[str, Any], *, phase: str,
+                event: dict[str, Any], *, phase: str, speculative: bool = False,
             ) -> None:
                 """Restore Runtime while the caller holds ``wait_lock``."""
                 if not runtime_snapshot_enabled:
@@ -4298,7 +4299,7 @@ class ExperimentWorker:
                 )
                 self._restore_with_one_victim(
                     arm, session_id, runtime_lifecycle, coordinator, events,
-                    role="runtime",
+                    role="runtime", speculative=speculative,
                 )
                 ready_started_monotonic = time.monotonic()
                 relay_started = time.time()
@@ -4603,7 +4604,7 @@ class ExperimentWorker:
                                   "admission_mode": "queued" if queued_admission else "idle_only"})
                     # Runtime chooses the pair's resume placement first when
                     # peer placement is enabled. Tool then uses that domain.
-                    restore_runtime_for_model_wait_locked(event, phase=operation)
+                    restore_runtime_for_model_wait_locked(event, phase=operation, speculative=True)
                     if not lifecycle.resident:
                         reservation_mib = arm.resources.lifecycle_reservation_mib(
                             arm.sandbox.memory_mib
@@ -4626,7 +4627,7 @@ class ExperimentWorker:
                             return
                         started = time.time()
                         self._restore_with_one_victim(
-                            arm, session_id, lifecycle, coordinator, events, role="tool",
+                            arm, session_id, lifecycle, coordinator, events, role="tool", speculative=True,
                         )
                         prepare_restored_tool(request_id=request_id)
                         finished = time.time()
@@ -6476,14 +6477,17 @@ class ExperimentWorker:
     def _restore_with_one_victim(self, arm: ExperimentArm, session_id: str,
                                  lifecycle: CubeSandboxLifecycle,
                                  coordinator: PolicyCoordinator, events: EventWriter,
-                                 *, role: str = "tool", tool_profile_key=None) -> float:
+                                 *, role: str = "tool", tool_profile_key=None,
+                                 speculative: bool = False) -> float:
         resume_started = time.monotonic()
         cost_key = coordinator.snapshot_cost_key(session_id, role) if coordinator.snapshot_costs is not None else None
         binding = getattr(lifecycle, '_session_binding', None)
         if binding is not None:
             events.write(binding.event('session_resume_requested', role=role))
         resume_handler = getattr(lifecycle, '_session_resume_handler', None)
-        peer_result = resume_handler(role) if resume_handler is not None else None
+        admission_info = {'speculative': speculative}
+        peer_result = (resume_handler(role, speculative=speculative, admission_info=admission_info)
+                       if resume_handler is not None else None)
         reservation_mib = arm.resources.lifecycle_reservation_mib(
             arm.runtime.memory_mib if role == "runtime" else arm.sandbox.memory_mib
         )
@@ -6495,7 +6499,7 @@ class ExperimentWorker:
             elapsed, reservation_wait = coordinator.restore(
                 session_id, reservation_mib,
                 lambda: lifecycle.restore(tool_profile_key=tool_profile_key),
-                arm.execution.arm_timeout_seconds,
+                arm.execution.arm_timeout_seconds, speculative=speculative, admission_info=admission_info,
             )
         if cost_key is not None:
             coordinator.observe_restore_cost(session_id, role, cost_key,
@@ -6504,6 +6508,7 @@ class ExperimentWorker:
                       "role": role, "service_seconds": elapsed,
                       "materialization_reservation_mib": reservation_mib,
                       "materialization_reservation_wait_seconds": reservation_wait,
+                      "restore_admission": admission_info,
                       "lifecycle_timing": lifecycle.timings[-1],
                       **({'epoch': binding.epoch, 'compute_domain': binding.current,
                           'resume_to_ready_seconds': time.monotonic() - resume_started}

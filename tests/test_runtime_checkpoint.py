@@ -126,6 +126,37 @@ def test_restore_interleaving_preserves_tool_progress_and_prospective_charges():
     assert c._restore_position(c._waiters) == 5
 
 
+@pytest.mark.parametrize('enabled,speculative,used,allowed', [
+    (False, False, 480, False),
+    (True, True, 480, False),
+    (True, False, 480, True),
+    (True, False, 497, True),
+    (True, False, 498, False),
+])
+def test_demand_restore_progress_budget(enabled, speculative, used, allowed):
+    from clawbox.experiments.policy import AdmissionTimeout, MIB
+    policy = setup('amortized').policy
+    timing = policy.snapshot_timing.model_copy(update={'demand_restore_progress': enabled})
+    c = PolicyCoordinator(policy.model_copy(update={'snapshot_timing': timing}),
+        budget_mib=480, progress_budget_mib=500, emergency_free_mib=1,
+        operation_headroom_mib=0, physical_sample=lambda: (used*MIB, 16*MIB))
+    details = {}
+    def restore():
+        return c.restore('session', 3, lambda: .1, .01,
+                         speculative=speculative, admission_info=details)
+    if allowed:
+        assert restore()[0] == .1
+        assert details['effective_budget_bytes'] == 500*MIB
+        assert details['checked_charge_bytes'] == (used+3)*MIB
+    else:
+        with pytest.raises(AdmissionTimeout):
+            restore()
+    with pytest.raises(AdmissionTimeout):
+        c.acquire('new', 1, .01, wait_class='create')
+    assert not c.demand.claims
+    assert not c._waiters
+
+
 def test_profiling_preserves_explicit_pair_checkpoint():
     c = setup('amortized')
     signal(c, remaining_s=1)

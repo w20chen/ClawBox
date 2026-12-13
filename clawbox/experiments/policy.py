@@ -77,6 +77,7 @@ class AdmissionRequest:
     capacity_claim: bool
     total_bytes: int | None = None
     queued_monotonic_s: float = field(default_factory=time.monotonic)
+    speculative: bool = False
 
 
 class AdmissionTimeout(RuntimeError):
@@ -1171,6 +1172,13 @@ class PolicyCoordinator:
                 + self.operation_headroom_bytes
             ) > limit_bytes
 
+    def uses_progress_budget(self, wait_class: str, speculative: bool = False) -> bool:
+        timing = self.policy.snapshot_timing
+        return wait_class == 'tool_admission' or (
+            wait_class == 'restore' and not speculative
+            and timing is not None and timing.demand_restore_progress
+        )
+
     def blocked_demand_pressure(self) -> bool:
         """Include the next runnable blocked admission in pressure detection."""
         physical, global_sample, pending = self._admission_snapshot(
@@ -1191,7 +1199,7 @@ class PolicyCoordinator:
                 amount += self.startup_headroom_bytes
             return bool(self._pressure_reasons(
                 amount, capacity_claim=request.capacity_claim,
-                existing_progress=(request.wait_class == "tool_admission"),
+                existing_progress=self.uses_progress_budget(request.wait_class, request.speculative),
                 physical_observation=physical,
                 global_observation=global_sample,
                 pending_observation=pending,
@@ -1217,7 +1225,7 @@ class PolicyCoordinator:
             request = self._waiter_requests[head]
             reasons = self._pressure_reasons(request.amount_bytes,
                 capacity_claim=request.capacity_claim,
-                existing_progress=request.wait_class == 'tool_admission',
+                existing_progress=self.uses_progress_budget(request.wait_class, request.speculative),
                 physical_observation=physical,
                 global_observation=global_sample,
                 pending_observation=pending)
@@ -1238,6 +1246,7 @@ class PolicyCoordinator:
     def _pressure_reasons(self, additional_bytes: int = 0, *,
                           capacity_claim: bool = False,
                           existing_progress: bool = False,
+                          admission_info: dict | None = None,
                           total_bytes: int | None = None,
                           first_budget_blocker_only: bool = False,
                           physical_observation: tuple[int, int] | None = None,
@@ -1338,6 +1347,10 @@ class PolicyCoordinator:
             incremental += additional_bytes
         charged = max(used, capacity) + incremental + self.operation_headroom_bytes
         reasons = []
+        if admission_info is not None:
+            admission_info.update(local_used_bytes=used, checked_charge_bytes=charged,
+                                  ordinary_budget_bytes=self.budget_bytes,
+                                  effective_budget_bytes=effective_budget)
         if charged > effective_budget and not (existing_progress and additional_bytes == 0):
             reasons.append("configured_memory_budget")
         if available < self.emergency_free_bytes:
@@ -1478,7 +1491,8 @@ class PolicyCoordinator:
                 return local_bytes, total_bytes
         return None
 
-    def restore_queue_observation(self, session_id: str, amount_mib: int) -> dict:
+    def restore_queue_observation(self, session_id: str, amount_mib: int, *,
+                                  speculative: bool = True) -> dict:
         """Observe the existing admission rules for a restore submitted now.
 
         The prospective ticket is private to these reads: it is never inserted
@@ -1486,7 +1500,7 @@ class PolicyCoordinator:
         """
         ticket = object()
         prospective = (ticket, AdmissionRequest(session_id, amount_mib * 1024 * 1024,
-                                                 'restore', False))
+                                                 'restore', False, speculative=speculative))
         with self._condition:
             while True:
                 queued = tuple(self._waiters)
@@ -1499,8 +1513,9 @@ class PolicyCoordinator:
                 elif head is not ticket and prefix is None:
                     reasons = ('fifo_predecessor',)
                 elif prefix is not None:
-                    reasons = self._pressure_reasons(prefix[0], total_bytes=prefix[1],
-                                                     first_budget_blocker_only=True)
+                    reasons = self._pressure_reasons(
+                        prefix[0], total_bytes=prefix[1], first_budget_blocker_only=True,
+                        existing_progress=self.uses_progress_budget('restore', speculative))
                 else:
                     reasons = ()
                 # Pressure observations can release the shared condition. Do
@@ -1538,6 +1553,7 @@ class PolicyCoordinator:
                 capacity_claim: bool = False, total_mib: int | None = None,
                 blocked_head_timeout_s: float | None = None,
                 progress_entrance: bool = False,
+                speculative: bool = False, admission_info: dict | None = None,
                 _observations: tuple[
                     tuple[int, int] | None, tuple[int, int] | None, dict | None,
                 ] | None = None) -> float:
@@ -1545,6 +1561,7 @@ class PolicyCoordinator:
         cancelled = admission_cancellation()
         if cancelled is not None and cancelled():
             raise AdmissionCancelled(f"preparation stopped before admission for {session_id}")
+        existing_progress = self.uses_progress_budget(wait_class, speculative)
         amount = amount_mib * MIB
         total = (amount_mib if total_mib is None else total_mib) * MIB
         if self.os_managed_lifecycle and wait_class == "create":
@@ -1564,7 +1581,7 @@ class PolicyCoordinator:
         physical_observation, global_observation, pending_observation = (
             self._admission_snapshot(
                 amount, total,
-                existing_progress=(wait_class == "tool_admission"),
+                existing_progress=existing_progress,
             ) if _observations is None else _observations
         )
         deadline = None if timeout_s is None else started + timeout_s
@@ -1580,7 +1597,7 @@ class PolicyCoordinator:
                 amount_bytes=amount,
                 wait_class=wait_class,
                 capacity_claim=capacity_claim,
-                total_bytes=total,
+                total_bytes=total, speculative=speculative,
             )
             self._waiter_events[ticket] = Event()
             if wait_class != "create" and not capacity_claim:
@@ -1625,7 +1642,7 @@ class PolicyCoordinator:
                                   if wait_class == "create"
                                   and self._startup_headroom_needed(session_id) else 0),
                         capacity_claim=capacity_claim,
-                        existing_progress=(wait_class == "tool_admission"),
+                        existing_progress=existing_progress,
                         total_bytes=checked_total + (
                             self.startup_headroom_bytes
                             if wait_class == "create"
@@ -1635,6 +1652,7 @@ class PolicyCoordinator:
                         # growth must wait for predecessors. Scanning every VM
                         # cannot admit it and stalls the queue head's checks.
                         first_budget_blocker_only=(progress_prefix is not None),
+                        admission_info=admission_info,
                         physical_observation=physical_observation,
                         global_observation=global_observation,
                         pending_observation=pending_observation,
@@ -1744,7 +1762,7 @@ class PolicyCoordinator:
                             pending_observation,
                         ) = self._admission_snapshot(
                             amount, total,
-                            existing_progress=(wait_class == "tool_admission"),
+                            existing_progress=existing_progress,
                         )
                     finally:
                         self._condition._acquire_restore(lock_state)
@@ -2188,11 +2206,13 @@ class PolicyCoordinator:
             self.release(session_id, amount_mib, wait_class='create')
 
     def restore(self, session_id: str, amount_mib: int,
-                operation: Callable[[], float], timeout_s: float) -> tuple[float, float]:
+                operation: Callable[[], float], timeout_s: float, *,
+                speculative: bool = False, admission_info: dict | None = None) -> tuple[float, float]:
         """Reserve a VM footprint, restore, and try one capacity recovery."""
         with span('restore.reservation'):
             waited = self.acquire(
                 session_id, amount_mib, timeout_s, wait_class="restore",
+                speculative=speculative, admission_info=admission_info,
             )
         try:
             try:

@@ -802,7 +802,7 @@ def worker_prewarm_environment(*, reclaim="gpu_aware_pressure", runtime_snapshot
     executor = PolicyEventExecutor(workers=1, preparation_spec=timing, preparation_emit=events.append)
     wait_lock = Lock()
 
-    def restore(_arm, _sid, vm, _coordinator, _events, *, role):
+    def restore(_arm, _sid, vm, _coordinator, _events, *, role, speculative):
         assert wait_lock.locked()
         assert vm is {"runtime": runtime, "tool": tool}[role]
         restored.append(role)

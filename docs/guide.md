@@ -961,6 +961,14 @@ in a separate arm. It places new restores between queued Tool requests while
 preserving the order of earlier restores. Check Tool wait times and throughput
 alongside the restore queue. All memory and transfer limits continue to apply.
 
+To test whether demand restores stall at the ordinary LOCAL budget, set
+`mechanisms.restore.timing.demand_restore_progress: true` in a copy of the
+baseline with restore timing enabled. Leave interleaving off for this comparison.
+Keep the same node capacities, high watermarks, workload and snapshot policy.
+Requalify and run with a new ID. Compare queue time, Tool throughput and the
+`restore_admission` fields in `sandbox_restored` against the original baseline.
+No host apply, rebuild or retraining is needed.
+
 For the default policy, edit `environment.resources.managed_snapshot`.
 
 ```yaml

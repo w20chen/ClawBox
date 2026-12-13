@@ -377,14 +377,15 @@ def test_queued_worker_waits_for_real_admission_before_native_restore(stopping):
         older_granted.set()
         c.release('older', 4, wait_class='restore')
 
-    def restore(_arm, sid, vm, coordinator, _events, *, role):
+    def restore(_arm, sid, vm, coordinator, _events, *, role, speculative):
         def native():
             assert older_granted.is_set()
             assert (sid, 'restore') in coordinator.demand.claims
             restored.append(role)
             vm.resident = True
             return .001
-        coordinator.restore(sid, 4, native, 3)
+        assert speculative
+        coordinator.restore(sid, 4, native, 3, speculative=speculative)
 
     env['self']._restore_with_one_victim = restore
     held = True

@@ -368,7 +368,7 @@ class SessionPlacement:
                    'compute_domain': target, 'vcpus': old[1], 'wait_seconds': waited})
         return waited
 
-    def resume_candidates(self, session_id, *, memory_mib):
+    def resume_candidates(self, session_id, *, memory_mib, speculative=False):
         """Current hard capacity and measured queue evidence, without future replay."""
         with self.condition:
             item = self.suspended.get(session_id) or self.sessions[session_id]
@@ -379,8 +379,9 @@ class SessionPlacement:
                               if row[0] == key and sid != session_id)
                 sampled_at, used, pending, reasons = self._placement_memory(key, memory_mib)
                 # Restore does not allocate the one-time creation headroom.
-                reasons = c._pressure_reasons(memory_mib*MIB)
-                queue = c.restore_queue_observation(session_id, memory_mib)
+                reasons = c._pressure_reasons(memory_mib*MIB,
+                    existing_progress=c.uses_progress_budget('restore', speculative))
+                queue = c.restore_queue_observation(session_id, memory_mib, speculative=speculative)
                 waits = c._lifecycle_wait_samples['restore']
                 # Historical admitted restore waits provide a causal estimate.
                 # With no measured waits, blocked capacity is unknown, not zero.
