@@ -2,10 +2,10 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from clawbox.integrations.response_forecast import ResponseForecaster
+from clawbox.integrations.response_forecast import LengthHistory, ResponseForecaster
 
 
-def setup():
+def setup(*, warm=True):
     records, outputs = [], []
     engine = NS(engine_id='A0', role='A', reqs={})
     engine.v = NS(sched=NS(_preempt_request=lambda r: None))
@@ -16,10 +16,12 @@ def setup():
              on_output_token=lambda c, n: outputs.append((c.n_out, n)))
     service = NS(feed=NS(publish=records.append), sim=sim,
                  epoch0=100., clock=NS(wall=lambda t: t, w0=0., virtual=lambda t: sim.t),
-                 active={'r': {'call': call}},
-                 registry=NS(requests={'r': NS(ref=NS(output_tokens=10))}))
+                 active={'r': {'call': call}}, completed=lambda c: None)
     observer = ResponseForecaster(service)
     observer.install()
+    if warm:
+        for i in range(8):
+            observer.history.complete(str(i), 10)
     return observer, service, call, records, outputs
 
 
@@ -29,7 +31,7 @@ def native(service, event, **fields):
     service.feed.publish(record | fields)
 
 
-def test_missing_reasoning_uses_current_length_and_observed_rate_without_mutating_native_output():
+def test_forecast_uses_completed_responses_without_mutating_native_output():
     observer, service, call, records, outputs = setup()
     native(service, 'prefill_start')
     assert records[-1]['remaining_s'] is None
@@ -42,7 +44,8 @@ def test_missing_reasoning_uses_current_length_and_observed_rate_without_mutatin
     service.sim.on_output_token(call, 2)
     result = records[-1]
     assert result['remaining_s'] == pytest.approx(3.7)
-    assert result['output_length_source'] == 'recorded_current_call'
+    assert result['output_length_source'] == 'completed_responses'
+    assert result['estimated_tokens_left'] == 7 and result['history_samples'] == 8
     assert result['target'] == 'native_response_ready'
     assert result['rate_s_per_token'] == .5
     assert outputs == [(1, 1), (3, 2)]
@@ -52,14 +55,75 @@ def test_missing_reasoning_uses_current_length_and_observed_rate_without_mutatin
     service.sim.t = 4.5
     call.n_out = 10
     service.sim.on_output_token(call, 7)
-    assert records[-1]['remaining_s'] == .2
+    assert records[-1]['remaining_s'] is None
+    assert records[-1]['unavailable_reason'] == 'insufficient_completed_responses'
+
+
+def test_identical_prefix_identical_forecasts_even_at_true_last_token():
+    def prefix(total):
+        observer, service, call, records, _ = setup()
+        call.O = total
+        observer.rates['A0'].append((0., .5))
+        observer.queue_delays['A0'].extend([(0., 3.)] * 4)
+        native(service, 'queued', est_wait_s=2.)
+        for service.sim.t, call.n_out in [(0., 1), (1., 3), (1.1, 4)]:
+            service.sim.on_output_token(call, 1)
+        return records
+    assert prefix(4) == prefix(4000)
+    assert prefix(3)[-1]['remaining_s'] == pytest.approx(3.7)
+
+
+def test_no_learning_from_partial_cancelled_or_disconnected_requests():
+    observer, service, call, records, _ = setup(warm=False)
+    for i in range(7):
+        observer.history.complete(str(i), 10)
+    for service.sim.t, call.n_out in [(0., 1), (1., 3)]:
+        service.sim.on_output_token(call, 1)
+    assert records[-1]['remaining_s'] is None
+    native(service, 'finish', reason='done')
+    service.sim.on_output_token(call, 1)
+    assert records[-1]['phase'] == 'finished'
+    call.aborted = True
+    service.completed(call)
+    call.aborted = False
+    service.active['r']['disconnected'] = True
+    service.completed(call)
+    assert observer.history.estimate('other', 1) == (None, 0)
+    service.active['r']['disconnected'] = False
+    service.completed(call)
+    assert observer.history.estimate('other', 1) == (9, 8)
+    assert observer.history.estimate('other', 3) == (None, 0)
+
+
+def test_condition_on_progress_and_previous_response_with_bounded_history():
+    history = LengthHistory()
+    for i in range(32):
+        history.complete(i, 4)
+        history.complete(i, 12 if i < 16 else 80)
+    history.complete('s', 5)
+    assert history.estimate('s', 12) == (68, 16)
+    assert history.estimate('new', 1) == (3, 33)
+    for i in range(4096):
+        history.complete(('new', i), 2)
+    assert history.estimate('s', 2) == (None, 0)
+    assert len(history.previous) == 4096
+
+
+def test_one_stalled_stream_does_not_extrapolate_a_slow_rate():
+    observer, service, call, records, _ = setup()
+    observer.rates['A0'].extend([(0., .1), (0., .1)])
+    for service.sim.t, call.n_out in [(0., 1), (1., 3)]:
+        service.sim.on_output_token(call, 1)
+    assert records[-1]['rate_s_per_token'] == .1
 
 
 def test_queue_estimate_combines_fresh_engine_rate_and_queue_age():
     observer, service, call, records, _ = setup()
-    observer.rates['A0'] = (0., .5)
+    observer.rates['A0'].append((0., .5))
+    observer.queue_delays['A0'].extend([(0., 3.)] * 4)
     service.sim.t = 1.
-    native(service, 'queued', est_wait_s=3., queued_since=0.)
+    native(service, 'queued', est_wait_s=300., queued_since=0.)
+    assert records[-1]['estimated_queue_s'] == 2.
     assert records[-1]['remaining_s'] == pytest.approx(7.2)
     native(service, 'prefill_start', recompute=True)
     assert records[-1]['remaining_s'] is None
@@ -67,6 +131,23 @@ def test_queue_estimate_combines_fresh_engine_rate_and_queue_age():
     assert records[-1]['remaining_s'] is None
     service.sim.t = 9.
     native(service, 'queued', est_wait_s=3.)
+    assert records[-1]['remaining_s'] is None
+
+
+def test_queue_needs_recent_observations_of_actual_first_tokens():
+    observer, service, call, records, _ = setup()
+    observer.rates['A0'].append((0., .5))
+    for i in range(4):
+        service.sim.t = float(i)
+        native(service, 'queued', est_wait_s=300.)
+        assert records[-1]['remaining_s'] is None
+        service.sim.t += .1
+        native(service, 'first_token')
+    native(service, 'queued', est_wait_s=300.)
+    assert records[-1]['estimated_queue_s'] == pytest.approx(.1)
+    service.sim.t = 35.
+    observer.rates['A0'].append((35., .5))
+    native(service, 'queued', est_wait_s=300.)
     assert records[-1]['remaining_s'] is None
 
 

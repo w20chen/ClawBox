@@ -143,7 +143,10 @@ def test_event_specific_fields_are_required():
 
 def test_request_metadata_is_strict_and_causal_fields_are_explicit():
     value = request_metadata(dict(protocol=1, program_id='p', turn_id=1,
-                                  final=False, tool_names=['search']))
+                                  tool_names=['search']))
+    assert 'final' not in value
+    with pytest.raises(SchedulerSignalError, match='unknown'):
+        request_metadata(dict(value, final=True))
     assert value['tool_names'] == ['search']
     with pytest.raises(SchedulerSignalError, match='unknown'):
         request_metadata(dict(value, remaining_s=1.0))
@@ -265,9 +268,10 @@ def test_joint_kv_bridge_omits_lifecycle_notices_without_a_consumer():
     for event in (
         'turn.started', 'tool.started', 'handoff.forecast', 'tool.progress',
         'tool.finishing', 'tool.finished', 'runtime.restore_eta', 'runtime.ready',
-        'program.finished', 'program.cancelled',
     ):
         assert not _scheduler_signal_required('off', event)
+    for event in ('program.finished', 'program.cancelled'):
+        assert _scheduler_signal_required('off', event)
     assert not _scheduler_signal_required('joint-kv', 'turn.started')
     assert not _scheduler_signal_required('joint-kv', 'tool.started')
     for event in (
@@ -283,7 +287,7 @@ def test_native_worker_owns_kv_after_immediate_or_deferred_admission(held):
     from serving_sim.routers.dynamo import DynamoRouter
     from serving_sim.workload.call import Call
 
-    requests, submitted = [], []
+    requests, submitted, released = [], [], []
     router = object.__new__(DynamoRouter)
     router.sim = SimpleNamespace(t=12.)
     router.ta = True
@@ -296,6 +300,7 @@ def test_native_worker_owns_kv_after_immediate_or_deferred_admission(held):
     router.agg = SimpleNamespace(
         route=lambda *args: requests.append(args) or (None if held else (2, 1, 0)),
         take_released=lambda: [('7', 2, 1, 0)],
+        release_program=released.append,
     )
     worker = SimpleNamespace(idx=2, e={'max_model_len': 4096},
                              submit=lambda *args: submitted.append(args))
@@ -313,4 +318,5 @@ def test_native_worker_owns_kv_after_immediate_or_deferred_admission(held):
     assert submitted == [(call, 'agg')]
     assert router.program_worker == {'p0': 2}
     router.on_release('p0')
+    assert released == ['p0']
     assert router.program_worker == {}

@@ -133,7 +133,9 @@ def _scheduler_forecast_at_admission(
 
 
 def _scheduler_signal_required(collaboration_policy: str, event: str) -> bool:
-    """Exclude lifecycle notices that have no joint-KV consumer."""
+    """Every router needs actual session teardown, even without coordination."""
+    if event in {'program.finished', 'program.cancelled'}:
+        return True
     return collaboration_policy == 'joint-kv' and event not in {'turn.started', 'tool.started'}
 
 

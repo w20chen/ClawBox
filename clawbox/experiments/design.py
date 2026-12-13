@@ -413,7 +413,7 @@ def design_overview(spec):
                 'qualified cross-tier snapshot relocation'
             )
             warnings.append(
-                'next-use uses expiring native-response ETA with recorded current-call output length; excludes HTTP and VM restore.'
+                'next-use uses expiring native-response ETA from completed responses and online progress; excludes HTTP and VM restore.'
             )
         costs = resolved.resources.snapshot_residency_costs
         if p.snapshot_aware_residency and costs and costs.cold_restore_seconds_per_gib <= costs.warm_restore_seconds_per_gib:

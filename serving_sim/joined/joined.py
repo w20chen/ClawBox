@@ -362,6 +362,12 @@ class Service:
         if program in self.released_programs:
             return
         self.released_programs.add(program)
+        self.realized.release(program)
+        if self.trace_prompts is not None:
+            self.trace_prompts.release(program)
+        self.session_pieces.pop(program, None)
+        if program in self.sessions:
+            self.sessions[program].prompt_state = None
         self.sim.front.release(program, completed, last_step)
 
     async def drive(self) -> None:
@@ -402,18 +408,15 @@ class Service:
         sid, rid, ref = binding.session_id, binding.request_id, binding.ref
         from serving_sim.signals.scheduler_signals import SchedulerSignalError, request_metadata
         trace_tools = [tool['function']['name'] for tool in ref.message.get('tool_calls') or []]
-        trace_final = ref.call_id == len(self.registry.catalog.traces[ref.trace_id]) - 1
         try:
             scheduler = request_metadata(body['scheduler']) if 'scheduler' in body else dict(
-                protocol=1, program_id=sid, turn_id=ref.call_id + 1, final=trace_final, tool_names=trace_tools)
+                protocol=1, program_id=sid, turn_id=ref.call_id + 1, tool_names=trace_tools)
         except SchedulerSignalError as exc:
             raise HTTPException(exc.status_code, exc.detail) from exc
         if scheduler['program_id'] != sid:
             raise HTTPException(400, 'scheduler program_id must equal session_id')
         if scheduler['turn_id'] != ref.call_id + 1:
             raise HTTPException(400, 'scheduler turn_id must equal replay.call_id + 1')
-        if scheduler['final'] != trace_final:
-            raise HTTPException(400, 'scheduler final must match the trace catalog boundary')
         if scheduler['tool_names'] and scheduler['tool_names'] != trace_tools:
             raise HTTPException(400, 'scheduler tool_names contradict the current recorded response')
         scheduler['tool_names'] = trace_tools
@@ -450,11 +453,6 @@ class Service:
                       t_send=now, receipt_virtual=stamped, output_tokens=ref.output_tokens,
                       reasoning_output_tokens=ref.reasoning_tokens,
                       scheduler=dict(scheduler, tool_names_source='current_response_consumed_at_finish'))
-        if ref.call_id == len(self.registry.catalog.traces[ref.trace_id]) - 1:
-            self.realized.release(sid)                # the trace's last call: no later call builds on it
-            if self.trace_prompts is not None:
-                self.trace_prompts.release(sid)
-            self.session_pieces.pop(sid, None)
         self.records.append(record)
         state = dict(call=None, ref=ref, queue=q, emitted=0, record=record, cancelled=False, disconnected=False)
         self.active[rid] = state
@@ -478,10 +476,11 @@ class Service:
             call = Call(self.sim.uid, sid, session, step, keys, whole, len(ids), ref.output_tokens, '', now,
                         now + self.sim.frontend_s(len(ids)), reasoning_output_tokens=ref.reasoning_tokens)
             call.request_id = rid
-            call.final = scheduler['final'] and self.cfg.get('scheduling_policy') == 'thunderagent'
+            # No request knows whether another turn will follow. Only the
+            # client's terminal event releases the program across all engines.
             if any(any(name.startswith('continuum') for name in card.get('overlays', ()))
                    for card in self.cfg['layout']):
-                call.continuum = dict(job_id=scheduler['program_id'], is_last_step=scheduler['final'],
+                call.continuum = dict(job_id=scheduler['program_id'], is_last_step=False,
                                       this_func_calls=scheduler['tool_names'], step_index=scheduler['turn_id'])
             # TraceLab source tokens; the rendered prompt is longer by its messages' template tokens
             call.history_tokens = ref.history_tokens
@@ -514,9 +513,6 @@ class Service:
             **self.registry.requests[call.request_id].metadata(), choices=[dict(index=0, delta={}, finish_reason=state['ref'].finish_reason)],
             usage=dict(prompt_tokens=call.P, completion_tokens=call.O, total_tokens=call.P+call.O)))
         state['queue'].put_nowait(None)
-        if state['ref'].call_id == len(self.registry.catalog.traces[state['ref'].trace_id]) - 1:
-            call.session.prompt_state = None          # the trace's last call: release its prefix state
-            self.release_program(call.job, True, len(call.session.calls))
         # Hold identity until the final chunk has actually been sent by the HTTP handler.
         self.save()
 

@@ -1058,15 +1058,16 @@ repeat it when changing the simulator listener range.
 | `cache_dir` | Unset | Optional absolute path to the existing cache used by simulator setup. Sets `SERVING_SIM_CACHE` in the child, including processor metadata lookup; otherwise inherited `SERVING_SIM_CACHE` or the launcher's default `venv.parent/cache` applies. |
 | `hf_hub_cache` | Unset | Optional absolute Hugging Face hub cache directory; sets child `HF_HUB_CACHE`. Needed to reuse pinned processor metadata from another account/cache. Independent of `tokenizer_dir`; otherwise inherited Hugging Face cache settings apply. |
 
-Scheduler collaboration protocol 1 attaches `program_id`, `turn_id`, `final`,
-and response-derived `tool_names` to each model request. Continuum consumes this
-metadata for program FCFS and KV pin lifetime; ThunderAgent consumes it for the
-Dynamo program classifier. With `joint-kv`, the CPU sends handoff and restore
+Scheduler collaboration protocol 1 attaches `program_id` and `turn_id` to each
+model request. The joined service rejects `final`. Continuum consumes recorded
+`tool_names` at request finish. ThunderAgent classifies every turn as ordinary.
+With `joint-kv`, the CPU sends handoff and restore
 forecasts, Tool updates, readiness and terminal events in program order. The
 GPU updates existing KV pins and releases program state at termination.
 ThunderAgent retains its native classifier and worker selection. Continuum
-retains its program ordering. With `"off"`, the managed worker skips scheduler
-publication and the simulator ignores nonterminal side-channel inputs.
+retains its program ordering. With `"off"`, the managed worker sends only
+`program.finished` or `program.cancelled`. These release the session prefix,
+KV policy state and native classifier charge without adding a model call.
 GPU-to-CPU response forecasts are configured independently.
 
 Managed launch requires explicit `base_url`, `model` and optional `api_key_env`,
@@ -1145,7 +1146,7 @@ retraining is required.
 disable structured traces or warning/error logs. A change requires a new run ID;
 host apply, image rebuild and retraining are unnecessary.
 
-The adapter ships simulator asset `9303d0acfab68138b6716e6e8fdb4a524b57b4d7`,
+The adapter ships simulator tree `709983ce4c9e1a089377cf10c180e6e2604f2617`,
 derived from sim-release `ab16142d9835052d5966f3c19679ce6d22789004`.
 Launch verifies that required bundled source, profile and native assets are
 installed. The launch receipt records `simulator_revision`, `simulator_source`
@@ -1153,7 +1154,8 @@ and `scheduling_policy`; retain prior baseline revisions and use a new run ID
 and qualification after changing the ClawBox asset or scheduling arm.
 Its standard topology enables shared-prefix checkpoints; retain the revision
 and topology digest when comparing runs. The updated Mooncake shim requires
-setup/build in the new checkout. Original `history_tokens` values are preserved
+setup/build in the new checkout. ThunderAgent requires a rebuild of the Dynamo
+shim for terminal release (see the [guide](guide.md)). Original `history_tokens` values are preserved
 in prepared GPU traces. TraceLab synthetic sources missing that field must be
 regenerated upstream before preparation; ClawBox never invents missing history.
 This does not add TraceLab support to the OpenClaw-only trace importer.
@@ -1322,9 +1324,9 @@ records remaining time, slack, memory reservation and budget. `snapshot_response
 records preparation overlap, early readiness, latest forecast error and response
 callback-to-Runtime-ready latency. These are wall-clock observations; overlap is
 not by itself causal latency savings. Inspect `tool_restore_ready`, first Tool
-execution, full memory accounting and matched controls as well. Current forecasts
-still use recorded current-call output lengths; timing adaptation does not remove
-that oracle. The cost model does not learn future Tool content or page working sets.
+execution, full memory accounting and matched controls as well. Forecast protocol 2
+uses completed responses for length estimation. The cost model does not learn
+future Tool content or page working sets.
 
 `snapshot_preparation_failed` records the operation/dispatch phase, session and
 request when available, and the original error chain. It does not suppress the
@@ -1350,15 +1352,26 @@ changing native scheduling, simulated clock, arrivals or generation timing:
 | `valid_for_s` | Validity from observation time. CPU subtracts delivery age and also applies `gpu_signal_max_age_seconds`. |
 | `phase` | `queued`, `prefill`, `decoding`, `blocked`, `finished`, or `unknown`. Only queued/decoding can carry an ETA. |
 | `target` | `native_response_ready`: includes modeled client return delay; excludes HTTP and VM restoration latency. |
-| `source`, `output_length_source` | `trace_length_online_rate`, `recorded_current_call`. Explicit current-output-length oracle; no future call, recorded LLM time or reasoning boundary. |
+| `forecast_protocol`, `source`, `output_length_source` | `2`, `conditional_median_online_rate`, `completed_responses`. Earlier forecasts fail the service compatibility check. |
+| `estimated_tokens_left`, `history_samples`, `estimated_queue_s` | Estimated remaining tokens, number of surviving history samples, and estimated wait through first token in seconds (zero during decoding). |
 | `output_tokens`, `rate_s_per_token` | Observed progress and rolling seconds per token; absent/null when unavailable. |
 | `unavailable_reason` | Why no ETA is available, e.g. preemption, KV waiting or stale observations. |
 
-During decoding, remaining time is
-`max(total_output_tokens - observed_output_tokens, 0) * observed_seconds_per_token + modeled_return_delay`.
-A rate needs at least two output-progress observations. During queueing, a fresh
-engine rate can be combined with native queue/prefill wait (discounted for queue
-event age). Prefill admission clears that estimate; full prefill progress prediction
+Each service starts empty and keeps its latest 4096 completed responses.
+At progress `n`, take the upper median of historical lengths greater than `n`
+and subtract `n`. Prefer samples with the same previous-response length bucket
+(powers of two), then all follow-ups. Sessions without a retained previous
+response use first-turn samples. Each group needs 16 survivors. The cluster-wide
+fallback needs eight. Otherwise the ETA is unknown. Only successful completion
+adds a length. The replay engine retains recorded lengths to stop generation.
+
+Decode ETA multiplies remaining tokens by observed seconds per token and adds
+the modeled return delay. The rate requires two progress observations and is
+capped at the median of up to 128 recent engine observations in the configured
+rate window. Queue ETA uses that engine median and adds the native prefill wait,
+capped by the median of the last 32 observed queue-to-first-token delays within
+30 seconds on the same engine (at least four). Both waits discount elapsed time.
+These history limits are fixed estimator internals. Prefill admission clears that estimate. Full prefill progress prediction
 is not implemented. KV-transfer waiting, preemption/recomputation, missing rate
 and observation expiry produce null estimates. `think_start`/`think_end` are
 not CPU scheduling inputs. First-token Tool metadata from trace replay is not

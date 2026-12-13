@@ -13,6 +13,8 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Condition, Event, Lock, Thread
 from typing import Any, Protocol
 
+from clawbox.integrations import response_forecast
+
 from .spec import EvictionPolicy, PolicySpec, ReclamationPolicy, RestorePolicy
 from .spec_types import SnapshotTier
 from .admission import DemandLedger, AdmissionCancelled, admission_cancellation
@@ -547,10 +549,10 @@ class PolicyCoordinator:
                 if type(age) not in (int, float) or not math.isfinite(age) or age < 0:
                     raise ValueError("GPU signal_age_seconds must be finite and nonnegative")
                 valid = (
-                    event.get("forecast_protocol") == 1
+                    event.get("forecast_protocol") == response_forecast.PROTOCOL
                     and event.get("target") == "native_response_ready"
-                    and event.get("source") == "trace_length_online_rate"
-                    and event.get("output_length_source") == "recorded_current_call"
+                    and event.get("source") == response_forecast.SOURCE
+                    and event.get("output_length_source") == response_forecast.LENGTH_SOURCE
                     and event.get("phase") in {"queued", "decoding"}
                     and type(estimate) in (int, float) and math.isfinite(estimate) and estimate >= 0
                     and type(validity) in (int, float) and math.isfinite(validity) and validity > 0
@@ -740,7 +742,7 @@ class PolicyCoordinator:
                     'preparation_overlap_seconds': max(0., min(now, wait.prewarm_ready_at or now) - wait.prewarm_started_at)
                         if wait.prewarm_started_at is not None else 0.,
                     'last_forecast_error_seconds': now - predicted if predicted is not None else None,
-                    'forecast_information': 'recorded_current_call_output_length'}
+                    'forecast_information': response_forecast.SOURCE}
 
     def _publish_snapshot_next_use(
         self, state: SessionState, deadline: float | None, revision: int,

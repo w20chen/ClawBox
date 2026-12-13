@@ -879,6 +879,12 @@ impl Router {
         self.probe.is_some()
     }
 
+    /// A client terminal notice frees the retained charge without a GPU request.
+    fn release_program(&mut self, session_id: &str) -> bool {
+        self.paused.remove(session_id);
+        self.probe.as_ref().is_some_and(|probe| probe.release_program(session_id))
+    }
+
     /// One msgpack KVEventBatch from `worker` (vLLM's ZmqEventPublisher payload) through the worker's publisher
     /// and the router's subscriber, applied before the next lookup. A no-op for a router without a KV index.
     fn publish(&mut self, worker: WorkerId, payload: &[u8]) {

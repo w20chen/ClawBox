@@ -1607,7 +1607,7 @@ setting is preserved.
 Reserve its actual CPU budget separately from experiment VM CPUs.
 `--cores` bounds real simulator CPUs; `--topology` selects simulated GPUs.
 
-The bundled simulator asset is `9303d0acfab68138b6716e6e8fdb4a524b57b4d7`.
+The bundled simulator tree is `709983ce4c9e1a089377cf10c180e6e2604f2617`.
 It is based on the original `sim-release` revision
 `ab16142d9835052d5966f3c19679ce6d22789004` and includes the ClawBox scheduler
 work recorded in the provenance document. Updating ClawBox updates the source;
@@ -1685,12 +1685,15 @@ Use three separate runs with otherwise identical baselines and
 Continuum automatically uses the
 bundled qwen36-r2 prefill profile; ThunderAgent automatically uses the bundled
 Dynamo policy and 1,800-second soft affinity. Do not combine these comparisons
-with CPU-refill controls. Each model request carries `program_id`, `turn_id`, the
-final-turn flag and Tool names from the recorded response. Continuum uses this
-metadata for program ordering and KV retention. ThunderAgent uses it for
-classification and worker selection.
+with CPU-refill controls. Model requests carry `program_id` and `turn_id`.
+All turns use ordinary admission. Continuum consumes recorded Tool names
+only when generation finishes. When a session actually ends, the worker sends
+`program.finished` or `program.cancelled` to release its state. ThunderAgent
+requires the updated native shim. For an existing simulator environment run
+`PYO3_PYTHON="$SIM_VENV/bin/python" BUILD_JOBS=4 bash serving_sim/routers/dynamo_shim_d66/build.sh`
+from the new checkout, restart the service and qualify with a new run ID.
 
-With `collaboration_policy: "off"`, ClawBox skips CPU scheduler publication.
+With `collaboration_policy: "off"`, ClawBox sends only terminal notices.
 With `joint-kv`, the worker that most recently served the program receives
 forecasts and readiness events to adjust KV retention. The original scheduler
 still selects workers and orders requests. Terminal events release program
@@ -1994,10 +1997,11 @@ with a new run ID using the commands above and the current ClawBox adapter.
 
 The sequence is queue → prefill admission → first output token → decoding →
 complete response. Hot-page preparation runs at restore; GPU phase events do not trigger a separate cache policy. GPU-side
-`response_forecast` combines the **recorded current call's total output length**
-with observed token progress and rolling generation speed. This is a trace-length
-oracle experiment, not a predictor of unknown live-model output length. No future
-call or recorded LLM duration is consulted. The ETA targets native complete-response
+`response_forecast` protocol 2 estimates remaining tokens from completed responses
+in the same cluster. It favors similar previous-turn lengths and uses only samples
+longer than the current generated prefix. A new service starts with empty history.
+During cold start or with too few long samples the ETA is unknown. The simulator
+still replays the recorded output length internally. The ETA targets native complete-response
 readiness, including the simulator's return delay, excluding HTTP delivery and CPU
 restore. It is not an ETA for the next Tool command.
 
@@ -2009,8 +2013,8 @@ apply. A deferred Tool prewarm retries on subsequent fresh forecasts. Actual
 response delivery always waits for Runtime readiness; Tool commands retain their
 normal admission path.
 
-Queue ETA is available only with both a usable native queue/prefill estimate and
-a recent engine generation rate. Prefill admission invalidates it until output
+Queue ETA requires a native queue/prefill estimate, recent observed queue-to-first-token
+delays and a fresh engine generation rate. Prefill admission invalidates it until output
 progress establishes a rate. KV waits, preemption, recomputation and expired
 observations invalidate ETA; pending restores recheck it before starting.
 Already-started restores finish. Missing reasoning counts need no special fallback.

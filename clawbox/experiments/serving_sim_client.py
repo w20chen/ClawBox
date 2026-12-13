@@ -16,6 +16,8 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
+from clawbox.integrations import response_forecast
+
 from .serving_sim_diagnostics import Diagnostics, exception_record
 from .spec import ServingSimLaunchSpec
 from .model_http_transport import ModelHTTPTransport, sse_events
@@ -152,9 +154,9 @@ class ServingSimClient(ModelHTTPTransport):
                     f'serving_sim cluster {cluster_id} lacks scheduler collaboration protocol 1'
                 )
             forecast = info.get('response_forecast', {})
-            expected_forecast = dict(protocol=1, interval_seconds=launch.forecast_interval_seconds,
+            expected_forecast = dict(protocol=response_forecast.PROTOCOL, interval_seconds=launch.forecast_interval_seconds,
                 window_seconds=launch.forecast_window_seconds, validity_seconds=launch.forecast_validity_seconds,
-                target='native_response_ready', output_length_source='recorded_current_call')
+                target='native_response_ready', output_length_source=response_forecast.LENGTH_SOURCE)
             if forecast != expected_forecast:
                 raise ValueError(f'serving_sim cluster {cluster_id} response forecast configuration differs from experiment')
             offset = (sent + received) / 2 - float(info["server_wall_time"])
@@ -218,10 +220,6 @@ class ServingSimClient(ModelHTTPTransport):
         self.trace_clusters = assign_trace_clusters(
             self.case_bindings, len(self.bases),
         )
-        self.trace_model_calls = {
-            row['trace_id']: int(row['model_calls'])
-            for row in self.case_bindings.values()
-        }
         service_document = (
             self.info if len(self.infos) == 1 else {
                 "adapter": "clawbox-pool",
@@ -311,6 +309,7 @@ class ServingSimClient(ModelHTTPTransport):
                 'signal_sequence', 't', 'wall_t', 'queued_since', 'est_wait_s', 'layer',
                 'forecast_protocol', 'phase', 'remaining_s', 'valid_for_s', 'unavailable_reason',
                 'target', 'output_length_source', 'output_tokens', 'rate_s_per_token',
+                'estimated_tokens_left', 'history_samples', 'estimated_queue_s',
                 'adapter_emit_unix_s', 'received_unix_s', 'signal_age_seconds',
                 'transport_age_seconds', 'callback_queue_seconds', 'callback_seconds')
                 if k in record} if self.compact_diagnostics else record)
@@ -407,12 +406,8 @@ class ServingSimClient(ModelHTTPTransport):
         self.callbacks[rid] = sid, on_signal
         self.requests[rid] = asyncio.current_task()
         try:
-            model_calls = self.trace_model_calls.get(trace_id)
-            if model_calls is None:
-                raise RuntimeError(f'serving_sim trace has no model-call count: {trace_id}')
             payload = {**payload, 'scheduler': dict(
-                protocol=1, program_id=sid, turn_id=call_id + 1,
-                final=call_id + 1 == model_calls, tool_names=[],
+                protocol=1, program_id=sid, turn_id=call_id + 1, tool_names=[],
             )}
             if self.model_io is not None:
                 result = await asyncio.wrap_future(self.model_io.submit(

@@ -6,8 +6,13 @@ setup and experiments do not clone or import `agent-sched-bench-gpu`.
 - Original repository: `https://github.com/HCAHOI/agent-sched-bench-gpu`
 - Original sim-release base: `ab16142d9835052d5966f3c19679ce6d22789004`
 - Imported source snapshot: `9303d0acfab68138b6716e6e8fdb4a524b57b4d7`
-- Imported scope: all 124 tracked files in the complete `serving_sim/` tree;
-  Git-normalized contents match that snapshot (checkout line endings may differ)
+- Imported scope: all 124 tracked files in the original `serving_sim/` tree
+- Current bundled Git tree (`git rev-parse HEAD:serving_sim`) after local changes:
+  `709983ce4c9e1a089377cf10c180e6e2604f2617`. Receipts identify this tree separately
+  from the upstream base. The joined service and its load client omit final-turn
+  hints. The scheduler protocol rejects those hints. The Dynamo router and
+  ThunderAgent shim release retained programs on client termination. Rebuild
+  the shim before using ThunderAgent.
 - License file: none was present in the source snapshot; ClawBox does not assign a license to those files
 
 The snapshot contains these ClawBox development commits after the original base:

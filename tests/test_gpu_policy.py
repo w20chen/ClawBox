@@ -35,8 +35,8 @@ def waiting(c, sid="session", rid="request"):
 
 def forecast():
     return dict(event="response_forecast", role="A", engine_id="A",
-                source="trace_length_online_rate", forecast_protocol=1,
-                target="native_response_ready", output_length_source="recorded_current_call",
+                source="conditional_median_online_rate", forecast_protocol=2,
+                target="native_response_ready", output_length_source="completed_responses",
                 phase="decoding", remaining_s=1., valid_for_s=2.)
 
 
@@ -117,6 +117,7 @@ def test_reclaim_uses_longest_fresh_response_eta(monkeypatch):
     dict(valid_for_s=0), dict(valid_for_s=float("nan")),
     dict(signal_age_seconds=3), dict(phase="blocked"), dict(target="first_token"),
     dict(source="trace"), dict(output_length_source="unknown"),
+    dict(forecast_protocol=1), dict(output_length_source="recorded_current_call"),
 ])
 def test_unusable_forecast_cannot_reclaim_or_prewarm(fields):
     c = coordinator()

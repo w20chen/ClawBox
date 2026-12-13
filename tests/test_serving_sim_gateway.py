@@ -63,7 +63,7 @@ def simulator(mode="success", *, clock_offset_s=0., info_override=None):
                     "simulator_upstream_revision": SERVING_SIM_UPSTREAM_REVISION,
                     "scheduling_policy": "native",
                     "scheduler_collaboration": {"protocol": 1, "path": "/v1/scheduler/signals"},
-                    "response_forecast": dict(protocol=1, interval_seconds=.5, window_seconds=5., validity_seconds=2., target="native_response_ready", output_length_source="recorded_current_call"),
+                    "response_forecast": dict(protocol=2, interval_seconds=.5, window_seconds=5., validity_seconds=2., target="native_response_ready", output_length_source="completed_responses"),
                     "prompt_source": "actual",
                     "traces": {"trace": {"model_calls": 1,
                         "missing_reasoning_calls": int(state.mode == "no_reasoning")}},
@@ -485,6 +485,10 @@ def test_service_must_use_actual_agent_prompts(client_factory, source):
 @pytest.mark.parametrize('override,reason', [
     ({'adapter_protocol': 3}, 'protocol 4'),
     ({'response_forecast': {}}, 'forecast configuration differs'),
+    ({'response_forecast': dict(protocol=1, interval_seconds=.5, window_seconds=5.,
+                               validity_seconds=2., target='native_response_ready',
+                               output_length_source='recorded_current_call')},
+     'forecast configuration differs'),
 ])
 def test_forecast_contract_is_checked_before_submission(client_factory, override, reason):
     with simulator(info_override=override) as server:
@@ -527,7 +531,7 @@ def test_host_observes_think_end_while_response_stream_is_still_running(client_f
                 assert server.posts[0]["replay"] == {"trace_id": "trace", "call_id": 0}
                 assert server.posts[0]["scheduler"] == {
                     "protocol": 1, "program_id": "session", "turn_id": 1,
-                    "final": True, "tool_names": [],
+                    "tool_names": [],
                 }
             finally:
                 server.finish.set()

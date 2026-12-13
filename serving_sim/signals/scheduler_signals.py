@@ -40,7 +40,7 @@ def request_metadata(value: Any) -> dict[str, Any]:
     """Validate metadata carried atomically with an LLM request."""
     if not isinstance(value, dict):
         raise SchedulerSignalError(400, "scheduler metadata must be an object")
-    expected = {"protocol", "program_id", "turn_id", "final", "tool_names"}
+    expected = {"protocol", "program_id", "turn_id", "tool_names"}
     if set(value) - expected:
         raise SchedulerSignalError(400, f"unknown scheduler metadata fields: {sorted(set(value) - expected)}")
     if value.get("protocol") != 1:
@@ -49,12 +49,10 @@ def request_metadata(value: Any) -> dict[str, Any]:
         raise SchedulerSignalError(400, "scheduler program_id must be a nonempty string")
     if type(value.get("turn_id")) is not int or value["turn_id"] < 1:
         raise SchedulerSignalError(400, "scheduler turn_id must be a positive integer")
-    if not isinstance(value.get("final", False), bool):
-        raise SchedulerSignalError(400, "scheduler final must be boolean")
     names = value.get("tool_names", [])
     if not isinstance(names, list) or any(not isinstance(x, str) or not x for x in names):
         raise SchedulerSignalError(400, "scheduler tool_names must be nonempty strings")
-    return dict(value, final=value.get("final", False), tool_names=list(names))
+    return dict(value, tool_names=list(names))
 
 
 @dataclass

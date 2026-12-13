@@ -1,5 +1,5 @@
 //! Shim addition, not upstream: the classifier built for one router (classifier_provider and its factory,
-//! mod.rs:44-59) with a read-only view of its program table for the simulator's counts.
+//! mod.rs:44-59) with access for program counts and explicit client teardown.
 
 use super::*;
 
@@ -28,6 +28,10 @@ pub(crate) static RESUME_RULES: parking_lot::Mutex<(bool, bool)> = parking_lot::
 pub(crate) struct Probe(Arc<Inner>);
 
 impl Probe {
+    pub(crate) fn release_program(&self, session_id: &str) -> bool {
+        self.0.state.lock().remove_program(session_id).is_some()
+    }
+
     /// Each program's session id and whether it is paused.
     pub(crate) fn paused_programs(&self) -> Vec<(String, bool)> {
         self.0

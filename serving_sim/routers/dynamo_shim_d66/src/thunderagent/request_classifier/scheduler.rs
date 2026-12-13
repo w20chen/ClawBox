@@ -401,7 +401,7 @@ impl State {
         }
     }
 
-    fn remove_program(&mut self, session_id: &str) -> Option<Program> {
+    pub(super) fn remove_program(&mut self, session_id: &str) -> Option<Program> {
         let program = self.programs.remove(session_id)?;
         self.marked_for_pause -= usize::from(program.marked_for_pause);
         let charge = self.program_charge(&program);

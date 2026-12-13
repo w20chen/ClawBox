@@ -149,6 +149,8 @@ class DynamoRouter(Frontend):
         sim.push(self.scan_s, 'call', self._lease_scan)
         if self.ta and not self.agg.classifies():
             raise RuntimeError('the ThunderAgent policy installed no request classifier')
+        if self.ta and not hasattr(self.agg, 'release_program'):
+            raise RuntimeError('rebuild the ThunderAgent shim with bash serving_sim/routers/dynamo_shim_d66/build.sh')
         self.held: dict[int, object] = {}
         self.tick_ms: int | None = None
 
@@ -300,6 +302,8 @@ class DynamoRouter(Frontend):
 
     def on_release(self, program: str) -> None:
         self.program_worker.pop(program, None)
+        if self.ta:
+            self.agg.release_program(program)
 
 
     def layout_results(self) -> tuple[dict, dict]:

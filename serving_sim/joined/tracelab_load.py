@@ -182,12 +182,11 @@ async def drive(url: str, catalog: Path, out: Path, clock, model: str, stop_s: f
         for step in range(task.start_call, len(task.steps)):
             messages, state = conversation(wl.tokens_for(task, step, salt), state, words)
             tools = [task.steps[step].func] if task.steps[step].func else []
-            final = step + 1 == len(task.steps)
             await signal('turn.started', step + 1)
             body = dict(model=model, session_id=task.task, request_id=f'{task.task}#{step}', stream=True,
                         messages=messages, replay=dict(trace_id=task.task, call_id=step),
                         scheduler=dict(protocol=1, program_id=task.task, turn_id=step + 1,
-                                       final=final, tool_names=tools))
+                                       tool_names=tools))
             # Observation times are time.monotonic(): clock.wall(virtual) gives each one's due time.
             row = dict(session_id=task.task, request_id=body['request_id'], call_id=step,
                        send_monotonic_s=time.monotonic())
@@ -204,7 +203,7 @@ async def drive(url: str, catalog: Path, out: Path, clock, model: str, stop_s: f
                         row['finish_monotonic_s'] = time.monotonic()
                         row['usage'] = chunk.get('usage')
             observations.append(row)
-            if final:
+            if step + 1 == len(task.steps):
                 await signal('program.finished', step + 1, completed=True)
                 return
             if tools:
