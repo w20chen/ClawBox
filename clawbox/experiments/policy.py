@@ -1034,7 +1034,7 @@ class PolicyCoordinator:
         # Pending growth can fill the ordinary budget before RSS reaches it.
         # Count all pending claims against the hard limit for demand restores.
         if restore_headroom or (existing_progress and (
-                used >= self.budget_bytes or not self._reservations)):
+                self.policy.defer_tool_reclaim or used >= self.budget_bytes or not self._reservations)):
             return self.progress_budget_bytes
         return self.budget_bytes
 
@@ -1233,8 +1233,9 @@ class PolicyCoordinator:
                 pending_observation=pending)
             memory_reasons = set(reasons) - {'execution_already_inflight'}
             extra = request.amount_bytes+self.operation_headroom_bytes
-            limit = (self.progress_budget_bytes if self.restore_headroom(
-                request.wait_class, request.speculative) else self.budget_bytes)
+            use_headroom = (request.wait_class == 'tool_admission' and self.policy.defer_tool_reclaim
+                            or self.restore_headroom(request.wait_class, request.speculative))
+            limit = self.progress_budget_bytes if use_headroom else self.budget_bytes
             upper_deficit = used+self.demand.pending_upper_bound(self.demand_scope)+extra-limit
             deficit = 0
             if upper_deficit > 0:

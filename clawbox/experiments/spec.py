@@ -1197,6 +1197,7 @@ class PolicySpec(StrictFrozenModel):
     name: str = Field(min_length=1, pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
     deployment: Literal["managed", "os-default"] = "managed"
     admission: AdmissionPolicy
+    defer_tool_reclaim: bool = False
     runtime_control: RuntimeControl = RuntimeControl.OFF
     reclamation: ReclamationPolicy
     eviction: EvictionPolicy

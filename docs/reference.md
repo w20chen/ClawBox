@@ -325,6 +325,14 @@ back to the static budget. These explicit fixed budgets are not scaled by the
 prediction multiplier. A positive bypass threshold skips ledger accounting for
 reservations at or below it; zero disables bypass. It does not cap actual memory.
 
+`mechanisms.admission.defer_tool_reclaim` defaults to false. With predicted
+Tool admission, pressure borrowing and idle reclaim, true keeps the borrow
+attempt at HIGH. If borrowing fails, Tool growth is checked against the LOCAL
+capacity (MiB) with outstanding claims, operation headroom, global limits and
+the emergency floor. Blocked admission and the watermark controller can still
+trigger reclamation. Creation and prewarm retain their own limits. Requalify
+and use a new run ID. No host apply, rebuild or retraining is needed.
+
 The below-LOW routing shortcut is automatic for resident Tools whose sampled
 LOCAL use, nominal claims, new reservation, and headroom fit below LOW. It skips
 pressure routing but retains admission accounting unless the small-call bypass

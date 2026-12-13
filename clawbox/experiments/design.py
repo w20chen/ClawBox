@@ -60,6 +60,7 @@ def subset(name, source, fields, **extra):
 
 
 Admission = subset('Admission', ResourcesSpec, RESOURCE_FIELDS['admission'],
+                   defer_tool_reclaim=(bool, False),
                    tool=(Literal['off', 'fixed', 'predicted'], 'off'))
 Runtime = subset('Runtime', ResourcesSpec, RESOURCE_FIELDS['runtime'],
                  proactive_memory_reclaim=(bool, False),
@@ -193,6 +194,10 @@ def lower_arm(design, name, m):
     x['placement_policy'] = m['placement']['policy']
     a, rt, pl, idle, shared, ck = (m[key] for key in DIMENSIONS)
     snapshots = idle['policy'] != 'off'
+    if a['defer_tool_reclaim'] and (
+            not snapshots or a['tool'] != 'predicted' or shared['borrow'] != 'pressure'):
+        raise ValueError(f'{name}: defer_tool_reclaim requires predicted Tool admission, '
+                         'pressure borrowing and idle reclaim')
     if (r['managed_snapshot']['private_storage'] == 'tool_warm'
             and (not snapshots or ck['storage'] != 'tiered'
                  or m['restore']['prewarm'] != 'eta' or not m['restore']['timing'])):
@@ -288,6 +293,7 @@ def lower_arm(design, name, m):
         raise ValueError(f'{name}: idle_cpu_weight requires subagents=false and cpu_qos_policy=off')
     adaptive = rt['memory_protection'] or rt['cpu_release_boost'] or idle_cpu
     p = dict(name=name, deployment=m['deployment']['mode'], admission=a['tool'],
+             defer_tool_reclaim=a['defer_tool_reclaim'],
              runtime_control='explicit' if adaptive else 'off',
              memory_protection=rt['memory_protection'], cpu_release_boost=rt['cpu_release_boost'],
              idle_release_ranking=False, runtime_snapshot=idle['scope'] == 'agent_and_tool',

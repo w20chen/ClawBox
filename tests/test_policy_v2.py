@@ -427,6 +427,28 @@ def test_running_tool_can_pass_a_capacity_blocked_new_pair() -> None:
     assert created.is_set()
 
 
+def test_deferred_tool_growth_obeys_pending_claims_and_hard_limit():
+    policy = PolicySpec(name='defer', admission='predicted', reclamation='snapshot_pause',
+                        eviction='wait_aware_pressure', restore='reactive', defer_tool_reclaim=True)
+    local = [29, 50]
+    c = PolicyCoordinator(policy, budget_mib=32, progress_budget_mib=36,
+        emergency_free_mib=1, operation_headroom_mib=1,
+        physical_sample=lambda: tuple(m * 1024**2 for m in local))
+    c.acquire('holder', 2, 0)
+    with pytest.raises(AdmissionTimeout):
+        c.acquire('new', 1, 0, wait_class='create')
+    with pytest.raises(AdmissionTimeout):
+        c.acquire('large', 5, 0)
+    local[1] = 0
+    with pytest.raises(AdmissionTimeout):
+        c.acquire('starved', 4, 0)
+    local[1] = 50
+    c.acquire('fits', 4, 0)
+    c.release('fits', 4)
+    c.release('holder', 2)
+    assert not c.demand.claims
+
+
 def test_existing_tool_progress_uses_hard_budget_at_high_or_when_idle() -> None:
     gib = 1024 ** 3
     used = [31 * gib]

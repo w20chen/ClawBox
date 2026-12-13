@@ -263,6 +263,17 @@ def test_old_whole_snapshot_promotion_is_rejected():
         compile_pair(b, w)
 
 
+def test_defer_tool_reclaim_requires_joint_pressure_and_predictor():
+    b, w = documents()
+    b['mechanisms']['admission'].update(tool='predicted', defer_tool_reclaim=True)
+    with pytest.raises(ValueError, match='defer_tool_reclaim'):
+        compile_pair(b, w)
+    b['mechanisms']['shared_memory']['borrow'] = 'pressure'
+    b['mechanisms']['idle_reclaim']['policy'] = 'wait'
+    b['evidence']['prediction_artifact'] = 'frozen.json'
+    assert compile_pair(b, w).policies[0].defer_tool_reclaim
+
+
 def test_context_first_borrow_only_does_not_require_action_costs():
     b, w = documents()
     b['mechanisms']['shared_memory']['borrow'] = 'pressure'

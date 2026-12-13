@@ -961,6 +961,13 @@ in a separate arm. It places new restores between queued Tool requests while
 preserving the order of earlier restores. Check Tool wait times and throughput
 alongside the restore queue. All memory and transfer limits continue to apply.
 
+To test whether predicted Tool growth causes unnecessary pauses, set
+`mechanisms.admission.defer_tool_reclaim: true` in a copy of a baseline with
+predicted Tool admission, pressure borrowing and idle reclaim. Keep the same
+restore and storage settings. Requalify and run with a new ID. Count
+`tool_admission_recheck` decisions and compare total pauses, throughput and
+restore waits. This option needs no host apply, rebuild or retraining.
+
 To test whether demand restores stall at the ordinary LOCAL budget, set
 `mechanisms.restore.timing.demand_restore_headroom: true` in a copy of the
 baseline with restore timing enabled. Leave interleaving off for this comparison.

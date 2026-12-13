@@ -877,6 +877,7 @@ class WatermarkController:
     @operation('prepare.joint_reclaim')
     def _joint_relieve_pressure(self, *,
                                preferred_borrow: CubeSandboxLifecycle | None = None,
+                               defer_reclaim: bool = False,
                                context: Literal['active_progress', 'idle_reclaim'],
                                exclude: str = "",
                                reason: str) -> str:
@@ -907,6 +908,12 @@ class WatermarkController:
         attempted: list[str] = []
         for action in order:
             if action == 'reclaim':
+                if defer_reclaim:
+                    # Prediction is a routing hint. The normal Tool admission check
+                    # below the routing call accounts for all outstanding claims.
+                    self._decision('defer', 'tool_admission_recheck', context=context,
+                                   attempted_actions=tuple(attempted))
+                    return 'defer'
                 attempted.append(action)
                 if self._reclaim_one(reason=reason, exclude=exclude):
                     self._decision(
@@ -966,6 +973,7 @@ class WatermarkController:
             action = self._joint_relieve_pressure(
                 preferred_borrow=lifecycle, context='active_progress',
                 exclude=session_id, reason='predicted_local_high_guard',
+                defer_reclaim=self.arm.policy.defer_tool_reclaim,
             )
             return action == 'borrow'
         # Lack of shared capacity means wait on LOCAL admission, not fabricate

@@ -254,6 +254,25 @@ def test_concurrent_pressure_does_not_queue_behind_slow_borrow():
     assert events[-1]['attempted_actions'] == []
 
 
+@pytest.mark.parametrize('defer,borrow,expected', [
+    (False, False, 'reclaim'), (True, False, 'defer'), (True, True, 'borrow'),
+])
+def test_predicted_high_guard_can_defer_to_actual_admission(defer, borrow, expected):
+    c, calls, events = controller('joint', idle=True)
+    c.arm.policy.defer_tool_reclaim = defer
+    c.borrower.borrowed = lambda: ()
+    c.progress_fits_below_low = lambda _: False
+    c.coordinator.local_commitment_exceeds = lambda amount, limit: True
+    c._record_borrow = lambda vm, reason: calls.append('borrow') or borrow
+    assert c.route_progress_to_shared(
+        SimpleNamespace(sandbox_id='vm', resident=True), 4, session_id='s') is borrow
+    assert calls == (['borrow', 'reclaim'] if expected == 'reclaim' else ['borrow'])
+    assert events[-1]['action'] == expected
+    # A blocked admission still has its normal relief path.
+    assert c._joint_relieve_pressure(context='active_progress', exclude='s',
+                                     reason='memory_admission_or_model_wait') == 'reclaim'
+
+
 def test_snapshot_only_never_borrows():
     c, calls, _ = controller('snapshot_only')
     c._sample_once(.2, False)
