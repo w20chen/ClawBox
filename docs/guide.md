@@ -974,6 +974,8 @@ baseline with restore timing enabled. Leave interleaving off for this comparison
 Keep the same node capacities, high watermarks, workload and snapshot policy.
 Requalify and run with a new ID. Compare queue time, Tool throughput and the
 `restore_admission` fields in `sandbox_restored` against the original baseline.
+Count `promoted_on_response: true` separately. These requests started as
+prewarms but needed demand admission once a model response was ready.
 No host apply, rebuild or retraining is needed.
 
 For the default policy, edit `environment.resources.managed_snapshot`.

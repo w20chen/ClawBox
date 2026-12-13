@@ -8,7 +8,7 @@ import traceback
 from collections import Counter, deque
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Condition, Event, Lock, Thread
 from typing import Any, Protocol
@@ -743,6 +743,12 @@ class PolicyCoordinator:
             state.model_waits.pop(wait_id)
             state.completed_model_waits.add(wait_id)
             state.response_ready = True
+            # An ETA restore can already own the lifecycle lock. Wake its
+            # admission ticket before waiting for that same restore to finish.
+            if self.restore_headroom('restore', False):
+                for ticket, request in self._waiter_requests.items():
+                    if request.speculative and request.session_id == session_id:
+                        self._waiter_events[ticket].set()
             state.eviction_eligible = False
             state.snapshot_next_use_revision += 1
             revision = state.snapshot_next_use_revision
@@ -1453,6 +1459,16 @@ class PolicyCoordinator:
                     if oldest is None:
                         retry = True
                         break
+                    # A speculative restore blocked at the ordinary limit
+                    # must not strand actual work allowed to use the reserve.
+                    if (request.speculative and self.restore_headroom('restore', False)
+                            and 'configured_memory_budget' in self._waiter_blockers.get(ticket, ())):
+                        for other in snapshot:
+                            candidate = self._waiter_requests[other]
+                            if (other in self._progress_waiters and not candidate.speculative
+                                    and (candidate.wait_class == 'tool_admission' or
+                                         (candidate.session_id, candidate.wait_class) not in self.demand.claims)):
+                                return other
                     if first is not ticket and oldest.wait_class == 'create':
                         extra = (self.startup_headroom_bytes
                                  if self._startup_headroom_needed(oldest.session_id) else 0)
@@ -1646,6 +1662,17 @@ class PolicyCoordinator:
                         raise AdmissionCancelled(f"preparation stopped during admission for {session_id}")
                     if self._cache_reclaim_error is not None:
                         raise RuntimeError("LOCAL cache reclamation failed") from self._cache_reclaim_error
+                    # Once the response is waiting for this pair, reuse the
+                    # same ticket as demand. Recheck all limits before commit.
+                    if speculative and self.restore_headroom(wait_class, False):
+                        state = self._sessions.get(session_id)
+                        if state is not None and state.response_ready:
+                            speculative = False
+                            restore_headroom = True
+                            self._waiter_requests[ticket] = replace(
+                                self._waiter_requests[ticket], speculative=False)
+                            if admission_info is not None:
+                                admission_info.update(speculative=False, promoted_on_response=True)
                     # Existing sessions must be able to finish and free memory
                     # while a new VM pair is waiting for capacity.
                     head = self._admission_head_locked(

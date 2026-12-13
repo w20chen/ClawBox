@@ -157,6 +157,40 @@ def test_demand_restore_headroom_budget(enabled, speculative, used, allowed):
     assert not c._waiters
 
 
+def test_queued_prewarm_yields_then_reuses_demand_reserve_after_response():
+    from clawbox.experiments.policy import MIB
+    policy = setup('amortized').policy
+    timing = policy.snapshot_timing.model_copy(update={'demand_restore_headroom': True})
+    c = PolicyCoordinator(policy.model_copy(update={'snapshot_timing': timing}),
+        budget_mib=480, progress_budget_mib=500, emergency_free_mib=1,
+        operation_headroom_mib=0, physical_sample=lambda: (480*MIB, 16*MIB))
+    c.register('session', VM())
+    c.begin_model_wait('session', 'request')
+    details = {'speculative': True}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(c.restore, 'session', 3, lambda: .1, 3,
+                              speculative=True, admission_info=details)
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            with c._condition:
+                if 'configured_memory_budget' in next(iter(c._waiter_blockers.values()), ()):
+                    ticket, = c._waiters
+                    break
+            time.sleep(.005)
+        else:
+            pytest.fail('prewarm never reached ordinary memory limit')
+        assert c.restore('other', 3, lambda: .1, .5)[0] == .1
+        assert not pending.done()
+        with c._condition:
+            assert list(c._waiters) == [ticket]
+        c.complete_model_wait('session', 'request')
+        assert pending.result(timeout=1)[0] == .1
+    assert details['promoted_on_response'] and not details['speculative']
+    assert details['effective_budget_bytes'] == 500*MIB
+    assert details['checked_charge_bytes'] == 483*MIB
+    assert not c.demand.claims and not c._waiters
+
+
 @pytest.mark.parametrize('other,expected', [(6, True), (25, False)])
 def test_restore_counts_pending_growth_before_crossing_normal_budget(other, expected):
     from clawbox.experiments.policy import AdmissionTimeout, MIB
