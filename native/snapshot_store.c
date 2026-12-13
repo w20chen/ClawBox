@@ -44,6 +44,8 @@ struct object {
     uint64_t size, blocks, data_offset;
     struct entry *index;
     int raw_source;
+    _Atomic uint64_t *faults;
+    size_t recorded;
 };
 struct mapping { struct object *object; uintptr_t address; uint64_t offset, length; };
 struct pager {
@@ -51,6 +53,7 @@ struct pager {
     pthread_t thread;
     struct mapping *maps;
     size_t count, capacity;
+    int sorted;
     struct object *decoded_object;
     uint64_t decoded_offset;
     unsigned char *decoded;
@@ -306,6 +309,10 @@ void *cb_store_open(const char *container) {
     free(head);return o;
 error:free(head);cb_store_close(o);return NULL;
 }
+/* The host creates an optional bounded per-private-layer trace. Store page
+ * offsets, never guest data. Only real demand faults feed future restores. */
+#define FAULT_BYTES 8192
+int cb_fault_window_bytes(void) { return FAULT_BYTES; }
 void *cb_store_open_raw(const char *source) {
     struct object *o=calloc(1,sizeof(*o));struct stat st;
     if(!o){fail("raw snapshot open allocation failed");return NULL;}
@@ -322,6 +329,21 @@ void *cb_store_open_raw(const char *source) {
         fail("raw snapshot must be a nonempty 4 KiB aligned regular file");goto error;
     }
     o->size=st.st_size;o->blocks=(o->size+CB_STORE_BLOCK-1)/CB_STORE_BLOCK;
+    char *trace=NULL;
+    if(asprintf(&trace,"%s.fault-window",source)<0){fail("fault trace path");goto error;}
+    int fd=open(trace,O_CLOEXEC|O_NOFOLLOW|O_RDWR);
+    int err=errno;
+    free(trace);
+    if(fd>=0){
+        if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_size!=FAULT_BYTES||st.st_nlink!=1){
+            close(fd);fail("invalid snapshot fault window");goto error;
+        }
+        void *buf=mmap(NULL,FAULT_BYTES,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+        close(fd);
+        if(buf==MAP_FAILED){fail("map fault window: %s",strerror(errno));goto error;}
+        o->faults=buf;
+        atomic_store(&o->faults[0],1);
+    }else if(err!=ENOENT){fail("open fault window: %s",strerror(err));goto error;}
     o->raw_source=1;return o;
 error:cb_store_close(o);return NULL;
 }
@@ -329,6 +351,7 @@ uint64_t cb_store_size(void *handle){return ((struct object *)handle)->size;}
 void cb_store_close(void *handle) {
     struct object *o=handle;if(!o)return;
     if(o->source>=0)close(o->source);
+    if(o->faults)munmap(o->faults,FAULT_BYTES);
     free(o->index);free(o);
 }
 /* Immutable source, no shared decoded cache and no global lock. Each VM owns
@@ -388,7 +411,27 @@ int cb_pager_map(void *pager,void *object,void *address,uint64_t offset,uint64_t
         p->maps=maps;p->capacity=n;}
     struct uffdio_register r={.range={.start=(uintptr_t)address,.len=length},.mode=UFFDIO_REGISTER_MODE_MISSING};
     if(ioctl(p->fd,UFFDIO_REGISTER,&r))return fail("UFFD register anonymous memory: %s",strerror(errno));
+    p->sorted=0;
     p->maps[p->count++]=(struct mapping){.object=o,.address=(uintptr_t)address,.offset=offset,.length=length};return 0;
+}
+static int by_address(const void *a,const void *b) {
+    uintptr_t x=((const struct mapping *)a)->address,y=((const struct mapping *)b)->address;
+    return (x>y)-(x<y);
+}
+/* Effective private mappings are disjoint. Find the first range ending
+ * after address, including when the submitted prefetch starts in a gap. */
+static size_t first_mapping(struct pager *p,uintptr_t address) {
+    if(!p->sorted){
+        if(p->count>1)qsort(p->maps,p->count,sizeof(*p->maps),by_address);
+        p->sorted=1;
+    }
+    size_t lo=0,hi=p->count;
+    while(lo<hi){
+        size_t mid=lo+(hi-lo)/2;
+        if(p->maps[mid].address+p->maps[mid].length<=address)lo=mid+1;
+        else hi=mid;
+    }
+    return lo;
 }
 /* Fill only the effective lineage range. A 64 KiB decode must never overwrite
  * an adjacent range belonging to a newer delta, or an already modified page. */
@@ -421,7 +464,7 @@ int cb_pager_prefetch(void *handle,void *address,uint64_t length) {
     struct pager *p=handle;uintptr_t start=(uintptr_t)address;
     if(p->running||start%4096||length%4096||length>UINTPTR_MAX-start)
         return fail("invalid prefetch range or pager already started");
-    for(size_t i=0;i<p->count;i++) {
+    for(size_t i=first_mapping(p,start);i<p->count&&p->maps[i].address<start+length;i++) {
         struct mapping *m=&p->maps[i];
         uintptr_t first=start>m->address?start:m->address;
         uintptr_t last=start+length<m->address+m->length?start+length:m->address+m->length;
@@ -443,10 +486,13 @@ static void *pager_main(void *handle) {
         if(got<0&&(errno==EAGAIN||errno==EINTR))continue;
         if(got!=sizeof(msg)||msg.event!=UFFD_EVENT_PAGEFAULT){fail("invalid userfault event");goto fatal;}
         uintptr_t address=msg.arg.pagefault.address & ~(uintptr_t)4095;
-        struct mapping *m=NULL;
-        for(size_t i=0;i<p->count;i++)if(address>=p->maps[i].address&&address-p->maps[i].address<p->maps[i].length){m=&p->maps[i];break;}
-        if(!m){fail("userfault address outside snapshot mappings");goto fatal;}
+        size_t i=first_mapping(p,address);
+        if(i>=p->count||address<p->maps[i].address){fail("userfault address outside snapshot mappings");goto fatal;}
+        struct mapping *m=&p->maps[i];
         if(populate(p,m,address,0,0))goto fatal;
+        struct object *o=m->object;
+        if(o->faults&&o->recorded+1<FAULT_BYTES/sizeof(uint64_t))
+            atomic_store_explicit(&o->faults[++o->recorded],m->offset+(address-m->address)+1,memory_order_relaxed);
         struct uffdio_range range={.start=address,.len=4096};
         if(ioctl(p->fd,UFFDIO_WAKE,&range)){fail("userfault wake failed: %s",strerror(errno));goto fatal;}
     }

@@ -5,7 +5,7 @@ on the native mapping path. Restores allocate private local VM memory in C.
 """
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
@@ -257,6 +257,9 @@ class SnapshotStore:
         if kind in {'tmpfs', 'ramfs'}:
             raise ValueError('cold_snapshot_root must be disk backed')
         suffix = 'clawbox-pages-'+uuid.uuid4().hex
+        if settings.restore_fault_history and not hasattr(C.CDLL(settings.library), 'cb_fault_window_bytes'):
+            raise RuntimeError('restore_fault_history requires rebuilding the configured library '
+                               'with bash scripts/build-snapshot-store.sh OUTPUT')
         result = cls(library=settings.library, root=Path(artifact_root)/suffix,
             shared_root=Path(resources.warm_snapshot_root)/suffix,
             cold_root=Path(resources.cold_snapshot_root)/suffix,
@@ -273,6 +276,7 @@ class SnapshotStore:
         result.private_storage = settings.private_storage
         result.tool_warm_seconds = settings.tool_warm_seconds
         result.tool_return_history = settings.tool_return_history
+        result.restore_fault_history = settings.restore_fault_history
         result.attach_tracker(resources.cubelet_storage_root, settings.access_sample_every,
                               settings.access_sample_pages, settings.access_max_windows,
                               settings.access_window_seconds)
@@ -286,6 +290,9 @@ class SnapshotStore:
         self.native = NativeStore(library)
         self.private_storage = 'predictive'
         self.tool_return_history = False
+        self.restore_fault_history = False
+        self._boot_history = {}
+        self._fault_windows = {}
         self.tool_gaps = deque(maxlen=32)
         self.root, self.shared, self.cold = map(Path, (root, shared_root, cold_root))
         self.registry = self.root/'objects'
@@ -1039,6 +1046,54 @@ class SnapshotStore:
             backend=LinuxAccessBackend(Path(storage)/'xfs', max_pages=sample_pages))
         self.tracker = BackgroundAccessHistory(tracker, self.emit)
 
+    def _arm_fault_windows(self, vm, snapshot, layers):
+        # A private layer belongs to one VM. Never put tracking files beside
+        # an external base or change the immutable contents of the layer.
+        from clawbox.experiments.page_prefetch import _layer_path
+        windows = []
+        self._fault_windows[vm.sandbox_id] = windows
+        for layer in layers:
+            if layer.get('external_path') or not layer.get('ranges'):
+                continue
+            source = _layer_path(snapshot, layer)
+            path = Path(str(source) + '.fault-window')
+            with path.open('xb') as f:
+                windows.append((path, layer['ranges']))
+                f.truncate(self.native.lib.cb_fault_window_bytes())
+
+    def observe_restore_faults(self, vm):
+        if not self.restore_fault_history:
+            return
+        from bisect import bisect_right
+        pages = set()
+        attached = 0
+        windows = self._fault_windows.pop(vm.sandbox_id, [])
+        try:
+            for path, ranges in windows:
+                # Offset+1 leaves zero as the sentinel for unused entries.
+                words = memoryview(path.read_bytes()).cast('Q')
+                if not words[0]:
+                    continue  # the layer can be completely superseded
+                attached += 1
+                spans = sorted((r['offset'], r['length'], r['gpa']) for r in ranges)
+                offsets = [r[0] for r in spans]
+                for word in words[1:]:
+                    if not word:
+                        break
+                    offset = word - 1
+                    i = bisect_right(offsets, offset) - 1
+                    if i < 0 or offset >= offsets[i] + spans[i][1] or offset % ALIGN:
+                        raise RuntimeError('invalid private snapshot fault offset')
+                    pages.add(spans[i][2] + offset - offsets[i])
+        finally:
+            for path, _ in windows:
+                path.unlink(missing_ok=True)
+        if pages:
+            with self.lock:
+                self._boot_history.setdefault((vm.role, vm.template), deque(maxlen=8)).append(pages)
+        self.emit(dict(event='restore_fault_sample', sandbox_id=vm.sandbox_id, role=vm.role,
+                       private_layers=len(windows), attached_layers=attached, pages=len(pages)))
+
     def prefetch(self, vm, budget_bytes, profile_key=None):
         # Publish GPA hints only; native code batches decode before vCPUs resume.
         hot = self.tracker.profile(vm, profile_key)
@@ -1052,9 +1107,17 @@ class SnapshotStore:
         # other authoritative private pages from the same block while budget
         # remains; this adds no storage read or decode operation.
         snapshot = Path(path)
-        hot_ranges, _ = resolve_lineage_ranges(snapshot, chunk_bytes=ALIGN,
-            candidate_gpas=sorted(hot))
         document = json.loads(Path(str(snapshot)+'.lineage.json').read_text())
+        learned = {}
+        if self.restore_fault_history:
+            with self.lock:
+                history = tuple(self._boot_history.get((vm.role, vm.template), ()))
+            frequencies = Counter(page for sample in history for page in sample)
+            learned = {page: hits for page, hits in frequencies.items() if hits >= 2}
+            if learned:
+                hot = dict(Counter(hot) + Counter(learned))
+        hot_ranges, _ = resolve_lineage_ranges(snapshot, chunk_bytes=ALIGN,
+            candidate_gpas=sorted(hot)) if hot and budget_bytes else ((), {})
         private_layers = {
             index for index, layer in enumerate(document['layers'])
             if not layer.get('external_path') or layer.get('managed')
@@ -1073,7 +1136,7 @@ class SnapshotStore:
             first = item.gpa - item.offset % BLOCK
             expanded_gpas.update(range(max(0, first), first + BLOCK, ALIGN))
         expanded, _ = resolve_lineage_ranges(snapshot, chunk_bytes=ALIGN,
-            candidate_gpas=sorted(expanded_gpas))
+            candidate_gpas=sorted(expanded_gpas)) if expanded_gpas else ((), {})
         blocks = {}
         for item in expanded:
             key = item.path, item.offset // BLOCK
@@ -1112,11 +1175,14 @@ class SnapshotStore:
         private_hot_pages = {gpa for item in hot_ranges
                              for gpa in range(item.gpa, item.gpa+item.length, ALIGN)}
         atomic_json(Path(path+'.managed-hot.json'), selected)
+        if self.restore_fault_history:
+            self._arm_fault_windows(vm, snapshot, document['layers'])
         predicted_pages = selected_pages & private_hot_pages
         self.tracker.register_prefetch(vm, selected_pages, predicted_pages=predicted_pages,
                                        profile_key=profile_key,
                                        profile_source=profile_source)
         self.emit(dict(event='snapshot_hot_prefetch_planned', sandbox_id=vm.sandbox_id,
+                       role=getattr(vm, 'role', None), restore_fault_pages=len(selected_pages.intersection(learned)),
                        tool_profile_key=profile_key, profile_source=profile_source,
                        hot_pages=len(hot), private_hot_pages=len(private_hot_pages),
                        candidate_storage_blocks=len(blocks),
@@ -1127,6 +1193,8 @@ class SnapshotStore:
                        planned_bytes=loaded, budget_bytes=budget_bytes))
 
     def clear_prefetch(self, vm):
+        for trace, _ in self._fault_windows.pop(vm.sandbox_id, []):
+            trace.unlink(missing_ok=True)
         path = vm._replica_memory_path
         if path:
             Path(path+'.managed-hot.json').unlink(missing_ok=True)

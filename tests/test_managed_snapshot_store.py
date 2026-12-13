@@ -568,6 +568,39 @@ def test_prefetch_includes_unencoded_private_increment_but_not_template(store):
     assert json.loads(Path(str(snapshot)+'.managed-hot.json').read_text()) == [[4096, 4096]]
 
 
+def test_restore_faults_use_authoritative_offsets_and_isolate_roles(store):
+    import struct
+    from types import SimpleNamespace
+    service, disk, _ = store
+    service.restore_fault_history = True
+    snapshot = disk/'trace'
+    layers = Path(str(snapshot)+'.layers')
+    layers.mkdir()
+    private = layers/'part'
+    private.write_bytes(bytes(65536))
+    Path(str(snapshot)+'.lineage.json').write_text(json.dumps(dict(
+        schema_version=2, logical_bytes=65536, layers=[dict(name='part',
+        ranges=[dict(offset=0, gpa=131072, length=8192)])])))
+    service.tracker = SimpleNamespace(profile=lambda *_: {}, profile_source=lambda *_: 'vm_history',
+        register_prefetch=lambda *a, **k: None, close=lambda:None)
+    vm = SimpleNamespace(role='runtime', template='t', sandbox_id='r', _replica_memory_path=str(snapshot))
+    trace = Path(str(private)+'.fault-window')
+    for _ in range(2):
+        service.prefetch(vm, 4096)
+        with trace.open('r+b') as f:
+            f.write(struct.pack('=QQ',1,4097))
+        service.observe_restore_faults(vm)
+        assert not trace.exists()
+    hints = Path(str(snapshot)+'.managed-hot.json')
+    service.prefetch(vm, 4096)
+    assert json.loads(hints.read_text()) == [[135168,4096]]
+    service.clear_prefetch(vm)
+    vm.role = 'tool'
+    service.prefetch(vm, 4096)
+    assert json.loads(hints.read_text()) == []
+    service.clear_prefetch(vm)
+
+
 def test_prefetch_expands_one_hot_page_within_the_same_storage_block(store):
     from types import SimpleNamespace
     service, disk, _ = store

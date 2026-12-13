@@ -912,9 +912,8 @@ access frequency. Since native storage already reads or decodes 64 KiB blocks,
 the standard policy copies other authoritative private pages from a selected
 block while the same materialization budget permits. Events report predicted
 4 KiB pages and these same-block additions separately, so their hit rates can be
-judged independently. Guest addresses
-are selected evenly before pagemap is read, so scan cost is bounded by
-`access_sample_pages` rather than total VM memory.
+judged independently. The sampler batches pagemap reads and keeps only
+`access_sample_pages` evenly spaced addresses for physical access tracking.
 
 `snapshot_tool_access` records the normalized category and both same-category
 and adjacent-window page overlap. `snapshot_hot_prefetch_planned` records private
@@ -938,6 +937,15 @@ In `environment.resources.managed_snapshot`, select `private_storage: raw`,
 `raw_restore_io` and the library directory to `buffered`. This changes only raw
 private reads. Checkpoint publication still discards the written file's cache.
 Qualification verifies the observed behavior using real restores.
+
+To also learn the initial private working set of Runtime and Tool VMs, use
+the direct build above with `private_storage: raw` or `tool_warm` and set
+`restore_fault_history: true` in the same section. The default is false.
+Requalify and use a new run ID. No host apply, image build or retraining is
+required. Check `restore_fault_sample` for attached layers and observed pages,
+then `snapshot_hot_prefetch_planned.restore_fault_pages` for pages selected
+on later restores. To isolate materialization, leave observation enabled and
+set `hot_prefetch_mib: 0` in the control. A cold start has no history.
 
 For the placement comparison, return to the direct library and direct reads,
 set `private_storage: tool_warm` and enable timed ETA prewarming. A Tool with a
@@ -963,7 +971,8 @@ alongside the restore queue. All memory and transfer limits continue to apply.
 
 To test whether predicted Tool growth causes unnecessary pauses, set
 `mechanisms.admission.defer_tool_reclaim: true` in a copy of a baseline with
-predicted Tool admission, pressure borrowing and idle reclaim. Keep the same
+predicted Tool admission and pressure borrowing. Resident runs may retain
+the same Tool progress allowance. Keep the same
 restore and storage settings. Requalify and run with a new ID. Count
 `tool_admission_recheck` decisions and compare total pauses, throughput and
 restore waits. This option needs no host apply, rebuild or retraining.
@@ -1710,7 +1719,10 @@ requires a new run ID and qualification, but no host apply, VM image rebuild or
 retraining. Keep the same explicit speed setting across compared arms.
 
 For the five-method CPU/GPU comparison, generate explicit reviewed inputs with
-`scripts/prepare_gpu_method_comparison.py`. `native`, `T0`, and `C0` disable both
+`scripts/prepare_gpu_method_comparison.py`. Use a shared storage setting such
+as `raw`. The reactive controls cannot use `tool_warm`, which requires ETA.
+If enabled, `demand_restore_headroom` is retained across all methods.
+`native`, `T0`, and `C0` disable both
 directions of the project coordination: they use wait-aware snapshot reclaim,
 response-pending Runtime checkpointing, LRU idle-victim selection and reactive
 restore. The managed store keeps its single supported `next-use` residency

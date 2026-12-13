@@ -27,6 +27,15 @@ def baseline():
     }
 
 
+def test_reactive_methods_retain_demand_headroom():
+    source = baseline()
+    source['mechanisms']['restore']['timing'] = dict(
+        demand_restore_headroom=True, runtime_respect_prewarm=True)
+    for name in ('native', 't0', 'c0'):
+        timing = methods.method_baseline(source, name)['mechanisms']['restore']['timing']
+        assert timing == {'demand_restore_headroom': True}
+
+
 def test_five_methods_change_only_declared_coordination_contract():
     source = baseline()
     overlay = '/data/tool-runtime-overlay.tar.gz'

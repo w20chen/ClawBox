@@ -197,9 +197,8 @@ def lower_arm(design, name, m):
     if a['restore_growth_margin_mib'] is not None and not snapshots:
         raise ValueError(f'{name}: restore_growth_margin_mib requires idle reclaim')
     if a['defer_tool_reclaim'] and (
-            not snapshots or a['tool'] != 'predicted' or shared['borrow'] != 'pressure'):
-        raise ValueError(f'{name}: defer_tool_reclaim requires predicted Tool admission, '
-                         'pressure borrowing and idle reclaim')
+            a['tool'] != 'predicted' or shared['borrow'] != 'pressure'):
+        raise ValueError(f'{name}: defer_tool_reclaim requires predicted Tool admission and pressure borrowing')
     if (r['managed_snapshot']['private_storage'] == 'tool_warm'
             and (not snapshots or ck['storage'] != 'tiered'
                  or m['restore']['prewarm'] != 'eta' or not m['restore']['timing'])):

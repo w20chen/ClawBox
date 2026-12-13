@@ -302,6 +302,7 @@ class PolicyCoordinator:
         self.safety_intervention_count = 0
         self.safety_interventions_by_reason: dict[str, int] = {}
         self._new_session_admission_blocked = False
+        self._paused_for_creation: str | None = None
         self._gpu_updates_lock = Lock()
         self._gpu_updates: list[tuple[Future, Callable]] = []
         self._gpu_last_queued_log_monotonic_s = float("-inf")
@@ -424,8 +425,24 @@ class PolicyCoordinator:
         """Latch only new VM-pair admission; existing sessions must make progress."""
         with self._condition:
             self._new_session_admission_blocked = blocked
+            if not blocked:
+                self._paused_for_creation = None
             self._signal_admission_waiters_locked()
             self._condition.notify_all()
+
+    def creation_watermark_blocked(self) -> bool:
+        """Permit one ordinary capacity check after a successful pressure pause.
+
+        Caller holds the admission condition. Never subtract estimated relief
+        from the charge. A pending restore or response ends the opportunity.
+        """
+        if not self._new_session_admission_blocked or self.resident_capacity_accounting:
+            return False
+        victim = self._sessions.get(self._paused_for_creation)
+        return (victim is None or victim.response_ready or not victim.model_waits
+                or victim.lifecycle.resident
+                or any(w.session_id == victim.session_id and w.wait_class == 'restore'
+                       for w in self._waiter_requests.values()))
 
     def register(self, session_id: str, lifecycle: Pausable) -> None:
         with self._condition:
@@ -1472,8 +1489,7 @@ class PolicyCoordinator:
                     if first is not ticket and oldest.wait_class == 'create':
                         extra = (self.startup_headroom_bytes
                                  if self._startup_headroom_needed(oldest.session_id) else 0)
-                        blocked = (self._new_session_admission_blocked
-                                   and not self.resident_capacity_accounting)
+                        blocked = self.creation_watermark_blocked()
                         creation_fits = not blocked and not self._pressure_reasons(
                             oldest.amount_bytes + extra,
                             capacity_claim=oldest.capacity_claim,
@@ -1719,8 +1735,7 @@ class PolicyCoordinator:
                         safety_reasons = (*safety_reasons, 'execution_already_inflight')
                     if (
                         at_head and wait_class == "create"
-                        and self._new_session_admission_blocked
-                        and not self.resident_capacity_accounting
+                        and self.creation_watermark_blocked()
                     ):
                         safety_reasons = (*safety_reasons, "local_high_hysteresis")
                     if can_attempt and not safety_reasons:
@@ -1827,6 +1842,12 @@ class PolicyCoordinator:
                 if cancelled is not None and cancelled():
                     raise AdmissionCancelled(f"preparation stopped before memory commit for {session_id}")
                 with span('admission.commit', wait_class=wait_class):
+                    if wait_class == 'create' and self._paused_for_creation is not None:
+                        if admission_info is not None:
+                            admission_info['after_pause_session'] = self._paused_for_creation
+                        self._paused_for_creation = None
+                    elif wait_class == 'restore' and self._paused_for_creation == session_id:
+                        self._paused_for_creation = None
                     self._waiters.remove(ticket)
                     self._waiter_requests.pop(ticket, None)
                     self._waiter_blockers.pop(ticket, None)
@@ -2190,6 +2211,8 @@ class PolicyCoordinator:
             paused = sum(v is not None for v in (tool_elapsed, runtime_elapsed))
             with self._condition:
                 self.pause_count += paused
+                if paused and self._new_session_admission_blocked and not victim.response_ready:
+                    self._paused_for_creation = victim.session_id
                 self.pause_service_seconds += sum(v for v in (tool_elapsed, runtime_elapsed) if v is not None)
             if paused and self.on_pressure_pause is not None:
                 self.on_pressure_pause(victim, tool_elapsed, runtime_elapsed, reason)

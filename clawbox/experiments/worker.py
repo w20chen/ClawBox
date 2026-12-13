@@ -583,6 +583,21 @@ def worker_thread_scheduling(interval_seconds):
 
 
 @contextmanager
+def tool_lifecycle_lock(tool_gate, lifecycle_lock):
+    """Join any Tool prewarm before entering the normal lifecycle section.
+
+    Release the gate on entry.  Tool admission may temporarily drop the
+    lifecycle lock while waiting for another command to release memory.
+    """
+    with tool_gate:
+        lifecycle_lock.acquire()
+    try:
+        yield
+    finally:
+        lifecycle_lock.release()
+
+
+@contextmanager
 def creation_slot(gate, events, session_id, *, phase='sandbox_create'):
     """Bound a pipeline stage; allow release before the session finishes."""
     started = time.time()
@@ -3947,6 +3962,7 @@ class ExperimentWorker:
         policy_drained = True
         lifetime_acquired = False
         wait_lock = Lock()
+        tool_prewarm_gate = Lock()
         prewarm_stopping = Event()
         wait_states: dict[str, dict[str, Any]] = {}
         pair_wait_state: dict[str, Any] = {}
@@ -4552,7 +4568,7 @@ class ExperimentWorker:
                     scheduler_turn = max(scheduler_turn, turn_id)
                     publish_scheduler_signal('turn.started', turn_id=turn_id)
                 progress_event('model_start', request_id)
-                with wait_lock, generated_model_requests_lock:
+                with tool_lifecycle_lock(tool_prewarm_gate, wait_lock), generated_model_requests_lock:
                     if (request_id in generated_model_requests
                             or request_id in completed_model_requests):
                         return
@@ -4596,10 +4612,11 @@ class ExperimentWorker:
                     return
                 if arm_cancel is not None and arm_cancel.is_set():
                     return
-                with wait_lock, cancellable_admission(
+                with tool_prewarm_gate, ExitStack() as runtime_phase, cancellable_admission(
                         (lambda: prewarm_stopping.is_set()
                          or (arm_cancel is not None and arm_cancel.is_set()))
                         if queued_admission else None):
+                    runtime_phase.enter_context(wait_lock)
                     if prewarm_stopping.is_set():
                         return
                     with generated_model_requests_lock:
@@ -4620,6 +4637,14 @@ class ExperimentWorker:
                     # peer placement is enabled. Tool then uses that domain.
                     restore_runtime_for_model_wait_locked(event, phase=operation, speculative=True)
                     if not lifecycle.resident:
+                        # Keep the Tool gate through bridge readiness. Once the
+                        # Runtime relay is reconnected the HTTP producer can
+                        # deliver the response independently. Peer moves still
+                        # need pair-wide serialization for placement changes.
+                        if session_binding is None:
+                            runtime_phase.close()
+                            events.write({"event": "prewarm_runtime_released",
+                                          "session_id": session_id, "request_id": request_id})
                         reservation_mib = arm.resources.lifecycle_reservation_mib(
                             arm.sandbox.memory_mib, restoring=lifecycle,
                         )
@@ -4645,6 +4670,8 @@ class ExperimentWorker:
                         )
                         prepare_restored_tool(request_id=request_id)
                         finished = time.time()
+                        if session_binding is None:
+                            runtime_phase.enter_context(wait_lock)
                         wait_states.setdefault(request_id, {}).update(restore_request_id=request_id,
                                           restore_started_at=started, restore_completed_at=finished)
                         _record_time_span(timeline, "model.tool_prewarm", started, finished,
@@ -5344,7 +5371,7 @@ class ExperimentWorker:
                     control_marks["prediction_and_queue"] = time.monotonic()
                     if snapshot_preparation is not None:
                         snapshot_preparation.tool_demand()
-                    with wait_lock:
+                    with tool_lifecycle_lock(tool_prewarm_gate, wait_lock):
                         control_marks["lifecycle_lock"] = time.monotonic()
                         try:
                             # Claim the session before routing memory. Otherwise
@@ -6048,7 +6075,7 @@ class ExperimentWorker:
                     # Serialize restore and collection with delayed model-wait and
                     # eager-pause callbacks so the Tool cannot disappear halfway
                     # through the artifact stream.
-                    with timed_lock(wait_lock, 'finalize.lifecycle'):
+                    with tool_prewarm_gate, timed_lock(wait_lock, 'finalize.lifecycle'):
                         if not lifecycle.resident:
                             self._restore_with_one_victim(
                                 arm, session_id, lifecycle, coordinator, events,
@@ -6213,7 +6240,7 @@ class ExperimentWorker:
             # must not swap the Tool between collection and validation. Keep
             # restore and validation in the same lifecycle critical section;
             # Agent commands have already terminated at this point.
-            with wait_lock:
+            with tool_lifecycle_lock(tool_prewarm_gate, wait_lock):
                 if not lifecycle.resident:
                     self._restore_with_one_victim(
                         arm, session_id, lifecycle, coordinator, events,

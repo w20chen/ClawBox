@@ -298,6 +298,8 @@ def test_defer_tool_reclaim_requires_joint_pressure_and_predictor():
     b['mechanisms']['idle_reclaim']['policy'] = 'wait'
     b['evidence']['prediction_artifact'] = 'frozen.json'
     assert compile_pair(b, w).policies[0].defer_tool_reclaim
+    b['mechanisms']['idle_reclaim']['policy'] = 'off'
+    assert compile_pair(b, w).policies[0].defer_tool_reclaim
 
 
 def test_context_first_borrow_only_does_not_require_action_costs():

@@ -221,6 +221,33 @@ def test_private_faults_hot_prefetch_and_vm_isolation(library,root,compressed):
         for view in views:view.close()
         lib.cb_store_close(obj)
 
+def test_raw_fault_window_skips_gaps_and_prefetched_pages(library, root):
+    lib = library
+    path = root/'delta'
+    path.write_bytes(b'A'*65536 + b'B'*65536)
+    trace = root/'delta.fault-window'
+    trace.write_bytes(bytes(lib.cb_fault_window_bytes()))
+    obj = lib.cb_store_open_raw(os.fsencode(path))
+    assert obj, lib.cb_store_error()
+    pager = lib.cb_pager_create()
+    assert pager, lib.cb_store_error()
+    view = mmap.mmap(-1, 16384, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    address = C.addressof(C.c_char.from_buffer(view))
+    try:
+        # Register in reverse address order, leaving a gap before each mapping.
+        assert lib.cb_pager_map(pager, obj, address+12288, 0, 4096) == 0
+        assert lib.cb_pager_map(pager, obj, address+4096, 65536, 4096) == 0
+        assert lib.cb_pager_prefetch(pager, address+8192, 8192) == 0
+        assert lib.cb_pager_start(pager) == 0
+        assert view[12288] == ord('A')
+        assert view[4096] == ord('B')
+    finally:
+        lib.cb_pager_close(pager)
+        view.close()
+        lib.cb_store_close(obj)
+    assert list(memoryview(trace.read_bytes()).cast('Q')[:3]) == [1, 65537, 0]
+
+
 def test_disjoint_incremental_ranges_preserve_newer_dirty_pages(library,root):
     lib=library
     old=lib.cb_store_open(os.fsencode(pack(lib,root,b'A'*65536,name='old')))

@@ -1939,13 +1939,16 @@ class CubeSandboxLifecycle:
                         **({"storage_domain": self.storage_domain} if self.storage_domain else {}),
                         refresh_placement=self.prepare_cgroup,
                     )
-                if (self.managed_snapshot_store is not None
-                        and hasattr(self.managed_snapshot_store, 'clear_prefetch')):
-                    self.managed_snapshot_store.clear_prefetch(self)
                 verified = None
                 if self.verify_cgroup is not None:
                     with self._measure_stage(stage_seconds, "verify_cgroup_s"):
                         verified = self.verify_cgroup(self.sandbox_id)
+                if self.managed_snapshot_store is not None:
+                    if getattr(self.managed_snapshot_store, 'restore_fault_history', False):
+                        with self._measure_stage(stage_seconds, "restore_fault_history_s"):
+                            self.managed_snapshot_store.observe_restore_faults(self)
+                    if hasattr(self.managed_snapshot_store, 'clear_prefetch'):
+                        self.managed_snapshot_store.clear_prefetch(self)
                 verified_cgroup = verified.get('cgroup') if isinstance(verified, Mapping) else None
                 if self.numa_borrower is not None:
                     with self._measure_stage(stage_seconds, "pin_local_s"):

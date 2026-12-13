@@ -179,7 +179,7 @@ class SessionPlacement:
                     memory_pressure = (used+pending+memory_mib*MIB+c.operation_headroom_bytes)/c.budget_bytes
                     measured = [v for v in cpu[key].values() if v is not None]
                     cpu_pressure = max([offered/self.capacity[key], *measured])
-                    if c._new_session_admission_blocked and not c.resident_capacity_accounting:
+                    if c.creation_watermark_blocked():
                         reasons += ('local_high_hysteresis',)
                     same_template_peers = sum(
                         item[0] == key and item[2] == template_id
@@ -231,7 +231,8 @@ class SessionPlacement:
                 if affinity_applied and evidence["same_template_peers"]:
                     self.template_cache_hits += 1
             try:
-                c.acquire(session_id, memory_mib, remaining, wait_class='create',
+                admission_info = {}
+                c.acquire(session_id, memory_mib, remaining, wait_class='create', admission_info=admission_info,
                           blocked_head_timeout_s=.2)
             except AdmissionTimeout:
                 with self.condition:
@@ -247,6 +248,7 @@ class SessionPlacement:
                 with self.condition:
                     self._memory_feedback.clear()  # The new claim changes ranking immediately.
                 self.emit({'event':'session_placement', 'session_id':session_id, 'compute_domain':key,
+                           'after_pause_session':admission_info.get('after_pause_session'),
                            'score':score, 'wait_seconds':time.monotonic()-started,
                            'template_aware_requested':template_aware,
                            'template_affinity_applied':affinity_applied,

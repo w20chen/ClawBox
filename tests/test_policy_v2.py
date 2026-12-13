@@ -601,6 +601,23 @@ def test_high_watermark_proactively_evicts_a_safe_waiting_pair(include_runtime) 
     assert coordinator.evict_one_for_watermark() is False
 
 
+def test_paused_capacity_allows_only_one_fitting_creation_during_hysteresis():
+    policy = PolicySpec(name='pause', admission='predicted', reclamation='snapshot_pause',
+                        eviction='wait_aware_pressure', restore='reactive')
+    c = PolicyCoordinator(policy, budget_mib=32, emergency_free_mib=0, operation_headroom_mib=0)
+    c.register('waiting', Lifecycle())
+    c.begin_model_wait('waiting', 'turn')
+    c.set_new_session_admission_blocked(True)
+    assert c.evict_one_for_watermark()
+    with pytest.raises(AdmissionTimeout):
+        c.acquire('large', 33, 0, wait_class='create')
+    details = {}
+    c.acquire('fits', 2, 0, wait_class='create', admission_info=details)
+    assert details['after_pause_session'] == 'waiting'
+    with pytest.raises(AdmissionTimeout):
+        c.acquire('second', 2, 0, wait_class='create')
+
+
 def test_runtime_fence_failure_happens_before_either_pair_checkpoint() -> None:
     policy = PolicySpec(
         name="final", admission="predicted", reclamation="snapshot_pause",

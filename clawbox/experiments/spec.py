@@ -987,6 +987,7 @@ class ManagedSnapshotSpec(StrictFrozenModel):
     metrics_interval_seconds: float = Field(default=5., gt=0, allow_inf_nan=False)
     placement_interval_seconds: float = Field(default=1., gt=0, allow_inf_nan=False)
     hot_prefetch_mib: int = Field(default=64, ge=0)
+    restore_fault_history: bool = False
     local_compressed_mib: int = Field(default=256, ge=0)
     local_root: str = '/dev/shm'
     shared_high: float = Field(default=0.9, gt=0, lt=1)
@@ -996,6 +997,8 @@ class ManagedSnapshotSpec(StrictFrozenModel):
 
     @model_validator(mode='after')
     def ordered_watermarks(self):
+        if self.restore_fault_history and self.private_storage == 'predictive':
+            raise ValueError('restore_fault_history requires raw or tool_warm private increments')
         if self.tool_return_history and self.private_storage != 'tool_warm':
             raise ValueError('tool_return_history requires managed_snapshot.private_storage=tool_warm')
         if self.raw_restore_io == 'buffered' and self.private_storage != 'raw':

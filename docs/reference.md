@@ -326,11 +326,15 @@ prediction multiplier. A positive bypass threshold skips ledger accounting for
 reservations at or below it; zero disables bypass. It does not cap actual memory.
 
 `mechanisms.admission.defer_tool_reclaim` defaults to false. With predicted
-Tool admission, pressure borrowing and idle reclaim, true keeps the borrow
+Tool admission and pressure borrowing, true keeps the borrow
 attempt at HIGH. If borrowing fails, Tool growth is checked against the LOCAL
 capacity (MiB) with outstanding claims, operation headroom, global limits and
 the emergency floor. Blocked admission and the watermark controller can still
-trigger reclamation. Creation and prewarm retain their own limits. Requalify
+trigger reclamation when enabled. Creation and prewarm retain their own limits.
+During HIGH-to-LOW hysteresis, a completed pressure pause while the victim
+is waiting permits one new pair to compete at the ordinary limit. The
+opportunity expires on demand or restore of the victim and does not stack.
+`session_placement.after_pause_session` records the pause used. Requalify
 and use a new run ID. No host apply, rebuild or retraining is needed.
 
 The below-LOW routing shortcut is automatic for resident Tools whose sampled
@@ -599,7 +603,8 @@ Under `environment.resources.managed_snapshot`:
 | `access_window_seconds` | 0.1 | Maximum observation duration after arming, in seconds, > 0 and <= 10. Release the slot at Tool completion or this deadline. Long calls are sampled for a bounded interval; late arming is discarded. Requires qualification and a new run ID, no host apply, image rebuild or retraining. |
 | `metrics_interval_seconds` | 5 | Positive interval in seconds between backing-residency observations. Reports allocated and cached bytes and active-reader retention; larger values reduce monitoring work. Requires a new run ID; no host apply, image rebuild or retraining. |
 | `placement_interval_seconds` | 1 | Positive interval in seconds between background placement checks, coalescing forecast updates and expiring stale forecasts. Promotion respects HIGH to avoid repeated promotion/eviction. Requires qualification and a new run ID; no host apply, image rebuild or retraining. |
-| `access_sample_pages` | 4096 | Maximum guest addresses per Tool sample, positive integer. Stable, evenly spaced addresses are selected before pagemap reads, so pagemap and physical-page tracking work are both bounded by this value. |
+| `access_sample_pages` | 4096 | Maximum guest addresses tracked per Tool sample, positive integer. Batched pagemap reads may cover intervening addresses. Only the stable midpoint sample enters physical tracking. |
+| `restore_fault_history` | `false` | Requires `raw` or `tool_warm` and a rebuilt native snapshot library. Record up to 1023 demand fault offsets per private layer through cgroup verification. For each role and template, pages in at least two of the last eight nonempty samples compete with Tool history within `hot_prefetch_mib`. Prefetched pages themselves generate no fault samples. Counts are not hit rates. |
 | `access_sample_every` | 8 | For each normalized Tool category, sample its first eligible window after creation/restore and then every N eligible windows; retain the last 3 valid per-VM samples. Restore selection uses per-VM category history, then the last 32 same-template/category samples, then the VM-wide fallback. |
 | `hot_prefetch_mib` | 64 | Maximum private pages materialized per restore. A hot 4 KiB page selects authoritative private pages in its 64 KiB storage block while budget remains, avoiding another storage read/decode; private pages use VM memory. Events attribute sampled hits separately to predicted and same-block spatial pages. |
 | `local_compressed_mib` | 256 | Reserved local compressed capacity per compute node, subtracted from VM admission budgets; 0 disables this tier |
@@ -1251,6 +1256,9 @@ use or equal reclaimed physical bytes; validate both throughput and memory press
 remaining-time estimate for this order; a null estimate records the LRU fallback.
 
 `mechanisms.restore.timing` defaults to `null`, preserving fixed ETA lead behavior.
+During ETA prewarm at home, the Runtime can receive its response while the Tool
+is still restoring. Tool admission and final validation join the outstanding
+prewarm. Peer placement retains pair-wide serialization.
 Set it to the following object to learn per-arm rolling costs. It requires snapshot
 pause and at least one of cost-aware GPU reclaim, amortized Runtime checkpointing,
 `restore.prewarm: eta` or `demand_restore_headroom: true`. The last option

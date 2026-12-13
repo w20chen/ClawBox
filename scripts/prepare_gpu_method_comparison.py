@@ -78,7 +78,12 @@ def method_baseline(source: dict[str, Any], method: str, *,
         # than a predictive policy.  LRU still controls idle VM victim choice.
         checkpoint['residency'] = 'next-use'
         restore['prewarm'] = 'off'
-        restore.pop('timing', None)
+        # Keep demand headroom identical when turning off speculation.
+        timing = restore.get('timing')
+        if timing and timing.get('demand_restore_headroom'):
+            timing.pop('runtime_respect_prewarm', None)
+        else:
+            restore.pop('timing', None)
     return result
 
 

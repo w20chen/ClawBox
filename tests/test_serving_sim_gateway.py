@@ -829,7 +829,7 @@ def worker_prewarm_environment(*, reclaim="gpu_aware_pressure", runtime_snapshot
     wait_lock = Lock()
 
     def restore(_arm, _sid, vm, _coordinator, _events, *, role, speculative):
-        assert wait_lock.locked()
+        assert environment['tool_prewarm_gate'].locked() if role == 'tool' else wait_lock.locked()
         assert vm is {"runtime": runtime, "tool": tool}[role]
         restored.append(role)
         vm.resident = True
@@ -848,6 +848,7 @@ def worker_prewarm_environment(*, reclaim="gpu_aware_pressure", runtime_snapshot
         _execute_idempotent=lambda *_args: SimpleNamespace(exit_code=0),
         observe_openclaw_agent_pid=lambda _phase: 42, _record_time_span=lambda *_args, **_kwargs: None,
         timeline={}, wait_lock=wait_lock, generated_model_requests_lock=Lock(),
+        tool_prewarm_gate=Lock(), ExitStack=__import__('contextlib').ExitStack,
         wait_states={"request": {"request_id": "request"}},
         pair_wait_state={"runtime_agent_pid_before_pause": 42},
         generated_model_requests=set(), completed_model_requests=set(),
@@ -972,6 +973,30 @@ def test_worker_gpu_prewarm_defers_tool_when_restore_admission_is_blocked():
     assert deferred[0]["runtime_ready"] is True
     assert deferred[0]["admission"]["reasons"] == ["configured_memory_budget"]
     assert not any(event["event"] == "gpu_pair_prewarm_ready" for event in events)
+
+
+def test_prewarm_releases_runtime_during_tool_bridge_setup():
+    from threading import Event
+    env, restored, events, executor = worker_prewarm_environment()
+    started, finish = Event(), Event()
+    def slow_bridge(**kw):
+        started.set()
+        assert finish.wait(5)
+    env['prepare_restored_tool'] = slow_bridge
+    try:
+        env['on_model_signal']({'session_id': 'session', 'request_id': 'request',
+                                'role': 'A', 't': 2., **forecast()})
+        assert started.wait(3)
+        assert env['runtime_lifecycle'].resident
+        assert env['tool_prewarm_gate'].locked()
+        assert env['wait_lock'].acquire(timeout=1)
+        env['wait_lock'].release()
+    finally:
+        finish.set()
+        executor.close()
+    executor.check()
+    assert restored == ['runtime', 'tool']
+    assert not env['tool_prewarm_gate'].locked()
 
 
 def test_worker_queued_prewarm_yields_to_an_already_generated_response():

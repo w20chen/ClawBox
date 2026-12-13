@@ -308,6 +308,23 @@ def test_linux_scan_limits_expensive_physical_tracking_with_stable_gpa_selection
     assert backend.candidate_pages==10000 and backend.sampled_address_pages==32
 
 
+def test_batched_pagemap_preserves_midpoints_across_holes_and_ranges(tmp_path, monkeypatch):
+    from clawbox.experiments import tool_access as t
+    from clawbox.experiments.page_access import _VirtualRange
+    monkeypatch.setattr(t.os, 'sysconf', lambda _: 4096, raising=False)
+    (tmp_path/'7').mkdir()
+    data = np.arange(1, 90001, dtype=np.uint64) | np.uint64(t.PAGEMAP_PRESENT)
+    data[::3] = 0
+    data.tofile(tmp_path/'7'/'pagemap')
+    ranges = [_VirtualRange(pid=7, hva=i*4096, gpa=(i+19)*4096, length=n*4096,
+              path='/memory', file_offset=0, layer_index=0, layer_name='memory', layer_tier='base')
+              for i,n in ((2,20000),(48000,41000))]
+    selected,_ = t.sample_virtual_ranges(ranges, 256)
+    if not hasattr(t.os, 'pread'):
+        pytest.skip('requires POSIX pread')
+    assert np.array_equal(t.scan_sampled_pages(ranges, 256, tmp_path), t.scan_pages(selected, tmp_path))
+
+
 def test_hotset_prefetch_excludes_cold_and_superseded_pages(tmp_path):
     vm, backend = VM(), Backend()
     spec = SnapshotPageManagementSpec(candidate_source='tool_access', candidate_chunk_kib=4,

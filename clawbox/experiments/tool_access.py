@@ -96,6 +96,46 @@ def scan_pages(ranges, proc_root: Path = Path('/proc')):
     return rows[np.argsort(rows[:, 0])]
 
 
+def scan_sampled_pages(ranges, limit, proc_root=Path('/proc')):
+    """Read contiguous pagemap spans and gather the same midpoint sample.
+
+    Avoid thousands of tiny preads and Python objects on the Tool start path.
+    Only selected pages can enter the idle bitmap or the learned profile.
+    """
+    page = 4096
+    count = sum(r.length // page for r in ranges)
+    if not limit or count <= limit or limit < 128:
+        selected, _ = sample_virtual_ranges(ranges, limit)
+        return scan_pages(selected, proc_root) if proc_root != Path('/proc') else scan_pages(selected)
+    indices = ((2*np.arange(limit, dtype=np.int64)+1)*count)//(2*limit)
+    ends = np.cumsum([r.length//page for r in ranges])
+    owners = np.searchsorted(ends, indices, side='right')
+    offsets = indices - np.r_[0, ends[:-1]][owners]
+    hva = np.array([r.hva//page for r in ranges])[owners]+offsets
+    gpa = np.array([r.gpa//page for r in ranges])[owners]+offsets
+    pids = np.array([r.pid for r in ranges])[owners]
+    entries = np.empty(limit, dtype=np.uint64)
+    for pid in np.unique(pids):
+        selected = np.flatnonzero(pids == pid)
+        selected = selected[np.argsort(hva[selected])]
+        with (proc_root/str(pid)/'pagemap').open('rb', buffering=0) as f:
+            # At most 512 KiB of pagemap per read, not guest memory.
+            buckets = hva[selected] // 65536
+            for group in np.split(selected, np.flatnonzero(np.diff(buckets))+1):
+                first, last = int(hva[group[0]]), int(hva[group[-1]])
+                size = (last-first+1)*8
+                raw = os.pread(f.fileno(), size, first*8)
+                if len(raw) != size:
+                    raise RuntimeError('short pagemap read during tool access tracking')
+                entries[group] = np.frombuffer(raw, dtype='<u8')[hva[group]-first]
+    present = (entries & np.uint64(PAGEMAP_PRESENT)) != 0
+    pfns = entries[present] & np.uint64(PAGEMAP_PFN_MASK)
+    if np.any(pfns == 0):
+        raise RuntimeError('PFNs unavailable; tool access requires CAP_SYS_ADMIN')
+    rows = np.column_stack(((gpa[present]*page).astype(np.uint64), pfns))
+    return rows[rows[:, 0].argsort()]
+
+
 def sample_virtual_ranges(ranges, max_pages, page_size=4096):
     """Select stable, evenly spaced guest pages before reading pagemap."""
     candidate_pages = sum(item.length // page_size for item in ranges)
@@ -173,10 +213,10 @@ class LinuxAccessBackend:
         layout = None if snapshot else self.layouts[vm.template]
         ranges, _ = discover_virtual_ranges(cgroup=Path(cgroup),
             snapshot=Path(snapshot) if snapshot else Path('.'), layout=layout)
-        ranges, candidate_pages = sample_virtual_ranges(ranges, self.max_pages)
-        rows = scan_pages(ranges)
+        candidate_pages = sum(item.length // 4096 for item in ranges)
+        rows = scan_sampled_pages(ranges, self.max_pages)
         self._stats.candidate_pages = candidate_pages
-        self._stats.sampled_address_pages = sum(item.length // 4096 for item in ranges)
+        self._stats.sampled_address_pages = min(self.max_pages or candidate_pages, candidate_pages)
         self._stats.resident_pages = len(rows)
         # page-idle tracks a compound page at its head, not its tail PFNs.
         # Propagate a folio's access to all mapped base pages conservatively.
