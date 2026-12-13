@@ -302,6 +302,8 @@ class PolicyCoordinator:
         self.safety_intervention_count = 0
         self.safety_interventions_by_reason: dict[str, int] = {}
         self._new_session_admission_blocked = False
+        self._gpu_updates_lock = Lock()
+        self._gpu_updates: list[tuple[Future, Callable]] = []
         self._gpu_last_queued_log_monotonic_s = float("-inf")
         self._gpu_queued_logs_suppressed = 0
         self._gpu_signal_counts: Counter[str] = Counter()
@@ -386,7 +388,16 @@ class PolicyCoordinator:
 
     def prewarm_plan(self, session_id: str, wait_id: str) -> dict | None:
         """Read-only scheduling probe. Actual claims revalidate before restore."""
-        with self._condition:
+        # A resident pair can skip this poll. A concurrent eviction will be
+        # seen on the next tick. Never authorize work from this unlocked hint.
+        state = self._sessions.get(session_id)
+        wait = state.model_waits.get(wait_id) if state else None
+        if (self.snapshot_costs is not None and wait and not wait.gpu_prewarm_complete
+                and not state.eviction_in_progress and state.lifecycle.resident
+                and (not self.policy.runtime_snapshot or state.shared_runtime
+                     or state.runtime_lifecycle is None or state.runtime_lifecycle.resident)):
+            return None
+        with self.demand.progress_lock:
             state = self._sessions.get(session_id)
             wait = state.model_waits.get(wait_id) if state is not None else None
             if wait is None or state.tool_active or state.response_ready:
@@ -472,17 +483,22 @@ class PolicyCoordinator:
         result = {"accepted": False, "should_prewarm": False}
         if not self.policy.consumes_gpu_signals:
             return {**result, "reason": "gpu_policy_disabled"}
-        with self.demand.progress_lock:
+        state = self._sessions.get(session_id)
+        if state is None or wait_id in state.completed_model_waits:
+            return {**result, "reason": "request_not_waiting"}
+        received = time.monotonic()
+
+        def apply():
             state = self._sessions.get(session_id)
             wait = state.model_waits.get(wait_id) if state else None
             if wait is None:
-                return {**result, "reason": "request_not_waiting"}
+                return {**result, "reason": "request_not_waiting"}, None
             if (event.get("session_id", session_id) != session_id
                     or event.get("request_id", wait_id) != wait_id):
-                return {**result, "reason": "request_identity_mismatch"}
+                return {**result, "reason": "request_identity_mismatch"}, None
             phase, role = event.get("event"), event.get("role")
             if role not in {"A", "P", "D"}:
-                return {**result, "reason": "unknown_engine_role"}
+                return {**result, "reason": "unknown_engine_role"}, None
             # The transport supplies the feed sequence when available. A replayed
             # event must not renew an old estimate or repeat a prewarm action.
             engine = str(event.get("engine_id", role))
@@ -491,7 +507,7 @@ class PolicyCoordinator:
                 if type(sequence) is not int or sequence < 0:
                     raise ValueError("GPU signal_sequence must be a nonnegative integer")
                 if sequence <= wait.gpu_signal_sequences.get(engine, -1):
-                    return {**result, "reason": "duplicate_or_stale_signal"}
+                    return {**result, "reason": "duplicate_or_stale_signal"}, None
                 wait.gpu_signal_sequences[engine] = sequence
             now = time.monotonic()
             previous_remaining = self._gpu_response_remaining(wait, now)
@@ -523,7 +539,7 @@ class PolicyCoordinator:
                     and type(validity) in (int, float) and math.isfinite(validity) and validity > 0
                 )
                 wait.gpu_response_estimate_s = float(estimate) if valid else None
-                wait.gpu_response_observed_monotonic_s = now - age
+                wait.gpu_response_observed_monotonic_s = received - age
                 wait.gpu_response_valid_for_s = min(validity, self.policy.gpu_signal_max_age_seconds) if valid else 0.
             elif phase in {"queued", "prefill_start", "first_token", "finish"}:
                 # Native boundaries never stand in for response ETA. P-leg finish
@@ -593,11 +609,27 @@ class PolicyCoordinator:
                         "prewarm_requested": wait.gpu_prewarm_requested,
                         **({'snapshot_budget': budget, 'reclaim_threshold_seconds': threshold}
                            if self.snapshot_costs is not None else {})}
-        # Keep per-VM metadata publication out of the global progress lock.
-        # A busy checkpoint must not stall signal handling for every session.
-        self._publish_snapshot_next_use(
-            state, next_use_deadline, next_use_revision, expires_at,
-        )
+            return response, (state, next_use_deadline, next_use_revision, expires_at)
+
+        # Share a single admission-lock handoff among callbacks already waiting.
+        # No batching timer. Each session's caller publishes its own metadata
+        # outside the global lock before consuming its next signal.
+        future = Future()
+        with self._gpu_updates_lock:
+            leader = not self._gpu_updates
+            self._gpu_updates.append((future, apply))
+        if leader:
+            with self.demand.progress_lock:
+                with self._gpu_updates_lock:
+                    batch, self._gpu_updates = self._gpu_updates, []
+                for pending, update in batch:
+                    try:
+                        pending.set_result(update())
+                    except Exception as exc:
+                        pending.set_exception(exc)
+        response, publication = future.result()
+        if publication is not None:
+            self._publish_snapshot_next_use(*publication)
         return response
 
     def gpu_signal_metrics(self) -> dict[str, Any]:

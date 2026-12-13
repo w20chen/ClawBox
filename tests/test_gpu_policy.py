@@ -46,6 +46,53 @@ def signal(c, *, sid="session", rid="request", **fields):
     return c.observe_gpu_signal(sid, rid, event)
 
 
+def test_finished_request_does_not_queue_for_admission():
+    c = coordinator()
+    waiting(c)
+    c.complete_model_wait("session", "request")
+    with ThreadPoolExecutor(max_workers=1) as pool, c._condition:
+        assert pool.submit(signal, c).result(timeout=1)["reason"] == "request_not_waiting"
+
+
+def test_concurrent_signals_share_handoff_without_extending_validity(monkeypatch):
+    c = coordinator()
+    for sid in ("expired", "bad", "fresh"):
+        waiting(c, sid)
+    now = [10.]
+    monkeypatch.setattr("clawbox.experiments.policy.time.monotonic", lambda: now[0])
+    joined = Event()
+    handoffs = []
+    original = c.demand.progress_lock
+
+    class Handoff:
+        def __enter__(self):
+            handoffs.append(1)
+            assert joined.wait(2)
+            now[0] += 3
+            original.acquire()
+
+        def __exit__(self, *_):
+            original.release()
+
+    class Batch(list):
+        def append(self, item):
+            super().append(item)
+            if len(self) == 3:
+                joined.set()
+
+    monkeypatch.setattr(c.demand, "progress_lock", Handoff())
+    monkeypatch.setattr(c, "_gpu_updates", Batch())
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        expired = pool.submit(signal, c, sid="expired")
+        invalid = pool.submit(signal, c, sid="bad", signal_sequence=-1)
+        fresh = pool.submit(signal, c, sid="fresh", remaining_s=8., valid_for_s=5.)
+        assert expired.result(timeout=3)["estimated_response_remaining_seconds"] is None
+        with pytest.raises(ValueError, match="signal_sequence"):
+            invalid.result(timeout=3)
+        assert fresh.result(timeout=3)["estimated_response_remaining_seconds"] == 5.
+        assert len(handoffs) == 1
+
+
 def test_reclaim_uses_longest_fresh_response_eta(monkeypatch):
     now = [10.]
     monkeypatch.setattr("clawbox.experiments.policy.time.monotonic", lambda: now[0])

@@ -1093,7 +1093,9 @@ Native GPU scheduling is unchanged. The shared signal feed additionally contains
 session to one of eight ordered callback queues. Sessions in different queues
 can progress independently. In `observations.jsonl`, a delivered signal's
 `signal_age_seconds` includes clock-adjusted `transport_age_seconds` and
-`callback_queue_seconds`. Forecast validity and remaining time use this total.
+`callback_queue_seconds`. Forecast validity and remaining time also account for any subsequent wait
+to update policy state. Pending updates share one acquisition of the admission
+lock without waiting for more observations.
 Requalify and use a new run ID after updating host code. No host apply, image
 rebuild or retraining is required.
 
