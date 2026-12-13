@@ -1858,7 +1858,12 @@ eligibility and prewarm changes wake policy waiters. `gpu_signal_metrics`
 includes `pressure_rechecks` and `progress_notifications` counts to audit this
 work. Updated host code and a new run ID are required, without host apply,
 image rebuild or retraining. Retained records
-include virtual/scheduled/emitted/received times and callback duration. Join CPU
+include virtual/scheduled/emitted/received times and callback duration.
+When ETA prewarm is unexpectedly rare, compare `signal_age_seconds` at
+callback start with `valid_for_s` on delivered forecasts. Use
+`transport_age_seconds` and `callback_queue_seconds` to locate the delay.
+Callbacks preserve session order. Across sessions use timestamps and signal
+sequence within each cluster to reconstruct delivery order. Join CPU
 `serving-sim/ARM_ID/requests.jsonl` and `observations.jsonl` with the managed GPU's
 `output/clawbox-diagnostics.jsonl`, or each multi-cluster
 `clusters/NNN/output/clawbox-diagnostics.jsonl`, by `cluster_id` and request ID

@@ -316,7 +316,7 @@ def test_gpu_signal_reader_and_scheduler_sender_do_not_wait_for_policy_callback(
                 )))
                 async def wait_until_reader_enqueues_second_signal():
                     for _ in range(100):
-                        if client.signal_callback_queue.qsize() >= 1:
+                        if client._signal_queue("session").qsize() >= 1:
                             return
                         await asyncio.sleep(.01)
                     raise TimeoutError('GPU signal reader did not enqueue the second signal')
@@ -324,6 +324,14 @@ def test_gpu_signal_reader_and_scheduler_sender_do_not_wait_for_policy_callback(
                 asyncio.run_coroutine_threadsafe(
                     wait_until_reader_enqueues_second_signal(), client.loop,
                 ).result(2)
+                # A different session can consume its prediction before the
+                # first session unblocks, even on the same simulator cluster.
+                other_done = Event()
+                other = client._signal_queue("other")
+                assert other is not client._signal_queue("session")
+                other.put((dict(session_id="other", signal_age_seconds=0.),
+                           ("other", lambda _: other_done.set()), time.monotonic()))
+                assert other_done.wait(1)
                 sent_before = time.monotonic()
                 result = client.submit_scheduler_signal(
                     trace_id='trace', program_id='session', event='tool.finished',
@@ -331,6 +339,8 @@ def test_gpu_signal_reader_and_scheduler_sender_do_not_wait_for_policy_callback(
                 ).result(1)
                 assert result['accepted'] is True
                 assert time.monotonic() - sent_before < .5
+                # Keep the callback blocked across coarse monotonic clock ticks.
+                time.sleep(.04)
                 callback_release_wall = time.time()
             finally:
                 callback_release.set()
@@ -339,6 +349,22 @@ def test_gpu_signal_reader_and_scheduler_sender_do_not_wait_for_policy_callback(
             assert second_callback.wait(2)
     assert len(records) == 2
     assert records[1]['received_unix_s'] <= callback_release_wall
+    second = records[1]
+    assert second['callback_queue_seconds'] > 0
+    assert second['signal_age_seconds'] == pytest.approx(
+        second['transport_age_seconds'] + second['callback_queue_seconds'])
+
+
+def test_policy_callback_failure_cancels_pending_gpu_work(client_factory):
+    def fail(_):
+        raise ValueError("policy callback failed")
+
+    with simulator() as server, client_factory(server) as client:
+        try:
+            with pytest.raises(RuntimeError, match="policy callback failed"):
+                complete(client, fail)
+        finally:
+            server.finish.set()
 
 
 def test_expired_queued_forecast_is_not_retimestamped(client_factory):

@@ -1089,7 +1089,13 @@ paths are `/v1/clawbox/simulator/info` and `/request-signals/clawbox/events`.
 only at session finalization when needed. The GPU service retains the recordings;
 CPU sessions retain only actual requests, replies and live process identities.
 Native GPU scheduling is unchanged. The shared signal feed additionally contains
-`response_forecast`; original native events keep their meanings.
+`response_forecast`. Native events keep their meanings. The host assigns each
+session to one of eight ordered callback queues. Sessions in different queues
+can progress independently. In `observations.jsonl`, a delivered signal's
+`signal_age_seconds` includes clock-adjusted `transport_age_seconds` and
+`callback_queue_seconds`. Forecast validity and remaining time use this total.
+Requalify and use a new run ID after updating host code. No host apply, image
+rebuild or retraining is required.
 
 `inference.configuration.policy_ssh_preload` is a boolean, default `true`.
 It requires Linux Runtime VMs with Python `fork` and Unix descriptor passing.

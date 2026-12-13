@@ -5,9 +5,11 @@ import asyncio
 import concurrent.futures
 import json
 import math
+import queue
 import re
 import threading
 import time
+import zlib
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit, urlunsplit
@@ -60,8 +62,11 @@ class ServingSimClient(ModelHTTPTransport):
             target=self.scheduler_loop.run_forever,
             name="serving-sim-scheduler", daemon=True,
         )
+        # Preserve per-session ordering without serializing unrelated sessions
+        # behind a single policy callback or a network loop round trip.
+        self.signal_queues = [queue.SimpleQueue() for _ in range(8)]
         self.callback_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="serving-sim-callback",
+            max_workers=len(self.signal_queues), thread_name_prefix="serving-sim-callback",
         )
         self.callbacks = {}
         self.requests = {}
@@ -235,8 +240,9 @@ class ServingSimClient(ModelHTTPTransport):
         self.scheduler_revisions: dict[tuple[int, str], int] = {}
         self.scheduler_observed_at: dict[tuple[int, str], float] = {}
         self.scheduler_signal_locks: dict[tuple[int, str], asyncio.Lock] = {}
-        self.signal_callback_queue: asyncio.Queue = asyncio.Queue()
-        self.signal_callback_task = asyncio.create_task(self._signal_callbacks())
+        self.signal_callback_tasks = [
+            asyncio.create_task(self._signal_callbacks(inbox)) for inbox in self.signal_queues
+        ]
         self.signal_ready = [asyncio.Event() for _ in self.bases]
         self.signal_tasks = [
             asyncio.create_task(self._signals(cluster_id))
@@ -272,57 +278,54 @@ class ServingSimClient(ModelHTTPTransport):
         with self.signal_log_lock:
             self.signal_log.write(encoded)
 
-    async def _signal_callbacks(self):
-        """Apply GPU observations in order without blocking either network loop."""
-        try:
-            while True:
-                record, binding, queued_at = await self.signal_callback_queue.get()
-                try:
-                    callback_error = None
-                    callback_queue_seconds = 0.
-                    callback_seconds = 0.
-                    if binding:
-                        session_id, callback = binding
-                        if record.get("session_id") != session_id:
-                            raise RuntimeError("simulator signal session identity mismatch")
-                        if callback is not None:
-                            def invoke():
-                                started = time.monotonic()
-                                error = None
-                                try:
-                                    callback(record)
-                                except Exception as exc:  # re-raised on the owner loop
-                                    error = exc
-                                return started, time.monotonic() - started, error
+    def _signal_queue(self, session_id):
+        return self.signal_queues[zlib.crc32(str(session_id).encode()) % len(self.signal_queues)]
 
-                            started, callback_seconds, callback_error = await (
-                                asyncio.get_running_loop().run_in_executor(
-                                    self.callback_executor, invoke,
-                                )
-                            )
-                            callback_queue_seconds = max(0., started - queued_at)
-                    record['callback_queue_seconds'] = callback_queue_seconds
-                    record['callback_seconds'] = callback_seconds
-                    log_signal = bool(record.pop("_clawbox_log_signal", True))
-                    suppressed = record.pop(
-                        "_clawbox_queued_observations_suppressed", 0,
-                    )
-                    logged = ({k: record[k] for k in (
-                        'event', 'session_id', 'request_id', 'cluster_id', 'engine_id', 'role', 'source',
-                        'signal_sequence', 't', 'wall_t', 'queued_since', 'est_wait_s', 'layer',
-                        'forecast_protocol', 'phase', 'remaining_s', 'valid_for_s', 'unavailable_reason',
-                        'target', 'output_length_source', 'output_tokens', 'rate_s_per_token',
-                        'adapter_emit_unix_s', 'received_unix_s', 'signal_age_seconds',
-                        'callback_queue_seconds', 'callback_seconds')
-                        if k in record} if self.compact_diagnostics else record)
-                    if log_signal:
-                        if suppressed:
-                            logged["queued_observations_suppressed"] = int(suppressed)
-                        self._write_signal_log(logged)
-                    if callback_error is not None:
-                        raise callback_error
-                finally:
-                    self.signal_callback_queue.task_done()
+    def _drain_signals(self, inbox):
+        while (item := inbox.get()) is not None:
+            record, binding, queued_at = item
+            callback_error = None
+            record['callback_queue_seconds'] = 0.
+            record['callback_seconds'] = 0.
+            if binding:
+                session_id, callback = binding
+                if record.get("session_id") != session_id:
+                    raise RuntimeError("simulator signal session identity mismatch")
+                if callback is not None:
+                    started = time.monotonic()
+                    delay = max(0., started - queued_at)
+                    record['callback_queue_seconds'] = delay
+                    record['transport_age_seconds'] = record['signal_age_seconds']
+                    record['signal_age_seconds'] += delay
+                    try:
+                        callback(record)
+                    except Exception as exc:
+                        callback_error = exc
+                    record['callback_seconds'] = time.monotonic() - started
+            log_signal = bool(record.pop("_clawbox_log_signal", True))
+            suppressed = record.pop(
+                "_clawbox_queued_observations_suppressed", 0,
+            )
+            logged = ({k: record[k] for k in (
+                'event', 'session_id', 'request_id', 'cluster_id', 'engine_id', 'role', 'source',
+                'signal_sequence', 't', 'wall_t', 'queued_since', 'est_wait_s', 'layer',
+                'forecast_protocol', 'phase', 'remaining_s', 'valid_for_s', 'unavailable_reason',
+                'target', 'output_length_source', 'output_tokens', 'rate_s_per_token',
+                'adapter_emit_unix_s', 'received_unix_s', 'signal_age_seconds',
+                'transport_age_seconds', 'callback_queue_seconds', 'callback_seconds')
+                if k in record} if self.compact_diagnostics else record)
+            if log_signal:
+                if suppressed:
+                    logged["queued_observations_suppressed"] = int(suppressed)
+                self._write_signal_log(logged)
+            if callback_error is not None:
+                raise callback_error
+
+    async def _signal_callbacks(self, inbox):
+        try:
+            await asyncio.get_running_loop().run_in_executor(
+                self.callback_executor, self._drain_signals, inbox,
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -357,7 +360,7 @@ class ServingSimClient(ModelHTTPTransport):
                                       - self.clock_offsets_s[cluster_id]
                                       + self.clock_uncertainties_s[cluster_id]))
                     binding = self.callbacks.get(record.get("request_id"))
-                    self.signal_callback_queue.put_nowait((
+                    self._signal_queue(record.get("session_id")).put((
                         record, binding, time.monotonic(),
                     ))
                 if not self.stopping:
@@ -657,14 +660,10 @@ class ServingSimClient(ModelHTTPTransport):
         for task in signal_tasks:
             task.cancel()
         await asyncio.gather(*signal_tasks, return_exceptions=True)
-        if hasattr(self, 'signal_callback_queue'):
-            try:
-                await asyncio.wait_for(self.signal_callback_queue.join(), 20.)
-            except asyncio.TimeoutError:
-                pass
-        if hasattr(self, 'signal_callback_task'):
-            self.signal_callback_task.cancel()
-            await asyncio.gather(self.signal_callback_task, return_exceptions=True)
+        if hasattr(self, 'signal_callback_tasks'):
+            for inbox in self.signal_queues:
+                inbox.put(None)
+            await asyncio.gather(*self.signal_callback_tasks)
         tasks = list(self.requests.values())
         if hasattr(self, 'sample_task'):
             tasks.append(self.sample_task)
