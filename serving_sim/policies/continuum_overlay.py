@@ -74,6 +74,7 @@ class Pin:
     request: Any
     deadline: float
     base_deadline: float = field(init=False)
+    record: dict = field(default_factory=dict)
 
     def __post_init__(self):
         self.base_deadline = self.deadline
@@ -84,6 +85,7 @@ class CollaborationDeadline:
     observed: float
     deadline: float
     expires: float
+    expected_return: float
 
 
 class ContinuumState:
@@ -96,6 +98,7 @@ class ContinuumState:
         self.clock = clock
         self.first_entry: dict[str, float] = {}
         self.pins: dict[str, Pin] = {}
+        self.pin_history: list[dict] = []
         self.latest_finished: dict[str, int] = {}
         self.released_programs: set[str] = set()
         self.collaboration_turns: dict[str, int] = {}
@@ -144,6 +147,15 @@ class ContinuumState:
     def rank(self, request: Any) -> tuple[bool, float]:
         return request.job_id not in self.pins, self.first_entry[request.job_id]
 
+    def pressure_victim(self) -> str:
+        """A grace period protects against delivery jitter, not a long absence."""
+        now = self.clock()
+        def next_use(program):
+            records = self._collaboration_deadlines.get(program, {})
+            return max((r.expected_return for r in records.values()
+                        if now < min(r.expires, r.deadline)), default=self.pins[program].deadline)
+        return max(self.pins, key=next_use)
+
     def victim_rank(self, request: Any) -> tuple[bool, float]:
         # max(): non-final turns first, then youngest program; stable ties.
         return not request.is_last_step, self.first_entry[request.job_id]
@@ -166,6 +178,9 @@ class ContinuumState:
             self._count("returns")
             if request.job_id in self.pins:
                 self._count("returned_pinned")
+                pin = self.pins[request.job_id]
+                pin.record.update(returned=self.clock(), return_deadline=pin.deadline,
+                                  return_step=request.continuum_step_index)
         self.collaboration_turn(request.job_id, request.continuum_step_index)
         self.first_entry.setdefault(request.job_id, request.arrival_time)
         self.estimator.request_arrives(request, turn_index=request.continuum_step_index)
@@ -180,6 +195,7 @@ class ContinuumState:
 
     def release_pin(self, job_id: str, reason: str) -> None:
         pin = self.pins.pop(job_id)
+        pin.record.update(released=self.clock(), reason=reason, deadline=pin.deadline)
         self._collaboration_deadlines.pop(job_id, None)
         # Keeps the engine's in-flight GPU-write fence and reverse-order freeing.
         self.scheduler._free_request_blocks(pin.request)
@@ -221,7 +237,12 @@ class ContinuumState:
         ttl = self.estimator.set_up_pin(request)
         if ttl <= 0:
             return False
-        self.pins[job_id] = Pin(request, self.clock() + ttl)
+        now = self.clock()
+        record = dict(program_id=job_id, turn_id=request.continuum_step_index,
+                      pinned=now, tokens=int(request.num_computed_tokens),
+                      base_deadline=now + ttl, updates=[])
+        self.pin_history.append(record)
+        self.pins[job_id] = Pin(request, now + ttl, record)
         self._count("pinned")
         return True
 
@@ -363,7 +384,7 @@ def _patch_scheduler(module: Any, *, version: str = "0.31.0") -> None:
             if blocks is None and state.pins:
                 running = request.status.name == "RUNNING"
                 if (running and len(self.running) <= 1) or not self.running:
-                    job = max(state.pins, key=lambda j: state.pins[j].deadline)
+                    job = state.pressure_victim()
                     state.release_pin(job, "pressure")
                     # The running loop retries allocation before preempting its
                     # last request. Waiting admission retries next scheduler step.
@@ -372,7 +393,7 @@ def _patch_scheduler(module: Any, *, version: str = "0.31.0") -> None:
                             blocks = original_allocate(request, *a, **kw)
                             if blocks is not None or not state.pins:
                                 break
-                            job = max(state.pins, key=lambda j: state.pins[j].deadline)
+                            job = state.pressure_victim()
                             state.release_pin(job, "pressure")
             if blocks is not None and request.status.name != "RUNNING":
                 state.estimator.request_admitted(request, retained=request.job_id in state.pins)

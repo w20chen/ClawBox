@@ -8,7 +8,7 @@ setup and experiments do not clone or import `agent-sched-bench-gpu`.
 - Imported source snapshot: `9303d0acfab68138b6716e6e8fdb4a524b57b4d7`
 - Imported scope: all 124 tracked files in the original `serving_sim/` tree
 - Current bundled Git tree (`git rev-parse HEAD:serving_sim`) after local changes:
-  `709983ce4c9e1a089377cf10c180e6e2604f2617`. Receipts identify this tree separately
+  `1d67c50c346d38f632033e6f06aa081218505d5c`. Receipts identify this tree separately
   from the upstream base. The joined service and its load client omit final-turn
   hints. The scheduler protocol rejects those hints. The Dynamo router and
   ThunderAgent shim release retained programs on client termination. Rebuild

@@ -595,6 +595,11 @@ def test_restore_faults_use_authoritative_offsets_and_isolate_roles(store):
     service.prefetch(vm, 4096)
     assert json.loads(hints.read_text()) == [[135168,4096]]
     service.clear_prefetch(vm)
+    service.prefetch_profile = 'generic'
+    service.prefetch(vm, 4096)
+    assert json.loads(hints.read_text()) == []
+    service.clear_prefetch(vm)
+    service.prefetch_profile = 'role'
     vm.role = 'tool'
     service.prefetch(vm, 4096)
     assert json.loads(hints.read_text()) == []

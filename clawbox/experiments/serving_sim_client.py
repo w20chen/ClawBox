@@ -309,7 +309,7 @@ class ServingSimClient(ModelHTTPTransport):
                 'signal_sequence', 't', 'wall_t', 'queued_since', 'est_wait_s', 'layer',
                 'forecast_protocol', 'phase', 'remaining_s', 'valid_for_s', 'unavailable_reason',
                 'target', 'output_length_source', 'output_tokens', 'rate_s_per_token',
-                'estimated_tokens_left', 'history_samples', 'estimated_queue_s',
+                'estimated_tokens_left', 'history_samples', 'estimated_queue_s', 'remaining_p25_s',
                 'adapter_emit_unix_s', 'received_unix_s', 'signal_age_seconds',
                 'transport_age_seconds', 'callback_queue_seconds', 'callback_seconds')
                 if k in record} if self.compact_diagnostics else record)

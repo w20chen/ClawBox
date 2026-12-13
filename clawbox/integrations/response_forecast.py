@@ -45,14 +45,19 @@ class LengthHistory:
                 values.pop(bisect_right(values, old) - 1)
 
     def estimate(self, session, generated):
+        left, samples, _ = self.quantiles(session, generated)
+        return left, samples
+
+    def quantiles(self, session, generated):
         # Only lengths that could still be decoding at this prefix contribute.
         for key in self._keys(session):
             values = self.lengths[key]
             start = bisect_right(values, generated)
             samples = len(values) - start
             if samples >= (8 if key == 'all' else 16):
-                return values[start + samples // 2] - generated, samples
-        return None, 0
+                return (values[start + samples // 2] - generated, samples,
+                        values[start + samples // 4] - generated)
+        return None, 0, None
 
 
 class ResponseForecaster:
@@ -90,18 +95,19 @@ class ResponseForecaster:
         return max(0., min(wait + since - now, median(d for _, d in delays) + start - now))
 
     def _forecast(self, event, call, phase, rate, wait=0.):
-        left, samples = self.history.estimate(call.job, call.n_out)
-        remaining, reason = None, None
+        left, samples, early = self.history.quantiles(call.job, call.n_out)
+        remaining, reason, early_s = None, None, None
         if rate is None:
             reason = 'decode_rate_unavailable'
         elif left is None:
             reason = 'insufficient_completed_responses'
         else:
             remaining = wait + left * rate + self.service.sim.client_return_s(call)
+            early_s = remaining - (left - early) * rate
         self._emit(event, phase, remaining, reason=reason,
                    output_tokens=call.n_out, rate_s_per_token=rate,
                    estimated_tokens_left=left, history_samples=samples,
-                   estimated_queue_s=wait)
+                   estimated_queue_s=wait, remaining_p25_s=early_s)
 
     def _state(self, rid):
         return self.requests.setdefault(rid, dict(points=deque(), phase=None,

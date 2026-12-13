@@ -114,10 +114,10 @@ class Continuum:
                 return True
             record = overlay.CollaborationDeadline(
                 observed, observed + remaining + config["late_grace_s"],
-                observed + event["valid_for_s"],
+                observed + event["valid_for_s"], observed + remaining,
             )
         else:
-            record = overlay.CollaborationDeadline(observed, now + config["event_grace_s"], float("inf"))
+            record = overlay.CollaborationDeadline(observed, now + config["event_grace_s"], float("inf"), now)
             state._count("collaboration_ready_extended")
         state._collaboration_deadlines.setdefault(program, {})[key] = record
         state.refresh_collaboration_pin(program, now)
@@ -125,6 +125,8 @@ class Continuum:
             state._count("collaboration_ttl_shortened")
         elif pin.deadline > previous:
             state._count("collaboration_ttl_extended")
+        if pin.deadline != previous:
+            pin.record["updates"].append((now, kind, previous, pin.deadline))
         state._count("collaboration_ttl_updated")
         return True
 
@@ -189,7 +191,7 @@ class ContinuumRetention(Continuum):
                     # save later prefill work, but must never reduce native
                     # ThunderAgent/vLLM admission capacity under pressure.
                     while blocks is None and state.pins:
-                        job = max(state.pins, key=lambda j: state.pins[j].deadline)
+                        job = state.pressure_victim()
                         state.release_pin(job, "pressure")
                         blocks = original_allocate(request, *a, **kw)
                 if blocks is not None and request.status.name != "RUNNING":

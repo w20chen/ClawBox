@@ -257,7 +257,9 @@ class SnapshotStore:
         if kind in {'tmpfs', 'ramfs'}:
             raise ValueError('cold_snapshot_root must be disk backed')
         suffix = 'clawbox-pages-'+uuid.uuid4().hex
-        if settings.restore_fault_history and not hasattr(C.CDLL(settings.library), 'cb_fault_window_bytes'):
+        if settings.restore_fault_history and (
+                not hasattr(C.CDLL(settings.library), 'cb_fault_window_bytes')
+                or C.CDLL(settings.library).cb_fault_window_bytes() != 1030 * 8):
             raise RuntimeError('restore_fault_history requires rebuilding the configured library '
                                'with bash scripts/build-snapshot-store.sh OUTPUT')
         result = cls(library=settings.library, root=Path(artifact_root)/suffix,
@@ -277,6 +279,7 @@ class SnapshotStore:
         result.tool_warm_seconds = settings.tool_warm_seconds
         result.tool_return_history = settings.tool_return_history
         result.restore_fault_history = settings.restore_fault_history
+        result.prefetch_profile = settings.prefetch_profile
         result.attach_tracker(resources.cubelet_storage_root, settings.access_sample_every,
                               settings.access_sample_pages, settings.access_max_windows,
                               settings.access_window_seconds)
@@ -291,6 +294,7 @@ class SnapshotStore:
         self.private_storage = 'predictive'
         self.tool_return_history = False
         self.restore_fault_history = False
+        self.prefetch_profile = 'role'
         self._boot_history = {}
         self._fault_windows = {}
         self.tool_gaps = deque(maxlen=32)
@@ -1067,6 +1071,7 @@ class SnapshotStore:
         from bisect import bisect_right
         pages = set()
         attached = 0
+        counters = [0] * 6
         windows = self._fault_windows.pop(vm.sandbox_id, [])
         try:
             for path, ranges in windows:
@@ -1077,7 +1082,9 @@ class SnapshotStore:
                 attached += 1
                 spans = sorted((r['offset'], r['length'], r['gpa']) for r in ranges)
                 offsets = [r[0] for r in spans]
-                for word in words[1:]:
+                for i, value in enumerate(words[1024:]):
+                    counters[i] += value
+                for word in words[1:1024]:
                     if not word:
                         break
                     offset = word - 1
@@ -1092,10 +1099,16 @@ class SnapshotStore:
             with self.lock:
                 self._boot_history.setdefault((vm.role, vm.template), deque(maxlen=8)).append(pages)
         self.emit(dict(event='restore_fault_sample', sandbox_id=vm.sandbox_id, role=vm.role,
-                       private_layers=len(windows), attached_layers=attached, pages=len(pages)))
+                       private_layers=len(windows), attached_layers=attached, pages=len(pages),
+                       demand_faults=counters[0], demand_service_s=counters[1]/1e9,
+                       demand_read_bytes=counters[2], prefetch_ranges=counters[3],
+                       prefetch_service_s=counters[4]/1e9, prefetch_read_bytes=counters[5]))
 
     def prefetch(self, vm, budget_bytes, profile_key=None):
         # Publish GPA hints only; native code batches decode before vCPUs resume.
+        started = time.monotonic()
+        if self.prefetch_profile == 'generic':
+            profile_key = None
         hot = self.tracker.profile(vm, profile_key)
         profile_source = self.tracker.profile_source(vm, profile_key)
         path = vm._replica_memory_path
@@ -1109,7 +1122,7 @@ class SnapshotStore:
         snapshot = Path(path)
         document = json.loads(Path(str(snapshot)+'.lineage.json').read_text())
         learned = {}
-        if self.restore_fault_history:
+        if self.restore_fault_history and self.prefetch_profile == 'role':
             with self.lock:
                 history = tuple(self._boot_history.get((vm.role, vm.template), ()))
             frequencies = Counter(page for sample in history for page in sample)
@@ -1182,6 +1195,7 @@ class SnapshotStore:
                                        profile_key=profile_key,
                                        profile_source=profile_source)
         self.emit(dict(event='snapshot_hot_prefetch_planned', sandbox_id=vm.sandbox_id,
+                       prefetch_profile=self.prefetch_profile, planning_s=time.monotonic()-started,
                        role=getattr(vm, 'role', None), restore_fault_pages=len(selected_pages.intersection(learned)),
                        tool_profile_key=profile_key, profile_source=profile_source,
                        hot_pages=len(hot), private_hot_pages=len(private_hot_pages),

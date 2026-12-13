@@ -31,6 +31,14 @@ def native(service, event, **fields):
     service.feed.publish(record | fields)
 
 
+def test_quartile_uses_only_completed_lengths_beyond_current_prefix():
+    history = LengthHistory()
+    for i in range(20):
+        history.complete(str(i), i + 1)
+    assert history.quantiles('new', 4) == (9, 16, 5)
+    assert history.quantiles('new', 13) == (None, 0, None)
+
+
 def test_forecast_uses_completed_responses_without_mutating_native_output():
     observer, service, call, records, outputs = setup()
     native(service, 'prefill_start')

@@ -32,6 +32,21 @@ def test_observed_quantiles_replace_priors_and_do_not_cross_tiers():
         costs.observe(('tool', 'cold'), 'restore', float('nan'))
 
 
+def test_early_return_only_advances_preparation_and_shares_expiry():
+    c = coordinator()
+    c.policy = c.policy.model_copy(update={'snapshot_timing': timing(prewarm_forecast='p25')})
+    waiting(c)
+    c._sessions['session'].lifecycle.resident = False
+    response = signal(c, remaining_s=10., remaining_p25_s=1.)
+    assert response['estimated_response_remaining_seconds'] > 9.
+    assert response['should_prewarm']
+    assert c.prewarm_plan('session', 'request')['remaining_seconds'] <= 1.
+    assert c.wait_for_gpu_prewarm('session', 'request', claim=False)
+    assert not signal(c, remaining_s=10., remaining_p25_s=-1.)['should_prewarm']
+    wait = c._sessions['session'].model_waits['request']
+    assert c._preparation_remaining(wait, time.monotonic()+3.) is None
+
+
 def test_runtime_forecast_excludes_tool_and_pair_safety_margin():
     c = coordinator(runtime_snapshot=True)
     waiting(c)

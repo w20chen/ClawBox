@@ -509,6 +509,10 @@ class Service:
         state = self.active[call.request_id]
         self.registry.requests[call.request_id].state = 'completed'
         state['record']['finish'] = self.sim.t
+        state['record']['kv'] = dict(
+            engine_id=call.engine.engine_id, first_scheduled=call.first_sched,
+            prompt_tokens=call.P, local_tokens=call.local_hit, cached_tokens=call.num_cached,
+            preemptions=call.n_preempt, preempt_wait_s=call.preempt_wait)
         state['queue'].put_nowait(dict(id=call.request_id, object='chat.completion.chunk', t=self.sim.t,
             **self.registry.requests[call.request_id].metadata(), choices=[dict(index=0, delta={}, finish_reason=state['ref'].finish_reason)],
             usage=dict(prompt_tokens=call.P, completion_tokens=call.O, total_tokens=call.P+call.O)))
@@ -571,6 +575,12 @@ class Service:
         (self.out/'realized.json').write_text(json.dumps(self.records, indent=1))
         (self.out/'config.json').write_text(json.dumps(self.cfg, indent=1))
         (self.out/'scheduler-signals.jsonl').write_text(self.scheduler_signals.jsonl())
+        with (self.out/'kv-pins.jsonl').open('w') as output:
+            for engine in self.sim.engines:
+                state = getattr(engine.v.sched, '_continuum', None)
+                if state is not None:
+                    for row in state.pin_history:
+                        output.write(json.dumps(dict(row, engine_id=engine.engine_id)) + '\n')
 
 
     def forget_steps(self) -> None:

@@ -81,7 +81,7 @@ def main(argv=None):
     parser.add_argument('--topology', default='8A')
     parser.add_argument('--scheduling-policy', choices=['native', 'continuum', 'thunderagent'],
                         default='native', help='GPU scheduling arm (default: native)')
-    parser.add_argument('--collaboration-policy', choices=['off', 'joint-kv'],
+    parser.add_argument('--collaboration-policy', choices=['off', 'retention-only', 'joint-kv'],
                         default='off', help='CPU-to-GPU collaboration overlay (default: off)')
     parser.add_argument('--collaboration-forecast-horizon-seconds', type=float, default=120.)
     parser.add_argument('--collaboration-event-grace-seconds', type=float, default=5.)
@@ -116,9 +116,11 @@ def main(argv=None):
                     raise ValueError(f'--{name.replace("_", "-")} applies to serve only')
                 if not math.isfinite(value) or value <= 0:
                     raise ValueError(f'{name} must be positive and finite')
-        if args.collaboration_policy == 'joint-kv':
+        if args.collaboration_policy != 'off':
             if args.command != 'serve':
                 raise ValueError('--collaboration-policy applies to serve only')
+            if args.collaboration_policy == 'retention-only' and args.scheduling_policy != 'thunderagent':
+                raise ValueError('retention-only requires --scheduling-policy thunderagent')
             if args.scheduling_policy == 'native':
                 raise ValueError('joint-kv requires --scheduling-policy thunderagent or continuum')
         require_host()

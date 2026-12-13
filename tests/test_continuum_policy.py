@@ -233,6 +233,22 @@ def test_saved_forecast_expiry_restores_original_base_without_renewal(state):
     assert freed == ['p-1']
 
 
+def test_pressure_uses_return_time_instead_of_ready_grace(state):
+    send = collaboration_case(state)
+    policy, _, clock, _ = state
+    other = request('other')
+    policy.arrive(other)
+    assert finish(policy, other)
+    assert send('runtime.ready')
+    assert policy.pins['p'].deadline > policy.pins['other'].deadline
+    assert policy.pressure_victim() == 'other'
+    policy.arrive(request('p', 2))
+    policy.release_pin('p', 'replaced')
+    row = policy.pin_history[0]
+    assert row['returned'] == clock.now and row['reason'] == 'replaced'
+    assert row['updates'] and row['base_deadline'] == pytest.approx(2)
+
+
 def test_ready_replaces_only_corresponding_dependency(state):
     send = collaboration_case(state)
     policy, _, clock, _ = state

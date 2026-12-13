@@ -946,6 +946,11 @@ required. Check `restore_fault_sample` for attached layers and observed pages,
 then `snapshot_hot_prefetch_planned.restore_fault_pages` for pages selected
 on later restores. To isolate materialization, leave observation enabled and
 set `hot_prefetch_mib: 0` in the control. A cold start has no history.
+For a same-budget comparison set `prefetch_profile: generic` to use only
+the VM's access history. The default `role` also uses available Tool keys
+and per-role/template fault history when enabled. Rebuild the native library
+for the expanded fault trace. Compare planning, prefetch and demand service
+seconds separately from end-to-end restore latency.
 
 For the placement comparison, return to the direct library and direct reads,
 set `private_storage: tool_warm` and enable timed ETA prewarming. A Tool with a
@@ -1607,7 +1612,7 @@ setting is preserved.
 Reserve its actual CPU budget separately from experiment VM CPUs.
 `--cores` bounds real simulator CPUs; `--topology` selects simulated GPUs.
 
-The bundled simulator tree is `709983ce4c9e1a089377cf10c180e6e2604f2617`.
+The bundled simulator tree is `1d67c50c346d38f632033e6f06aa081218505d5c`.
 It is based on the original `sim-release` revision
 `ab16142d9835052d5966f3c19679ce6d22789004` and includes the ClawBox scheduler
 work recorded in the provenance document. Updating ClawBox updates the source;
@@ -1666,7 +1671,7 @@ inference:
       cores: 4
       topology: 8A
       scheduling_policy: native  # native, continuum, or thunderagent
-      collaboration_policy: "off"  # "off" or joint-kv (ThunderAgent or Continuum)
+      collaboration_policy: "off"  # off, retention-only (ThunderAgent), or joint-kv
       collaboration_forecast_horizon_seconds: 120.0
       collaboration_event_grace_seconds: 5.0
       collaboration_late_grace_seconds: 2.0
@@ -1694,6 +1699,14 @@ requires the updated native shim. For an existing simulator environment run
 from the new checkout, restart the service and qualify with a new run ID.
 
 With `collaboration_policy: "off"`, ClawBox sends only terminal notices.
+For ThunderAgent use `retention-only` with `gpu_scheduler_bridge: false`
+to keep the same KV retention algorithm as `joint-kv` without CPU updates.
+Compare `kv-pins.jsonl` and completed requests' `kv` fields in `realized.json`.
+With ETA enabled, set `mechanisms.restore.timing.prewarm_forecast: p25`
+to prepare for an earlier return using the lower quartile of historical
+output lengths still possible at this prefix. The default is `median`.
+Both use the same observed decoding rate and queue estimate. Use fresh
+qualification and a new run ID. No host apply, image rebuild or training is needed.
 With `joint-kv`, the worker that most recently served the program receives
 forecasts and readiness events to adjust KV retention. The original scheduler
 still selects workers and orders requests. Terminal events release program

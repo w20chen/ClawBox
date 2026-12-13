@@ -8,7 +8,7 @@ from pathlib import Path
 from serving_sim.signals.scheduler_signals import TERMINAL
 
 
-MODES = ("off", "joint-kv")
+MODES = ("off", "retention-only", "joint-kv")
 
 
 def configure_collaboration(
@@ -26,6 +26,8 @@ def configure_collaboration(
         raise ValueError("collaboration timing values must be positive finite seconds")
     if mode == "joint-kv" and cfg.get("scheduling_policy") not in {"thunderagent", "continuum"}:
         raise ValueError("joint-kv requires thunderagent or continuum")
+    if mode == "retention-only" and cfg.get("scheduling_policy") != "thunderagent":
+        raise ValueError("retention-only requires thunderagent")
     cfg["collaboration"] = dict(
         mode=mode,
         forecast_horizon_s=float(forecast_horizon_s),
@@ -34,7 +36,7 @@ def configure_collaboration(
     )
     cfg["collaboration_policy"] = mode
     cfg["validity"]["collaboration_policy"] = mode
-    if mode == "joint-kv" and cfg["scheduling_policy"] == "thunderagent":
+    if mode != "off" and cfg["scheduling_policy"] == "thunderagent":
         from serving_sim.policies.config import install_continuum_overlay
         profile = (Path(__file__).resolve().parents[1] / "params" / "continuum"
                    / "qwen36-r2-sim-prefill.json")
@@ -62,7 +64,7 @@ class CollaborationPolicy:
         if kind in TERMINAL:
             self.counts["terminal"] += 1
             return False
-        if self.mode == "off" or kind in {"turn.started", "tool.started"}:
+        if self.mode != "joint-kv" or kind in {"turn.started", "tool.started"}:
             self.counts["ignored_by_mode"] += 1
             return False
 

@@ -195,6 +195,12 @@ def test_collaboration_configuration_is_public_and_preserves_thunder_classifier(
     assert thunder_kv['policy']['collaboration_kv_retention']['mode'] == 'prefill'
     assert thunder_kv['policy']['collaboration_kv_retention']['retention_only'] is True
 
+    control = policy_cfg()
+    configure_policy(control, 'thunderagent')
+    configure_collaboration(control, 'retention-only')
+    assert control['policy']['collaboration_kv_retention'] == thunder_kv['policy']['collaboration_kv_retention']
+    assert control['layout'] == thunder_kv['layout']
+
     continuum_kv = policy_cfg()
     continuum_profile = (Path(__file__).parents[1] / 'serving_sim' / 'params'
                          / 'continuum' / 'qwen36-r2-sim-prefill.json')

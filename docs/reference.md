@@ -607,6 +607,7 @@ Under `environment.resources.managed_snapshot`:
 | `metrics_interval_seconds` | 5 | Positive interval in seconds between backing-residency observations. Reports allocated and cached bytes and active-reader retention; larger values reduce monitoring work. Requires a new run ID; no host apply, image rebuild or retraining. |
 | `placement_interval_seconds` | 1 | Positive interval in seconds between background placement checks, coalescing forecast updates and expiring stale forecasts. Promotion respects HIGH to avoid repeated promotion/eviction. Requires qualification and a new run ID; no host apply, image rebuild or retraining. |
 | `access_sample_pages` | 4096 | Maximum guest addresses tracked per Tool sample, positive integer. Batched pagemap reads may cover intervening addresses. Only the stable midpoint sample enters physical tracking. |
+| `prefetch_profile` | `role` | Use Tool categories and optional role/template fault history. `generic` uses VM access history only. Same MiB cap. Requalify with a new run ID. No host apply, image rebuild or retraining. |
 | `restore_fault_history` | `false` | Requires `raw` or `tool_warm` and a rebuilt native snapshot library. Record up to 1023 demand fault offsets per private layer through cgroup verification. For each role and template, pages in at least two of the last eight nonempty samples compete with Tool history within `hot_prefetch_mib`. Prefetched pages themselves generate no fault samples. Counts are not hit rates. |
 | `access_sample_every` | 8 | For each normalized Tool category, sample its first eligible window after creation/restore and then every N eligible windows; retain the last 3 valid per-VM samples. Restore selection uses per-VM category history, then the last 32 same-template/category samples, then the VM-wide fallback. |
 | `hot_prefetch_mib` | 64 | Maximum private pages materialized per restore. A hot 4 KiB page selects authoritative private pages in its 64 KiB storage block while budget remains, avoiding another storage read/decode; private pages use VM memory. Events attribute sampled hits separately to predicted and same-block spatial pages. |
@@ -1039,7 +1040,7 @@ repeat it when changing the simulator listener range.
 | `cpu_affinity`, `cores` | Required | Distinct real logical CPU IDs and their count; this is the total real CPU budget across all clusters. IDs must be outside configured VM compute CPU sets and within supervisor affinity. With multiple clusters, each process gets one CPU and assignments wrap round-robin. |
 | `topology` | Required | Native simulated GPU topology for each independent cluster, e.g. `8A`; separate from real CPU budget. |
 | `scheduling_policy` | `native` | GPU scheduling arm: `native`, `continuum`, or `thunderagent`. Continuum uses the bundled qwen36-r2 prefill profile; ThunderAgent uses the bundled Dynamo policy. Keep all other inputs equal and use a new run ID for each arm. |
-| `collaboration_policy` | `"off"` | Use `"off"` to disable CPU feedback or `joint-kv` with `thunderagent` or `continuum` to adjust KV retention on the owning worker. Native requires `"off"`. Policy and timing changes require fresh qualification and a new run ID. No host apply, template rebuild or retraining is needed for compatible templates. |
+| `collaboration_policy` | `"off"` | Use `"off"` to disable CPU feedback or `joint-kv` with `thunderagent` or `continuum` to adjust KV retention on the owning worker. ThunderAgent also supports `retention-only` with the same overlay and the bridge disabled. Native requires `"off"`. Policy and timing changes require fresh qualification and a new run ID. No host apply, template rebuild or retraining is needed for compatible templates. |
 | `collaboration_forecast_horizon_seconds` | 120 seconds | Positive finite maximum remaining gap for KV retention. A longer valid forecast releases an existing pin. |
 | `collaboration_event_grace_seconds` | 5 seconds | Positive finite pin grace after Tool completion or Runtime readiness. |
 | `collaboration_late_grace_seconds` | 2 seconds | Positive finite tolerance after a forecasted handoff. Forecasts still expire at `observed_at + valid_for_s`. With no valid evidence, the pin uses its original base deadline. |
@@ -1146,7 +1147,7 @@ retraining is required.
 disable structured traces or warning/error logs. A change requires a new run ID;
 host apply, image rebuild and retraining are unnecessary.
 
-The adapter ships simulator tree `709983ce4c9e1a089377cf10c180e6e2604f2617`,
+The adapter ships simulator tree `1d67c50c346d38f632033e6f06aa081218505d5c`,
 derived from sim-release `ab16142d9835052d5966f3c19679ce6d22789004`.
 Launch verifies that required bundled source, profile and native assets are
 installed. The launch receipt records `simulator_revision`, `simulator_source`
@@ -1181,7 +1182,7 @@ changes do not require host apply, image rebuilding, or retraining by themselves
 | `--cores` | 4 real logical CPUs selected from allowed affinity; prefix with `taskset -c CPU_LIST` on a shared host |
 | `--topology` | `8A`; simulated GPU topology, independent of real CPU count |
 | `--scheduling-policy` | `native`; choose `native`, `continuum`, or `thunderagent`. Continuum profile and ThunderAgent YAML are bundled. |
-| `--collaboration-policy` | `"off"` by default. For `serve`, `joint-kv` requires `--scheduling-policy thunderagent` or `continuum`. The matching horizon/event/late-grace options are positive seconds and default to 120/5/2. |
+| `--collaboration-policy` | `"off"` by default. For `serve`, `retention-only` requires ThunderAgent. `joint-kv` requires `--scheduling-policy thunderagent` or `continuum`. The matching horizon/event/late-grace options are positive seconds and default to 120/5/2. |
 | `--trace-catalog` | Required by serve; use the prepared bundle's catalog |
 | `--out` | Required new directory for serve/smoke; preserve completed outputs |
 | `--persistence` | `native` (default) or `final`: both preserve the current simulator's incremental input writes, periodic flush/step release and final summaries at graceful shutdown. Stop with Ctrl-C/SIGTERM and verify `clawbox-persistence.json` has both `finalized: true` and `native_close_succeeded: true`. Abrupt termination leaves incomplete reports. |
@@ -1289,6 +1290,7 @@ one already in progress.
 | `initial_checkpoint_seconds` | required, positive seconds | Per-VM bootstrap checkpoint budget; not a measured value. |
 | `initial_restore_seconds` | required, positive seconds | Per-VM bootstrap restore budget; include expected readiness work until samples are available. |
 | `initial_queue_seconds` | 0 seconds | Per-VM bootstrap admission wait; nonnegative. |
+| `prewarm_forecast` | `median` | With ETA, `p25` advances preparation using the conditional lower quartile of remaining tokens if available. Reclaim scoring still uses the median. Requalify with a new run ID. |
 | `runtime_respect_prewarm` | `false` | Requires `amortized` and ETA prewarm. After Tool pause, retain Runtime unless a fresh forecast exceeds Runtime checkpoint time plus the pair's restore lead (queue, restore, readiness, margin) plus minimum released seconds. Requalify and use a new run ID. No host apply, image rebuild or retraining. |
 | `demand_restore_headroom` | `false` | With restore timing, demand restores may use LOCAL node capacity (MiB) above the normal budget, including when pending reservations fill the budget before observed usage reaches it. Creation and speculative restores retain the ordinary budget. When enabled, a prewarm blocked at that budget yields to actual progress. Once a response is ready for the pair, the same restore ticket can use demand admission after a fresh budget check. The event then reports `promoted_on_response: true` and `speculative: false`. Keeps the selected restore reservation, global limits and the emergency floor. The restore event reports speculative status and byte counts for observed usage, checked request and charge (possibly including earlier requests), operation headroom, ordinary and effective budgets. When `pending_upper_bound` is true the check used nominal pending reservations, which can exceed actual growth. Requalify with a new run ID. No host apply, rebuild or retraining. |
 | `interleave_restores` | `false` | For timed snapshots, insert a restore after earlier restores and the next pending Tool request when available. Applies to demand and speculative restores alike. Uses existing admission checks. This can delay Tools. Requalify with a new run ID. No host apply, rebuild or retraining. |

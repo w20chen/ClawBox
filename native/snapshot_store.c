@@ -21,6 +21,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 size_t ZSTD_compressBound(size_t);
@@ -311,8 +312,17 @@ error:free(head);cb_store_close(o);return NULL;
 }
 /* The host creates an optional bounded per-private-layer trace. Store page
  * offsets, never guest data. Only real demand faults feed future restores. */
-#define FAULT_BYTES 8192
+/* One attachment marker, 1023 sampled offsets and counters covering ALL
+ * populate calls until the host samples the window at VM verification. */
+enum { DEMAND_COUNT=1024, DEMAND_NS, DEMAND_READ, PREFETCH_COUNT, PREFETCH_NS,
+       PREFETCH_READ, FAULT_WORDS };
+#define FAULT_BYTES (FAULT_WORDS * sizeof(uint64_t))
 int cb_fault_window_bytes(void) { return FAULT_BYTES; }
+static uint64_t monotonic_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC,&t);
+    return (uint64_t)t.tv_sec*1000000000ULL+t.tv_nsec;
+}
 void *cb_store_open_raw(const char *source) {
     struct object *o=calloc(1,sizeof(*o));struct stat st;
     if(!o){fail("raw snapshot open allocation failed");return NULL;}
@@ -436,6 +446,8 @@ static size_t first_mapping(struct pager *p,uintptr_t address) {
 /* Fill only the effective lineage range. A 64 KiB decode must never overwrite
  * an adjacent range belonging to a newer delta, or an already modified page. */
 static int populate(struct pager *p,struct mapping *m,uintptr_t address,uintptr_t end,int exact) {
+    _Atomic uint64_t *metrics=m->object->faults;
+    uint64_t start=metrics?monotonic_ns():0;
     uint64_t offset=m->offset+address-m->address;
     uint64_t block=offset/CB_STORE_BLOCK*CB_STORE_BLOCK;
     uint64_t first=block;
@@ -450,13 +462,28 @@ static int populate(struct pager *p,struct mapping *m,uintptr_t address,uintptr_
     if(p->decoded_object!=m->object || p->decoded_offset!=block) {
         uint64_t bytes=m->object->size-block;if(bytes>CB_STORE_BLOCK)bytes=CB_STORE_BLOCK;
         if(cb_store_read(m->object,block,bytes,p->decoded))return -1;
+        if(metrics)atomic_fetch_add_explicit(&metrics[exact?PREFETCH_READ:DEMAND_READ],bytes,memory_order_relaxed);
         p->decoded_object=m->object;p->decoded_offset=block;
     }
-    for(uint64_t cursor=first;cursor<last;cursor+=4096) {
+    uint64_t cursor=first;
+    /* Before resume the selected pages form a contiguous missing range.
+     * A partially populated block falls back to the per-page path. */
+    if(exact && last-first>4096) {
+        struct uffdio_copy range={.dst=m->address+first-m->offset,
+            .src=(uintptr_t)p->decoded+first-block,.len=last-first};
+        if(!ioctl(p->fd,UFFDIO_COPY,&range))cursor=last;
+        else if(errno!=EEXIST && errno!=EAGAIN)
+            return fail("userfault prefetch failed: %s",strerror(errno));
+    }
+    for(;cursor<last;cursor+=4096) {
         struct uffdio_copy copy={.dst=m->address+cursor-m->offset,
             .src=(uintptr_t)p->decoded+cursor-block,.len=4096};
         if(ioctl(p->fd,UFFDIO_COPY,&copy)&&errno!=EEXIST)
             return fail("userfault copy failed: %s",strerror(errno));
+    }
+    if(metrics) {
+        atomic_fetch_add_explicit(&metrics[exact?PREFETCH_COUNT:DEMAND_COUNT],1,memory_order_relaxed);
+        atomic_fetch_add_explicit(&metrics[exact?PREFETCH_NS:DEMAND_NS],monotonic_ns()-start,memory_order_relaxed);
     }
     return 0;
 }
@@ -491,7 +518,7 @@ static void *pager_main(void *handle) {
         struct mapping *m=&p->maps[i];
         if(populate(p,m,address,0,0))goto fatal;
         struct object *o=m->object;
-        if(o->faults&&o->recorded+1<FAULT_BYTES/sizeof(uint64_t))
+        if(o->faults&&o->recorded+1<DEMAND_COUNT)
             atomic_store_explicit(&o->faults[++o->recorded],m->offset+(address-m->address)+1,memory_order_relaxed);
         struct uffdio_range range={.start=address,.len=4096};
         if(ioctl(p->fd,UFFDIO_WAKE,&range)){fail("userfault wake failed: %s",strerror(errno));goto fatal;}

@@ -156,7 +156,7 @@ class ServingSimLaunchSpec(StrictFrozenModel):
     forecast_validity_seconds: float = Field(default=2., gt=0, allow_inf_nan=False, strict=True)
     cluster_count: int = Field(default=1, ge=1, strict=True)
     scheduling_policy: Literal['native', 'continuum', 'thunderagent'] = 'native'
-    collaboration_policy: Literal['off', 'joint-kv'] = 'off'
+    collaboration_policy: Literal['off', 'retention-only', 'joint-kv'] = 'off'
     collaboration_forecast_horizon_seconds: float = Field(default=120., gt=0, allow_inf_nan=False, strict=True)
     collaboration_event_grace_seconds: float = Field(default=5., gt=0, allow_inf_nan=False, strict=True)
     collaboration_late_grace_seconds: float = Field(default=2., gt=0, allow_inf_nan=False, strict=True)
@@ -170,6 +170,8 @@ class ServingSimLaunchSpec(StrictFrozenModel):
     hf_hub_cache: str | None = None
     @model_validator(mode='after')
     def launch_contract(self):
+        if self.collaboration_policy == 'retention-only' and self.scheduling_policy != 'thunderagent':
+            raise ValueError('retention-only requires scheduling_policy=thunderagent')
         if self.collaboration_policy == 'joint-kv' and self.scheduling_policy == 'native':
             raise ValueError('joint-kv requires scheduling_policy=thunderagent or continuum')
         if self.forecast_interval_seconds >= self.forecast_validity_seconds:
@@ -987,6 +989,7 @@ class ManagedSnapshotSpec(StrictFrozenModel):
     metrics_interval_seconds: float = Field(default=5., gt=0, allow_inf_nan=False)
     placement_interval_seconds: float = Field(default=1., gt=0, allow_inf_nan=False)
     hot_prefetch_mib: int = Field(default=64, ge=0)
+    prefetch_profile: Literal['role', 'generic'] = 'role'
     restore_fault_history: bool = False
     local_compressed_mib: int = Field(default=256, ge=0)
     local_root: str = '/dev/shm'
@@ -1194,6 +1197,7 @@ class SnapshotTimingSpec(StrictFrozenModel):
     initial_checkpoint_seconds: float = Field(gt=0, allow_inf_nan=False)
     initial_restore_seconds: float = Field(gt=0, allow_inf_nan=False)
     initial_queue_seconds: float = Field(default=0., ge=0, allow_inf_nan=False)
+    prewarm_forecast: Literal['median', 'p25'] = 'median'
     admission_mode: Literal['idle_only', 'queued'] = 'idle_only'
     safety_margin_seconds: float = Field(default=.5, ge=0, allow_inf_nan=False)
     minimum_released_seconds: float = Field(default=1., ge=0, allow_inf_nan=False)
@@ -1376,7 +1380,7 @@ class ExperimentSpec(StrictFrozenModel):
             launch = ServingSimLaunchSpec.model_validate(
                 self.inference.configuration.get('serving_sim_launch', {})
             )
-            if launch.collaboration_policy == 'off':
+            if launch.collaboration_policy != 'joint-kv':
                 raise ValueError(
                     'clawtune_signals.gpu_scheduler_bridge requires an enabled collaboration_policy'
                 )

@@ -246,6 +246,9 @@ def test_raw_fault_window_skips_gaps_and_prefetched_pages(library, root):
         view.close()
         lib.cb_store_close(obj)
     assert list(memoryview(trace.read_bytes()).cast('Q')[:3]) == [1, 65537, 0]
+    demand, ns, read, prefetch, pre_ns, pre_read = memoryview(trace.read_bytes()).cast('Q')[1024:]
+    assert (demand, read, prefetch, pre_read) == (1, 65536, 1, 65536)
+    assert ns > 0 and pre_ns > 0
 
 
 def test_disjoint_incremental_ranges_preserve_newer_dirty_pages(library,root):

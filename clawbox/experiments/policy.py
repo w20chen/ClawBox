@@ -38,6 +38,7 @@ class ModelWait:
     gpu_native_phase: tuple | None = None
     gpu_forecast_phase: tuple | None = None
     gpu_response_estimate_s: float | None = None
+    gpu_response_early_s: float | None = None
     gpu_response_observed_monotonic_s: float | None = None
     gpu_response_valid_for_s: float = 0.0
     gpu_prewarm_requested: bool = False
@@ -405,7 +406,7 @@ class PolicyCoordinator:
             wait = state.model_waits.get(wait_id) if state is not None else None
             if wait is None or state.tool_active or state.response_ready:
                 return None
-            remaining = self._gpu_response_remaining(wait, time.monotonic())
+            remaining = self._preparation_remaining(wait, time.monotonic())
             if remaining is None:
                 return None
             budget = self._snapshot_budget(state)
@@ -558,6 +559,9 @@ class PolicyCoordinator:
                     and type(validity) in (int, float) and math.isfinite(validity) and validity > 0
                 )
                 wait.gpu_response_estimate_s = float(estimate) if valid else None
+                early = event.get('remaining_p25_s')
+                wait.gpu_response_early_s = (float(early) if valid and type(early) in (float, int)
+                    and 0 <= early <= estimate else None)
                 wait.gpu_response_observed_monotonic_s = received - age
                 wait.gpu_response_valid_for_s = min(validity, self.policy.gpu_signal_max_age_seconds) if valid else 0.
             elif phase in {"queued", "prefill_start", "first_token", "finish"}:
@@ -565,10 +569,11 @@ class PolicyCoordinator:
                 # must not imply completion of the logical request.
                 wait.gpu_response_estimate_s = None
             remaining = self._gpu_response_remaining(wait, now)
+            preparation = self._preparation_remaining(wait, now)
             budget = self._snapshot_budget(state)
-            due = (self.policy.gpu_prewarm == "eta" and remaining is not None
+            due = (self.policy.gpu_prewarm == "eta" and preparation is not None
                    and (self.snapshot_costs is None or bool(budget['estimates']))
-                   and remaining <= budget['lead_seconds'])
+                   and preparation <= budget['lead_seconds'])
             wait.gpu_prewarm_requested = due
             result["should_prewarm"] = due and not wait.gpu_prewarm_complete
             result["prewarm_trigger"] = "response_forecast" if due else None
@@ -576,7 +581,7 @@ class PolicyCoordinator:
             if getattr(state.lifecycle, 'uses_tool_warm', False):
                 # Protection from eviction does not erase the storage deadline.
                 # Estimate the next restore dispatch, including the pair's queue.
-                times = [self._gpu_response_remaining(w, now) for w in state.model_waits.values()]
+                times = [self._preparation_remaining(w, now) for w in state.model_waits.values()]
                 if times and None not in times:
                     lead = self._snapshot_budget(state, reclaim=True)['lead_seconds']
                     pair_remaining = max(0., min(times) - lead)
@@ -625,6 +630,7 @@ class PolicyCoordinator:
                         "should_log": should_log,
                         "queued_observations_suppressed": suppressed,
                         "estimated_response_remaining_seconds": remaining,
+                        "preparation_remaining_seconds": preparation,
                         "prewarm_requested": wait.gpu_prewarm_requested,
                         **({'snapshot_budget': budget, 'reclaim_threshold_seconds': threshold}
                            if self.snapshot_costs is not None else {})}
@@ -672,7 +678,7 @@ class PolicyCoordinator:
                 wait = state.model_waits.get(wait_id) if state else None
                 if wait is None or state.tool_active or wait.gpu_prewarm_complete:
                     return False
-                remaining = self._gpu_response_remaining(wait, time.monotonic())
+                remaining = self._preparation_remaining(wait, time.monotonic())
                 budget = self._snapshot_budget(state)
                 if self.snapshot_costs is not None and not budget['estimates']:
                     return False
@@ -710,6 +716,15 @@ class PolicyCoordinator:
             return None
         return max(0.0, state.gpu_response_estimate_s - age)
 
+    def _preparation_remaining(self, wait: ModelWait, now: float) -> float | None:
+        remaining = self._gpu_response_remaining(wait, now)
+        timing = self.policy.snapshot_timing
+        if (remaining is not None and timing and timing.prewarm_forecast == 'p25'
+                and wait.gpu_response_early_s is not None):
+            age = max(0., now - wait.gpu_response_observed_monotonic_s)
+            return max(0., wait.gpu_response_early_s - age)
+        return remaining
+
     def _pair_response_remaining(self, state: SessionState, now: float) -> float | None:
         values = []
         for wait in state.model_waits.values():
@@ -720,7 +735,7 @@ class PolicyCoordinator:
         return min(values) if values else None
 
     def _gpu_prewarm_protected(self, wait: ModelWait, now: float, state: SessionState | None = None) -> bool:
-        remaining = self._gpu_response_remaining(wait, now)
+        remaining = self._preparation_remaining(wait, now)
         lead = (self._snapshot_budget(state)['lead_seconds'] if state is not None
                 else self.policy.gpu_prewarm_lead_seconds)
         return wait.gpu_prewarm_started or (
