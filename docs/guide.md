@@ -18,6 +18,55 @@ throughput results do not validate it. The CLI always
 uses the explicitly supplied `--baseline` and `--workload`; it does not silently
 replace older experiment inputs.
 
+### Full1280 paper comparison on kunpeng
+
+For the **12-engine, 900-second** comparison use the paired
+[baseline](../configs/experiments/full1280/paper12/baseline.yaml) and
+[workload](../configs/experiments/full1280/paper12/workload.yaml).
+The profile uses two 6A clusters, native GPU timing, unchanged session
+arrivals, ThunderAgent, bidirectional signals and incremental checkpoints.
+The CPU prepares swapped VMs using the earlier response estimate (`p25`).
+It loads private SSD pages on demand using direct reads. Fault observation
+stays enabled with `hot_prefetch_mib: 0`. To compare page prediction, use
+64 MiB with `prefetch_profile: role` or `generic` while keeping VM preparation
+enabled. Qualify each configuration separately with a new run ID.
+The measured host paths include a private snapshot library and the
+authenticated Tool runtime overlay. Use the original qualified assets on
+kunpeng. For a different host, provision the host and templates as described
+below, build a direct library with
+`bash scripts/build-snapshot-store.sh "$PWD/build/direct" direct`, and set
+`environment.resources.managed_snapshot.library` in a copy of the baseline.
+Verify the other host-specific paths, digests and available resources before
+qualification. This profile needs no new model training. Keep the 16-engine
+input files unchanged.
+
+From the repository root on the configured host, use a fresh ID for each run.
+Wait for an idle VM domain, 2,560 Ready unowned TAPs and free service ports.
+
+```bash
+export CLAWBOX_NOFILE_LIMIT=65536 CLAWBOX_POLICY_PORT=18110 CLAWBOX_MODEL_GATEWAY_PORT=18111
+profile=configs/experiments/full1280/paper12
+std="$HOME/.config/clawbox/standards/creation-145-20261108"
+out=/data/clawbox-results
+id="paper12-$(date -u +%Y%m%d-%H%M%S)"
+mkdir -p "$out"
+inputs=(--baseline "$profile/baseline.yaml" --workload "$profile/workload.yaml")
+host=(--host-config "$std/host.yaml" --creation-standard "$std/manifest.json")
+cli=(bash scripts/clawbox --sudo --output-root "$out" experiment)
+"${cli[@]}" validate "${inputs[@]}" &&
+"${cli[@]}" qualify "${inputs[@]}" "${host[@]}" --concurrency 16 --receipt "$out/$id.qual.json" &&
+"${cli[@]}" preflight "${inputs[@]}" "${host[@]}" --qualification "$out/$id.qual.json" &&
+"${cli[@]}" run "${inputs[@]}" "${host[@]}" --qualification "$out/$id.qual.json" --run-id "$id"
+```
+
+The fixed window ends while sessions are still active. The supervisor can
+return a nonzero exit for unfinished futures. Verify the reason, a 900-second
+`measurement_window_closed` with `cutoff_reached`, all 1,280 dispatches,
+no policy failure in the window and successful cleanup. Report session failures
+and harmful replay divergences separately. A complete window does not establish
+successful completion of all sessions. For agent throughput count only
+`tool_completed` with `execution_scope=agent-tool` inside that window.
+
 Start new experiments with `clawbox experiment launch --baseline B.yaml
 --workload W.yaml`; use `resume` to continue a saved run. The supervisor starts
 the internal experiment worker.

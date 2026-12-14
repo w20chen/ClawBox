@@ -617,6 +617,13 @@ Under `environment.resources.managed_snapshot`:
 | `reclaim_mib_per_second` | 1024 | Initial reclamation bandwidth estimate for deadline feasibility, not a measured value |
 | `ssd_restore_mib_per_second` | 512 | Conservative restore bandwidth prior applied to sparse data-block bytes, not the full address space; not a measured value |
 
+For managed restore, `sandbox_restored.lifecycle_timing.service_seconds` includes
+`stage_seconds.prefetch_plan_s`. Add `materialization_reservation_wait_seconds`
+once to include admission waiting. The private demand and prefetch counters
+cover pager work up to verification. Their read bytes measure requested block
+bytes, including reads served from memory. Do not add these components to
+service time again.
+
 `snapshot_compression` is `block-zstd`: independent checksummed 64 KiB Zstd-1
 blocks, raw blocks when compression saves no space, and explicit zero blocks.
 Changes to these storage controls require qualification and a new run ID.
