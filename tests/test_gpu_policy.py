@@ -3,7 +3,7 @@ from threading import Event
 
 import pytest
 
-from clawbox.experiments.policy import PolicyCoordinator
+from clawbox.experiments.policy import AdmissionTimeout, MIB, PolicyCoordinator
 from clawbox.experiments.spec import PolicySpec
 
 
@@ -109,6 +109,86 @@ def test_reclaim_uses_longest_fresh_response_eta(monkeypatch):
     assert c.victim_for_restore("other").session_id == "short"
     now[0] += 3
     assert c.victim_for_restore("other") is None
+
+
+def creation_pressure(*, release=True):
+    policy = coordinator(runtime_snapshot=False, reuse_paused_capacity=True).policy
+    used = [30 * MIB]
+    saved = []
+    c = PolicyCoordinator(policy, budget_mib=32, progress_budget_mib=64,
+                          emergency_free_mib=0, operation_headroom_mib=0,
+                          physical_sample=lambda: (used[0], 64 * MIB),
+                          on_pressure_pause=lambda s, *_: saved.append(s.snapshot_victim_selection))
+    c.set_new_session_admission_blocked(True)
+
+    def add(sid, local, eta, *, during_sample=None):
+        waiting(c, sid)
+        signal(c, sid=sid, remaining_s=eta)
+        vm = c._sessions[sid].lifecycle
+
+        def sample():
+            if during_sample:
+                during_sample()
+            return 8 * MIB, local * MIB
+
+        def pause():
+            vm.resident = False
+            if release:
+                used[0] -= local * MIB
+            return 0.01
+
+        vm.checkpoint_and_evict = pause
+        c.register_memory(sid, tool=sample, lifecycle=sample)
+
+    return c, saved, add
+
+
+def test_creation_targets_local_shortfall_before_longest_wait():
+    c, saved, add = creation_pressure()
+    add('shared', 0, 60)
+    add('small', 1, 40)
+    add('fits', 2, 15)
+    assert not c.evict_one_for_watermark()  # No new pair is queued.
+    info = {}
+    c.acquire('new', 4, 1, wait_class='create', admission_info=info)
+    assert info['after_pause_session'] == 'fits'
+    assert len(saved) == 1
+    assert saved[0]['gap_bytes'] == saved[0]['local_bytes'] == 2 * MIB
+    assert saved[0]['eligible_bytes'] == 3 * MIB
+
+
+def test_creation_rechecks_after_each_pause():
+    c, saved, add = creation_pressure()
+    add('short', 1, 10)
+    add('long', 1, 20)
+    c.acquire('new', 4, 1, wait_class='create')
+    assert [e['gap_bytes'] for e in saved] == [2 * MIB, MIB]
+
+
+def test_insufficient_local_relief_does_not_start_unproductive_checkpoints():
+    c, saved, add = creation_pressure()
+    add('small', 1, 30)
+    add('remote', 0, 30)
+    with pytest.raises(AdmissionTimeout):
+        c.acquire('new', 4, 0, wait_class='create')
+    assert not saved
+
+
+def test_creation_never_uses_estimated_relief_as_credit():
+    c, saved, add = creation_pressure(release=False)
+    add('fits', 3, 20)
+    with pytest.raises(AdmissionTimeout):
+        c.acquire('new', 4, 0, wait_class='create')
+    assert len(saved) == 1
+    assert ('new', 'create') not in c.demand.claims
+
+
+def test_creation_revalidates_forecast_after_reading_numa_charge():
+    c, saved, add = creation_pressure()
+    add('late', 3, 20, during_sample=lambda: c.complete_model_wait('late', 'request'))
+    with pytest.raises(AdmissionTimeout):
+        c.acquire('new', 4, 0, wait_class='create')
+    assert not saved
 
 
 @pytest.mark.parametrize("fields", [

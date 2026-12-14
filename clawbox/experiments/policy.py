@@ -81,6 +81,7 @@ class AdmissionRequest:
     total_bytes: int | None = None
     queued_monotonic_s: float = field(default_factory=time.monotonic)
     speculative: bool = False
+    creation_gap_bytes: int | None = None
 
 
 class AdmissionTimeout(RuntimeError):
@@ -306,6 +307,9 @@ class PolicyCoordinator:
         self.safety_interventions_by_reason: dict[str, int] = {}
         self._new_session_admission_blocked = False
         self._paused_for_creation: str | None = None
+        self._target_creation = (policy.reuse_paused_capacity and not policy.runtime_snapshot
+                                 and policy.eviction is EvictionPolicy.GPU_AWARE_PRESSURE
+                                 and idle_page_reclaim is None)
         self._gpu_updates_lock = Lock()
         self._gpu_updates: list[tuple[Future, Callable]] = []
         self._gpu_last_queued_log_monotonic_s = float("-inf")
@@ -445,6 +449,7 @@ class PolicyCoordinator:
         return (victim is None or victim.response_ready or not victim.model_waits
                 or victim.lifecycle.resident
                 or any(w.session_id == victim.session_id and w.wait_class == 'restore'
+                       and (not self._target_creation or not w.speculative)
                        for w in self._waiter_requests.values()))
 
     def register(self, session_id: str, lifecycle: Pausable) -> None:
@@ -1641,6 +1646,8 @@ class PolicyCoordinator:
         if cancelled is not None and cancelled():
             raise AdmissionCancelled(f"preparation stopped before admission for {session_id}")
         existing_progress = wait_class == 'tool_admission'
+        if self._target_creation and wait_class == 'create' and admission_info is None:
+            admission_info = {}
         restore_headroom = self.restore_headroom(wait_class, speculative)
         amount = amount_mib * MIB
         total = (amount_mib if total_mib is None else total_mib) * MIB
@@ -1757,6 +1764,15 @@ class PolicyCoordinator:
                         safety_reasons = (*safety_reasons, "local_high_hysteresis")
                     if can_attempt and not safety_reasons:
                         break
+                    if self._target_creation and wait_class == 'create' and at_head:
+                        # Only a LOCAL deficit (or the HIGH latch) can be addressed
+                        # by moving a Tool off this node. Never credit estimated
+                        # release to admission; it will sample again after save.
+                        gap = None
+                        if set(safety_reasons) <= {'configured_memory_budget', 'local_high_hysteresis'}:
+                            gap = max(0, admission_info['checked_charge_bytes'] - self.budget_bytes)
+                        self._waiter_requests[ticket] = replace(
+                            self._waiter_requests[ticket], creation_gap_bytes=gap)
                     self._waiter_blockers[ticket] = (
                         tuple(safety_reasons) if can_attempt else ('fifo_predecessor',)
                     )
@@ -2127,14 +2143,64 @@ class PolicyCoordinator:
             return self.pressure_relief(context, exclude)
         return self.evict_one_for_watermark(exclude=exclude, reason="memory_admission")
 
+    def _claim_for_demand(self, exclude: str) -> SessionState | None:
+        """Price a blocked creation using home-node bytes, not configured VM size."""
+        with self._condition:
+            if not exclude:
+                # Background HIGH and forecast callbacks have no waiting ticket.
+                # Keep the physical emergency path even when no creation waits.
+                used, free = self._physical_sample_locked()
+                if used >= self.progress_budget_bytes or free < self.emergency_free_bytes:
+                    return self._claim_victim_locked(exclude=exclude)
+                return None
+            ticket = next((t for t in self._waiters
+                           if self._waiter_requests[t].session_id == exclude), None)
+            if ticket is None:
+                return None
+            request = self._waiter_requests[ticket]
+            if request.speculative:
+                return None
+            if request.wait_class != 'create':
+                return self._claim_victim_locked(exclude=exclude)
+            gap = request.creation_gap_bytes
+            if gap is None:
+                return None
+            readers = {s.session_id: self._memory_samples.get(s.session_id, {}).get('tool_admission')
+                       for _, s in self._gpu_candidates_locked(self._idle_candidates_locked(exclude))}
+        # NUMA accounting can block. Revalidate the wait, eligibility and the
+        # prediction under the condition after reading the cgroups.
+        local = {sid: sample()[1] for sid, sample in readers.items() if sample is not None}
+        with self._condition:
+            if self._waiter_requests.get(ticket) is not request or not local:
+                return None
+            choices = [(local[s.session_id], slack, s)
+                       for slack, s in self._gpu_candidates_locked(self._idle_candidates_locked(exclude))
+                       if local.get(s.session_id, 0) > 0
+                       and self._memory_samples.get(s.session_id, {}).get('tool_admission') is readers[s.session_id]]
+            available = sum(size for size, _, _ in choices)
+            if not choices or available < gap:
+                return None
+            # Prefer a single sufficient VM with the most time to spare.
+            # Otherwise release the largest first and remeasure on the next pass.
+            size, slack, victim = max(choices, key=lambda x: (min(gap, x[0]), x[1], x[0]))
+            now = time.monotonic()
+            victim.snapshot_victim_selection = dict(
+                order='creation_gap', claimed_monotonic_s=now, requester=exclude,
+                gap_bytes=gap, local_bytes=size, eligible_bytes=available,
+                slack_seconds=slack, request_ids=list(victim.model_waits))
+            victim.eviction_in_progress = True
+            return victim
+
     def evict_one_for_watermark(self, *, tier: SnapshotTier | None = None,
                                 exclude: str = "", reason: str = "local_high_watermark",
                                 profile_session_id: str | None = None) -> bool:
         """Atomically claim one actual idle session, then checkpoint its configured scope."""
+        directed = (self._target_creation and profile_session_id is None
+                    and reason in {'local_high_watermark', 'memory_admission'})
+        if directed:
+            victim = self._claim_for_demand(exclude)
         with self._condition:
-            if profile_session_id is None:
-                victim = self._claim_victim_locked(exclude=exclude)
-            else:
+            if profile_session_id is not None:
                 victim = self._sessions.get(profile_session_id)
                 if not (
                     victim is not None
@@ -2153,6 +2219,8 @@ class PolicyCoordinator:
                     # reservations and lifecycle path; only victim ranking is bypassed.
                     victim.eviction_in_progress = True
                     victim.snapshot_victim_selection = None
+            elif not directed:
+                victim = self._claim_victim_locked(exclude=exclude)
             if victim is None:
                 return False
             # Response delivery and Tool start remain fenced until release.
@@ -2229,7 +2297,9 @@ class PolicyCoordinator:
             with self._condition:
                 self.pause_count += paused
                 if (paused and self.policy.reuse_paused_capacity
-                        and self._new_session_admission_blocked and not victim.response_ready):
+                        and (self._new_session_admission_blocked
+                             or (victim.snapshot_victim_selection or {}).get('order') == 'creation_gap')
+                        and not victim.response_ready):
                     self._paused_for_creation = victim.session_id
                 self.pause_service_seconds += sum(v for v in (tool_elapsed, runtime_elapsed) if v is not None)
             if paused and self.on_pressure_pause is not None:
@@ -2337,9 +2407,7 @@ class PolicyCoordinator:
         finally:
             self.release(session_id, amount_mib, wait_class='restore')
 
-    def _select_victim_locked(self, *, exclude: str) -> SessionState | None:
-        if self.policy.reclamation is ReclamationPolicy.RESIDENT:
-            return None
+    def _idle_candidates_locked(self, exclude: str) -> list[SessionState]:
         candidates = [state for state in self._sessions.values()
                       if state.session_id != exclude and state.eviction_eligible
                       and not state.eviction_in_progress and not state.migration_in_progress
@@ -2357,17 +2425,25 @@ class PolicyCoordinator:
             untried = [s for s in candidates if s.page_reclaimed_waits != tuple(sorted(s.model_waits))]
             if untried:
                 candidates = untried
+        return candidates
+
+    def _gpu_candidates_locked(self, candidates):
+        now = time.monotonic()
+        for state in candidates:
+            remaining = self._pair_response_remaining(state, now)
+            if remaining is None or remaining <= 0:
+                continue
+            threshold = (self._snapshot_budget(state, reclaim=True)['reclaim_threshold_seconds']
+                         if self.policy.snapshot_cost_aware_reclaim else self.policy.gpu_reclaim_min_remaining_seconds)
+            if remaining >= threshold:
+                yield remaining - threshold, state
+
+    def _select_victim_locked(self, *, exclude: str) -> SessionState | None:
+        if self.policy.reclamation is ReclamationPolicy.RESIDENT:
+            return None
+        candidates = self._idle_candidates_locked(exclude)
         if self.policy.eviction is EvictionPolicy.GPU_AWARE_PRESSURE:
-            now = time.monotonic()
-            estimates = [(self._pair_response_remaining(state, now), state)
-                         for state in candidates]
-            eligible = [(remaining, state) for remaining, state in estimates
-                        if remaining is not None and remaining > 0
-                        and remaining >= (self._snapshot_budget(state, reclaim=True)['reclaim_threshold_seconds']
-                            if self.policy.snapshot_cost_aware_reclaim else self.policy.gpu_reclaim_min_remaining_seconds)]
-            return max(eligible, key=lambda item: (
-                item[0] - (self._snapshot_budget(item[1], reclaim=True)['reclaim_threshold_seconds']
-                           if self.policy.snapshot_cost_aware_reclaim else 0.), -item[1].last_used),
+            return max(self._gpu_candidates_locked(candidates), key=lambda item: (item[0], -item[1].last_used),
                        default=(None, None))[1]
         if self.policy.snapshot_victim_order == 'next_use':
             # Order the same safe candidate set; never withhold reclamation

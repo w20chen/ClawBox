@@ -337,6 +337,14 @@ Requalify and use a new run ID. No host apply, rebuild or retraining is needed.
 idle reclaim. When enabled during HIGH-to-LOW hysteresis, a completed pressure pause while the victim
 is waiting permits one new pair to compete at the ordinary limit. The
 opportunity expires on demand or restore of the victim and does not stack.
+With GPU-aware Tool-only whole-VM reclaim, a queued speculative restore alone
+does not cancel that opportunity. In this mode ordinary background pressure
+and speculation cannot initiate checkpointing. A blocked creation checks
+whether eligible Tools' observed home-node charges cover its LOCAL deficit
+in bytes, including pending growth and headroom. It prefers a sufficient Tool
+with the most forecast slack, otherwise the largest eligible one. After each
+pause the ordinary capacity checks run again. Only actual release counts.
+Demand restores, Tool progress and emergency pressure retain their own paths.
 `session_placement.after_pause_session` records the pause used. Requalify
 and use a new run ID. No host apply, rebuild or retraining is needed.
 

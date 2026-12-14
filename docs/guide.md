@@ -1035,7 +1035,12 @@ If new sessions stall during memory pressure while GPU capacity is available,
 set `mechanisms.admission.reuse_paused_capacity: true` with idle reclaim enabled.
 The default is false. Check `session_placement.after_pause_session` for new
 placements, along with GPU queue time and completed Agent tools. More active
-sessions can increase GPU contention. Requalify and use a new run ID.
+sessions can increase GPU contention. With GPU reclaim and Tool-only scope,
+compare `sandbox_paused.victim_selection.gap_bytes` with `local_bytes`
+and `eligible_bytes` for decisions marked `creation_gap`. These report the
+waiting pair's LOCAL deficit, the selected Tool's home-node charge and the sum
+over eligible Tools. Confirm a new pair actually starts during the pause.
+Requalify and use a new run ID.
 No host apply, rebuild or retraining is needed.
 
 To test whether demand restores stall at the ordinary LOCAL budget, set
