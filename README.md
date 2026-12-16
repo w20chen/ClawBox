@@ -38,6 +38,14 @@ host asset references in the [manifest](configs/experiments/full1280/kunpeng/man
 They use 16 GPU engines and retained collector templates. Their paths refer to
 assets on kunpeng; use the generic examples above for a new host.
 
+For CPU/LLC comparisons, select one of the four independent
+[C0, C2, B and MPAM baselines](configs/experiments/llc/kunpeng/README.md).
+**C0 is the default**, including the maintained Full1280 baseline. MPAM selects
+`feedback-v1`; all other LLC/MPAM variants are [deprecated](configs/experiments/llc/DEPRECATED.md).
+They share one workload; their [experiment index](configs/experiments/llc/history/README.md)
+separates retained references from archived variants and unproven performance claims.
+These optional policies do not replace the Full1280 snapshot standard above.
+
 From a configured checkout:
 
 ```bash

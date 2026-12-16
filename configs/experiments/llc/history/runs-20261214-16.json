@@ -1,0 +1,2781 @@
+{
+  "schema_version": 1,
+  "indexed_date": "2026-12-16",
+  "source_root": "/data/clawbox-mpam-20261214-01",
+  "scope": "All 32 Full1280 run records in the December 14-16 study; qualification directories excluded.",
+  "counts": {
+    "incomplete": 2,
+    "complete": 28,
+    "profile_only": 2
+  },
+  "original_runs_modified": false,
+  "new_catalog_qualification": "not_run; historical receipts apply only to original sources and inputs",
+  "limits": [
+    "Fixed windows are not full-workload completion.",
+    "Different B/MPAM variants and observation settings must not be merged.",
+    "Single-window bootstrap does not measure run-to-run variation.",
+    "No candidate has verified joint throughput and Tool-latency gain.",
+    "Recorded qualification implementation digests are receipt metadata, not proof of identical runtime source; use frozen source/file hashes for source identity."
+  ],
+  "runs": [
+    {
+      "run_id": "full1280-mpam-age-whole-20261215-17",
+      "policy_version": "B-plus-MPAM-age",
+      "retention": "incomplete",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-age-whole-20261215-17",
+      "terminal_state": "cancelled",
+      "spec_digest": "dd233ee9a0b163667b5040e5a8728099ca0782d28a227c7af7e9c1fdf91dc0a5",
+      "frozen_experiment_sha256": "9839f971bc82adfd764744faebef5a004a90e8f9ac756713f233a810e8b27689",
+      "run_state_sha256": "8ac1102cb4a5314e262663fd5ea221d965cbeed8ffe3ff441fffed1059ce174a",
+      "summary_sha256": null,
+      "window_seconds": null,
+      "window_status": "incomplete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "no_verified_joint_gain",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "b",
+        "mpam_background_ways": 14,
+        "mpam_occupancy_interval_seconds": 5.0,
+        "mpam_defer_seconds": 10.0,
+        "mpam_min_recent_calls": 16,
+        "mpam_mask_priorities": {},
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "mpam_tool_masks": {
+          "pytest": 4095,
+          "py.test": 4095
+        },
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [],
+      "window_metrics": null,
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "5be44f82bdd5c105dd7291db52f4649a770b6b3ddd915345418c4ad85d3983f2",
+        "source_spec_digest": "dd233ee9a0b163667b5040e5a8728099ca0782d28a227c7af7e9c1fdf91dc0a5",
+        "sha256": "84d1aa2215b8a0ec06a7eb73a543a2df98abc3a9f4378c83f3fc832d7af17f63"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-b-smt-w1800-20261215-24",
+      "policy_version": "B-original",
+      "retention": "selected_policy_source",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-b-smt-w1800-20261215-24",
+      "terminal_state": "failed",
+      "spec_digest": "ca05ac356fea48bcd4cffdd527aaf49bfa486a544fc55a78e856784bece8dc45",
+      "frozen_experiment_sha256": "bced9ac698b1b8c8540db27457ec1191e8f719079906d0ab6d5f35a7ba3f07ab",
+      "run_state_sha256": "c4c9bc4a83b3d40341508130b3d082133c9996ce078a02f1a8955a17a8b4f234",
+      "summary_sha256": "130428f61d98b97868205af09cd301fcae260de994438f267ccd7d09ff3f0657",
+      "window_seconds": 1800,
+      "window_status": "complete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "no_verified_joint_gain",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "b",
+        "mpam_background_ways": 14,
+        "mpam_occupancy_interval_seconds": 0.0,
+        "mpam_defer_seconds": 0.0,
+        "mpam_min_recent_calls": 0,
+        "mpam_mask_priorities": {},
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "mpam_tool_masks": {},
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": true,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 490,
+          "failed_sessions": 790,
+          "failure": "789 session futures unfinished",
+          "infrastructure_failure": null,
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": {
+        "counts": {
+          "session_dispatched": 1280,
+          "pair_ready": 828,
+          "tool_call_cpu_placement": 40109,
+          "tool_admitted": 42336,
+          "tool_completed": 42142,
+          "session_complete": 491,
+          "harmful_replay_tool_divergence": 273,
+          "session_failed": 1
+        },
+        "tools_s": 23.412222222222223,
+        "ok_s": 20.976666666666667,
+        "window": 1800,
+        "full_window": true,
+        "source": "/data/clawbox-mpam-20261214-01/resume02/evidence/point-24.meta.json"
+      },
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "19f33bcb4568c37d2b8c6536197dd238af041324c65b5acaa6be5384004ff92f",
+        "source_spec_digest": "ca05ac356fea48bcd4cffdd527aaf49bfa486a544fc55a78e856784bece8dc45",
+        "sha256": "fbb7b482b83174ab51f2568b2c45a09af38548fdd23475a6ed4ff700d29b7a55"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-b-w900-20261215-07",
+      "policy_version": "B-single-thread-early",
+      "retention": "archived_variant",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-b-w900-20261215-07",
+      "terminal_state": "failed",
+      "spec_digest": "d4dea55d67af1da8e6775f85c468961a1d37a6511c0b6383a502fe82c4136036",
+      "frozen_experiment_sha256": "108c6a943235eebdb0142edfc290dbdadcbc1fb0d512b80aa8198adc3866fdc3",
+      "run_state_sha256": "45bffec48be3dcc392a183df4dfae81b3e7d8a37c4fd682a762e92e35c0f0120",
+      "summary_sha256": "6e7c20a4473fe2830a278d8e46f9e4b770e3919118babb0e5a01924c77071177",
+      "window_seconds": 900,
+      "window_status": "complete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "no_verified_joint_gain",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "b",
+        "mpam_background_ways": 14,
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 192,
+          "failed_sessions": 1088,
+          "failure": "1088 session futures unfinished",
+          "infrastructure_failure": null,
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": {
+        "all_calls": 24898,
+        "all_calls_per_second": 27.664444444444445,
+        "source": ".artifacts/mpam-20261214-01/study12/RESULTS.md"
+      },
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "76a31a225941339fc1acdf0964f2437a5b5bd54df9aa41fcfef36c7d144b442a",
+        "source_spec_digest": "d4dea55d67af1da8e6775f85c468961a1d37a6511c0b6383a502fe82c4136036",
+        "sha256": "85870f3b66c4bd41927718760ff034ebffc1a693e84ca5f64593543d7a4c3778"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-b-whole-20261215-15",
+      "policy_version": "B-two-hour",
+      "retention": "historical_comparison",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-b-whole-20261215-15",
+      "terminal_state": "failed",
+      "spec_digest": "b84b522236464607a63b2c97a7150478b2bedc0fe4a1c2f9f41fa1d6cee5470f",
+      "frozen_experiment_sha256": "5b63ad72474bc93113a015e4ed444d409d706a69ccf6356387b49c5e9f7ab15b",
+      "run_state_sha256": "bd139fdec7156142b74db61cbcb4cabf5bce3b1af1e4cfea3616339509295985",
+      "summary_sha256": "2f411eaa08907bc248d2d080264e6ef82fc5e4bf2e8b408f7d1c500f3c6c18c9",
+      "window_seconds": 7200,
+      "window_status": "complete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "no_verified_joint_gain",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "b",
+        "mpam_background_ways": 14,
+        "mpam_occupancy_interval_seconds": 0.0,
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "mpam_tool_masks": {},
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 1187,
+          "failed_sessions": 93,
+          "failure": "90 session futures unfinished",
+          "infrastructure_failure": null,
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": {
+        "all_calls": 78635,
+        "all_calls_per_second": 10.921527777777778,
+        "source": ".artifacts/mpam-20261214-01/whole16/RESULTS.md"
+      },
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "e93cf22acfbc969b23fd8abe0723334d13407241f538146e486483d308ba639c",
+        "source_spec_digest": "b84b522236464607a63b2c97a7150478b2bedc0fe4a1c2f9f41fa1d6cee5470f",
+        "sha256": "5e4e0be0fea6d5c38126a0a605587f4e7f68e8a9a7c1e4bbf37c0ebbd61c8138"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-bapt-w900-20261215-11",
+      "policy_version": "B-plus-MPAM-apt-only",
+      "retention": "archived_variant",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-bapt-w900-20261215-11",
+      "terminal_state": "failed",
+      "spec_digest": "7f319bfdb722c5cf8a43cc7e7fa549304377e0a816bf0fc4f7dd78581e90c486",
+      "frozen_experiment_sha256": "1a70ede4182892f720709906f4ec1f8b786a56d12d54db14ba43cdd6e3921d8d",
+      "run_state_sha256": "f7ef1dface59aa55f386660f9d61c1868695e7db5309f0eb5559ceedea7df176",
+      "summary_sha256": "a2871a59f0498ec73be85d95e3e02a4a6fb3a673e280d500cee5fddf287f5fe1",
+      "window_seconds": 900,
+      "window_status": "complete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "no_verified_joint_gain",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "b",
+        "mpam_background_ways": 14,
+        "mpam_occupancy_interval_seconds": 5.0,
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "mpam_tool_masks": {
+          "apt-get": 262143
+        },
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 192,
+          "failed_sessions": 1088,
+          "failure": "1088 session futures unfinished",
+          "infrastructure_failure": null,
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": {
+        "all_calls": 23860,
+        "all_calls_per_second": 26.511111111111113,
+        "source": ".artifacts/mpam-20261214-01/study12/RESULTS.md"
+      },
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "ca8639619aaf08de62c60aad57de82234659a6d18dde16d9db11efd6ebc15269",
+        "source_spec_digest": "7f319bfdb722c5cf8a43cc7e7fa549304377e0a816bf0fc4f7dd78581e90c486",
+        "sha256": "4d3e7c2dfd2ebed4011d774973a7944936145eb715048d1d3fdf20bb2f082914"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-bclasses-w900-20261215-09",
+      "policy_version": "B-plus-MPAM-three-classes",
+      "retention": "archived_variant",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-bclasses-w900-20261215-09",
+      "terminal_state": "failed",
+      "spec_digest": "2e073fb0f24be1eeba3079e33958052296ce01be5609ee6a91f9ea42639dc80c",
+      "frozen_experiment_sha256": "26ddb118e68024bee1757881f4df258ebf985d2b060c0818d8face520a141dda",
+      "run_state_sha256": "5153f0922c331f2e8e3e55da0ab643fedd6dd5d7494027c83cebe7902d05736b",
+      "summary_sha256": "32e1dfc3de2246b7b78fc32b336ed0ca6ac70d17b5f24c6bb1e9f1fe440b2b07",
+      "window_seconds": 900,
+      "window_status": "complete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "no_verified_joint_gain",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "b",
+        "mpam_background_ways": 14,
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "mpam_tool_masks": {
+          "*": 67108860,
+          "pytest": 268435440,
+          "py.test": 268435440,
+          "unittest": 268435440,
+          "apt-get": 33554431,
+          "pip3": 33554431,
+          "pip": 33554431
+        },
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 198,
+          "failed_sessions": 1082,
+          "failure": "1082 session futures unfinished",
+          "infrastructure_failure": null,
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": {
+        "all_calls": 20123,
+        "all_calls_per_second": 22.358888888888888,
+        "source": ".artifacts/mpam-20261214-01/study12/RESULTS.md"
+      },
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "f7726487c27fb4639798a1ccfd4472225f6f3f5b44513ba904ddaf734330e79f",
+        "source_spec_digest": "2e073fb0f24be1eeba3079e33958052296ce01be5609ee6a91f9ea42639dc80c",
+        "sha256": "b51b9fda7ff7cbbf06a14ae66c1dece0146a007916a7e3c3987b38e6578a38d8"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-bclasses5s-w900-20261215-10",
+      "policy_version": "B-plus-MPAM-three-classes-low-frequency",
+      "retention": "archived_variant",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-bclasses5s-w900-20261215-10",
+      "terminal_state": "failed",
+      "spec_digest": "8d9840731a6f84ecac568978c3a9921ad653eaf4c8b111f3835934f6c2fd73f2",
+      "frozen_experiment_sha256": "e0194d93dc07ec617f2da76fe0830f1487c2e55ccb022548143b79facb1edd25",
+      "run_state_sha256": "58f4264fcbe7569048d6076ec64d50425601183b175cdad39c2a2176fc10b961",
+      "summary_sha256": "39a08ce281cd0bc79961592909c0228e714b08d3ec3c4113344242028a166f1a",
+      "window_seconds": 900,
+      "window_status": "complete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "no_verified_joint_gain",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "b",
+        "mpam_background_ways": 14,
+        "mpam_occupancy_interval_seconds": 5.0,
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "mpam_tool_masks": {
+          "*": 67108860,
+          "pytest": 268435440,
+          "py.test": 268435440,
+          "unittest": 268435440,
+          "apt-get": 33554431,
+          "pip3": 33554431,
+          "pip": 33554431
+        },
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 187,
+          "failed_sessions": 1093,
+          "failure": "1093 session futures unfinished",
+          "infrastructure_failure": null,
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": {
+        "all_calls": 23614,
+        "all_calls_per_second": 26.23777777777778,
+        "source": ".artifacts/mpam-20261214-01/study12/RESULTS.md"
+      },
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "ac0bcd810ac105dff61b6d4a25be62de73d02bfea88a8fa5c5129ab30324cec7",
+        "source_spec_digest": "8d9840731a6f84ecac568978c3a9921ad653eaf4c8b111f3835934f6c2fd73f2",
+        "sha256": "32c1c9cbd2163cdcd9eabe5fa72bc9dc651c113e4b0d08caa615d88532e86705"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-bfree-w1800-20261216-31",
+      "policy_version": "B75",
+      "retention": "archived_variant",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-bfree-w1800-20261216-31",
+      "terminal_state": "failed",
+      "spec_digest": "8e8bcb877b046ad0a6088fe3f28d8ea24916e7991b8cd360c0a1e5a54a15e527",
+      "frozen_experiment_sha256": "4d58b1e56ea94788db715f1d2ecc4c47ac5b1181c9b52fc94a2cf501aed32fc0",
+      "run_state_sha256": "eb3a2b4fd86683a13cc3e5995717418cb4545812ac2d217468cfaea1c96f42c6",
+      "summary_sha256": "280c9d827c3f32fa8bd68ff2f9c6398a9e3c62d883cf117cc665c7abfff5802c",
+      "window_seconds": 1800,
+      "window_status": "complete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "no_verified_joint_gain",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "b",
+        "mpam_background_ways": 14,
+        "mpam_occupancy_interval_seconds": 0.0,
+        "mpam_defer_seconds": 0.0,
+        "mpam_min_recent_calls": 0,
+        "mpam_mask_priorities": {},
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "mpam_tool_masks": {},
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": 0.75,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": true,
+        "tool_call_cpu_group_order": "utilization",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 491,
+          "failed_sessions": 789,
+          "failure": "789 session futures unfinished",
+          "infrastructure_failure": null,
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": {
+        "counts": {
+          "session_dispatched": 1280,
+          "pair_ready": 857,
+          "tool_call_cpu_placement": 38921,
+          "tool_admitted": 42778,
+          "tool_completed": 42567,
+          "session_complete": 491,
+          "harmful_replay_tool_divergence": 268
+        },
+        "tools_s": 23.648333333333333,
+        "ok_s": 21.192777777777778,
+        "window": 1800,
+        "full_window": true,
+        "source": "/data/clawbox-mpam-20261214-01/resume02/evidence/point-31.meta.json"
+      },
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "df5fb0889c73881ab847ec51b88d7ad604b44f973e6f91083dac11d8921815cc",
+        "source_spec_digest": "8e8bcb877b046ad0a6088fe3f28d8ea24916e7991b8cd360c0a1e5a54a15e527",
+        "sha256": "9eaad8442cd4c725750594008db9c41a320027a02be86c8dc7e475c4c158ab2d"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-bheadroom-w1800-20261216-35",
+      "policy_version": "B87.5",
+      "retention": "archived_variant",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-bheadroom-w1800-20261216-35",
+      "terminal_state": "failed",
+      "spec_digest": "7b51c22cc4ae8bfb95c315a1e1a51afff429d2bff6d6ca755407702a1cf0afcb",
+      "frozen_experiment_sha256": "d6950c38a0415ac4020166e12d355dad9670ba88b59a23d3f413c74e1ca9e93c",
+      "run_state_sha256": "8ce926e6fe045baf741625a65b1d8361301b2b7221a892e9197722b7d6ad3e8b",
+      "summary_sha256": "ea5c62cee172e68458d4d44402754c3040b49e81e37435fda1e5a5723a907f61",
+      "window_seconds": 1800,
+      "window_status": "complete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "no_verified_joint_gain",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "b",
+        "mpam_background_ways": 14,
+        "mpam_occupancy_interval_seconds": 0.0,
+        "mpam_defer_seconds": 0.0,
+        "mpam_min_recent_calls": 0,
+        "mpam_mask_priorities": {},
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "mpam_tool_masks": {},
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": 0.875,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": true,
+        "tool_call_cpu_group_order": "utilization",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 486,
+          "failed_sessions": 794,
+          "failure": "792 session futures unfinished",
+          "infrastructure_failure": "CubeSandbox cleanup incomplete for task clawbox-0156f2ee939a04edc78c: remaining=['fe9af4e44f6b4cd8bea040fe962a6331', '651d1a6535d448dc8fdc82434652bd41']",
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": {
+        "counts": {
+          "session_dispatched": 1280,
+          "pair_ready": 856,
+          "tool_call_cpu_placement": 38963,
+          "tool_admitted": 42615,
+          "tool_completed": 42433,
+          "session_complete": 488,
+          "harmful_replay_tool_divergence": 268,
+          "session_failed": 2
+        },
+        "tools_s": 23.573888888888888,
+        "ok_s": 21.077222222222222,
+        "window": 1800,
+        "full_window": true,
+        "source": "/data/clawbox-mpam-20261214-01/resume02/evidence/point-35.meta.json"
+      },
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "6e8137e3edd3c58b1959100da03d63ec3dbc252ad6901a34ff20e3b8f7b65f7d",
+        "source_spec_digest": "7b51c22cc4ae8bfb95c315a1e1a51afff429d2bff6d6ca755407702a1cf0afcb",
+        "sha256": "e234c391a2913b8c603a68873880e90d200dbba285017e810d046609a1116ab8"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-bref-w900-20261215-12",
+      "policy_version": "B-single-thread-early-repeat",
+      "retention": "archived_variant",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-bref-w900-20261215-12",
+      "terminal_state": "failed",
+      "spec_digest": "9094ee621655c012dbc72c61f81c3869f6cbec7094995f9cd3ee4c36b8cf7305",
+      "frozen_experiment_sha256": "0ed098d0c16c026b979fbd625d47f0a8d6adce12d9641341cd50da85eaee7c57",
+      "run_state_sha256": "77bfb56d7ad0824a921854bb797162ac7400e2f79e11f5a55e7250d7cb9c541e",
+      "summary_sha256": "0daf03e022f4e726955e4e9e63b5b6f8a566ee4ed63ec8e706f57166354ea4e0",
+      "window_seconds": 900,
+      "window_status": "complete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "no_verified_joint_gain",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "b",
+        "mpam_background_ways": 14,
+        "mpam_occupancy_interval_seconds": 0.0,
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "mpam_tool_masks": {},
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 188,
+          "failed_sessions": 1092,
+          "failure": "1092 session futures unfinished",
+          "infrastructure_failure": null,
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": {
+        "all_calls": 23420,
+        "all_calls_per_second": 26.022222222222222,
+        "source": ".artifacts/mpam-20261214-01/study12/RESULTS.md"
+      },
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "94584e6d64012e928c742c9385d7a51066509d2d961794261be6a2da88e522db",
+        "source_spec_digest": "9094ee621655c012dbc72c61f81c3869f6cbec7094995f9cd3ee4c36b8cf7305",
+        "sha256": "b332d3f7d32f0aa5184a9d6453fd98824568bd86929761be7d5608baf26489f1"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-bspill42-w1800-20261216-42",
+      "policy_version": "B75-cross-LLC",
+      "retention": "archived_variant",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-bspill42-w1800-20261216-42",
+      "terminal_state": "failed",
+      "spec_digest": "dbd4480eee25c3da0f5f63362c31ea6f410944ce5c0c71647ff620f23bf3ae00",
+      "frozen_experiment_sha256": "149b4fdc5faf65b492dd52dfcd9e51dbcf50377d0638cd33098de908fab8d463",
+      "run_state_sha256": "d771076bce880f81cce4d87b6a78a1901691a59204cc7c6b162b17cc1d854b95",
+      "summary_sha256": "4c4a7fc5f2422e7dd893f14c8873d7649e2c333ef4db1ed1ecec1630b6518bd3",
+      "window_seconds": 1800,
+      "window_status": "complete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "no_verified_joint_gain",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "b",
+        "mpam_background_ways": 14,
+        "mpam_occupancy_interval_seconds": 0.0,
+        "mpam_defer_seconds": 0.0,
+        "mpam_min_recent_calls": 0,
+        "mpam_mask_priorities": {},
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "mpam_tool_masks": {},
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": 0.75,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": true,
+        "tool_call_cpu_group_order": "utilization",
+        "tool_call_cpu_observe_wait": false,
+        "tool_call_cpu_spillover": {
+          "home_min_utilization": 0.9,
+          "peer_max_utilization": 0.8,
+          "group_max_utilization": 0.65
+        }
+      },
+      "host_scheduler_observation": true,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 473,
+          "failed_sessions": 807,
+          "failure": "807 session futures unfinished",
+          "infrastructure_failure": null,
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": {
+        "counts": {
+          "session_dispatched": 1280,
+          "pair_ready": 838,
+          "tool_call_cpu_placement": 37722,
+          "tool_admitted": 41662,
+          "tool_completed": 41446,
+          "session_complete": 474,
+          "harmful_replay_tool_divergence": 259
+        },
+        "tools_s": 23.025555555555556,
+        "ok_s": 20.59,
+        "window": 1800,
+        "full_window": true,
+        "source": "/data/clawbox-mpam-20261214-01/resume02/evidence/point-42.meta.json"
+      },
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "9b8e3f584c012c25c7612ef516cdce09bef2a18c4b90fc5897df656250d09beb",
+        "source_spec_digest": "dbd4480eee25c3da0f5f63362c31ea6f410944ce5c0c71647ff620f23bf3ae00",
+        "sha256": "26c6eb36055753b29d0f17bc34cfc633f7fcb1a4acb6f77c9b06c581e0108465"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-c0-w1800-20261215-28",
+      "policy_version": "C0",
+      "retention": "control",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-c0-w1800-20261215-28",
+      "terminal_state": "failed",
+      "spec_digest": "1494779ddafbd817486f3ecb03e4142c10825b489b90a9adffa969c9119b0a69",
+      "frozen_experiment_sha256": "1b657755b317551415bdfd93189b919e47102877b13acf55206ac809a99afcd4",
+      "run_state_sha256": "68b884f795de5dc9a9572e34b04a9cc78cdc56f30c1683037852170e0453e663",
+      "summary_sha256": "9703e1819a88b3077e63b9706d60bd2014f57c539a71ead4c6c63a0fef73d8ff",
+      "window_seconds": 1800,
+      "window_status": "complete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "not_applicable_control_or_profile",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "c0",
+        "mpam_background_ways": 14,
+        "mpam_occupancy_interval_seconds": 0.0,
+        "mpam_defer_seconds": 0.0,
+        "mpam_min_recent_calls": 0,
+        "mpam_mask_priorities": {},
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "mpam_tool_masks": {},
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 481,
+          "failed_sessions": 799,
+          "failure": "799 session futures unfinished",
+          "infrastructure_failure": null,
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": {
+        "counts": {
+          "session_dispatched": 1280,
+          "pair_ready": 857,
+          "tool_admitted": 42380,
+          "tool_completed": 42164,
+          "session_complete": 483,
+          "harmful_replay_tool_divergence": 265
+        },
+        "tools_s": 23.424444444444443,
+        "ok_s": 20.983333333333334,
+        "window": 1800,
+        "full_window": true,
+        "source": "/data/clawbox-mpam-20261214-01/resume02/evidence/point-28.meta.json"
+      },
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "55ebd2c452a4f6cc78b1197d6186ffc0e6f23366d8d5807fa930a697b5a4fb00",
+        "source_spec_digest": "1494779ddafbd817486f3ecb03e4142c10825b489b90a9adffa969c9119b0a69",
+        "sha256": "693c4d0438a7e4d05d0fa49410256169e2e54954154e3253b489fc733b581dcd"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-c0-w1800-20261216-30",
+      "policy_version": "C0",
+      "retention": "control",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-c0-w1800-20261216-30",
+      "terminal_state": "failed",
+      "spec_digest": "1494779ddafbd817486f3ecb03e4142c10825b489b90a9adffa969c9119b0a69",
+      "frozen_experiment_sha256": "1b657755b317551415bdfd93189b919e47102877b13acf55206ac809a99afcd4",
+      "run_state_sha256": "413b9bbd01b16ea0fa8c248ec1ad1d43c9abb6b96e57e568c3dd2fa2a687f25c",
+      "summary_sha256": "de0119b7bb570b3bbd2b3fb20abfd3d25de502bb5dc0ee310b14e45e48b81be9",
+      "window_seconds": 1800,
+      "window_status": "complete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "not_applicable_control_or_profile",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "c0",
+        "mpam_background_ways": 14,
+        "mpam_occupancy_interval_seconds": 0.0,
+        "mpam_defer_seconds": 0.0,
+        "mpam_min_recent_calls": 0,
+        "mpam_mask_priorities": {},
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "mpam_tool_masks": {},
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 515,
+          "failed_sessions": 765,
+          "failure": "764 session futures unfinished",
+          "infrastructure_failure": null,
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": {
+        "counts": {
+          "session_dispatched": 1280,
+          "pair_ready": 896,
+          "tool_admitted": 44909,
+          "tool_completed": 44727,
+          "session_complete": 518,
+          "harmful_replay_tool_divergence": 291,
+          "session_failed": 1
+        },
+        "tools_s": 24.848333333333333,
+        "ok_s": 22.24277777777778,
+        "window": 1800,
+        "full_window": true,
+        "source": "/data/clawbox-mpam-20261214-01/resume02/evidence/point-30.meta.json"
+      },
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "55ebd2c452a4f6cc78b1197d6186ffc0e6f23366d8d5807fa930a697b5a4fb00",
+        "source_spec_digest": "1494779ddafbd817486f3ecb03e4142c10825b489b90a9adffa969c9119b0a69",
+        "sha256": "58bfe6341e746f0b22ad70a44855ff4b932f5b39510a32421a106e3bd89d5c6b"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-c0-w1800-20261216-34",
+      "policy_version": "C0",
+      "retention": "control",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-c0-w1800-20261216-34",
+      "terminal_state": "failed",
+      "spec_digest": "1494779ddafbd817486f3ecb03e4142c10825b489b90a9adffa969c9119b0a69",
+      "frozen_experiment_sha256": "1b657755b317551415bdfd93189b919e47102877b13acf55206ac809a99afcd4",
+      "run_state_sha256": "0408256800d4e6769417dca9c4569f54274a772733a2cde8165d542c1bdb8342",
+      "summary_sha256": "a4a233450880a868f1e617925ae12f9984790558a088ffd25ed3e272376b68db",
+      "window_seconds": 1800,
+      "window_status": "complete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "not_applicable_control_or_profile",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "c0",
+        "mpam_background_ways": 14,
+        "mpam_occupancy_interval_seconds": 0.0,
+        "mpam_defer_seconds": 0.0,
+        "mpam_min_recent_calls": 0,
+        "mpam_mask_priorities": {},
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "mpam_tool_masks": {},
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 489,
+          "failed_sessions": 791,
+          "failure": "791 session futures unfinished",
+          "infrastructure_failure": null,
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": {
+        "counts": {
+          "session_dispatched": 1280,
+          "pair_ready": 840,
+          "tool_admitted": 42109,
+          "tool_completed": 41917,
+          "session_complete": 490,
+          "harmful_replay_tool_divergence": 277
+        },
+        "tools_s": 23.287222222222223,
+        "ok_s": 20.842222222222222,
+        "window": 1800,
+        "full_window": true,
+        "source": "/data/clawbox-mpam-20261214-01/resume02/evidence/point-34.meta.json"
+      },
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "55ebd2c452a4f6cc78b1197d6186ffc0e6f23366d8d5807fa930a697b5a4fb00",
+        "source_spec_digest": "1494779ddafbd817486f3ecb03e4142c10825b489b90a9adffa969c9119b0a69",
+        "sha256": "24389dbf255518442a92c983abe5017336847509b456140f9763712809353d33"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-c0-w900-20261214-04",
+      "policy_version": "C0-early",
+      "retention": "control",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-c0-w900-20261214-04",
+      "terminal_state": "failed",
+      "spec_digest": "02f0b45f64a94c76c7a57b4309a0cc2a7671531c8e3c2bd0349f1352f0e30886",
+      "frozen_experiment_sha256": "5b0d0e025ce737b90e9ac7c2108c680ccf094777dc08ecbd4033962a643faa00",
+      "run_state_sha256": "67740a5d1d0f46719d0e2bb253417061edeed6b800498bc8ec400f3aaeffdb88",
+      "summary_sha256": "2566cd14503f44a875f4a3720d913b55d4528847d9723203a4404b9cab1d61cc",
+      "window_seconds": 900,
+      "window_status": "complete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "not_applicable_control_or_profile",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "c0",
+        "mpam_background_ways": 14,
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 200,
+          "failed_sessions": 1080,
+          "failure": "1080 session futures unfinished",
+          "infrastructure_failure": "pressure controller failed",
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": {
+        "all_calls": 24573,
+        "all_calls_per_second": 27.303333333333335,
+        "source": ".artifacts/mpam-20261214-01/study12/RESULTS.md"
+      },
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "271f0cfa5b65d63803a4c9f7219c0e2bca6c7f515adcb6763a1aee3289d81da9",
+        "source_spec_digest": "02f0b45f64a94c76c7a57b4309a0cc2a7671531c8e3c2bd0349f1352f0e30886",
+        "sha256": "189254bafb90724795efde1d529354d21592b16986fa5cc0105156906f4fd056"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-c0-whole-20261215-21",
+      "policy_version": "C0",
+      "retention": "control",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-c0-whole-20261215-21",
+      "terminal_state": "cancelled",
+      "spec_digest": "e37d7c860673f49bc7eaacac36f4e3a0e9e1c65fea874938a39d80b24d59f1af",
+      "frozen_experiment_sha256": "b20ed8286f4c5ce8943f9f88a7f050c0769406afc0a639330e5c95a1e01bb995",
+      "run_state_sha256": "615a82091c18d10370ab51ef96c523f5152c9b5a1bd06cedf15caba3fd826289",
+      "summary_sha256": null,
+      "window_seconds": 1800,
+      "window_status": "complete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "not_applicable_control_or_profile",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "c0",
+        "mpam_background_ways": 14,
+        "mpam_occupancy_interval_seconds": 0.0,
+        "mpam_defer_seconds": 0.0,
+        "mpam_min_recent_calls": 0,
+        "mpam_mask_priorities": {},
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "mpam_tool_masks": {},
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [],
+      "window_metrics": {
+        "counts": {
+          "session_dispatched": 1280,
+          "pair_ready": 862,
+          "tool_admitted": 43064,
+          "tool_completed": 42852,
+          "session_complete": 504,
+          "harmful_replay_tool_divergence": 282
+        },
+        "tools_s": 23.80666666666667,
+        "ok_s": 21.296666666666667,
+        "window": 1800,
+        "full_window": true,
+        "source": "/data/clawbox-mpam-20261214-01/resume02/evidence/point-21.meta.json"
+      },
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "56de69b3c7dc954aa27abca56d4f86bdc92e74813d3202333607f13f560cfa61",
+        "source_spec_digest": "e37d7c860673f49bc7eaacac36f4e3a0e9e1c65fea874938a39d80b24d59f1af",
+        "sha256": "22495f5574b06c61c979b42353ed0a7f5c61644c76a8ce6ff2529ec8548557b6"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-c0sched39-w1800-20261216-40",
+      "policy_version": "C0-with-scheduler-observation",
+      "retention": "selected_policy_source",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-c0sched39-w1800-20261216-40",
+      "terminal_state": "failed",
+      "spec_digest": "7a274e8a41e6bdf6e35af4c5b26ac0806d7de9378f0bc92fb23d2d0f10f4301e",
+      "frozen_experiment_sha256": "b0a8a3c76afc696ce12533cfd4af1bf2aa4a93aae01c26376b003bf080420e00",
+      "run_state_sha256": "d55a6a82c13500060f3beaea5a908cf0f5d8909ea1fadfb6e4f94e1b9edf1200",
+      "summary_sha256": "015290007b4a6d74b05b52349a977678030d24745bb77741027fac82f317c584",
+      "window_seconds": 1800,
+      "window_status": "complete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "not_applicable_control_or_profile",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "c0",
+        "mpam_background_ways": 14,
+        "mpam_occupancy_interval_seconds": 0.0,
+        "mpam_defer_seconds": 0.0,
+        "mpam_min_recent_calls": 0,
+        "mpam_mask_priorities": {},
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "mpam_tool_masks": {},
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": true,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 507,
+          "failed_sessions": 773,
+          "failure": "773 session futures unfinished",
+          "infrastructure_failure": null,
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": {
+        "counts": {
+          "session_dispatched": 1280,
+          "pair_ready": 859,
+          "tool_admitted": 43703,
+          "tool_completed": 43492,
+          "session_complete": 509,
+          "harmful_replay_tool_divergence": 283
+        },
+        "tools_s": 24.162222222222223,
+        "ok_s": 21.63277777777778,
+        "window": 1800,
+        "full_window": true,
+        "source": "/data/clawbox-mpam-20261214-01/resume02/evidence/point-40.meta.json"
+      },
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "9b65b89eab63a4031465bd7317c91b112ed5d3ab002606bb283f26a6beac30b8",
+        "source_spec_digest": "7a274e8a41e6bdf6e35af4c5b26ac0806d7de9378f0bc92fb23d2d0f10f4301e",
+        "sha256": "be1d88c39a1c0ac961003261d8753176c76c7b733124152cf8189d639ee92477"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-c2-w1800-20261215-26",
+      "policy_version": "C2-original",
+      "retention": "selected_policy_source",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-c2-w1800-20261215-26",
+      "terminal_state": "failed",
+      "spec_digest": "990489033076a5711c2b5014f3756714c9cbf8c4fdf4c55085e11c8945fab49d",
+      "frozen_experiment_sha256": "107fed3627f68af8177559371cb29a5f7048de064848fb35ffa935b09a3f886a",
+      "run_state_sha256": "a0891d34307e0f1ae27db6e3e428f619e57a8cda6ae30fca116efff504bcc759",
+      "summary_sha256": "8a06a90eb1004fea95f9820adb49e76430ebcf4580d2323e80ed3ba481b08686",
+      "window_seconds": 1800,
+      "window_status": "complete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "no_verified_joint_gain",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "c2",
+        "mpam_background_ways": 14,
+        "mpam_occupancy_interval_seconds": 0.0,
+        "mpam_defer_seconds": 0.0,
+        "mpam_min_recent_calls": 0,
+        "mpam_mask_priorities": {},
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "mpam_tool_masks": {},
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 482,
+          "failed_sessions": 798,
+          "failure": "798 session futures unfinished",
+          "infrastructure_failure": null,
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": {
+        "counts": {
+          "session_dispatched": 1280,
+          "pair_ready": 822,
+          "tool_call_cpu_placement": 45882,
+          "tool_admitted": 41866,
+          "tool_completed": 41673,
+          "session_complete": 485,
+          "harmful_replay_tool_divergence": 273
+        },
+        "tools_s": 23.151666666666667,
+        "ok_s": 20.72277777777778,
+        "window": 1800,
+        "full_window": true,
+        "source": "/data/clawbox-mpam-20261214-01/resume02/evidence/point-26.meta.json"
+      },
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "de6b705da7e35edf31b9401029a33b534ade9637b5b1ecaba230d67a9e894128",
+        "source_spec_digest": "990489033076a5711c2b5014f3756714c9cbf8c4fdf4c55085e11c8945fab49d",
+        "sha256": "6930fd621bf0ab2e8fe625d9640318dd10ae1048aa5a3c023422e8993b9dc511"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-c2-w900-20261214-04",
+      "policy_version": "C2-early",
+      "retention": "historical_comparison",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-c2-w900-20261214-04",
+      "terminal_state": "failed",
+      "spec_digest": "13984cedb0011a3f54ee0070027d3d090720e0774bb9ab9637f746957889036e",
+      "frozen_experiment_sha256": "9b97b74c78ac1c0c292f6834caba1e2f69496540bcc95072075ed61703d48ede",
+      "run_state_sha256": "f58a3dd72d3d2c442612ec235fa99f4a31e54b7f5c69398ef2c86f2ca467b914",
+      "summary_sha256": "2f6ef7bf16e0105a3aa6f6cbf35b3847fb8b04b42236ec883152117f05df987d",
+      "window_seconds": 900,
+      "window_status": "complete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "no_verified_joint_gain",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "c2",
+        "mpam_background_ways": 14,
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 206,
+          "failed_sessions": 1074,
+          "failure": "1074 session futures unfinished",
+          "infrastructure_failure": null,
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": {
+        "all_calls": 23752,
+        "all_calls_per_second": 26.391111111111112,
+        "source": ".artifacts/mpam-20261214-01/study12/RESULTS.md"
+      },
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "66c2f7770cf79dbf254866bc2b7c185fdd9ac9573b2179cff57dfd699ff058cd",
+        "source_spec_digest": "13984cedb0011a3f54ee0070027d3d090720e0774bb9ab9637f746957889036e",
+        "sha256": "627caac8434eee799562508be302c808146833c762b1b7a7f7262ecb5cf15002"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-classes-w900-20261215-08",
+      "policy_version": "MPAM-tool-classes",
+      "retention": "archived_variant",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-classes-w900-20261215-08",
+      "terminal_state": "failed",
+      "spec_digest": "5460951aa66f088f52c5cfd48a464dcd6e421f15ef78c79e2e142665f06b9063",
+      "frozen_experiment_sha256": "bb20b23b585cdf105064e575076c4c668294929adcce15248b8e12363714c78f",
+      "run_state_sha256": "d851e6c4de3ac6fc25bccd289dc9d886f4d388242cb8e49c89ffb76503486cc3",
+      "summary_sha256": "bf59ef8c8b33ffddc1140fd00425300e82950735929420b599e6b62b4e493baa",
+      "window_seconds": 900,
+      "window_status": "complete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "no_verified_joint_gain",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "mpam",
+        "mpam_background_ways": 14,
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "mpam_tool_masks": {
+          "pytest": 268435200,
+          "py.test": 268435200,
+          "unittest": 268435200,
+          "apt-get": 262143,
+          "pip3": 262143,
+          "pip": 262143
+        },
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 223,
+          "failed_sessions": 1057,
+          "failure": "1057 session futures unfinished",
+          "infrastructure_failure": null,
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": {
+        "all_calls": 24496,
+        "all_calls_per_second": 27.217777777777776,
+        "source": ".artifacts/mpam-20261214-01/study12/RESULTS.md"
+      },
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "4b1f42850c4964d3f8e29afc44dd69b95d9e09632e066e344f76c8437eeb33d0",
+        "source_spec_digest": "5460951aa66f088f52c5cfd48a464dcd6e421f15ef78c79e2e142665f06b9063",
+        "sha256": "c018256762148dc7e0a91d80cecff15eaae5b48bf50c9f0ae61f9268b6438431"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-curve-w900-20261215-13",
+      "policy_version": "MPAM-capacity-crossover",
+      "retention": "mechanism_profile",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-curve-w900-20261215-13",
+      "terminal_state": "failed",
+      "spec_digest": "0dd8d2210b0f1a8d9837e19f27da1fbced81db437ae485a0bedf7fc20d46662a",
+      "frozen_experiment_sha256": "b6c03fe738ee8f7962dddbf1e2797180de0d2585864ca4cd8f53d3bc3919543b",
+      "run_state_sha256": "d82f5671625f097b4b93d2eb175908c9bd95c8d6a4ff202e61233b2ee90d3026",
+      "summary_sha256": "f3819f8a82a772e7fe5a615c5d7cb6c2b9037f7ce99f345d02af534640a9abaa",
+      "window_seconds": 900,
+      "window_status": "profile_only",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "not_applicable_control_or_profile",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "b",
+        "mpam_background_ways": 14,
+        "mpam_occupancy_interval_seconds": 5.0,
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "mpam_tool_masks": {
+          "apt-get": [
+            15,
+            4095,
+            268435455
+          ],
+          "pip3": [
+            15,
+            4095,
+            268435455
+          ],
+          "pip": [
+            15,
+            4095,
+            268435455
+          ],
+          "pytest": [
+            15,
+            4095,
+            268435455
+          ],
+          "py.test": [
+            15,
+            4095,
+            268435455
+          ],
+          "unittest": [
+            15,
+            4095,
+            268435455
+          ],
+          "python": [
+            15,
+            4095,
+            268435455
+          ],
+          "python3": [
+            15,
+            4095,
+            268435455
+          ],
+          "find": [
+            15,
+            4095,
+            268435455
+          ],
+          "git": [
+            15,
+            4095,
+            268435455
+          ]
+        },
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 185,
+          "failed_sessions": 1095,
+          "failure": "1095 session futures unfinished",
+          "infrastructure_failure": "pressure controller failed",
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": null,
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "6d0fa83c843d1ff9bed71799bd06ab6b9e026289d06c737071b619f000dfa42a",
+        "source_spec_digest": "0dd8d2210b0f1a8d9837e19f27da1fbced81db437ae485a0bedf7fc20d46662a",
+        "sha256": "fb6edfd47feb5a1767a636ee735bce43137f093ce82945d506c67f215f9d79e2"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-history-w1800-20261215-25",
+      "policy_version": "MPAM-H70",
+      "retention": "archived_variant",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-history-w1800-20261215-25",
+      "terminal_state": "failed",
+      "spec_digest": "c105d80f5043d2990e6b310b5b06cb73fd2fae0b17c478baaf8b91e2e0672b3b",
+      "frozen_experiment_sha256": "db2670bece36510862edc69b985620ed1eda4044c97f4f314fa335435cab4851",
+      "run_state_sha256": "c44b785e0d04a3bb0958c32c54f71d62de53120462c905744606f942bb04d729",
+      "summary_sha256": "be75892b31cce5027585908b9ac315abee56735d5e4d1bf24fe6ba429b990f50",
+      "window_seconds": 1800,
+      "window_status": "complete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "no_verified_joint_gain",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "mpam",
+        "mpam_background_ways": 14,
+        "mpam_occupancy_interval_seconds": 30.0,
+        "mpam_defer_seconds": 0.0,
+        "mpam_min_recent_calls": 0,
+        "mpam_mask_priorities": {
+          "268435455": 3
+        },
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "mpam_tool_masks": {
+          "sha256:000ae7764b301c3a981df7a59dfdad3fff7dcba315c243dbc3040bb14d2f7219": 15,
+          "sha256:0b774af55ca834d381c98747569880e62893724272fc7a5e749be01b2f19294e": 268435455,
+          "sha256:0ed5c04e7afd69896353ce14a43a16df725bc4f2115ca0d41e0d9a2972f7b275": 268435455,
+          "sha256:109e444ecc56adaf422cee908799275671117ed8d955a089802177274c24011d": 15,
+          "sha256:14f834bdaad489916417f66de1bb585c29654583171e9f3a57b0f7e736c1628b": 15,
+          "sha256:16d72a0bc9608861886923c81a6a2fd3005d8fde823017b91661cd78b0e57cee": 15,
+          "sha256:1950d3da62cae7aac5e095409dfcba35deb84210b19cc7b9746af3e6b6bf1647": 268435455,
+          "sha256:1c697dabd12218c4370d865b0f335e73357d2c9dd277f80d2398b21428047b11": 268435455,
+          "sha256:1fc9b5d89c835293cd965ce75d77a607d00929025b99a74ee0b6ea0a616a4923": 15,
+          "sha256:224f99acbe559ef438f3513ac59ef5e7a46f9127e66874c2d311ba329bb3b799": 15,
+          "sha256:22e6ca3bb7f2a1bbd061f1ca0a8318f4cd350206ab53963f5229e0c1971fbbe2": 15,
+          "sha256:2c6c3f7774663f515bc531040e5c812f6cfe1c26b09c7be4eda1befe88d92519": 268435455,
+          "sha256:2d727e1d230a7d6e78ccc16095f5012a09dcfec53c63d8df221e30ced83a6ad0": 15,
+          "sha256:3069535a95e545a2361cca7e4e410ae2bc35f2d5ac15ae0b038694af9fd404ff": 268435455,
+          "sha256:31e51e7c700445f5d7afa9ebef49d09ffcaefa03780c8ad126e0d2d9f79a8f0e": 268435455,
+          "sha256:347ffb4b96458c6e4d875f957dd8d9c8ce113a1aa707c98b9af8f4274e8e51d3": 15,
+          "sha256:34fb7ccab3479f51359896ce876526402202c33fbfc5aa3190ece573f1c4abf2": 15,
+          "sha256:3d9fbe26a43e44214535934b67b8601e15a573d0e3ba645a341a08393182eead": 15,
+          "sha256:3e634dfd3953bd0fac29a087328c256f532836f6a2390361252eb772a9c044fc": 15,
+          "sha256:451cc2468f2729a0467ddac1555ddfc1fb1bdfebf2ffbd77bc813ee02b48989c": 15,
+          "sha256:4d3a3132cfb2464493ff71a02f631bbecc82959e6843e3a22843ed306595659f": 268435455,
+          "sha256:4ea286fcea76c93f1606eea2064808b7ae8ab02ded08eca5169e61076b9dfdc2": 15,
+          "sha256:52976b63cb943cb8a4fee0330e8acc3ed423d0ed772f181cda9e322b428cc44f": 15,
+          "sha256:558c5856efb43ec975f8b216494fd49d5fb32fbec68a6e33a3fcc280e9401d24": 268435455,
+          "sha256:57548f7b386d500f7a12d768ec14c27600248203f5050aacb82b011132d9e113": 15,
+          "sha256:58c77e3ac8475a1c41a0e01ddba4fe8d11ff41d0c44232494792f3d7b47afb01": 15,
+          "sha256:6367852eb6e3fbc44da1403e17e5e10f27775686a52fd8692afb9a4a1a8bf0b6": 15,
+          "sha256:66139a471599e7d5eaf0788ee05d00aafce4661370dc92a86c9ccb2d1bfb8be2": 268435455,
+          "sha256:6807e572f3765ce407f05be4cd45979a6af67b0f335a7306fb58b2a007ef3c39": 15,
+          "sha256:6abfa35ada3577abeb1f2eca4986cd845d67798b30663a34591f9f4cc53a13cc": 15,
+          "sha256:6b7acaa686b2ab735796a7dd54da0bc0e3cd46e02439e9c6d6ec3c25e42af1a5": 268435455,
+          "sha256:6c59b53fb32b25a7596570f37bb0f3008be5ec1e8bd92e59886ebbf72c13a0ea": 15,
+          "sha256:6f3ff58afbdcc6910842c9259b9f236a38cdcbed8731585ac99e99a7ebc38250": 268435455,
+          "sha256:75b8387bf28e2651a037d6f3a13db156c085c3b1572de9e28e77946949227c9e": 15,
+          "sha256:7892b5a196142a89742c4f76155696fc3616178382ce1e7a4e3059d65463c24b": 15,
+          "sha256:7893992344770d8476585bec9c497a96d70f3648dddd2d20c75fc51ea82e0cff": 15,
+          "sha256:7d7462e909c76489df8bed56961e4a104a4f0fd0bf29c956ea2e9f94e90337b9": 268435455,
+          "sha256:8150b164ebb15abfda2b9832d7667446e465aabe9fbf88d22eac75e97c5a932c": 268435455,
+          "sha256:87da654cdde143c8c42caf90ac0752d86698b9d34e0a5bd91664a5654d3a0448": 15,
+          "sha256:8d167592c3d5ba72611f25b09ad94db2bf5532d2619f59841eef37a0fe6b6528": 15,
+          "sha256:8f4e35ab4939fa7c0693d4ffbe6ccb1d36dafc5b0bf7296c050ba4723e8daa94": 15,
+          "sha256:978b79e9e512e79e42a119010b7fe09d8beddef864eb715a56381b9f8e63e3e0": 15,
+          "sha256:985c202addf156ee406fd29e65776099b17a60ecb83815f174380213de51a536": 268435455,
+          "sha256:996c0bb3073e3eb68a2d1f77dca035ebbdfd888fd7200265b2e8536a6b62686e": 268435455,
+          "sha256:9b1a9bb4fff925243ec68f72e5b915b3cab8128d1c121db263e584a310918f59": 15,
+          "sha256:9d39305c5d81a6fab061c76c5219255ebc9ba4dc67515b8e4dc610afdd8e2e56": 268435455,
+          "sha256:9ed84d09e405a71432e50577619aba5379f9ba1039c874587029bb969e8d1d92": 15,
+          "sha256:a1b6b99c2a391b9f5231cdcc0795115f862a9a48940853695f681a4269358049": 268435455,
+          "sha256:a73fe9097a080d7ec1e831441a2d3587fad0838493657ff8c6f65a2caaf51dbc": 15,
+          "sha256:a77ac0e4e29910a4558bd4ad93bc83bc179ff0c97fade8a9ee27efe36b265ed8": 268435455,
+          "sha256:ac0ad829ab1a4111309df8cdda86bf8637e3739e0b56f3e46b638f329e7fc5e3": 268435455,
+          "sha256:ad2cb34feaec2cd6ccf6561ac29722987d8feb57c517bec7e6041a8eae164eeb": 15,
+          "sha256:bbd4742ed7a2e10ba23dacc472c83c671c12816f8416b092008e98641de635d9": 268435455,
+          "sha256:bfd41ed44586ff84eb4fb094fcbd25951f16f5d365ddedd3fab01be7d3f733fa": 15,
+          "sha256:c11d420a453ffb24c0762b36413ace2eeea4b46498588250dad93d5d00db09cd": 15,
+          "sha256:cc7be3fa0fb80b8cb670517f1a6323784fca08da965c60a7ecfc84a17c1e6cae": 15,
+          "sha256:d074fcd65527eebf1d09c3e73e0b24e8180c0d030f5d9c4b18fbdc9f110cf784": 268435455,
+          "sha256:d941f9b64531107b2929713e4ffbbc4f7c686933851af7c01dcc7508e5941c29": 15,
+          "sha256:db149f322bbb67d82ff9b8b9b45766050886e7ec5c99dc66744cb91ba9485e34": 268435455,
+          "sha256:e6f1f8b9a765e89c674477005c5df34152b3c8ce895d1d74ec7f3a0293f0616e": 268435455,
+          "sha256:ec57490fcaa46f26995778c116e0ddef42c45ef0f26546e38181eb701222defd": 15,
+          "sha256:eede167f019ebb0c75750cedca949bf4526b79cf102a7f763ddf9464fd80c0c0": 268435455,
+          "sha256:f14610de5e6664a28ed799f23f02f5f02aec6372635a30e39fb7e8dae1ced7b2": 15,
+          "sha256:f2555504e9fa31e9d10e49815846332d41e327b97287c0cc04085578b7e5e727": 268435455,
+          "sha256:f30c8a1060b38371b1006119bf479685056b3a7c98804719553f298fddf64fa9": 15,
+          "sha256:f7e0550d009acb85b43c97d7240dccdb74fdb2cfeee47bc56d3bd947795b5249": 268435455,
+          "sha256:fa879cd73528cb8403ecbf3b7c4f0a9395d694e2731a33527bc0ab5dc4e56f5b": 268435455,
+          "sha256:fe01c942cf65b28a1f1fc663997727eec7c71bd9ff03c372c78ac8d25d73c571": 268435455,
+          "sha256:feeff60031c077e9fac91521c9bf6f29c2c9e1c678ffdad3634e94e525269210": 15,
+          "sha256:ff0e738c66595edb63fd04b3757dc095d1e3f8404cee5de966862b22505b6d7c": 15
+        },
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 500,
+          "failed_sessions": 780,
+          "failure": "session cleanup incomplete for 8296132262dc30f2b6c3894a-0175: Runtime sandbox: RuntimeError: shared reservation retained: VM 751232da584542de8bff101cc1d46dd4 still has processes or shared pages; reclaim its cgroup and retry cleanup",
+          "infrastructure_failure": "session cleanup incomplete for 8296132262dc30f2b6c3894a-0175: Runtime sandbox: RuntimeError: shared reservation retained: VM 751232da584542de8bff101cc1d46dd4 still has processes or shared pages; reclaim its cgroup and retry cleanup",
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": {
+        "counts": {
+          "session_dispatched": 1280,
+          "mpam_placement": 19812,
+          "pair_ready": 813,
+          "tool_admitted": 42448,
+          "tool_completed": 42268,
+          "session_complete": 502,
+          "harmful_replay_tool_divergence": 276,
+          "session_failed": 1,
+          "measurement_window_closed": 1
+        },
+        "tools_s": 23.482222222222223,
+        "ok_s": 21.023333333333333,
+        "window": 1800,
+        "full_window": true,
+        "source": "/data/clawbox-mpam-20261214-01/resume02/evidence/point-25.meta.json"
+      },
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "23c1ebc7549f5c0784542c9448d0bce263ea7ec0a4ce31de67eaffe0650e597f",
+        "source_spec_digest": "c105d80f5043d2990e6b310b5b06cb73fd2fae0b17c478baaf8b91e2e0672b3b",
+        "sha256": "73794b0b40c52c820daca3dcc1412790cbc81c5da50d6db57ca036ce77e95690"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-mpam-w900-20261214-03",
+      "policy_version": "MPAM-background14",
+      "retention": "archived_variant",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-mpam-w900-20261214-03",
+      "terminal_state": "failed",
+      "spec_digest": "9451cb1ff576c3cabd2344c7b9182f5974bcd75147a41f67960f0930b00a4957",
+      "frozen_experiment_sha256": "210f1e44418c956eeca9f37809aa73e320c8dd9ea4077eeba8df5bba4b1a77ac",
+      "run_state_sha256": "9b1607665074427000ee5e4574a4aa2205f4068294af060e86c8cb84345d257a",
+      "summary_sha256": "661fbb7b0f7e8a1882a806666e47cdb84f108849f46cc77b78235f7134d235de",
+      "window_seconds": 900,
+      "window_status": "complete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "no_verified_joint_gain",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "mpam",
+        "mpam_background_ways": 14,
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 219,
+          "failed_sessions": 1061,
+          "failure": "1061 session futures unfinished",
+          "infrastructure_failure": null,
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": {
+        "all_calls": 22750,
+        "all_calls_per_second": 25.27777777777778,
+        "source": ".artifacts/mpam-20261214-01/study12/RESULTS.md"
+      },
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "c118c15d98b98f54352a530ac6dac1be4090fcb34e51de9db0c2174c4f638641",
+        "source_spec_digest": "9451cb1ff576c3cabd2344c7b9182f5974bcd75147a41f67960f0930b00a4957",
+        "sha256": "ce5044b2bedbb9696e0dd189d9bd6389cde2519a2855af0be00fd48d674fab93"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-mpam-w900-20261215-05",
+      "policy_version": "MPAM-background14-repeat",
+      "retention": "archived_variant",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-mpam-w900-20261215-05",
+      "terminal_state": "failed",
+      "spec_digest": "9451cb1ff576c3cabd2344c7b9182f5974bcd75147a41f67960f0930b00a4957",
+      "frozen_experiment_sha256": "210f1e44418c956eeca9f37809aa73e320c8dd9ea4077eeba8df5bba4b1a77ac",
+      "run_state_sha256": "d215debc64192f466c1e83e077b383a44596c265370a4afd462537839abe97f3",
+      "summary_sha256": "3ab3b3fbec0523def3a49996403483d255c2c0a3d94cfae8aa3d37d073e3d404",
+      "window_seconds": 900,
+      "window_status": "complete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "no_verified_joint_gain",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "mpam",
+        "mpam_background_ways": 14,
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 182,
+          "failed_sessions": 1098,
+          "failure": "1098 session futures unfinished",
+          "infrastructure_failure": null,
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": {
+        "all_calls": 24088,
+        "all_calls_per_second": 26.764444444444443,
+        "source": ".artifacts/mpam-20261214-01/study12/RESULTS.md"
+      },
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "c118c15d98b98f54352a530ac6dac1be4090fcb34e51de9db0c2174c4f638641",
+        "source_spec_digest": "9451cb1ff576c3cabd2344c7b9182f5974bcd75147a41f67960f0930b00a4957",
+        "sha256": "ce5044b2bedbb9696e0dd189d9bd6389cde2519a2855af0be00fd48d674fab93"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-mpam21-w900-20261215-06",
+      "policy_version": "MPAM-background21",
+      "retention": "archived_variant",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-mpam21-w900-20261215-06",
+      "terminal_state": "failed",
+      "spec_digest": "10dd07c5a5cb4f10b261a3cd0647020f62b215ad2ee6a02e1e84b2d4adaffbe0",
+      "frozen_experiment_sha256": "d6a0a61ea1b83db3dd0b7e43359b50fb440f3145c35ebc1a08003514aec97a4f",
+      "run_state_sha256": "ab7c79a82e5466727cc68465a0350ba83d1ccf587d47c279ead674d9df9682c8",
+      "summary_sha256": "e7212b06020a162358738488fcb309a1ba64c7dc751a342b277e8bd65f94f5e4",
+      "window_seconds": 900,
+      "window_status": "complete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "no_verified_joint_gain",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "mpam",
+        "mpam_background_ways": 21,
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 224,
+          "failed_sessions": 1056,
+          "failure": "1056 session futures unfinished",
+          "infrastructure_failure": null,
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": {
+        "all_calls": 23785,
+        "all_calls_per_second": 26.427777777777777,
+        "source": ".artifacts/mpam-20261214-01/study12/RESULTS.md"
+      },
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "134eb95a7813c416a3f113552910e2ca2732fa9945f28024cde87c977258deb2",
+        "source_spec_digest": "10dd07c5a5cb4f10b261a3cd0647020f62b215ad2ee6a02e1e84b2d4adaffbe0",
+        "sha256": "d86dfcf980249df2adb92981ce2266ed741ab3b9bfeef64b04c0013e1919d1c5"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-mpam24-w1800-20261216-32",
+      "policy_version": "MPAM24-priority3",
+      "retention": "incomplete",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-mpam24-w1800-20261216-32",
+      "terminal_state": "failed",
+      "spec_digest": "1487ff8046e9cf13a83be49949f3abdd4e17a3b78ca024beda9d673715bbac98",
+      "frozen_experiment_sha256": "99176f0c8e743422959b0a5a1a17810f6a56c82c9acc8e2709eb6a40a17589f3",
+      "run_state_sha256": "da0d9dff2a36268f9c9182e58732899e35a1158e99f7dff261f8c963b067dd61",
+      "summary_sha256": "9d90a082742c40f2ece0ba81754e995875c32397054f3277db4be0b86845bad3",
+      "window_seconds": 1800,
+      "window_status": "incomplete",
+      "observed_seconds_if_incomplete": 1709.9312528510054,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "no_verified_joint_gain",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "mpam",
+        "mpam_background_ways": 14,
+        "mpam_occupancy_interval_seconds": 30.0,
+        "mpam_defer_seconds": 1.0,
+        "mpam_min_recent_calls": 0,
+        "mpam_mask_priorities": {
+          "268435455": 3,
+          "16777215": 0,
+          "255": 0
+        },
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "mpam_tool_masks": {
+          "*": 16777215,
+          "apt-get": 268435455,
+          "pip3": 268435455,
+          "pytest": 268435455,
+          "py.test": 268435455,
+          "sha256:0b774af55ca834d381c98747569880e62893724272fc7a5e749be01b2f19294e": 268435455,
+          "sha256:1950d3da62cae7aac5e095409dfcba35deb84210b19cc7b9746af3e6b6bf1647": 268435455,
+          "sha256:2d727e1d230a7d6e78ccc16095f5012a09dcfec53c63d8df221e30ced83a6ad0": 255,
+          "sha256:3069535a95e545a2361cca7e4e410ae2bc35f2d5ac15ae0b038694af9fd404ff": 268435455,
+          "sha256:87da654cdde143c8c42caf90ac0752d86698b9d34e0a5bd91664a5654d3a0448": 255,
+          "sha256:985c202addf156ee406fd29e65776099b17a60ecb83815f174380213de51a536": 268435455,
+          "sha256:9ed84d09e405a71432e50577619aba5379f9ba1039c874587029bb969e8d1d92": 255,
+          "sha256:ad2cb34feaec2cd6ccf6561ac29722987d8feb57c517bec7e6041a8eae164eeb": 255,
+          "sha256:e6f1f8b9a765e89c674477005c5df34152b3c8ce895d1d74ec7f3a0293f0616e": 268435455,
+          "sha256:f2555504e9fa31e9d10e49815846332d41e327b97287c0cc04085578b7e5e727": 268435455,
+          "sha256:f7e0550d009acb85b43c97d7240dccdb74fdb2cfeee47bc56d3bd947795b5249": 268435455
+        },
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 466,
+          "failed_sessions": 814,
+          "failure": "session cleanup incomplete for 99ac3de85e1fb260661b0a1d-0275: Tool sandbox: RuntimeError: shared reservation retained: VM 575ffd71f607487992797514fbb32323 still has processes or shared pages; reclaim its cgroup and retry cleanup",
+          "infrastructure_failure": "session cleanup incomplete for 99ac3de85e1fb260661b0a1d-0275: Tool sandbox: RuntimeError: shared reservation retained: VM 575ffd71f607487992797514fbb32323 still has processes or shared pages; reclaim its cgroup and retry cleanup",
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": null,
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "0fe2502e07a47b61f002db42eaa413fb798fb2e54a2d6aba18e2d5bcb9090e80",
+        "source_spec_digest": "1487ff8046e9cf13a83be49949f3abdd4e17a3b78ca024beda9d673715bbac98",
+        "sha256": "f589ff8cf915956118f18d13510fffb371f93588c05f4181ece4a0f1f17a3c41"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-mpam24equal-w1800-20261216-33",
+      "policy_version": "MPAM24-equal-priority",
+      "retention": "selected_policy_prior_evaluation",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-mpam24equal-w1800-20261216-33",
+      "terminal_state": "failed",
+      "spec_digest": "cad9040dd864da356e524fc5c5cd0e0fa9f9e5740296502c592d57b6a3d2021a",
+      "frozen_experiment_sha256": "2992f1dcbd74cf2e0ef8f9937ceda1faa4d9f017837445a2ed17d3f02f08eb49",
+      "run_state_sha256": "cfa9944e67fd2ef52a54229fa9d192d94d79e722d39822339cff3f74bffad19f",
+      "summary_sha256": "06a1998f9caa5f7499ab848517d3343bab2b7b771b92d8b82bf9aa97b168018c",
+      "window_seconds": 1800,
+      "window_status": "complete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "no_verified_joint_gain",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "mpam",
+        "mpam_background_ways": 14,
+        "mpam_occupancy_interval_seconds": 30.0,
+        "mpam_defer_seconds": 1.0,
+        "mpam_min_recent_calls": 0,
+        "mpam_mask_priorities": {
+          "268435455": 0,
+          "16777215": 0,
+          "255": 0
+        },
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "mpam_tool_masks": {
+          "*": 16777215,
+          "apt-get": 268435455,
+          "pip3": 268435455,
+          "pytest": 268435455,
+          "py.test": 268435455,
+          "sha256:0b774af55ca834d381c98747569880e62893724272fc7a5e749be01b2f19294e": 268435455,
+          "sha256:1950d3da62cae7aac5e095409dfcba35deb84210b19cc7b9746af3e6b6bf1647": 268435455,
+          "sha256:2d727e1d230a7d6e78ccc16095f5012a09dcfec53c63d8df221e30ced83a6ad0": 255,
+          "sha256:3069535a95e545a2361cca7e4e410ae2bc35f2d5ac15ae0b038694af9fd404ff": 268435455,
+          "sha256:87da654cdde143c8c42caf90ac0752d86698b9d34e0a5bd91664a5654d3a0448": 255,
+          "sha256:985c202addf156ee406fd29e65776099b17a60ecb83815f174380213de51a536": 268435455,
+          "sha256:9ed84d09e405a71432e50577619aba5379f9ba1039c874587029bb969e8d1d92": 255,
+          "sha256:ad2cb34feaec2cd6ccf6561ac29722987d8feb57c517bec7e6041a8eae164eeb": 255,
+          "sha256:e6f1f8b9a765e89c674477005c5df34152b3c8ce895d1d74ec7f3a0293f0616e": 268435455,
+          "sha256:f2555504e9fa31e9d10e49815846332d41e327b97287c0cc04085578b7e5e727": 268435455,
+          "sha256:f7e0550d009acb85b43c97d7240dccdb74fdb2cfeee47bc56d3bd947795b5249": 268435455
+        },
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 522,
+          "failed_sessions": 758,
+          "failure": "756 session futures unfinished",
+          "infrastructure_failure": null,
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": {
+        "counts": {
+          "session_dispatched": 1280,
+          "mpam_placement": 32013,
+          "pair_ready": 894,
+          "tool_admitted": 44903,
+          "tool_completed": 44712,
+          "session_complete": 530,
+          "harmful_replay_tool_divergence": 314,
+          "session_failed": 2
+        },
+        "tools_s": 24.84,
+        "ok_s": 22.02611111111111,
+        "window": 1800,
+        "full_window": true,
+        "source": "/data/clawbox-mpam-20261214-01/resume02/evidence/point-33.meta.json"
+      },
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "1f8632622dd9081fdfa2ea27fec45b86b0ab8dd99ce4ce2ca6bdb8ba031cda57",
+        "source_spec_digest": "cad9040dd864da356e524fc5c5cd0e0fa9f9e5740296502c592d57b6a3d2021a",
+        "sha256": "b8607f54728f853c14021009ec2c3e5700153a7e466fe59e1b1d5499a8ebcad5"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-mpamsched39-w1800-20261216-41",
+      "policy_version": "MPAM24-equal-priority-with-scheduler-observation",
+      "retention": "selected_policy_source",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-mpamsched39-w1800-20261216-41",
+      "terminal_state": "failed",
+      "spec_digest": "79ff56b9b044f144a1d1c085009c9b57ca7a745cf1994c9c431fc710b37a751d",
+      "frozen_experiment_sha256": "02bb17d8e1c6020e287af80df39c78cf33c4833e8b812f71d2a172ef8c051c17",
+      "run_state_sha256": "e978c18ae77bba9ddaeaf24a72cc9ccca6dfd2c6b37423da1ec4f4fa5aef50b9",
+      "summary_sha256": "eb0971128d7b7c6a88c94e46cc2f20c6805bd6049f2c38ca8b350de4cb41e243",
+      "window_seconds": 1800,
+      "window_status": "complete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "no_verified_joint_gain",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "mpam",
+        "mpam_background_ways": 14,
+        "mpam_occupancy_interval_seconds": 30.0,
+        "mpam_defer_seconds": 1.0,
+        "mpam_min_recent_calls": 0,
+        "mpam_mask_priorities": {
+          "268435455": 0,
+          "16777215": 0,
+          "255": 0
+        },
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "mpam_tool_masks": {
+          "*": 16777215,
+          "apt-get": 268435455,
+          "pip3": 268435455,
+          "pytest": 268435455,
+          "py.test": 268435455,
+          "sha256:0b774af55ca834d381c98747569880e62893724272fc7a5e749be01b2f19294e": 268435455,
+          "sha256:1950d3da62cae7aac5e095409dfcba35deb84210b19cc7b9746af3e6b6bf1647": 268435455,
+          "sha256:2d727e1d230a7d6e78ccc16095f5012a09dcfec53c63d8df221e30ced83a6ad0": 255,
+          "sha256:3069535a95e545a2361cca7e4e410ae2bc35f2d5ac15ae0b038694af9fd404ff": 268435455,
+          "sha256:87da654cdde143c8c42caf90ac0752d86698b9d34e0a5bd91664a5654d3a0448": 255,
+          "sha256:985c202addf156ee406fd29e65776099b17a60ecb83815f174380213de51a536": 268435455,
+          "sha256:9ed84d09e405a71432e50577619aba5379f9ba1039c874587029bb969e8d1d92": 255,
+          "sha256:ad2cb34feaec2cd6ccf6561ac29722987d8feb57c517bec7e6041a8eae164eeb": 255,
+          "sha256:e6f1f8b9a765e89c674477005c5df34152b3c8ce895d1d74ec7f3a0293f0616e": 268435455,
+          "sha256:f2555504e9fa31e9d10e49815846332d41e327b97287c0cc04085578b7e5e727": 268435455,
+          "sha256:f7e0550d009acb85b43c97d7240dccdb74fdb2cfeee47bc56d3bd947795b5249": 268435455
+        },
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": true,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 505,
+          "failed_sessions": 775,
+          "failure": "775 session futures unfinished",
+          "infrastructure_failure": null,
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": {
+        "counts": {
+          "session_dispatched": 1280,
+          "mpam_placement": 31060,
+          "pair_ready": 863,
+          "tool_admitted": 43388,
+          "tool_completed": 43204,
+          "session_complete": 513,
+          "harmful_replay_tool_divergence": 280
+        },
+        "tools_s": 24.002222222222223,
+        "ok_s": 21.48,
+        "window": 1800,
+        "full_window": true,
+        "source": "/data/clawbox-mpam-20261214-01/resume02/evidence/point-41.meta.json"
+      },
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "7845c0cda5845dd1901acd23f575149847ccc6f06ebcc5f2faff32025923856a",
+        "source_spec_digest": "79ff56b9b044f144a1d1c085009c9b57ca7a745cf1994c9c431fc710b37a751d",
+        "sha256": "95452ef75594703137c2fa3140beaee2a2cf80ee8ddce67f688b8e98a520dacb"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-prio-whole-20261215-16",
+      "policy_version": "B-plus-MPAM-two-hour",
+      "retention": "archived_variant",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-prio-whole-20261215-16",
+      "terminal_state": "failed",
+      "spec_digest": "4addec0e7ed6b53fcea5ae34db3886c03d77c46ab52f83adac55b97662c28802",
+      "frozen_experiment_sha256": "b63b0d7cd7d1dc14ece33d69e7507baa863096a4b26154091f7d7050391db551",
+      "run_state_sha256": "0c933cf1e439e7206fb6eb906d9ce90a3edde554823f19b7dab9477347c03d79",
+      "summary_sha256": "44cc3f0f4ed51a3886c9cecdbd01321e23cbf0c90eb56084c9cf069ddcc63903",
+      "window_seconds": 7200,
+      "window_status": "complete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "no_verified_joint_gain",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "b",
+        "mpam_background_ways": 14,
+        "mpam_occupancy_interval_seconds": 5.0,
+        "mpam_mask_priorities": {
+          "268435455": 3
+        },
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "mpam_tool_masks": {
+          "pytest": 268435455,
+          "py.test": 268435455,
+          "apt-get": 268435455,
+          "pip3": 268435455,
+          "find": 4095,
+          "python": 4095,
+          "pip": 4095
+        },
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 1177,
+          "failed_sessions": 103,
+          "failure": "100 session futures unfinished",
+          "infrastructure_failure": null,
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": {
+        "all_calls": 78333,
+        "all_calls_per_second": 10.879583333333333,
+        "source": ".artifacts/mpam-20261214-01/whole16/RESULTS.md"
+      },
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "51e2f6982907334b1b60e938ca836d629394c8319885f96611f03d9cd93a2d7a",
+        "source_spec_digest": "4addec0e7ed6b53fcea5ae34db3886c03d77c46ab52f83adac55b97662c28802",
+        "sha256": "e523edd0330b89758c2d1b6692c3dc72a56ea250c6e52ba328e0bc867590c5fd"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-priority-w1800-20261215-29",
+      "policy_version": "MPAM-P1",
+      "retention": "archived_variant",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-priority-w1800-20261215-29",
+      "terminal_state": "failed",
+      "spec_digest": "a9deee8de05d1684147f53fc12b2c70f5ae1e23ba446cf2f8f7fbc46c06c7e25",
+      "frozen_experiment_sha256": "070e0ae9a9d68845cbd71f841610ac8dab5cafc118ede18e78fc6065d95fceb6",
+      "run_state_sha256": "f56ded090b1d80e29a2f3bf1c2eb8f960e3b726f3bed16c4153e791935e9d740",
+      "summary_sha256": "0c811b4b545e61a8c4ab93219e164b9a71f7eb853e1c83ea4e1790f4c0238d5c",
+      "window_seconds": 1800,
+      "window_status": "complete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "no_verified_joint_gain",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "mpam",
+        "mpam_background_ways": 14,
+        "mpam_occupancy_interval_seconds": 30.0,
+        "mpam_defer_seconds": 1.0,
+        "mpam_min_recent_calls": 0,
+        "mpam_mask_priorities": {
+          "268435455": 3,
+          "15": 0
+        },
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "mpam_tool_masks": {
+          "apt-get": 268435455,
+          "pip3": 268435455,
+          "pytest": 268435455,
+          "py.test": 268435455,
+          "python3": 268435455,
+          "find": 15,
+          "git": 15,
+          "sha256:000ae7764b301c3a981df7a59dfdad3fff7dcba315c243dbc3040bb14d2f7219": 15,
+          "sha256:0b774af55ca834d381c98747569880e62893724272fc7a5e749be01b2f19294e": 268435455,
+          "sha256:0ed5c04e7afd69896353ce14a43a16df725bc4f2115ca0d41e0d9a2972f7b275": 268435455,
+          "sha256:109e444ecc56adaf422cee908799275671117ed8d955a089802177274c24011d": 15,
+          "sha256:14f834bdaad489916417f66de1bb585c29654583171e9f3a57b0f7e736c1628b": 15,
+          "sha256:16d72a0bc9608861886923c81a6a2fd3005d8fde823017b91661cd78b0e57cee": 15,
+          "sha256:1950d3da62cae7aac5e095409dfcba35deb84210b19cc7b9746af3e6b6bf1647": 268435455,
+          "sha256:1c697dabd12218c4370d865b0f335e73357d2c9dd277f80d2398b21428047b11": 268435455,
+          "sha256:1fc9b5d89c835293cd965ce75d77a607d00929025b99a74ee0b6ea0a616a4923": 15,
+          "sha256:224f99acbe559ef438f3513ac59ef5e7a46f9127e66874c2d311ba329bb3b799": 15,
+          "sha256:22e6ca3bb7f2a1bbd061f1ca0a8318f4cd350206ab53963f5229e0c1971fbbe2": 15,
+          "sha256:2c6c3f7774663f515bc531040e5c812f6cfe1c26b09c7be4eda1befe88d92519": 268435455,
+          "sha256:2d727e1d230a7d6e78ccc16095f5012a09dcfec53c63d8df221e30ced83a6ad0": 15,
+          "sha256:3069535a95e545a2361cca7e4e410ae2bc35f2d5ac15ae0b038694af9fd404ff": 268435455,
+          "sha256:31e51e7c700445f5d7afa9ebef49d09ffcaefa03780c8ad126e0d2d9f79a8f0e": 268435455,
+          "sha256:347ffb4b96458c6e4d875f957dd8d9c8ce113a1aa707c98b9af8f4274e8e51d3": 15,
+          "sha256:34fb7ccab3479f51359896ce876526402202c33fbfc5aa3190ece573f1c4abf2": 15,
+          "sha256:3d9fbe26a43e44214535934b67b8601e15a573d0e3ba645a341a08393182eead": 15,
+          "sha256:3e634dfd3953bd0fac29a087328c256f532836f6a2390361252eb772a9c044fc": 15,
+          "sha256:451cc2468f2729a0467ddac1555ddfc1fb1bdfebf2ffbd77bc813ee02b48989c": 15,
+          "sha256:4d3a3132cfb2464493ff71a02f631bbecc82959e6843e3a22843ed306595659f": 268435455,
+          "sha256:4ea286fcea76c93f1606eea2064808b7ae8ab02ded08eca5169e61076b9dfdc2": 15,
+          "sha256:52976b63cb943cb8a4fee0330e8acc3ed423d0ed772f181cda9e322b428cc44f": 15,
+          "sha256:558c5856efb43ec975f8b216494fd49d5fb32fbec68a6e33a3fcc280e9401d24": 268435455,
+          "sha256:57548f7b386d500f7a12d768ec14c27600248203f5050aacb82b011132d9e113": 15,
+          "sha256:58c77e3ac8475a1c41a0e01ddba4fe8d11ff41d0c44232494792f3d7b47afb01": 15,
+          "sha256:6367852eb6e3fbc44da1403e17e5e10f27775686a52fd8692afb9a4a1a8bf0b6": 15,
+          "sha256:66139a471599e7d5eaf0788ee05d00aafce4661370dc92a86c9ccb2d1bfb8be2": 268435455,
+          "sha256:6807e572f3765ce407f05be4cd45979a6af67b0f335a7306fb58b2a007ef3c39": 15,
+          "sha256:6abfa35ada3577abeb1f2eca4986cd845d67798b30663a34591f9f4cc53a13cc": 15,
+          "sha256:6b7acaa686b2ab735796a7dd54da0bc0e3cd46e02439e9c6d6ec3c25e42af1a5": 268435455,
+          "sha256:6c59b53fb32b25a7596570f37bb0f3008be5ec1e8bd92e59886ebbf72c13a0ea": 15,
+          "sha256:6f3ff58afbdcc6910842c9259b9f236a38cdcbed8731585ac99e99a7ebc38250": 268435455,
+          "sha256:75b8387bf28e2651a037d6f3a13db156c085c3b1572de9e28e77946949227c9e": 15,
+          "sha256:7892b5a196142a89742c4f76155696fc3616178382ce1e7a4e3059d65463c24b": 15,
+          "sha256:7893992344770d8476585bec9c497a96d70f3648dddd2d20c75fc51ea82e0cff": 15,
+          "sha256:7d7462e909c76489df8bed56961e4a104a4f0fd0bf29c956ea2e9f94e90337b9": 268435455,
+          "sha256:8150b164ebb15abfda2b9832d7667446e465aabe9fbf88d22eac75e97c5a932c": 268435455,
+          "sha256:87da654cdde143c8c42caf90ac0752d86698b9d34e0a5bd91664a5654d3a0448": 15,
+          "sha256:8d167592c3d5ba72611f25b09ad94db2bf5532d2619f59841eef37a0fe6b6528": 15,
+          "sha256:8f4e35ab4939fa7c0693d4ffbe6ccb1d36dafc5b0bf7296c050ba4723e8daa94": 15,
+          "sha256:978b79e9e512e79e42a119010b7fe09d8beddef864eb715a56381b9f8e63e3e0": 15,
+          "sha256:985c202addf156ee406fd29e65776099b17a60ecb83815f174380213de51a536": 268435455,
+          "sha256:996c0bb3073e3eb68a2d1f77dca035ebbdfd888fd7200265b2e8536a6b62686e": 268435455,
+          "sha256:9b1a9bb4fff925243ec68f72e5b915b3cab8128d1c121db263e584a310918f59": 15,
+          "sha256:9d39305c5d81a6fab061c76c5219255ebc9ba4dc67515b8e4dc610afdd8e2e56": 268435455,
+          "sha256:9ed84d09e405a71432e50577619aba5379f9ba1039c874587029bb969e8d1d92": 15,
+          "sha256:a1b6b99c2a391b9f5231cdcc0795115f862a9a48940853695f681a4269358049": 268435455,
+          "sha256:a73fe9097a080d7ec1e831441a2d3587fad0838493657ff8c6f65a2caaf51dbc": 15,
+          "sha256:a77ac0e4e29910a4558bd4ad93bc83bc179ff0c97fade8a9ee27efe36b265ed8": 268435455,
+          "sha256:ac0ad829ab1a4111309df8cdda86bf8637e3739e0b56f3e46b638f329e7fc5e3": 268435455,
+          "sha256:ad2cb34feaec2cd6ccf6561ac29722987d8feb57c517bec7e6041a8eae164eeb": 15,
+          "sha256:bbd4742ed7a2e10ba23dacc472c83c671c12816f8416b092008e98641de635d9": 268435455,
+          "sha256:bfd41ed44586ff84eb4fb094fcbd25951f16f5d365ddedd3fab01be7d3f733fa": 15,
+          "sha256:c11d420a453ffb24c0762b36413ace2eeea4b46498588250dad93d5d00db09cd": 15,
+          "sha256:cc7be3fa0fb80b8cb670517f1a6323784fca08da965c60a7ecfc84a17c1e6cae": 15,
+          "sha256:d074fcd65527eebf1d09c3e73e0b24e8180c0d030f5d9c4b18fbdc9f110cf784": 268435455,
+          "sha256:d941f9b64531107b2929713e4ffbbc4f7c686933851af7c01dcc7508e5941c29": 15,
+          "sha256:db149f322bbb67d82ff9b8b9b45766050886e7ec5c99dc66744cb91ba9485e34": 268435455,
+          "sha256:e6f1f8b9a765e89c674477005c5df34152b3c8ce895d1d74ec7f3a0293f0616e": 268435455,
+          "sha256:ec57490fcaa46f26995778c116e0ddef42c45ef0f26546e38181eb701222defd": 15,
+          "sha256:eede167f019ebb0c75750cedca949bf4526b79cf102a7f763ddf9464fd80c0c0": 268435455,
+          "sha256:f14610de5e6664a28ed799f23f02f5f02aec6372635a30e39fb7e8dae1ced7b2": 15,
+          "sha256:f2555504e9fa31e9d10e49815846332d41e327b97287c0cc04085578b7e5e727": 268435455,
+          "sha256:f30c8a1060b38371b1006119bf479685056b3a7c98804719553f298fddf64fa9": 15,
+          "sha256:f7e0550d009acb85b43c97d7240dccdb74fdb2cfeee47bc56d3bd947795b5249": 268435455,
+          "sha256:fa879cd73528cb8403ecbf3b7c4f0a9395d694e2731a33527bc0ab5dc4e56f5b": 268435455,
+          "sha256:fe01c942cf65b28a1f1fc663997727eec7c71bd9ff03c372c78ac8d25d73c571": 268435455,
+          "sha256:feeff60031c077e9fac91521c9bf6f29c2c9e1c678ffdad3634e94e525269210": 15,
+          "sha256:ff0e738c66595edb63fd04b3757dc095d1e3f8404cee5de966862b22505b6d7c": 15
+        },
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 478,
+          "failed_sessions": 802,
+          "failure": "802 session futures unfinished",
+          "infrastructure_failure": null,
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": {
+        "counts": {
+          "session_dispatched": 1280,
+          "mpam_placement": 39648,
+          "pair_ready": 840,
+          "tool_admitted": 41730,
+          "tool_completed": 41522,
+          "session_complete": 478,
+          "harmful_replay_tool_divergence": 261
+        },
+        "tools_s": 23.067777777777778,
+        "ok_s": 20.642777777777777,
+        "window": 1800,
+        "full_window": true,
+        "source": "/data/clawbox-mpam-20261214-01/resume02/evidence/point-29.meta.json"
+      },
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "5332e96c126b8a02e21699e9c7308ed29a5211d0b4c87a4c38048c8229e5bd7a",
+        "source_spec_digest": "a9deee8de05d1684147f53fc12b2c70f5ae1e23ba446cf2f8f7fbc46c06c7e25",
+        "sha256": "f5574cb1f573f90afb1d49c8378369f0e245d60b75205d0d78bc300cb7fbbebb"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-reverse-w900-20261215-14",
+      "policy_version": "MPAM-capacity-crossover-reverse",
+      "retention": "mechanism_profile",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-reverse-w900-20261215-14",
+      "terminal_state": "failed",
+      "spec_digest": "3192bd39705ea01cc59ae8252a6d3d01ce5ea1d873406511275282a60f69a975",
+      "frozen_experiment_sha256": "bb8fdc263c85154fa72fa644bf50040d0f930981056f13acd76f161b787d6505",
+      "run_state_sha256": "e8c066dae310b4c60c453fae7aac43e99d00a82ca39eac4277f2cd6b9912d0d3",
+      "summary_sha256": "be6093f992ec582b4df27b3abb7b06fd58014f8a6b73a9c7b223820323db9044",
+      "window_seconds": 900,
+      "window_status": "profile_only",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "not_applicable_control_or_profile",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "b",
+        "mpam_background_ways": 14,
+        "mpam_occupancy_interval_seconds": 5.0,
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "mpam_tool_masks": {
+          "apt-get": [
+            268435455,
+            4095,
+            15
+          ],
+          "pip3": [
+            268435455,
+            4095,
+            15
+          ],
+          "pip": [
+            268435455,
+            4095,
+            15
+          ],
+          "pytest": [
+            268435455,
+            4095,
+            15
+          ],
+          "py.test": [
+            268435455,
+            4095,
+            15
+          ],
+          "unittest": [
+            268435455,
+            4095,
+            15
+          ],
+          "python": [
+            268435455,
+            4095,
+            15
+          ],
+          "python3": [
+            268435455,
+            4095,
+            15
+          ],
+          "find": [
+            268435455,
+            4095,
+            15
+          ],
+          "git": [
+            268435455,
+            4095,
+            15
+          ]
+        },
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 208,
+          "failed_sessions": 1072,
+          "failure": "1071 session futures unfinished",
+          "infrastructure_failure": null,
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": null,
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "4fc90ddfc46a2bba88a98f1e6511da488ca0515ca2d2a1c10f86fe16ed263c66",
+        "source_spec_digest": "3192bd39705ea01cc59ae8252a6d3d01ce5ea1d873406511275282a60f69a975",
+        "sha256": "c6f9d2b15d56b47aa16c62587a3275d949f76a01a69f35ed0ba689b6e4791335"
+      }
+    },
+    {
+      "run_id": "full1280-mpam-tier-w1800-20261215-27",
+      "policy_version": "MPAM-T12",
+      "retention": "archived_variant",
+      "raw_directory": "/data/clawbox-mpam-20261214-01/results/full1280-mpam-tier-w1800-20261215-27",
+      "terminal_state": "failed",
+      "spec_digest": "d84b22a7754b2307c97b6bad189063aa057f1ed093ca71be384d49fd08fd464f",
+      "frozen_experiment_sha256": "cc2cb5a159e8118c7e4112c501577d22d1d9ceb7eaa80e047a1cb857ee2f5e75",
+      "run_state_sha256": "73f26ca308aedd84580ac7add8dc92127c06cb48757750e8cc310a353b3520fa",
+      "summary_sha256": "07486d46bf50d2ba27055334450230f1b35c1cba422060dd9c89222f85bbad78",
+      "window_seconds": 1800,
+      "window_status": "complete",
+      "observed_seconds_if_incomplete": null,
+      "all_1280_sessions_completed": false,
+      "performance_acceptance": "no_verified_joint_gain",
+      "policy_parameters": {
+        "tool_call_cpu_policy": "mpam",
+        "mpam_background_ways": 14,
+        "mpam_occupancy_interval_seconds": 30.0,
+        "mpam_defer_seconds": 0.0,
+        "mpam_min_recent_calls": 0,
+        "mpam_mask_priorities": {
+          "268435455": 3,
+          "4095": 0,
+          "15": 0
+        },
+        "mpam_protected_heads": [
+          "pytest",
+          "py.test",
+          "python",
+          "python3"
+        ],
+        "mpam_tool_masks": {
+          "*": 4095,
+          "apt-get": 268435455,
+          "pip3": 268435455,
+          "pytest": 268435455,
+          "py.test": 268435455,
+          "python3": 268435455,
+          "find": 15,
+          "git": 15,
+          "sha256:000ae7764b301c3a981df7a59dfdad3fff7dcba315c243dbc3040bb14d2f7219": 15,
+          "sha256:0b774af55ca834d381c98747569880e62893724272fc7a5e749be01b2f19294e": 268435455,
+          "sha256:0ed5c04e7afd69896353ce14a43a16df725bc4f2115ca0d41e0d9a2972f7b275": 268435455,
+          "sha256:109e444ecc56adaf422cee908799275671117ed8d955a089802177274c24011d": 15,
+          "sha256:14f834bdaad489916417f66de1bb585c29654583171e9f3a57b0f7e736c1628b": 15,
+          "sha256:16d72a0bc9608861886923c81a6a2fd3005d8fde823017b91661cd78b0e57cee": 15,
+          "sha256:1950d3da62cae7aac5e095409dfcba35deb84210b19cc7b9746af3e6b6bf1647": 268435455,
+          "sha256:1c697dabd12218c4370d865b0f335e73357d2c9dd277f80d2398b21428047b11": 268435455,
+          "sha256:1fc9b5d89c835293cd965ce75d77a607d00929025b99a74ee0b6ea0a616a4923": 15,
+          "sha256:224f99acbe559ef438f3513ac59ef5e7a46f9127e66874c2d311ba329bb3b799": 15,
+          "sha256:22e6ca3bb7f2a1bbd061f1ca0a8318f4cd350206ab53963f5229e0c1971fbbe2": 15,
+          "sha256:2c6c3f7774663f515bc531040e5c812f6cfe1c26b09c7be4eda1befe88d92519": 268435455,
+          "sha256:2d727e1d230a7d6e78ccc16095f5012a09dcfec53c63d8df221e30ced83a6ad0": 15,
+          "sha256:3069535a95e545a2361cca7e4e410ae2bc35f2d5ac15ae0b038694af9fd404ff": 268435455,
+          "sha256:31e51e7c700445f5d7afa9ebef49d09ffcaefa03780c8ad126e0d2d9f79a8f0e": 268435455,
+          "sha256:347ffb4b96458c6e4d875f957dd8d9c8ce113a1aa707c98b9af8f4274e8e51d3": 15,
+          "sha256:34fb7ccab3479f51359896ce876526402202c33fbfc5aa3190ece573f1c4abf2": 15,
+          "sha256:3d9fbe26a43e44214535934b67b8601e15a573d0e3ba645a341a08393182eead": 15,
+          "sha256:3e634dfd3953bd0fac29a087328c256f532836f6a2390361252eb772a9c044fc": 15,
+          "sha256:451cc2468f2729a0467ddac1555ddfc1fb1bdfebf2ffbd77bc813ee02b48989c": 15,
+          "sha256:4d3a3132cfb2464493ff71a02f631bbecc82959e6843e3a22843ed306595659f": 268435455,
+          "sha256:4ea286fcea76c93f1606eea2064808b7ae8ab02ded08eca5169e61076b9dfdc2": 15,
+          "sha256:52976b63cb943cb8a4fee0330e8acc3ed423d0ed772f181cda9e322b428cc44f": 15,
+          "sha256:558c5856efb43ec975f8b216494fd49d5fb32fbec68a6e33a3fcc280e9401d24": 268435455,
+          "sha256:57548f7b386d500f7a12d768ec14c27600248203f5050aacb82b011132d9e113": 15,
+          "sha256:58c77e3ac8475a1c41a0e01ddba4fe8d11ff41d0c44232494792f3d7b47afb01": 15,
+          "sha256:6367852eb6e3fbc44da1403e17e5e10f27775686a52fd8692afb9a4a1a8bf0b6": 15,
+          "sha256:66139a471599e7d5eaf0788ee05d00aafce4661370dc92a86c9ccb2d1bfb8be2": 268435455,
+          "sha256:6807e572f3765ce407f05be4cd45979a6af67b0f335a7306fb58b2a007ef3c39": 15,
+          "sha256:6abfa35ada3577abeb1f2eca4986cd845d67798b30663a34591f9f4cc53a13cc": 15,
+          "sha256:6b7acaa686b2ab735796a7dd54da0bc0e3cd46e02439e9c6d6ec3c25e42af1a5": 268435455,
+          "sha256:6c59b53fb32b25a7596570f37bb0f3008be5ec1e8bd92e59886ebbf72c13a0ea": 15,
+          "sha256:6f3ff58afbdcc6910842c9259b9f236a38cdcbed8731585ac99e99a7ebc38250": 268435455,
+          "sha256:75b8387bf28e2651a037d6f3a13db156c085c3b1572de9e28e77946949227c9e": 15,
+          "sha256:7892b5a196142a89742c4f76155696fc3616178382ce1e7a4e3059d65463c24b": 15,
+          "sha256:7893992344770d8476585bec9c497a96d70f3648dddd2d20c75fc51ea82e0cff": 15,
+          "sha256:7d7462e909c76489df8bed56961e4a104a4f0fd0bf29c956ea2e9f94e90337b9": 268435455,
+          "sha256:8150b164ebb15abfda2b9832d7667446e465aabe9fbf88d22eac75e97c5a932c": 268435455,
+          "sha256:87da654cdde143c8c42caf90ac0752d86698b9d34e0a5bd91664a5654d3a0448": 15,
+          "sha256:8d167592c3d5ba72611f25b09ad94db2bf5532d2619f59841eef37a0fe6b6528": 15,
+          "sha256:8f4e35ab4939fa7c0693d4ffbe6ccb1d36dafc5b0bf7296c050ba4723e8daa94": 15,
+          "sha256:978b79e9e512e79e42a119010b7fe09d8beddef864eb715a56381b9f8e63e3e0": 15,
+          "sha256:985c202addf156ee406fd29e65776099b17a60ecb83815f174380213de51a536": 268435455,
+          "sha256:996c0bb3073e3eb68a2d1f77dca035ebbdfd888fd7200265b2e8536a6b62686e": 268435455,
+          "sha256:9b1a9bb4fff925243ec68f72e5b915b3cab8128d1c121db263e584a310918f59": 15,
+          "sha256:9d39305c5d81a6fab061c76c5219255ebc9ba4dc67515b8e4dc610afdd8e2e56": 268435455,
+          "sha256:9ed84d09e405a71432e50577619aba5379f9ba1039c874587029bb969e8d1d92": 15,
+          "sha256:a1b6b99c2a391b9f5231cdcc0795115f862a9a48940853695f681a4269358049": 268435455,
+          "sha256:a73fe9097a080d7ec1e831441a2d3587fad0838493657ff8c6f65a2caaf51dbc": 15,
+          "sha256:a77ac0e4e29910a4558bd4ad93bc83bc179ff0c97fade8a9ee27efe36b265ed8": 268435455,
+          "sha256:ac0ad829ab1a4111309df8cdda86bf8637e3739e0b56f3e46b638f329e7fc5e3": 268435455,
+          "sha256:ad2cb34feaec2cd6ccf6561ac29722987d8feb57c517bec7e6041a8eae164eeb": 15,
+          "sha256:bbd4742ed7a2e10ba23dacc472c83c671c12816f8416b092008e98641de635d9": 268435455,
+          "sha256:bfd41ed44586ff84eb4fb094fcbd25951f16f5d365ddedd3fab01be7d3f733fa": 15,
+          "sha256:c11d420a453ffb24c0762b36413ace2eeea4b46498588250dad93d5d00db09cd": 15,
+          "sha256:cc7be3fa0fb80b8cb670517f1a6323784fca08da965c60a7ecfc84a17c1e6cae": 15,
+          "sha256:d074fcd65527eebf1d09c3e73e0b24e8180c0d030f5d9c4b18fbdc9f110cf784": 268435455,
+          "sha256:d941f9b64531107b2929713e4ffbbc4f7c686933851af7c01dcc7508e5941c29": 15,
+          "sha256:db149f322bbb67d82ff9b8b9b45766050886e7ec5c99dc66744cb91ba9485e34": 268435455,
+          "sha256:e6f1f8b9a765e89c674477005c5df34152b3c8ce895d1d74ec7f3a0293f0616e": 268435455,
+          "sha256:ec57490fcaa46f26995778c116e0ddef42c45ef0f26546e38181eb701222defd": 15,
+          "sha256:eede167f019ebb0c75750cedca949bf4526b79cf102a7f763ddf9464fd80c0c0": 268435455,
+          "sha256:f14610de5e6664a28ed799f23f02f5f02aec6372635a30e39fb7e8dae1ced7b2": 15,
+          "sha256:f2555504e9fa31e9d10e49815846332d41e327b97287c0cc04085578b7e5e727": 268435455,
+          "sha256:f30c8a1060b38371b1006119bf479685056b3a7c98804719553f298fddf64fa9": 15,
+          "sha256:f7e0550d009acb85b43c97d7240dccdb74fdb2cfeee47bc56d3bd947795b5249": 268435455,
+          "sha256:fa879cd73528cb8403ecbf3b7c4f0a9395d694e2731a33527bc0ab5dc4e56f5b": 268435455,
+          "sha256:fe01c942cf65b28a1f1fc663997727eec7c71bd9ff03c372c78ac8d25d73c571": 268435455,
+          "sha256:feeff60031c077e9fac91521c9bf6f29c2c9e1c678ffdad3634e94e525269210": 15,
+          "sha256:ff0e738c66595edb63fd04b3757dc095d1e3f8404cee5de966862b22505b6d7c": 15
+        },
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false
+      },
+      "host_scheduler_observation": false,
+      "dependency_install_concurrency_cap": null,
+      "finalization": [
+        {
+          "cleanup_verified": true,
+          "completed_sessions": 474,
+          "failed_sessions": 806,
+          "failure": "805 session futures unfinished",
+          "infrastructure_failure": null,
+          "experiment_cgroup_oom_kill_events": 0,
+          "gpu_service_finalized": true
+        }
+      ],
+      "window_metrics": {
+        "counts": {
+          "session_dispatched": 1280,
+          "mpam_placement": 32756,
+          "pair_ready": 839,
+          "tool_admitted": 41209,
+          "tool_completed": 41028,
+          "session_complete": 477,
+          "harmful_replay_tool_divergence": 274,
+          "session_failed": 1
+        },
+        "tools_s": 22.793333333333333,
+        "ok_s": 20.268333333333334,
+        "window": 1800,
+        "full_window": true,
+        "source": "/data/clawbox-mpam-20261214-01/resume02/evidence/point-27.meta.json"
+      },
+      "comparison_note": "Terminal failure is separate from window completeness. Metrics include all outcomes; clean matched latency uses separately documented exclusions.",
+      "historical_qualification": {
+        "status": "succeeded",
+        "qualified_session_count": 16,
+        "cleanup_verified": true,
+        "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+        "qualification_contract_digest": "8bdbd484cc5f3f1536d007123e3d5ecbed0734c9f9236873b580bcbaa910e0cf",
+        "source_spec_digest": "d84b22a7754b2307c97b6bad189063aa057f1ed093ca71be384d49fd08fd464f",
+        "sha256": "78ccba52efdefd8d4af76d4f58c7d19ce5a1a00d2808a338e5007c480999e302"
+      }
+    }
+  ],
+  "original_run_fingerprints_reverified": true
+}

@@ -163,7 +163,7 @@ mechanisms:
     template_balance_slack: 0.1
     resume_policy: home
     migration_threshold_seconds: 0.25
-    tool_call_cpu_policy: c2
+    tool_call_cpu_policy: c0
     cpu_qos_policy: 'off'
     cpu_qos_group_idle: false
     tool_call_cpu_pressure_ratio: 0.1

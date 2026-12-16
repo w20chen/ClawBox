@@ -26,6 +26,164 @@ class StrictFrozenModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+class MpamToolClass(StrictFrozenModel):
+    name: str = Field(pattern=r'^[a-z][a-z0-9_]*$')
+    protect_long: bool = True
+    prefixes: tuple[tuple[str, ...], ...] = Field(min_length=1)
+    ways: tuple[Annotated[int, Field(strict=True, ge=1)],
+                Annotated[int, Field(strict=True, ge=1)],
+                Annotated[int, Field(strict=True, ge=1)]]
+
+    @model_validator(mode='after')
+    def valid_rule(self):
+        if any(not p or any(not t or any(c.isspace() for c in t) or
+                            any(c in t for c in '*?/$`;|&<>') for t in p)
+               for p in self.prefixes):
+            raise ValueError('MPAM prefixes require literal executable/module and argument tokens, not hashes or globs')
+        if any(t.startswith('sha256:') for p in self.prefixes for t in p):
+            raise ValueError('MPAM class rules do not accept command hashes')
+        if list(self.ways) != sorted(self.ways):
+            raise ValueError('MPAM class ways must not decrease with duration')
+        return self
+
+
+class MpamPressurePolicy(StrictFrozenModel):
+    cpu_enter: float = Field(default=0.70, gt=0, le=1, allow_inf_nan=False)
+    cpu_exit: float = Field(default=0.50, ge=0, lt=1, allow_inf_nan=False)
+    min_active_vms: int = Field(default=8, ge=2)
+    min_protected_vms: int = Field(default=2, ge=1)
+    enter_samples: int = Field(default=2, ge=1)
+    sample_max_age_seconds: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    idle_grace_seconds: float = Field(default=0.5, ge=0, allow_inf_nan=False)
+
+    @model_validator(mode='after')
+    def valid_pressure(self):
+        if self.cpu_exit >= self.cpu_enter:
+            raise ValueError('MPAM pressure requires cpu_exit < cpu_enter')
+        if self.min_protected_vms >= self.min_active_vms:
+            raise ValueError('MPAM pressure requires min_protected_vms < min_active_vms')
+        return self
+
+
+class MpamInterferenceRule(StrictFrozenModel):
+    name: str = Field(pattern=r'^[a-z][a-z0-9_]*$')
+    restricted_classes: tuple[str, ...] = Field(min_length=1)
+    protected_classes: tuple[str, ...] = Field(min_length=1)
+    required_classes: tuple[str, ...] = ()
+    restricted_repositories: tuple[str, ...] = Field(min_length=1)
+    protected_repositories: tuple[str, ...] = Field(min_length=1)
+    ways: int = Field(default=8, ge=1)
+    evidence: Literal['candidate', 'paired'] = 'candidate'
+    evidence_reference: str = Field(min_length=1)
+    net_gain_lower_bound: float | None = Field(default=None, gt=0, lt=1, allow_inf_nan=False)
+
+    @model_validator(mode='after')
+    def valid_evidence(self):
+        if not set(self.required_classes) <= (set(self.restricted_classes) & set(self.protected_classes)):
+            raise ValueError('MPAM required classes must be permitted on both sides')
+        if (self.evidence == 'paired') != (self.net_gain_lower_bound is not None):
+            raise ValueError('paired MPAM evidence requires a positive net_gain_lower_bound; candidates cannot claim it')
+        if any('/' not in r or any(c in r for c in '*?') for r in
+               (*self.restricted_repositories, *self.protected_repositories)):
+            raise ValueError('MPAM interference requires explicit owner/repository identities')
+        return self
+
+
+class MpamInterferencePolicy(StrictFrozenModel):
+    rules: tuple[MpamInterferenceRule, ...] = Field(min_length=1)
+    allow_unvalidated: bool = False
+    min_active_vms: int = Field(default=8, ge=2)
+    min_protected_vms: int = Field(default=2, ge=1)
+    max_restricted_vms: int = Field(default=1, ge=1)
+    min_overlap_seconds: float = Field(default=20, gt=0, allow_inf_nan=False)
+    switch_p95_seconds: float = Field(default=0.05037, gt=0, allow_inf_nan=False)
+    switch_budget_fraction: float = Field(default=0.005, gt=0, lt=1, allow_inf_nan=False)
+
+    @model_validator(mode='after')
+    def valid_interference(self):
+        if self.min_protected_vms >= self.min_active_vms:
+            raise ValueError('MPAM interference requires protected VMs < active VMs')
+        if len({r.name for r in self.rules}) != len(self.rules):
+            raise ValueError('MPAM interference rule names must be unique')
+        return self
+
+
+class MpamFeedbackPolicy(StrictFrozenModel):
+    enabled: bool = True
+    random_seed: int = 20261216
+    candidate_ways: tuple[Annotated[int, Field(strict=True, ge=1)], ...] = (24, 16, 8)
+    min_active_vms: int = Field(default=4, ge=2)
+    cohort_vms: int = Field(default=8, ge=2, le=16)
+    donor_vms: int = Field(default=1, ge=1, le=4)
+    min_age_seconds: float = Field(default=5, gt=0, allow_inf_nan=False)
+    sample_seconds: float = Field(default=1, ge=0.25, allow_inf_nan=False)
+    window_seconds: float = Field(default=4, ge=1, allow_inf_nan=False)
+    min_window_seconds: float = Field(default=1, ge=0.25, allow_inf_nan=False)
+    settle_seconds: float = Field(default=1, ge=0, allow_inf_nan=False)
+    hold_seconds: float = Field(default=30, ge=1, allow_inf_nan=False)
+    cooldown_seconds: float = Field(default=15, ge=0, allow_inf_nan=False)
+    min_gain: float = Field(default=0.02, gt=0, lt=1, allow_inf_nan=False)
+    min_peer_miss_reduction: float = Field(default=0.01, ge=0, lt=1, allow_inf_nan=False)
+    max_donor_loss: float = Field(default=0.05, gt=0, lt=1, allow_inf_nan=False)
+    max_baseline_drift: float = Field(default=0.20, gt=0, lt=1, allow_inf_nan=False)
+    min_counter_running: float = Field(default=0.95, gt=0, le=1, allow_inf_nan=False)
+    confirmations: int = Field(default=2, ge=2)
+
+    @model_validator(mode='after')
+    def valid_feedback(self):
+        if not self.candidate_ways or list(self.candidate_ways) != sorted(set(self.candidate_ways), reverse=True):
+            raise ValueError('MPAM feedback candidate_ways must be unique and descending')
+        if self.window_seconds < self.sample_seconds:
+            raise ValueError('MPAM feedback window must be at least one sample')
+        if not self.sample_seconds <= self.min_window_seconds <= self.window_seconds:
+            raise ValueError('MPAM feedback min window must be between sample and initial window')
+        if self.donor_vms >= min(self.cohort_vms, self.min_active_vms):
+            raise ValueError('MPAM feedback requires observed peers outside the donor pool')
+        return self
+
+
+class MpamClassPolicy(StrictFrozenModel):
+    layout: Literal['nested', 'short_isolated', 'pressure_shared', 'interference_shared', 'feedback_shared'] = 'nested'
+    pressure: MpamPressurePolicy | None = None
+    interference: MpamInterferencePolicy | None = None
+    feedback: MpamFeedbackPolicy | None = None
+    duration_source: Literal['tool', 'lattice'] = 'tool'
+    short_seconds: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    long_seconds: float = Field(default=5.0, gt=0, allow_inf_nan=False)
+    classes: tuple[MpamToolClass, ...] = ()
+
+    @model_validator(mode='after')
+    def valid_policy(self):
+        if (self.layout == 'feedback_shared') != (self.feedback is not None):
+            raise ValueError('MPAM feedback settings require feedback_shared layout and vice versa')
+        if self.layout == 'feedback_shared' and self.classes:
+            raise ValueError('MPAM feedback uses live counters, not tool class rules')
+        if self.layout != 'feedback_shared' and not self.classes:
+            raise ValueError('MPAM class layouts require at least one class')
+        if (self.layout == 'interference_shared') != (self.interference is not None):
+            raise ValueError('MPAM interference settings require interference_shared layout and vice versa')
+        if (self.layout == 'pressure_shared') != (self.pressure is not None):
+            raise ValueError('MPAM pressure settings require pressure_shared layout and vice versa')
+        if self.short_seconds >= self.long_seconds:
+            raise ValueError('MPAM requires short_seconds < long_seconds')
+        names = [c.name for c in self.classes]
+        prefixes = [p for c in self.classes for p in c.prefixes]
+        if len(set(names)) != len(names) or len(set(prefixes)) != len(prefixes):
+            raise ValueError('MPAM class names and prefixes must be unique')
+        if self.interference is not None:
+            widths = {w for c in self.classes for w in c.ways}
+            for rule in self.interference.rules:
+                if not set((*rule.restricted_classes, *rule.protected_classes)) <= set(names):
+                    raise ValueError('MPAM interference rules reference unknown classes')
+                if rule.ways not in widths:
+                    raise ValueError('MPAM interference rule ways must occur in class ways')
+        if self.layout == 'short_isolated':
+            widths = {c.ways for c in self.classes}
+            if len(widths) != 1 or self.classes[0].ways[1] != self.classes[0].ways[2]:
+                raise ValueError('short_isolated requires identical short/long widths in every class and medium == long')
+        return self
+
+
 class ToolPlacementGroup(StrictFrozenModel):
     parent_node_id: str = Field(min_length=1)
     packed: tuple[int, int, int, int]
@@ -40,6 +198,15 @@ class ToolPlacementGroup(StrictFrozenModel):
         return value
 
 
+class ToolPlacementMpamTreatment(StrictFrozenModel):
+    name: str = Field(pattern=r'^[a-z][a-z0-9_-]*$')
+    layout: Literal['packed', 'spread', 'within_numa'] = 'spread'
+    masks: tuple[Annotated[int, Field(strict=True, ge=1)],
+                 Annotated[int, Field(strict=True, ge=1)],
+                 Annotated[int, Field(strict=True, ge=1)],
+                 Annotated[int, Field(strict=True, ge=1)]]
+
+
 class ToolPlacementStudySpec(StrictFrozenModel):
     targets_file: str = Field(min_length=1)
     prefix_sequences_file: str = Field(min_length=1)
@@ -50,6 +217,17 @@ class ToolPlacementStudySpec(StrictFrozenModel):
     random_seed: int = 0
     control_timeout_seconds: int = Field(default=86400, ge=3600)
     max_targets_per_case: int | None = Field(default=None, ge=1)
+    mpam_treatments: tuple[ToolPlacementMpamTreatment, ...] = ()
+
+    @model_validator(mode='after')
+    def valid_mpam_treatments(self):
+        names = [t.name for t in self.mpam_treatments]
+        if len(names) != len(set(names)):
+            raise ValueError('MPAM study treatment names must be unique')
+        if any(t.layout == 'within_numa' for t in self.mpam_treatments) and any(
+                g.within_numa is None for g in self.groups):
+            raise ValueError('MPAM treatment requires within_numa in every group')
+        return self
 
 
 class MemoryActionCostSpec(StrictFrozenModel):
@@ -733,6 +911,20 @@ class ToolRuntimeOverlaySpec(StrictFrozenModel):
         return value
 
 
+L3Mask = Annotated[int, Field(strict=True, ge=1)]
+
+
+class ToolCallCpuLocalitySpec(StrictFrozenModel):
+    idle_hold_seconds: float = Field(default=1.0, gt=0, le=5, allow_inf_nan=False)
+    cooldown_seconds: float = Field(default=2.0, gt=0, allow_inf_nan=False)
+
+
+class ToolCallCpuSpilloverSpec(StrictFrozenModel):
+    home_min_utilization: float = Field(default=.90, gt=0, le=1, allow_inf_nan=False)
+    peer_max_utilization: float = Field(default=.80, gt=0, le=1, allow_inf_nan=False)
+    group_max_utilization: float = Field(default=.65, gt=0, le=1, allow_inf_nan=False)
+
+
 class ExecutionSpec(StrictFrozenModel):
     clawtune_signals: ClawTuneSignalsSpec = Field(default_factory=ClawTuneSignalsSpec)
     tool_runtime_overlay: ToolRuntimeOverlaySpec | None = None
@@ -789,7 +981,16 @@ class ExecutionSpec(StrictFrozenModel):
     def llc_poll_interval_seconds(self) -> float:
         return self.tool_call_cpu_poll_interval_seconds
 
-    tool_call_cpu_policy: Literal["c0", "c2", "b"] = "c0"
+    tool_call_cpu_policy: Literal["c0", "c2", "b", "mpam"] = "c0"
+    mpam_class_policy: MpamClassPolicy | None = None
+    mpam_background_ways: int = Field(default=14, ge=1)
+    mpam_occupancy_interval_seconds: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    mpam_defer_seconds: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    mpam_min_recent_calls: int = Field(default=0, ge=0)
+    mpam_mask_priorities: dict[int, Annotated[int, Field(strict=True, ge=0, le=3)]] = Field(default_factory=dict)
+    mpam_protected_heads: tuple[str, ...] = ("pytest", "py.test", "python", "python3")
+    mpam_tool_masks: dict[Annotated[str, Field(pattern=r'^[^\s/]+$')],
+                          L3Mask | tuple[L3Mask, ...]] = Field(default_factory=dict)
     cpu_qos_policy: Literal["off", "idle", "idle_core"] = "off"
     cpu_qos_group_idle: bool = False
     tool_call_cpu_pressure_ratio: float = Field(default=0.10, gt=0, le=1, allow_inf_nan=False)
@@ -803,6 +1004,8 @@ class ExecutionSpec(StrictFrozenModel):
     tool_call_cpu_include_smt: bool = True
     tool_call_cpu_group_order: Literal["preferred", "utilization"] = "preferred"
     tool_call_cpu_observe_wait: bool = False
+    tool_call_cpu_spillover: ToolCallCpuSpilloverSpec | None = None
+    tool_call_cpu_locality: ToolCallCpuLocalitySpec | None = None
     session_compute_nodes: tuple[str, ...] = ()
     session_cpu_slots: tuple[SessionCpuSlot, ...] = ()
     concurrency_levels: tuple[int, ...] = (1,)
@@ -855,6 +1058,7 @@ class ExecutionSpec(StrictFrozenModel):
         default=1.0, ge=1.0, le=100.0, allow_inf_nan=False,
     )
     memory_sample_interval_seconds: float = Field(default=0.2, gt=0)
+    tool_host_scheduler_observation: bool = False
     # Independent of the internal sampler above. This controls only the
     # resource trend snapshots written to events.jsonl.
     memory_log_interval_seconds: float = Field(default=10.0, gt=0)
@@ -877,6 +1081,20 @@ class ExecutionSpec(StrictFrozenModel):
     poisson_arrival_window_seconds: float | None = Field(
         default=None, gt=0, allow_inf_nan=False,
     )
+
+    @field_validator("mpam_tool_masks")
+    @classmethod
+    def validate_tool_masks(cls, value):
+        for head, masks in value.items():
+            if head.startswith('sha256:') and (
+                len(head) != 71 or any(c not in '0123456789abcdef' for c in head[7:])
+            ):
+                raise ValueError('MPAM command keys require sha256: followed by 64 lowercase hex digits')
+            if isinstance(masks, tuple) and (
+                head == '*' or len(masks) < 2 or len(set(masks)) != len(masks)
+            ):
+                raise ValueError('MPAM profiling needs distinct masks for a named tool, or a single integer')
+        return value
 
     @field_validator("concurrency_levels")
     @classmethod
@@ -1486,6 +1704,41 @@ class ExperimentSpec(StrictFrozenModel):
         if (any(p.runtime_control.adaptive for p in self.policies)
                 and not self.resources.local_memory_cgroup):
             raise ValueError('pressure control requires resources.local_memory_cgroup and verified preallocation VM routing')
+        if self.execution.mpam_class_policy is not None:
+            if (self.execution.tool_call_cpu_policy != 'mpam' or self.execution.mpam_tool_masks
+                    or self.execution.mpam_defer_seconds or self.execution.mpam_min_recent_calls
+                    or self.execution.mpam_mask_priorities):
+                raise ValueError('mpam_class_policy requires mpam and cannot mix with legacy masks, priorities or deferral')
+        if self.execution.mpam_occupancy_interval_seconds and not (
+            self.execution.tool_call_cpu_policy == 'mpam' or
+            (self.execution.tool_call_cpu_policy == 'b' and self.execution.mpam_tool_masks)
+        ):
+            raise ValueError("mpam_occupancy_interval_seconds requires MPAM allocation")
+        if self.execution.mpam_tool_masks and self.execution.tool_call_cpu_policy not in ('mpam', 'b'):
+            raise ValueError("mpam_tool_masks requires tool_call_cpu_policy: mpam or b")
+        if self.execution.mpam_defer_seconds and not self.execution.mpam_tool_masks:
+            raise ValueError("mpam_defer_seconds requires mpam_tool_masks")
+        if self.execution.mpam_min_recent_calls and not self.execution.mpam_defer_seconds:
+            raise ValueError("mpam_min_recent_calls requires positive mpam_defer_seconds")
+        if self.execution.mpam_mask_priorities:
+            masks = {m for rule in self.execution.mpam_tool_masks.values()
+                     for m in ((rule,) if isinstance(rule, int) else rule)}
+            if not self.execution.mpam_mask_priorities.keys() <= masks:
+                raise ValueError("mpam_mask_priorities requires corresponding mpam_tool_masks")
+        if self.execution.tool_call_cpu_locality is not None:
+            if (self.execution.tool_call_cpu_policy != 'b'
+                    or self.execution.tool_call_cpu_spillover is not None
+                    or self.execution.mpam_tool_masks
+                    or not self.execution.tool_call_cpu_include_smt):
+                raise ValueError('tool_call_cpu_locality requires B with SMT siblings, no spillover and no MPAM masks')
+        if self.execution.tool_call_cpu_spillover is not None:
+            if (self.execution.tool_call_cpu_policy != 'b'
+                    or self.execution.mpam_tool_masks
+                    or len(self.resources.compute_nodes) < 2):
+                raise ValueError('tool_call_cpu_spillover requires B, at least two compute nodes and no MPAM masks')
+            spill = self.execution.tool_call_cpu_spillover
+            if not spill.group_max_utilization <= spill.peer_max_utilization < spill.home_min_utilization:
+                raise ValueError('tool_call_cpu_spillover requires group_max <= peer_max < home_min utilization')
         if self.execution.tool_call_cpu_policy != 'c0':
             if not self.resources.compute_nodes or not self.resources.local_memory_cgroup:
                 raise ValueError(
@@ -1762,8 +2015,9 @@ class ExperimentSpec(StrictFrozenModel):
             raise ValueError("experiments require resources.local_memory_cgroup for physical accounting")
         if AdmissionPolicy.FIXED in admissions and self.resources.static_tool_memory_mib is None:
             raise ValueError("fixed admission requires resources.static_tool_memory_mib")
-        if (AdmissionPolicy.PREDICTED in admissions or self.execution.tool_call_cpu_policy == 'b') and not self.resources.prediction_artifact:
-            raise ValueError("predicted admission or B CPU placement requires a validated prediction_artifact")
+        if (AdmissionPolicy.PREDICTED in admissions or self.execution.tool_call_cpu_policy == 'b'
+                or self.execution.mpam_class_policy is not None) and not self.resources.prediction_artifact:
+            raise ValueError("predicted admission or B/MPAM duration placement requires a validated prediction_artifact")
         if self.resources.prediction_mode == 'host-live':
             if not self.resources.prediction_artifact:
                 raise ValueError('host-live requires an explicit validated seed prediction_artifact')

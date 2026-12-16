@@ -2305,6 +2305,7 @@ class ExperimentWorker:
                 or arm.resources.observe_predictions
                 or arm.resources.prediction_mode == 'host-live'
                 or arm.execution.tool_call_cpu_policy == 'b'
+                or arm.execution.mpam_class_policy is not None
             ):
                 for case in session_cases:
                     tool_sandbox = resolve_case_sandbox(case, arm.sandbox)
@@ -2794,6 +2795,15 @@ class ExperimentWorker:
                 ),
                 journal_directory=self.output_root/'priority-domains',
                 topology_mode=arm.execution.tool_call_cpu_policy,
+                mpam_background_ways=arm.execution.mpam_background_ways,
+                mpam_class_policy=(arm.execution.mpam_class_policy.model_dump()
+                                   if arm.execution.mpam_class_policy is not None else None),
+                mpam_protected_heads=arm.execution.mpam_protected_heads,
+                mpam_tool_masks=arm.execution.mpam_tool_masks,
+                mpam_occupancy_interval_seconds=arm.execution.mpam_occupancy_interval_seconds,
+                mpam_defer_seconds=arm.execution.mpam_defer_seconds,
+                mpam_min_recent_calls=arm.execution.mpam_min_recent_calls,
+                mpam_mask_priorities=arm.execution.mpam_mask_priorities,
                 topology_pressure_ratio=arm.execution.tool_call_cpu_pressure_ratio,
                 topology_pressure_samples=arm.execution.tool_call_cpu_pressure_samples,
                 topology_pressure_duration_seconds=arm.execution.tool_call_cpu_pressure_duration_seconds,
@@ -2805,6 +2815,12 @@ class ExperimentWorker:
                 topology_include_smt=arm.execution.tool_call_cpu_include_smt,
                 topology_group_order=arm.execution.tool_call_cpu_group_order,
                 topology_observe_wait=arm.execution.tool_call_cpu_observe_wait,
+                topology_locality=(arm.execution.tool_call_cpu_locality.model_dump()
+                    if arm.execution.tool_call_cpu_locality is not None else None),
+                topology_spillover=(arm.execution.tool_call_cpu_spillover.model_dump()
+                    if arm.execution.tool_call_cpu_spillover is not None else None),
+                topology_compute_pools={node.numa_node: node.cpus
+                    for node in arm.resources.compute_nodes},
                 emit=events.write,
                 placements={i: (session_domain(i).cpus,
                                 session_domain(i).arm.resources.local_numa_node)
@@ -5471,10 +5487,13 @@ class ExperimentWorker:
                             memory_baseline_timing = coordinator.bind_tool_memory(session_id)
                             control_marks["memory_baseline"] = time.monotonic()
                             if (arm.execution.tool_call_cpu_policy != 'c0'
-                                    and tool_call_cpu_applies(execution_scope, request.get('operation'))):
+                                    and tool_call_cpu_applies(execution_scope, request.get('operation'),
+                                        class_duration=arm.execution.mpam_class_policy is not None)):
                                 placement_event = priority_domain.acquire_tool_call(
                                     index, execution_id, vcpus=tool_sandbox.vcpu,
                                     prediction=prediction,
+                                    repository=arm.case.repository,
+                                    command=command if request.get('operation') == 'exec' else None,
                                 )
                                 cpu_placement_acquired = bool(
                                     placement_event
@@ -5482,6 +5501,8 @@ class ExperimentWorker:
                                 )
                             control_marks["cpu_placement"] = time.monotonic()
                             host_sampler = SandboxRSSSampler(route.sandbox_id,
+                                scheduler_vcpus=(tool_sandbox.vcpu
+                                    if arm.execution.tool_host_scheduler_observation else None),
                                 cgroup=(priority_domain.leaves[index, 'tool'] if priority_domain is not None
                                         else locate_cgroup(route.sandbox_id, Path(arm.resources.local_memory_cgroup))))
                             host_sampler.start()

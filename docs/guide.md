@@ -193,11 +193,20 @@ hashes or overwrite frozen bundles; the recorded responses and times stay intact
 To evaluate CPU competition from waiting VMs, edit a copy of the baseline and set
 `mechanisms.runtime.pressure_control.idle_cpu_weight: 1` (default `null`, disabled).
 Keep `agent.subagents: false` and `mechanisms.placement.cpu_qos_policy: off`.
-This lowers both Runtime and Tool group weights only during actual model waits
-or dependency-install gate waits with no executing or other ready Tool request.
+This lowers both Runtime and Tool group weights during actual model waits
+with no executing or ready Tool request.
 Response generation and admission restore the original weights before work
 resumes; the VMs remain alive and are not frozen. It does not change arrivals,
-dependency-install concurrency, CPU affinity, or memory admission.
+CPU affinity or memory admission; dependency installation has no separate cap.
+To diagnose Tool VM CPU scheduling, set
+`measurement.tool_host_scheduler_observation: true` in the baseline before the
+qualification and run steps below. Use the same setting in all comparison arms.
+Inspect `result.prediction_records[].host_vcpu_scheduler` in session-progress
+files: require `status: measured`, the expected vCPU thread count and nonnegative
+runtime/wait deltas. Missing data is an observation failure, not zero waiting.
+This option needs no host apply, template rebuild or retraining; it requires a
+new run ID and real-VM qualification. See the [measurement reference](reference.md).
+
 Use the host checks, `experiment qualify`, and `experiment launch` steps below
 with a new run ID. No host apply, image rebuild, or retraining is needed when
 the existing per-VM cgroup routing is verified. Compare full-window Tool and
@@ -403,21 +412,70 @@ Explicit cases take precedence over loading the manifest. Keep per-task template
 identities in `tasks.cases[].sandbox` when tasks need different images. The
 baseline's `environment.sandbox` supplies defaults for cases without overrides.
 
-Create a separate baseline per method. For C0/C2/B, copy the same reviewed
-baseline and change `mechanisms.placement.tool_call_cpu_policy`. For B supply
-`evidence.prediction_artifact` even when `mechanisms.admission.tool` is `off` or
-`fixed`. The duration prediction and memory admission are independent consumers.
-B with `off`/`fixed` accepts an unavailable memory estimate in all prediction
-modes; the native model targets are retained and the projected memory estimate
-is `null`. Fixed admission still reserves its configured MiB budget. Predicted
-admission still requires a valid host-memory estimate. A missing duration target
-skips CPU binding; invalid command identity or prediction artifacts remain errors.
-Use a new run ID and qualification. For serving_sim, prepare a new bundle so its
-prediction-validation receipt records the selected consumers; no host apply,
-image rebuild or retraining is required for this change.
-C2 and B both use `mechanisms.placement.tool_call_cpu_poll_interval_seconds`
-(default 0.25 s); set it to 1 s when reproducing the historical Full C2 cadence.
-Measurement frequency no longer changes this control interval.
+For a duration-aware light/heavy-load experiment, the optional
+[pressure-duration candidate](../configs/experiments/llc/candidates/pressure-duration-v1/README.md)
+provides the configuration and complete validate/qualify/preflight/run sequence.
+It retains full LLC for long calls and only limits short calls during local
+contention. It is experimental and has no performance acceptance claim.
+
+For LLC comparisons, select one of the four independent
+[Kunpeng presets](../configs/experiments/llc/kunpeng/README.md):
+`baseline-c0.yaml`, `baseline-c2.yaml`, `baseline-b.yaml`, or
+`baseline-mpam.yaml`. Use the same `workload.yaml` for all four. C0 is the
+default and control, including the maintained Full1280 baseline; C2 and B retain
+their original placement parameters. MPAM selects feedback-v1: full LLC by
+default, measured full/restricted/full trials and bounded holds. Stable throughput
+gain is unproven. All other LLC/MPAM variants are
+[deprecated](../configs/experiments/llc/DEPRECATED.md); frozen inputs/results remain.
+
+From the repository root on the prepared host:
+
+```bash
+policy=c0  # c0, c2, b, or mpam
+preset=configs/experiments/llc/kunpeng
+bash scripts/clawbox experiment validate \
+  --baseline "$preset/baseline-$policy.yaml" --workload "$preset/workload.yaml" --inputs
+bash scripts/clawbox experiment describe \
+  --baseline "$preset/baseline-$policy.yaml" --workload "$preset/workload.yaml" --json
+```
+
+Follow the preset README's `qualify` (16 real sessions), `preflight`, and `run`
+commands for a future launch. A new input/source revision needs its own
+qualification and run ID. Historical receipts do not qualify these reorganized
+presets. Keep the original arrival sequence, resource budgets and native GPU16
+configuration; dependency installation has no tool-specific concurrency cap.
+The 1800 s measurement window does not imply completion of all 1280 sessions.
+
+Host SMT is enabled for all methods. C2's binding selects one thread per core,
+B selects both SMT siblings; C0 and MPAM keep the full assigned CPU pool. B
+requires `evidence.prediction_artifact` even with fixed/off memory admission.
+Missing duration estimates skip binding; invalid command identity or prediction
+artifacts remain errors. C2/B's group capacity limits are not admission queues:
+when optimization is unavailable, the Tool runs using ordinary CPU placement.
+
+MPAM requires firmware/kernel support, boot parameter `arm64.mpam`, and a
+mounted resctrl filesystem exposing at least 28-way L3 for this preset. Follow
+[host recovery](installation.md#recover-after-reboot); enable boot support only
+in a coordinated maintenance window. Existing MPAM hosts need no image rebuild,
+host apply or retraining for rule changes. Such changes still require a new
+baseline identity, run ID and qualification. Feedback-v1 also requires supported
+guest PMU instructions/cycles/LLC-loads/LLC-load-misses and root perf permissions.
+Edit `mpam_class_policy.feedback` for trial widths, timing and acceptance gates;
+the [option reference](reference.md#tool-call-cpu-placement) gives units/defaults.
+Inspect `feedback_switch` and `feedback_decision` events, rejection reasons and
+actual masks. Allocation permissions overlap and apply to VM vCPU threads;
+they are not exclusive per-command cache capacity. Class-duration and isolated
+short/long allocation are deprecated, not alternate current presets.
+
+For custom research settings see the
+[CPU/LLC option reference](reference.md#tool-call-cpu-placement). Editing those
+settings defines a new custom version, not the retained C2/B/MPAM policy.
+
+The [B locality variant](../configs/experiments/llc/candidates/b-locality-v1/README.md)
+is deprecated. Its last-CPU cluster preference and one-second inter-call affinity
+lease have no demonstrated performance benefit; evaluation stopped after
+qualification, before Full1280. Its files remain for historical inspection.
+Use the retained original B preset or default C0.
 
 For predicted memory admission set `mechanisms.admission.tool: predicted` and
 provide an independently validated prediction artifact. For fixed admission set
@@ -449,6 +507,13 @@ Transcribe its verified environment and selected mechanism values into a baselin
 do not overwrite that reference or regenerate its templates merely for this change.
 
 ## 4. Set arrival and execution limits
+
+Dependency installation has no separate concurrency cap. Do not copy
+`execution.dependency_install_concurrency` from historical experiments: the
+current schema rejects it. Future LLC comparisons keep this unrestricted and
+retain the workload's declared session concurrency, arrivals and resource
+budgets. A CPU/cache optimization without an eligible placement uses the ordinary
+policy; it must not queue tools solely to obtain an optimization slot.
 
 To publish ClawTune prediction and Session signals to an existing receiver,
 first [refresh the pinned Runtime predictor](installation.md#refresh-the-runtime-predictor-and-kb).
@@ -509,14 +574,14 @@ for host-live shell tools. Install the updated Runtime adapter and a Tool image
 whose bridge supports execution progress events; qualification checks this and
 reports when an image rebuild is needed. It records policy HTTP arrival through
 the Tool bridge's execution-start notification, including worker queueing,
-memory/CPU admission, dependency-install limits, VM restoration and SSH startup.
+memory/CPU admission, VM restoration and SSH startup.
 Only after that boundary does it subtract elapsed execution time from the KB
 duration. The start notification follows guest payload release, so its delivery
 latency remains a timing error; it is not a synchronized guest timestamp.
 
 Waiting estimates learn online within the current host policy domain, comparing
 queue depth/age, active workload, measured memory pressure, requested memory,
-restoration and dependency limits. Ongoing waits count as censored observations;
+and restoration. Ongoing waits count as censored observations;
 they are not zero-duration successes. At least three comparable completed waits
 are required. Cold starts, unseen requests, changed conditions and expired
 evidence produce `remaining_ms: null`, not a zero wait. The adapter refreshes
@@ -746,6 +811,22 @@ alongside nonzero exits, incomplete tasks, and timing coverage. Use the same
 window rule for the no-BE reference and every policy, and label partial-run SLO
 comparisons as observations rather than completed-trace guarantees.
 
+The provisional MPAM selection as of 2026-12-17 is
+[`feedback-v1`](../configs/experiments/llc/candidates/feedback-v1/README.md), using
+small stable guest-PMU cohorts, full/restricted/full trials and bounded holds.
+It keeps C0 CPU placement and full LLC width by default, without matching tool
+names or requiring duration predictions. Its 18 completed decisions accepted
+zero holds; no stable throughput benefit has been established. Experiments are
+paused at the user's request. This is an opt-in research candidate, not a default.
+The [selection record](../configs/experiments/llc/MPAM_SELECTION.md) distinguishes
+it from historical class-duration presets and the superseded interference-v1.
+For any separately authorized future experiment, use its existing
+validate/qualify/preflight/run sequence with a new run ID. Guest counters and
+real allocation trials require verification beyond generic qualification.
+On an enabled host, feedback-setting changes require qualification, not a
+template rebuild, KB retraining or host apply. Instruction-rate decisions do
+not establish actual tool throughput improvement.
+
 For a four-replica placement study, configure `execution.tool_placement` with
 the measured target inventory, recorded prefix sequence, and host-specific CPU
 layouts described in the [option reference](reference.md#tool-placement-study).
@@ -755,6 +836,16 @@ Groups reserve disjoint domains, including their parent slots. The default
 on disjoint hardware clusters that still share the upper LLC. List groups in
 parent-slot order. Set `repetitions: 1` for one packed/spread pair per tool;
 this gives no estimate of repeat variability.
+
+For MPAM capacity calibration, add `mpam_treatments` to that study. For example,
+`{name: eight, layout: spread, masks: [255, 255, 255, 255]}` allows each replica
+to allocate in the same eight LLC ways; it does not reserve eight ways per replica.
+Compare with all-16 and hardware-full masks on the identical CPU layout, with
+at least three randomized repetitions. Enable MPAM through the documented host
+boot setup first, then use the normal `experiment qualify`, `preflight`, and
+`run` commands with a new run ID. These four-copy calibration timings exclude
+restore cost and are not Full1280 throughput measurements. Qualification verifies
+native restored state, PMU evidence, allocation masks and task membership.
 
 After a run, summarize preserved trials with
 `python scripts/analyze-tool-placement.py RUN_ROOT --output NEW_DIRECTORY`

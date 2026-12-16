@@ -25,6 +25,16 @@ from clawbox.experiments.spec import (
 EXAMPLE = Path("tests/fixtures/experiments/getting-started.yaml")
 
 
+def test_spillover_requires_its_own_real_affinity_evidence():
+    from clawbox.experiments.spec import ToolCallCpuSpilloverSpec
+    spec = worker_fixture(EXAMPLE)
+    spec = spec.model_copy(update={'execution': spec.execution.model_copy(update={
+        'tool_call_cpu_spillover': ToolCallCpuSpilloverSpec()})})
+    assert 'spillover_affinity_verified' in qualification_module._probe_mismatches(spec, {})
+    evidence = {'runtime_control_test': {'spillover_affinity_verified': True}}
+    assert 'spillover_affinity_verified' not in qualification_module._probe_mismatches(spec, evidence)
+
+
 @pytest.fixture(autouse=True)
 def model_binary_identity(monkeypatch):
     # Receipt-model tests have synthetic template IDs, not installed VM images.

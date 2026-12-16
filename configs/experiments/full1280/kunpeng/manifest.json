@@ -1,10 +1,10 @@
 {
-  "status": "selected-main-policy-qualified-full1280-screened",
+  "status": "selected-c0-requalification-required",
   "baseline": "baseline.yaml",
   "workload": "workload.yaml",
   "host": "kunpeng",
   "clawbox_branch": "main",
-  "updated_date": "2026-12-06",
+  "updated_date": "2026-12-17",
   "clawbox_code_base_revision": "3df5456f877de29ef99ce5be29c32ea399faaf9e",
   "clawbox_source": "predictive snapshot mechanism at 3df5456; final configuration and evidence metadata are maintained on main",
   "clawtune_revision": "5fc6e1145ca35ebb40323e814abd22e5c891738b",
@@ -22,7 +22,7 @@
   "tool_template": "tpl-97a81027d4c3412a8e11b8ae",
   "host_config": "/home/weitianc/.config/clawbox/standards/e2e-final-20261203/host.yaml",
   "creation_standard": "/home/weitianc/.config/clawbox/standards/e2e-final-20261203/creation-standard.json",
-  "host_frozen_inputs": "/data/clawbox-e2e-fastpath-20261203/inputs",
+  "host_frozen_inputs": "/home/weitianc/.config/clawbox/standards/full1280-main16-c0-20261217",
   "host_template_inventory": "/home/weitianc/.config/clawbox/standards/e2e-final-20261203/template-retention-verification.json",
   "native_source": "/data/clawbox-raw-direct-restore-20261205/CubeSandbox",
   "native_revision": "cc4e78883339e97257089156fe6058dafbc0a2c7",
@@ -32,8 +32,8 @@
   "snapshot_policy_summary": "cost-aware GPU-forecast reclaim; amortized Runtime checkpoint; incremental tiered storage; direct-I/O demand paging for encoded and raw private increments; bounded Tool-category hot-page prediction; ETA pre-restoration with 8 workers and a 64 GiB retained-residency budget",
   "snapshot_policy_limits": "Hot-page evidence is from bounded address sampling. The Full1280 screening is a scale and mechanism test, not a matched throughput A/B. Cross-VM template-and-Tool fallback has one natural observation and is retained as a safe fallback rather than a claimed result.",
   "qualification_schema_version": 30,
-  "qualification_receipt": "/data/clawbox-raw-direct-restore-20261205/qualification.json",
-  "qualification": "The native direct-I/O qualification passed 16 sessions, two simulator clusters, real-VM restore probes across three templates and two NUMA nodes, Tool and Runtime raw-increment direct-I/O checks, live borrowing/return checks and cleanup. The selected Full1280 run subsequently exercised the complete predictive policy at scale.",
+  "qualification_receipt": null,
+  "qualification": "C0 revision has not been real-VM qualified; new qualification and run ID required. Historical C2 evidence is preserved separately.",
   "selected_full1280_screening": {
     "run_id": "full1280-snapshot-final-20261206-01",
     "validated_clawbox_revision": "3df5456f877de29ef99ce5be29c32ea399faaf9e",
@@ -72,11 +72,19 @@
     "snapshot_preparation_failures": 0,
     "event_log": "/data/clawbox-final-snapshot-20261206/results/full1280-snapshot-final-20261206-01/attempts/attempt-daf66736db954141/f9320deebebc0de844745b47/events/f9320deebebc0de844745b47.jsonl",
     "tool_modeling_json": "/data/clawbox-final-snapshot-20261206/results/full1280-snapshot-final-20261206-01/snapshot-tool-modeling.json",
-    "tool_modeling_report": "/data/clawbox-final-snapshot-20261206/results/full1280-snapshot-final-20261206-01/snapshot-tool-modeling.md"
+    "tool_modeling_report": "/data/clawbox-final-snapshot-20261206/results/full1280-snapshot-final-20261206-01/snapshot-tool-modeling.md",
+    "scope": "Historical C2 snapshot screening; not qualification or performance evidence for the C0 revision."
   },
   "performance_reference": {
     "tag": "e2e-final-20261203",
     "gpu_engines": 32,
     "scope": "historical collector overhead reference; not evidence for the selected 16-engine predictive snapshot policy"
+  },
+  "tool_call_cpu_policy": "c0",
+  "baseline_sha256": "1bfb6087ed09382f84740275e7abd6fe5b2f83ade9d45e47c663456cd08cddc0",
+  "historical_c2_qualification": {
+    "manifest": "../../llc/archive/full1280-before-c0-20261217/manifest.json",
+    "baseline_sha256": "987b9d3bf8db6e83eedf9ce64f0a6f42a39d7c991368056ca9ff01c2670db25f",
+    "scope": "Prior C2 configuration; does not qualify current C0 baseline."
   }
 }

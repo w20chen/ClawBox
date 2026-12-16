@@ -215,6 +215,7 @@ def current_qualification_input_manifest(spec: ExperimentSpec) -> dict[str, Any]
             and (
                 AdmissionPolicy.PREDICTED in admissions
                 or spec.execution.tool_call_cpu_policy == 'b'
+                or spec.execution.mpam_class_policy is not None
                 or spec.resources.observe_predictions
                 or spec.resources.prediction_mode == 'host-live'
             )
@@ -1687,6 +1688,9 @@ def validate_receipt(spec: ExperimentSpec, path: Path) -> dict[str, Any]:
 
 def _probe_mismatches(spec, receipt):
     mismatches = []
+    if (spec.execution.tool_call_cpu_spillover is not None
+            and receipt.get('runtime_control_test', {}).get('spillover_affinity_verified') is not True):
+        mismatches.append('spillover_affinity_verified')
     if (_requires_warm_restore_probe(spec)
             and not _warm_restore_fallback_proven(receipt.get("snapshot_roundtrip_test"))):
         mismatches.append("warm_expansion_fallback_verified")
@@ -1777,6 +1781,14 @@ def design_probes(spec, probe, *, artifact_root):
             if child.execution.snapshot_page_management is not None else None)
         identity['cpu_qos_policy'] = child.execution.cpu_qos_policy
         identity['cpu_qos_group_idle'] = child.execution.cpu_qos_group_idle
+        identity['tool_call_cpu_spillover'] = (
+            child.execution.tool_call_cpu_spillover.model_dump(mode='json')
+            if child.execution.tool_call_cpu_spillover is not None else None)
+        identity['tool_call_cpu_locality'] = (
+            child.execution.tool_call_cpu_locality.model_dump(mode='json')
+            if child.execution.tool_call_cpu_locality is not None else None)
+        if child.execution.tool_call_cpu_spillover is not None:
+            identity['tool_call_cpu_include_smt'] = child.execution.tool_call_cpu_include_smt
         if child.execution.idle_page_reclaim is not None:
             identity['idle_page_reclaim'] = child.execution.idle_page_reclaim.model_dump(mode='json')
         digest = hashlib.sha256(canonical_json(identity).encode()).hexdigest()[:16]

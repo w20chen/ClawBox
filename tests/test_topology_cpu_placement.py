@@ -103,7 +103,7 @@ def test_tool_call_cpu_applies_only_to_agent_tool_exec():
     assert tool_call_cpu_applies('backend-maintenance', 'exec') is False
 
 
-def b_domain(monkeypatch, tmp_path):
+def b_domain(monkeypatch, tmp_path, **kwargs):
     monkeypatch.setattr(
         'clawbox.experiments.priority.physical_cluster_groups',
         lambda cpus, min_physical_cores: ('0,2,4,6', '8,10,12,14'),
@@ -113,7 +113,7 @@ def b_domain(monkeypatch, tmp_path):
         tmp_path, concurrency=1, repetition=0, legacy=False,
         topology_mode='b', topology_min_duration_seconds=0,
         topology_include_smt=False,
-        placements={0: ('0-15', 0)}, emit=events.append,
+        placements={0: ('0-15', 0)}, emit=events.append, **kwargs,
     )
     leaf = tmp_path/'tool'
     leaf.mkdir()
@@ -133,6 +133,36 @@ def b_domain(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(domain, '_cpu_observation', lambda: ({}, {}, 0.))
     return domain, leaf, events, applied
+
+
+def test_b_with_tool_masks_keeps_cpu_and_cache_lifetimes_separate(monkeypatch, tmp_path):
+    from clawbox.tuning import clawtune
+    monkeypatch.setattr(clawtune, 'shell_command_prefix_tokens', lambda cmd: cmd.split())
+    d, leaf, events, applied = b_domain(monkeypatch, tmp_path, mpam_tool_masks={'pytest': 0xfffff00})
+    cache = d.mpam
+    cache.full = {1: 0xfffffff}
+    cache.vms[0, 'tool'] = 1, (100,), leaf
+    moves = []
+    monkeypatch.setattr(cache, '_assign_mask', lambda k, m: moves.append(m))
+    assert d.acquire_tool_call(0, 'test', vcpus=2, command='pytest')['action'] == 'bypass_full_numa'
+    assert moves == [0xfffff00] and not applied
+    assert d.acquire_tool_call(0, 'other', vcpus=2, command='ls',
+                               prediction=long_prediction())['action'] == 'assign'
+    assert d.active_tool_call_ids() == ('other', 'test')
+    assert cache.active_ids() == ('test',)
+    assert d.sample_topology_placement()[-1]['action'] == 'sample'
+    assert d.topology_summary()['mpam']['events']['assign'] == 1
+    d.release_tool_call('other')
+    assert applied[-1][-1] == '0-15' and moves == [0xfffff00]
+    d.release_tool_call('test')
+    assert moves == [0xfffff00, 0]
+    assert not d.active_tool_call_ids() and not cache.active_ids()
+    monkeypatch.setattr(cache, 'acquire', lambda *a: pytest.fail('cache failure'))
+    with pytest.raises(pytest.fail.Exception, match='cache failure'):
+        d.acquire_tool_call(0, 'bad', vcpus=2, command='pytest', prediction=long_prediction())
+    assert not d.active_tool_call_ids() and applied[-1][-1] == '0-15'
+    d.begin_teardown(cancel_calls=True)
+    assert d._topology_stopping and cache.stopped
 
 
 def test_b_binds_only_for_active_tool_call_and_restores_c0(monkeypatch, tmp_path):

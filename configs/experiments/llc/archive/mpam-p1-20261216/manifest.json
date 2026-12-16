@@ -1,0 +1,98 @@
+{
+  "policy": "MPAM-P1",
+  "implementation_status": "final_frozen",
+  "performance_status": "not_accepted_joint_throughput_and_execution_goal_unmet",
+  "performance_report": "/data/clawbox-mpam-20261214-01/resume02/RESULTS-P1-FINAL.md",
+  "performance_status_note": "Point29 completed its1800-second window and passed cleanup. Relative to fresh C0, all-call throughput fell1.5226%, successful-call throughput fell1.6230%, and matched clean exec duration fell8.5150%. This frozen preset is not an accepted throughput optimization. No further experiments are scheduled.",
+  "preset_validation": {
+    "fresh_shell": true,
+    "repeat_validations": 2,
+    "digest_matches_frozen_point29": true,
+    "missing_input_exit_code": 1,
+    "evidence_directory": "/data/clawbox-mpam-20261214-01/resume02/evidence"
+  },
+  "historical_rule_source": {
+    "frozen_rules": "/data/clawbox-mpam-20261214-01/resume02/evidence/profile20-frozen.json",
+    "profile": "/data/clawbox-mpam-20261214-01/resume02/evidence/profile-commands13-14.json",
+    "profile_sha256": "9d624a046d178eff1082e0d73229577179c151f74c730af4d492a785c93db621"
+  },
+  "baseline": "baseline.yaml",
+  "workload": "workload.yaml",
+  "host_config": "host.yaml",
+  "sha256": {
+    "baseline.yaml": "7b81c15c80013bcd33c9d9c64408d19f5cf0cb64c80b0544c4036348b49e11f7",
+    "workload.yaml": "2c9597a75a2e3719d44f27bc87bc3e51398658756c7134770b2359d360b67e49",
+    "host.yaml": "0d69e9fca7ccaa5f7fce5eee9b7d7972da4e88e4a191af1702c1de139c3e8ab3"
+  },
+  "validated_spec_digest": "a9deee8de05d1684147f53fc12b2c70f5ae1e23ba446cf2f8f7fbc46c06c7e25",
+  "implementation_digest": "02abe95fb12aadaecc989123596ade89065a7b29fde737d8ff93b11aac6949db",
+  "host": "kunpeng",
+  "host_preset": "/home/weitianc/.config/clawbox/standards/mpam-p1-20261216",
+  "tested_source": "/data/clawbox-mpam-20261214-01/source20",
+  "local_base_revision": "46239dc148e4f36043d9c4b4d2b2e71ac78a67d1",
+  "source_note": "MPAM implementation includes working-tree changes; base revision alone is insufficient. The following files match the frozen source20 byte for byte.",
+  "runtime_sha256": {
+    "clawbox/experiments/mpam.py": "249d5bb7640fc7e02e22307682d089234ec82fa03b447797c115804039c254e9",
+    "clawbox/experiments/priority.py": "0e1bc4bcc2b17185c1539c4f95cdfee4eb6ed037546136c16fa3357b7c88afb9",
+    "clawbox/experiments/spec.py": "ea2ace619db5a60e0ad6d350704b570a9d94de6f22b3b6f36316641ede7ee486",
+    "clawbox/experiments/worker.py": "6dd5f0ee6b3cb14659b7ce0a032afc7dc390d5a14973af9789f0f37ea3cb134c",
+    "clawbox/experiments/design.py": "40e50f8c583f8cb53789aea0163fb936142289dc10c0d070a657e240a777f3ae"
+  },
+  "kernel": "6.6.0-145.1.28.165.oe2403sp1.aarch64",
+  "host_smt_enabled": true,
+  "mpam_boot_enabled": true,
+  "creation_standard": "/home/weitianc/.config/clawbox/standards/creation-145-20261108/manifest.json",
+  "full1280_standard": "../../full1280/kunpeng/manifest.json",
+  "changes_default_standard": false,
+  "simulator_revision": "ab16142d9835052d5966f3c19679ce6d22789004",
+  "clawtune_revision": "5fc6e1145ca35ebb40323e814abd22e5c891738b",
+  "policy_parameters": {
+    "cpu": "C0 full selected NUMA pool",
+    "default_ways": 28,
+    "default_priority": 0,
+    "exact_rules": 70,
+    "exact_full_width_rules": 29,
+    "exact_four_way_rules": 41,
+    "full_width_heads": [
+      "apt-get",
+      "pip3",
+      "pytest",
+      "py.test",
+      "python3"
+    ],
+    "four_way_heads": [
+      "find",
+      "git"
+    ],
+    "full_width_priority": 3,
+    "four_way_priority": 0,
+    "deferral_after_host_admission_seconds": 1,
+    "placement_poll_seconds": 0.25,
+    "occupancy_sample_seconds": 30,
+    "min_recent_calls": 0
+  },
+  "measurement": {
+    "seconds": 1800,
+    "workload_sessions": 1280,
+    "all_sessions_completion_required": false,
+    "run_id": "full1280-mpam-priority-w1800-20261215-29",
+    "primary_control": "full1280-mpam-c0-w1800-20261215-28",
+    "secondary_control": "full1280-mpam-c0-w1800-20261215-21",
+    "b_control": "full1280-mpam-b-smt-w1800-20261215-24",
+    "more_points_planned": 0
+  },
+  "qualification": {
+    "status": "succeeded",
+    "concurrency": 16,
+    "cleanup_verified": true,
+    "receipt": "/data/clawbox-mpam-20261214-01/evidence/full1280-mpam-priority-w1800-20261215-29.qual.json",
+    "preflight_ready": true
+  },
+  "limits": [
+    "LLC way masks allow allocation; they do not reserve exclusive capacity.",
+    "Allocation is per VM vCPU thread, not isolated for each guest process.",
+    "Frozen history and family heuristics are hypotheses; positive end-to-end benefit is not assumed.",
+    "Existing-host qualification does not establish a clean-machine installation.",
+    "Single-window cluster bootstrap does not establish run-to-run repeatability."
+  ]
+}

@@ -836,7 +836,8 @@ class SandboxRSSSampler:
     """Execution-window host RSS sampler for one CubeSandbox microVM."""
 
     def __init__(self, sandbox_id: str, *, proc_root: Path = Path("/proc"),
-                 interval_s: float = 0.05, cgroup: Path | None = None) -> None:
+                 interval_s: float = 0.05, cgroup: Path | None = None,
+                 scheduler_vcpus: int | None = None) -> None:
         started = time.monotonic()
         self.startup_timing = {}
         self.sandbox_id = sandbox_id
@@ -875,6 +876,13 @@ class SandboxRSSSampler:
         self._rss_reader = ProcessRSSReader(self._process_paths, self._counter_baseline)
         self.baseline_bytes = self._rss_reader.read()
         self.startup_timing['rss_reader_open_s'] = time.monotonic()-counters_read
+        self._scheduler_observation = None
+        if scheduler_vcpus is not None:
+            from .host_scheduler import HostVcpuSchedulerObservation
+            self._scheduler_observation = HostVcpuSchedulerObservation(
+                sandbox_id, self._process_paths, scheduler_vcpus,
+                process_identities=(tuple(sorted(self._counter_baseline))
+                                    if self._counter_baseline is not None else None))
 
     def start(self) -> None:
         started = time.monotonic()
@@ -890,6 +898,8 @@ class SandboxRSSSampler:
         self.startup_timing['thread_start_s'] = time.monotonic()-sampled
 
     def stop(self) -> dict[str, int | str | None]:
+        scheduler = (self._scheduler_observation.stop()
+                     if self._scheduler_observation is not None else None)
         with span('sampler.join'):
             _sandbox_sampling_loop.remove(self)
         with span('sampler.final_sample'):
@@ -927,6 +937,7 @@ class SandboxRSSSampler:
             "validity": "valid" if increment is not None else "unavailable",
             **faults,
             "fault_counter_scope": "host_vm_processes_execution_window",
+            **({'host_vcpu_scheduler': scheduler} if scheduler is not None else {}),
         }
 
     def _sample(self) -> None:

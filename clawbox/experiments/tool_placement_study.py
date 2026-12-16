@@ -116,6 +116,7 @@ class StudyCatalog:
             'matching': 'operation and profile-command hash occurrence within recorded trace; observed ordering retained',
             'topology': self.topology,
             'isolation_domain': self.config.isolation_domain,
+            'mpam_treatments': [t.model_dump() for t in self.config.mpam_treatments],
         })
 
     def register(self, domain):
@@ -229,13 +230,17 @@ class BoundaryStudy:
                 return actual
             rng = random.Random(config.random_seed + int(target['target_id'], 16))
             for repeat in range(config.repetitions):
-                order = list(self.layout)
+                treatments = {t.name: (t.layout, t.masks) for t in config.mpam_treatments}
+                if not treatments:
+                    treatments = {name: (name, None) for name in self.layout}
+                order = list(treatments)
                 rng.shuffle(order)
                 for name in order:
+                    layout_name, masks = treatments[name]
                     trial = directory / f'repeat-{repeat:02d}-{name}'
                     from .openclaw_driver import openclaw_real_ssh_path
                     result = run_four_replica_trial(client=self.client, domain=self.domain,
-                        snapshot_id=snapshot, placements=self.layout[name],
+                        snapshot_id=snapshot, placements=self.layout[layout_name], mpam_masks=masks,
                         ownership=replace(self.ownership, session_id=f'{target["target_id"]}-{repeat}-{name}'),
                         credentials=self.credentials, node_name=self.arm.resources.target_node,
                         remote_command=capture['remote_command'], stdin=stdin, stdin_eof=capture['stdin_eof'],
@@ -246,11 +251,14 @@ class BoundaryStudy:
                         verify_state=verify, runtime_vm=self.runtime_vm(),
                         real_ssh=openclaw_real_ssh_path(self.ownership.session_id.removesuffix('-tool')),
                         create_gate=self.create_gate)
-                    results.append({'repeat': repeat, 'layout': name, 'status': result['status'],
+                    results.append({'repeat': repeat, 'layout': layout_name, 'treatment': name,
+                                    'mpam_masks': masks, 'status': result['status'],
                                     'makespan_seconds': result.get('makespan_seconds'), 'artifact': str(trial/'trial.json')})
                     self.emit({'event': 'tool_placement_trial_complete', 'target_id': target['target_id'], **results[-1]})
                     if result.get('cleanup_errors'):
                         raise RuntimeError('replica cleanup incomplete; refusing to overlap another trial')
+                    if masks is not None and result['status'] != 'measured':
+                        raise RuntimeError(f'MPAM calibration trial failed; inspect {trial / "trial.json"}')
             self.finished.add(target['target_id'])
         finally:
             write(directory/'paired-trials.json', results)
@@ -362,12 +370,16 @@ def qualify_placement(spec, *, artifact_root):
                   'profile_command_b64': base64.urlsafe_b64encode(command.encode()).decode().rstrip('=')}
         remote = '__CBX_EXEC_1__b64:'+base64.urlsafe_b64encode(json.dumps(header).encode()).decode().rstrip('=')+'\n'+command
         for group, layouts in catalog.groups.items():
-            for layout_name, placements in layouts.items():
+            treatments = [(t.name, t.layout, t.masks) for t in catalog.config.mpam_treatments]
+            if not treatments:
+                treatments = [(name, name, None) for name in layouts]
+            for treatment_name, layout_name, masks in treatments:
+                placements = layouts[layout_name]
                 trial = run_four_replica_trial(client=client, domain=domain, snapshot_id=snapshot,
                     placements=placements, ownership=replace(ownership, session_id=f'{identity}-{group}-{layout_name}'),
                     credentials=credentials, node_name=arm.resources.target_node, remote_command=remote,
                     stdin=b'', execution_id=execution, command_sha256=hashlib.sha256(command.encode()).hexdigest(),
-                    timeout_seconds=30, output=artifact_root/group/layout_name,
+                    timeout_seconds=30, output=artifact_root/group/treatment_name, mpam_masks=masks,
                     allow_internet_access=arm.sandbox.allow_internet_access, network_allow_out=[], network_deny_out=[],
                     verify_state=verify, runtime_vm=runtime)
                 trials.append({'group': group, 'layout': layout_name, 'status': trial['status']})

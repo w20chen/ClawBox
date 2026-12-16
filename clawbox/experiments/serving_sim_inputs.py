@@ -36,6 +36,7 @@ def _prediction_identity(spec, case) -> dict | None:
     resources = spec.resources
     required = (any(p.admission is AdmissionPolicy.PREDICTED for p in spec.policies)
                 or spec.execution.tool_call_cpu_policy == 'b'
+                or spec.execution.mpam_class_policy is not None
                 or resources.observe_predictions or resources.prediction_mode == 'host-live')
     if not required:
         return None

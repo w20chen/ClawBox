@@ -47,6 +47,14 @@ def test_peer_resume_policies_roundtrip_without_branching_or_global_cold_root():
         ExperimentSpec.model_validate(raw)
 
 
+def test_host_scheduler_measurement_roundtrip():
+    raw = base()
+    raw['measurement'] = {'tool_host_scheduler_observation': True}
+    spec = ExperimentSpec.model_validate(raw)
+    assert all(a.execution.tool_host_scheduler_observation for a in expand_matrix(spec))
+    assert ExperimentSpec.model_validate(yaml.safe_load(dump_experiment(spec))['specification']) == spec
+
+
 def test_session_cpu_slots_roundtrip_bound_workers_and_reject_overlap():
     from clawbox.experiments.worker import session_worker_count
     raw = base()
@@ -146,7 +154,82 @@ def test_small_tool_admission_bypass_is_an_editable_admission_field(configured, 
     assert ExperimentSpec.model_validate(yaml.safe_load(dump_experiment(spec))['specification']) == spec
 
 
-@pytest.mark.parametrize('mode', ['c2', 'b'])
+def test_mpam_cohorts_roundtrip_and_reject_ambiguous_rules():
+    raw = base()
+    placement = raw['mechanisms']['placement']
+    placement.update(tool_call_cpu_policy='b', mpam_tool_masks={'pytest': [15, 4095, 0xfffffff]})
+    spec = ExperimentSpec.model_validate(raw)
+    assert expand_matrix(spec)[0].execution.mpam_tool_masks['pytest'] == (15, 4095, 0xfffffff)
+    assert ExperimentSpec.model_validate(yaml.safe_load(dump_experiment(spec))['specification']) == spec
+    for bad in ({'*': [15, 4095]}, {'ls': [1, 1]}, {'ls': []}, {'ls': [1]}, {'ls': [0, 1]}):
+        placement['mpam_tool_masks'] = bad
+        with pytest.raises(ValueError):
+            ExperimentSpec.model_validate(raw)
+
+
+def test_mpam_deferral_requires_an_explicit_mask_and_window():
+    raw = base()
+    placement = raw['mechanisms']['placement']
+    placement.update(tool_call_cpu_policy='b', mpam_min_recent_calls=16)
+    with pytest.raises(ValueError, match='mpam_min_recent_calls'):
+        ExperimentSpec.model_validate(raw)
+    placement.update(mpam_defer_seconds=10)
+    with pytest.raises(ValueError, match='mpam_defer_seconds'):
+        ExperimentSpec.model_validate(raw)
+    placement.update(mpam_tool_masks={'pytest': 0xfff})
+    spec = ExperimentSpec.model_validate(raw)
+    control = expand_matrix(spec)[0].execution
+    assert (control.mpam_defer_seconds, control.mpam_min_recent_calls) == (10., 16)
+    assert ExperimentSpec.model_validate(yaml.safe_load(dump_experiment(spec))['specification']) == spec
+
+
+def test_mpam_history_hash_roundtrip_and_validation():
+    raw = base()
+    placement = raw['mechanisms']['placement']
+    key = 'sha256:' + 'a' * 64
+    placement.update(tool_call_cpu_policy='mpam', mpam_tool_masks={key: 15})
+    spec = ExperimentSpec.model_validate(raw)
+    assert expand_matrix(spec)[0].execution.mpam_tool_masks == {key: 15}
+    assert ExperimentSpec.model_validate(yaml.safe_load(dump_experiment(spec))['specification']) == spec
+    for key in ('sha256:x', 'sha256:' + 'A'*64, 'sha256:' + '0'*63):
+        placement['mpam_tool_masks'] = {key: 15}
+        with pytest.raises(ValueError, match='MPAM command keys'):
+            ExperimentSpec.model_validate(raw)
+
+
+def test_mpam_mask_priorities_roundtrip_and_require_explicit_class():
+    raw = base()
+    placement = raw['mechanisms']['placement']
+    placement.update(tool_call_cpu_policy='b', mpam_tool_masks={'pytest': 0xfffffff},
+                     mpam_mask_priorities={0xfffffff: 3})
+    spec = ExperimentSpec.model_validate(raw)
+    assert expand_matrix(spec)[0].execution.mpam_mask_priorities == {0xfffffff: 3}
+    assert ExperimentSpec.model_validate(yaml.safe_load(dump_experiment(spec))['specification']) == spec
+    for bad in ({123: 2}, {0xfffffff: -1}, {0xfffffff: 4}):
+        placement['mpam_mask_priorities'] = bad
+        with pytest.raises(ValueError):
+            ExperimentSpec.model_validate(raw)
+
+
+@pytest.mark.parametrize('mode', ['mpam', 'b'])
+def test_mpam_tool_masks_are_bound_to_mpam(mode):
+    raw = base()
+    placement = raw['mechanisms']['placement']
+    placement.update(tool_call_cpu_policy=mode, mpam_tool_masks={'pytest': 0xfffff00, 'pip3': 0x3ffff})
+    placement['mpam_occupancy_interval_seconds'] = 5
+    spec = ExperimentSpec.model_validate(raw)
+    assert expand_matrix(spec)[0].execution.mpam_occupancy_interval_seconds == 5
+    assert expand_matrix(spec)[0].execution.mpam_tool_masks == {'pytest': 0xfffff00, 'pip3': 0x3ffff}
+    assert ExperimentSpec.model_validate(yaml.safe_load(dump_experiment(spec))['specification']) == spec
+    placement['tool_call_cpu_policy'] = 'c0'
+    with pytest.raises(ValueError, match='mpam_occupancy_interval_seconds'):
+        ExperimentSpec.model_validate(raw)
+    placement.pop('mpam_occupancy_interval_seconds')
+    with pytest.raises(ValueError, match='mpam_tool_masks'):
+        ExperimentSpec.model_validate(raw)
+
+
+@pytest.mark.parametrize('mode', ['c2', 'b', 'mpam'])
 @pytest.mark.parametrize('include_smt', [None, True, False])
 @pytest.mark.parametrize('source', [None, 'tool', 'lattice'])
 def test_llc_tool_call_cpu_policy_roundtrips_and_rejects_os_placement(include_smt, mode, source):
@@ -172,6 +255,28 @@ def test_llc_tool_call_cpu_policy_roundtrips_and_rejects_os_placement(include_sm
 
     raw['mechanisms']['placement']['policy'] = 'os_default'
     with pytest.raises(ValueError, match='LLC Tool-call CPU placement'):
+        ExperimentSpec.model_validate(raw)
+
+
+def test_b_spillover_roundtrip_and_conflicts():
+    raw = base()
+    pl = raw['mechanisms']['placement']
+    pl.update(tool_call_cpu_policy='b', tool_call_cpu_spillover={})
+    spec = ExperimentSpec.model_validate(raw)
+    spill = expand_matrix(spec)[0].execution.tool_call_cpu_spillover
+    assert spill.home_min_utilization == .9
+    assert spill.peer_max_utilization == .8
+    assert spill.group_max_utilization == .65
+    assert ExperimentSpec.model_validate(yaml.safe_load(dump_experiment(spec))['specification']) == spec
+    pl['tool_call_cpu_policy'] = 'c0'
+    with pytest.raises(ValueError, match='spillover requires B'):
+        ExperimentSpec.model_validate(raw)
+    pl.update(tool_call_cpu_policy='b', mpam_tool_masks={'pytest': 255})
+    with pytest.raises(ValueError, match='no MPAM masks'):
+        ExperimentSpec.model_validate(raw)
+    pl.pop('mpam_tool_masks')
+    pl['tool_call_cpu_spillover'] = {'peer_max_utilization': .95}
+    with pytest.raises(ValueError, match='group_max <= peer_max < home_min'):
         ExperimentSpec.model_validate(raw)
 
 

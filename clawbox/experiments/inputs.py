@@ -190,7 +190,9 @@ def validate_launch_inputs(spec: ExperimentSpec) -> dict:
     files = []
     admissions = {policy.admission for policy in spec.policies}
     if spec.resources.prediction_artifact and (
-        AdmissionPolicy.PREDICTED in admissions or spec.execution.tool_call_cpu_policy == 'b' or spec.resources.observe_predictions or spec.resources.prediction_mode == 'host-live'
+        AdmissionPolicy.PREDICTED in admissions or spec.execution.tool_call_cpu_policy == 'b'
+        or spec.execution.mpam_class_policy is not None
+        or spec.resources.observe_predictions or spec.resources.prediction_mode == 'host-live'
     ):
         path = Path(spec.resources.prediction_artifact)
         first = cases[0]
@@ -262,7 +264,9 @@ def validate_inputs(spec: ExperimentSpec) -> dict:
                 traces.append({"case_id": case.case_id, **info})
     files = []
     admissions = {policy.admission for policy in spec.policies}
-    if spec.resources.prediction_artifact and (AdmissionPolicy.PREDICTED in admissions or spec.execution.tool_call_cpu_policy == 'b' or spec.resources.observe_predictions or spec.resources.prediction_mode == 'host-live'):
+    if spec.resources.prediction_artifact and (AdmissionPolicy.PREDICTED in admissions or spec.execution.tool_call_cpu_policy == 'b'
+                                             or spec.execution.mpam_class_policy is not None
+                                             or spec.resources.observe_predictions or spec.resources.prediction_mode == 'host-live'):
         path = Path(spec.resources.prediction_artifact)
         for case in cases:
             tool_sandbox = resolve_case_sandbox(case, spec.sandbox)

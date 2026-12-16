@@ -1,0 +1,39 @@
+runtime_template: tpl-b0a7d998b338482a83717d55
+tool_template: tpl-97a81027d4c3412a8e11b8ae
+node: 193.124.7.2
+compute_nodes:
+- node_id: node0
+  numa_node: 0
+  cpus: 0-79
+  memory_gib: 500
+  low_gib: 448
+  high_gib: 480
+- node_id: node1
+  numa_node: 1
+  cpus: 80-159
+  memory_gib: 500
+  low_gib: 448
+  high_gib: 480
+cube_source: /home/weitianc/clawbox-hostkb-20261101/native-memory-reclaim-verified-v2/CubeSandbox
+warm: true
+warm_node: 2
+warm_gib: 100
+shared_borrow_percent: 100
+warm_root: /mnt/clawbox-pool
+cold_root: /data/clawbox-full1280-activeirq-20261107/cold
+cubelet_data_root: /data/cubelet
+output_root: /data/clawbox-full1280-activeirq-20261107/runs
+minimum_disk_free_gib: 20
+tcp_tw_reuse: 1
+ip_local_port_range:
+- 10000
+- 65535
+cube_proxy_connect_timeout_seconds: 30
+cubelet_tap_init_num: 2560
+cube_scheduler_overcommit:
+  cubebox:
+    cpu_ratio: 20.0
+    mem_ratio: 6.0
+cube_scheduler_vm_count_ratio:
+  cubebox: 1.05
+cube_master_log_level: warn

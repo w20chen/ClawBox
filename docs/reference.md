@@ -412,7 +412,7 @@ These fields are under `mechanisms.runtime.pressure_control`:
 
 | Field | Default | Unit / meaning |
 | --- | --- | --- |
-| `idle_cpu_weight` | `null` | Optional cgroup CPU weight, integer 1–99. During an actual LLM wait or host dependency-install gate wait, lower both VM groups only if no Tool is executing and every pending Tool request is deferred in that gate. Restore original weights synchronously on response generation, nondeferred Tool demand, lifecycle transition, or cleanup. Requires managed cgroup routing, `agent.subagents: false`, and `cpu_qos_policy: off`. This is proportional CPU scheduling, not a CPU quota or VM freeze. New run ID and qualification; no host apply, image rebuild, or retraining. |
+| `idle_cpu_weight` | `null` | Optional cgroup CPU weight, integer 1–99. During an actual LLM wait, lower both VM groups only if no Tool is executing or ready to execute. Restore original weights synchronously on response generation, nondeferred Tool demand, lifecycle transition, or cleanup. Requires managed cgroup routing, `agent.subagents: false`, and `cpu_qos_policy: off`. This is proportional CPU scheduling, not a CPU quota or VM freeze. New run ID and qualification; no host apply, image rebuild, or retraining. |
 | `release_history_samples` | 3 | Samples, range 3–8 |
 | `release_forecast_ttl_factor` | 3 | Dimensionless validity multiplier, greater than 1 |
 | `psi_ratio` | 0.10 | Pressure threshold, fraction in `(0,1]` |
@@ -426,24 +426,113 @@ These fields are under `mechanisms.runtime.pressure_control`:
 
 ### Tool-call CPU placement
 
-Fields are under `mechanisms.placement` in the baseline. Select C0, C2 or B
+Fields are under `mechanisms.placement` in the baseline. Select C0, C2, B or MPAM
 explicitly; comparing methods uses separate baseline files and the same workload.
+
+The [four selected Kunpeng presets](../configs/experiments/llc/kunpeng/README.md)
+are separate `baseline-c0.yaml`, `baseline-c2.yaml`, `baseline-b.yaml` and
+`baseline-mpam.yaml` files with one shared workload. C2/B preserve original
+placement parameters. C0 is the default in both the schema and maintained
+Full1280 input. MPAM selects feedback-v1, using guest-PMU trials and bounded
+holds; stable throughput gain is unproven. Host SMT stays on for all four; the affinity option
+only changes C2/B's group membership. Selection is not performance acceptance.
+The following low-level fields also support custom experiments; changing the
+selected parameters creates a different policy version. B+MPAM, spillover,
+arrival gating, class-duration, pressure-duration, interference-v1 and former P1
+are **deprecated**, as are all other LLC/MPAM variants outside these four choices.
+The low-level fields below remain documented for historical reproduction;
+they are not additional retained strategies. See the
+[deprecation record](../configs/experiments/llc/DEPRECATED.md).
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `tool_call_cpu_policy` | `b` for Full; `c0` for generic neutral designs | `c0`: full selected-NUMA mask; `c2`: original elapsed-time baseline; `b`: prediction-triggered placement. Arm names do not select behavior. |
+| `tool_call_cpu_policy` | `c0` (schema and Kunpeng Full1280) | `c0` keeps the assigned CPU pool. `c2` narrows it after elapsed time. `b` uses duration predictions. The retained `mpam` preset selects feedback-v1 and keeps the CPU pool. |
+| `tool_call_cpu_locality` | null | **Deprecated**, historical B locality v1 only; requires B with SMT siblings, no spillover/MPAM masks. Bind only to the single cluster containing every observed vCPU last processor; dispersed/missing/unavailable observations use full NUMA CPUs without waiting. Not cache-residency measurement; no performance benefit established. The retained B leaves this null. |
+| `tool_call_cpu_locality.idle_hold_seconds` | 1.0 | Positive seconds, maximum 5. After last predicted-long call finishes, retain affinity until this deadline; short/unknown calls can inherit but cannot renew it. Checked on admission and existing polling; expiry may occur during a short call. Creation/restore clears state. No exclusive CPU reservation or install-concurrency cap. |
+| `tool_call_cpu_locality.cooldown_seconds` | 2.0 | Positive seconds using full NUMA placement after CPU-pressure/unavailable-pressure exit, preventing immediate rebind across calls. Active calls already expanded stay expanded. Candidate changes require qualification/new run ID, not host apply, image rebuild or retraining. |
+| `mpam_class_policy` | null | Structured class-duration policy for `tool_call_cpu_policy: mpam`. Replaces background/protected-head rules; cannot mix with `mpam_tool_masks`, explicit priorities, deferral or arrival gating. Requires a validated prediction artifact even with fixed/off admission. |
+| `mpam_class_policy.layout` | `nested` | `nested`: low-bit masks grow by duration band. Experimental `short_isolated`: every class must use identical `[S,L,L]` way counts, and S+L must equal hardware width. Short and long use disjoint ranges. Experimental `pressure_shared`: requires `pressure`; short class limits apply only under local contention with long protected tools. Medium/long widths must equal the full hardware width. Unknown/conflicting calls and Runtime retain full width. New qualification and run ID required; no image rebuild or retraining on an enabled host. |
+| `mpam_class_policy.duration_source` | `tool` | Existing pre-call duration p50, in ms with `retained_workload_elapsed` target. `lattice` prefers LatticeKB with ToolKB unavailable-target fallback. No extra query. Unknown duration uses full LLC; malformed available targets fail. |
+| `mpam_class_policy.short_seconds`, `.long_seconds` | 1, 5 | Positive finite seconds, short < long. Bands are `< short`, `[short,long)`, `>= long`. Each placement poll uses max(predicted duration, elapsed since placement admission). Nested/isolation policies only increase way count; pressure_shared can enter/exit protection but always restores full width for an overrunning short call. |
+| `mpam_class_policy.classes[].protect_long` | true | Used only by pressure_shared: a recognized predicted/observed long call contributes to protected demand. It is a configured prior, not a measured sensitivity claim. |
+| `mpam_class_policy.pressure` | null | Required only for pressure_shared. Per-domain gating: `cpu_enter: 0.70`, `cpu_exit: 0.50` are utilization fractions with exit < enter; `min_active_vms: 8`, `min_protected_vms: 2` count distinct active Tool VMs, with protected < active; `enter_samples: 2` consecutive high samples. Exit immediately on a sample with insufficient demand, missing load or utilization <= exit. No tool concurrency cap or waiting for optimization slots. |
+| `mpam_class_policy.pressure.sample_max_age_seconds`, `.idle_grace_seconds` | 1.0, 0.5 | Positive load-sample validity seconds and nonnegative idle mask reuse seconds. Stale samples prevent new restrictions; the next sample releases existing restrictions. Idle masks restore at expiry plus poll delay; unknown/medium/long next calls restore before execution. Configure the placement poll interval below sample validity. |
+| `mpam_class_policy.interference` | null | Required only by `layout: interference_shared`. Admission-only containment with explicit repository/class pair rules. Unknown calls are full-width; concurrent calls in one VM revoke limits before admission. No late entry or re-entry in the same call. Existing limits revoke within the placement poll when protection or prediction expires. This layout ignores duration bands and `protect_long`; `classes[].ways` supplies available hardware groups. |
+| `mpam_class_policy.feedback` | null | Required only by `layout: feedback_shared`; classes must be empty. C0 CPUs, full-width default, live guest-PMU A-B-A trials; no duration/class gating. Root perf permissions and supported guest instructions/cycles/LLC-loads/LLC-load-misses are required. [feedback-v1](../configs/experiments/llc/MPAM_SELECTION.md) is the provisional research selection as of 2026-12-17; experiments are paused and stable throughput gain is unproven. |
+| `feedback.enabled` / `candidate_ways` | true / [24,16,8] | Enable online trials; false stays full-width without sampling. Unique descending tested widths, each less than hardware full width. One shared donor pool per LLC; feedback-v1 explicitly selects [8,4,2]. |
+| `feedback.min_active_vms` / `cohort_vms` | 4 / 8 | Minimum eligible single-call VMs and maximum sampled cohort per LLC (2–16). |
+| `feedback.donor_vms` | 1 | Highest-miss-rate cohort members placed in the same limited pool (1–4), strictly fewer than minimum active/cohort size; every donor must pass the loss guard. feedback-v1 selects two donors in a four-VM cohort. Untouched VMs retain root allocation without membership writes. |
+| `feedback.min_age_seconds` / `sample_seconds` | 5 / 1 s | Actual admission age for eligibility; controller polling interval. No short-call prediction gate. |
+| `feedback.window_seconds` / `settle_seconds` | 4 / 1 s | Measurement and discarded settling time per full/restricted/full phase; window >= sampling interval. |
+| `feedback.min_window_seconds` | 1 s | Phase/cohort instability halves the next trial's window down to this bound; must be between sampling and initial-window durations. Gain/drift thresholds stay unchanged. |
+| `feedback.hold_seconds` / `cooldown_seconds` | 30 / 15 s | Provisional accepted allocation lifetime before retesting; delay after a finished/invalid trial. |
+| `feedback.min_gain` / `max_donor_loss` | 0.02 / 0.05 | Required aggregate/peer normalized instruction-rate gain; maximum loss for any observed VM. Fractions; these are control priors, not throughput guarantees. |
+| `feedback.max_baseline_drift` / `min_counter_running` | 0.20 / 0.95 | Reject drifting baseline rate/CPI/CPU windows and insufficient perf running/enabled ratios. |
+| `feedback.confirmations` | 2 | Consecutive accepted trials before a provisional hold; minimum two. Changed settings require new run/qualification, no template rebuild or retraining. |
+| `feedback.random_seed` / `min_peer_miss_reduction` | 20261216 / 0.01 | Seed for cohort tie-breaking; required fractional peer misses/instruction reduction. Baseline stability includes MPKI and accesses/instruction; the latter must also stay stable during restriction to reject phase-change artifacts. |
+| `interference.rules[]` | required | Each rule has unique `name`, `restricted_classes`, `protected_classes`, optional `required_classes` (must be present on both sides), explicit `restricted_repositories`/`protected_repositories` (`owner/repo`, no globs), and `ways` (must occur in class widths and be less than hardware full width). Actual parsed classes must be a subset of the permitted classes. Repositories come from the workload case, not command substrings. |
+| `interference.allow_unvalidated` | false | Candidate rules remain dormant unless explicitly enabled for research. `evidence: candidate` requires a provenance `evidence_reference` and forbids `net_gain_lower_bound`. `evidence: paired` requires that positive fractional bound and a retained evidence reference. Validation checks configuration consistency, not authenticity of reported results. Every activation records its evidence kind. |
+| `interference.min_active_vms`, `.min_protected_vms`, `.max_restricted_vms` | 8, 2, 1 | Distinct active Tool VMs per LLC, matching protected VMs in another full-width VM, and maximum restricted VMs. Protected minimum must be less than active minimum. Exhausting the restriction budget keeps tools full-width and never delays execution. |
+| `interference.min_overlap_seconds`, `.switch_p95_seconds`, `.switch_budget_fraction` | 20, 0.05037, 0.005 | Positive seconds for overlap and one membership transition; fraction of predicted overlap allowed for two transitions. Entry requires overlap >= max(minimum, 2 × switch cost / fraction). Paired evidence further caps that fraction at half its gain lower bound. The default cost is an older controller's measured prior, not a new-controller measurement. These parameters do not predict cache sensitivity. |
+| `mpam_class_policy.classes` | required, nonempty | Rules with unique `name`, `prefixes` (arrays of literal executable/module and leading argument tokens) and `ways` (three positive nondecreasing integers, short/medium/long). Prefixes must be unique; longest match wins. No hashes, globs or argument substring matching. Python `-m` matches its module as executable. |
+| Class-duration sharing | full width | Unknown/opaque operations or missing duration use full LLC. Composite commands and concurrent calls in one VM take the largest request. Runtime and idle Tool VMs remain full width. One group per distinct way count plus full-width fallback; all masks are nested low-bit permissions, not exclusive capacity. Hardware validates way counts. See preset README for supported shell forms. |
+| `mpam_background_ways` | 14 | MPAM only. Number of low L3 mask bits available to background vCPUs during protection, from hardware minimum through full width. |
+| `mpam_occupancy_interval_seconds` | 0 | Minimum seconds between active MPAM occupancy samples. Zero samples every placement poll. Positive values require MPAM. Allocation and B decisions keep their own timing. |
+| `mpam_defer_seconds` | 0 | With explicit tool masks, defer the command rule until this many seconds after placement admission. Zero applies it immediately. While deferred, use the default mask. Age is evaluated at each placement poll. |
+| `mpam_min_recent_calls` | 0 | Minimum number of exec admissions per L3 in the trailing `mpam_defer_seconds` window, including unmatched commands. A positive value requires positive deferral. Activate at the threshold and revert below half. Zero disables the arrival check. |
+| `mpam_mask_priorities` | `{}` | Optional mapping of explicit integer masks in `mpam_tool_masks` to Kunpeng L3PRI values 0–3. Higher values request higher priority. Omitted groups inherit the parent. A full-width command mask has its own group separate from the unclassified pool. Requires L3PRI in resctrl. |
+| `mpam_protected_heads` | `[pytest, py.test, python, python3]` | MPAM only. Match any normalized command head in an agent Tool exec. A matching call gives the entire Tool VM full L3 allocation until its last matching call ends. |
+| `mpam_tool_masks` | `{}` | For `mpam`, a nonempty command-to-mask mapping replaces `mpam_background_ways` and `mpam_protected_heads`. For `b`, it adds MPAM to B's independent CPU placement. Empty leaves B unchanged. Each set bit permits allocation on one L3 way. Use positive integers, optionally hexadecimal. |
+| Historical command keys in `mpam_tool_masks` | None | `sha256:<64 lowercase hex digits>` matches the SHA-256 of the exact UTF-8 command before command-name matching. Generate rules from prior profiling and freeze them before the evaluation run. Other commands retain the default rule. |
 | `session_cpu_slots` | `[]` | List of `{node_id, cpus}` slots; `cpus` is a Linux logical CPU list. Each slot serves one complete Runtime/Tool pair at a time. Both VMs' vCPU threads stay in that mask; reuse occurs after session cleanup. Requires managed resident C0 `round_robin` placement, compute nodes and a managed cgroup. Masks must be within their node and must not share physical cores, including SMT siblings. Effective concurrency is also capped by slot count. CPU-cluster masks may still share outer L3 cache. Requires a new run ID and qualification; host apply only if the allowed node/CPU pools change, no image rebuild or retraining. |
 | `tool_call_cpu_min_duration_seconds` | 1 | Seconds; for B, a valid pre-call ClawTune Tool duration p50 must be strictly greater than this value to request binding. B has no elapsed-time delay or duration-based retry. C2 instead waits at least this elapsed time before binding. |
 | `tool_call_cpu_duration_source` | `tool` | B only. `tool`: use ToolKB only. `lattice`: prefer LatticeKB, falling back to ToolKB only if its duration target is missing/unavailable. Missing predictions skip binding. No units. Change `mechanisms.placement.tool_call_cpu_duration_source` in YAML; requires a new run ID and qualification, no host apply, image rebuild or retraining. Inactive for C0/C2. |
 | `tool_call_cpu_max_utilization` | null | B only. Optional fraction in `(0,1]`; when set, a cluster must have measured busy CPU utilization strictly below this limit. YAML `null` disables this utilization veto; fresh load measurements, binding-slot limits and PSI expansion still apply. Includes all tasks running on the cluster. Existing explicit limits remain in effect. |
-| `tool_call_cpu_poll_interval_seconds` | 0.25 | C2/B. Seconds between shared CPU-load and bound-VM PSI samples, independent of memory sampling. Admission uses the latest sample only when at most twice this interval old. |
+| `tool_call_cpu_poll_interval_seconds` | 0.25 | C2/B and MPAM age promotion. Seconds between shared CPU-load and bound-VM PSI samples, independent of memory sampling. Admission uses the latest sample only when at most twice this interval old. |
 | `tool_call_cpu_group_max_active` | 2 | Maximum slots per group: B counts currently narrowed VMs; C2 retains the slot after expansion until the last active call completes. No exclusive core ownership or execution-concurrency limit |
 | `tool_call_cpu_pressure_ratio` | 0.10 | CPU PSI threshold for expansion |
 | `tool_call_cpu_pressure_samples` | 2 | Minimum consecutive high-pressure samples; B also requires the duration condition, C2 does not. |
 | `tool_call_cpu_pressure_duration_seconds` | 2.0 | B only. Positive seconds of consecutive measured intervals at or above the PSI threshold before expansion. A low-pressure interval or counter reset clears the accumulated duration. Independent of polling frequency; not a minimum binding lifetime. |
 | `tool_call_cpu_include_smt` | `true` | Include all allowed SMT siblings in the selected cluster; `false` selects one permitted logical CPU per physical core. This is an affinity mask, not exclusive core ownership. |
 | `tool_call_cpu_group_order` | `preferred` | B only. After minimizing currently bound VM count, `preferred` ranks the previously used cluster before utilization; `utilization` ranks measured busy CPU fraction before previous-cluster preference. Stable CPU-mask ordering breaks ties. Only changes initial binding; no live migration. |
+| `tool_call_cpu_spillover` | null | Experimental B option; `{}` enables same-socket peer-LLC binding only when no local group is available. Requires at least two disjoint compute pools, distinct L3 domains on the same socket, native VM cpusets covering the peer pools, and no MPAM masks. Uses only configured compute CPUs; memory remains on its home NUMA node. Missing/stale load or no eligible peer falls back immediately to home C0, without waiting for a slot. |
+| `tool_call_cpu_spillover.home_min_utilization` | 0.90 | Home-pool busy fraction must be at least this value. |
+| `tool_call_cpu_spillover.peer_max_utilization` | 0.80 | Peer-pool busy fraction must be strictly below this value. Must be below `home_min_utilization`. |
+| `tool_call_cpu_spillover.group_max_utilization` | 0.65 | Peer cluster busy fraction must be strictly below this value. Must not exceed `peer_max_utilization`; the ordinary B binding-count limit also applies. |
 | `tool_call_cpu_observe_wait` | `false` | B only. Record host vCPU schedstat runtime and runqueue-wait deltas only during binding, at the existing poll interval and binding boundaries. Diagnostic only; missing/reset counters have no measured delta. `wait_demand_ratio` is wait / (run + wait), not wall-time PSI; idle intervals report null. Kernel counters can settle at scheduling boundaries, so this is not instantaneous pending-wait age. No host apply, image rebuild or retraining; use a new run ID. |
+
+MPAM requires managed placement, a VM cgroup, one L3 per compute pool and
+mounted resctrl with an unrestricted root L3 mask. Feedback-v1 uses one mutable
+donor group per sampled LLC and guest PMU counters. The deprecated class-duration
+preset needs four free control groups. With no class policy and an empty tool
+mapping, the deprecated historical two-group mode needs two free control groups. In that mode:
+After VM verification, Runtime and ordinary Tool vCPUs share the background
+group. The first protected Tool on an L3 restricts that group's allocation on
+that domain. The last release reopens it. Existing cache lines may persist.
+Host tasks outside the groups retain their own permissions. MPAM leaves
+memory bandwidth and root masks unchanged. With `b`, B continues to manage
+CPU affinity independently. The CPU polling interval controls occupancy
+sampling in seconds (default 0.25). Requalify with a new run ID after changes. See the
+[guide](guide.md) for boot and mount requirements.
+
+With a tool mapping, reserve one shared group and one group per distinct mask.
+Use masks inside the hardware `cbm_mask` with at least `min_cbm_bits` set.
+For profiling, a named command can instead take a list of at least two
+distinct masks. The list index is the big-endian integer from an 8-byte
+BLAKE2b digest of UTF-8 `session_index:head`, modulo list length. This
+keeps repeated calls in one cohort and does not ensure equal counts.
+Only a single integer is valid for `'*'`. One group is needed per distinct
+mask across all commands, plus the full-width group.
+The first mapped command in normalized shell order wins. For `python -m NAME`
+and `python3 -m NAME`, a mapped module takes precedence over the interpreter.
+The mask applies to all Tool vCPUs. Overlapping calls with distinct mapped
+masks on the same VM temporarily use the full mask until the conflict ends.
+Unmapped calls inherit the current VM mask, normally full. An optional quoted
+`'*'` key sets a persistent default mask for Runtime and for Tool VMs with
+no mapped calls. The full-width group remains available for conflicts.
+Masks can overlap
+and provide no exclusive capacity guarantee. Choose masks offline from prior
+profiles. No online training is performed.
 
 Both `c2` and `b` require managed placement, explicit compute-node CPU pools,
 a verified VM cgroup path, readable Linux topology and at least two eligible
@@ -743,6 +832,12 @@ field names and required ranges; `describe` reports which arms need each model.
 
 ## Execution
 
+There is no dependency-install-specific concurrency limit. The historical
+`execution.dependency_install_concurrency` field is unsupported and rejected;
+omit it rather than setting it to a number or `null`. Workload session
+concurrency and resource admission are separate controls. Future CPU/LLC policy
+comparisons must not reintroduce an equivalent per-tool-type execution cap.
+
 ### Tool placement study
 
 `execution.tool_placement` defaults to `null`. When enabled, it requires OpenClaw
@@ -763,6 +858,7 @@ creation; this limits preparation, while ready tool groups can run concurrently.
 | `submission.random_seed` | `0` | Reproducible randomized layout order within each repetition |
 | `control_timeout_seconds` | `86400` | Seconds allowed for a measurement callback; original Tool execution deadlines remain separate |
 | `max_targets_per_case` | `null` | Optional target limit for a small real-VM gate; omit for full selected coverage |
+| `mpam_treatments` | `[]` | Optional capacity calibration, replacing the layout sweep: each item has a unique `name`, `layout` (`packed`, `spread`, or configured `within_numa`) and four integer L3 bit `masks`, in replica order. Requires boot-enabled MPAM and mounted resctrl. Masks and vCPU membership are read back before timed execution; failures invalidate the trial. All repetitions restore the same pre-tool snapshot. Use a new run ID and qualification; no image rebuild or retraining is required. |
 
 Inventory rows require `target_id` (stable hexadecimal identity), `case_id`,
 `operation`, `profile_command_sha256`, and `stratum` (`long`, `short`, or an
@@ -1404,6 +1500,22 @@ existing image and qualification rules. Keep original traces and prior runs.
 `measurement.memory_sample_interval_seconds` defaults to 0.2 and
 `execution.memory_log_interval_seconds` defaults to 10,
 `stabilization_seconds` to 1, and `observe_predictions` to `false`.
+`measurement.tool_host_scheduler_observation` defaults to `false`. When enabled,
+Tool VM calls record host vCPU runtime, runqueue wait (nanoseconds), timeslices,
+thread identities, observation-window seconds and read overhead in
+`prediction_records[].host_vcpu_scheduler`. Read overhead includes both elapsed
+and observer-thread CPU seconds; elapsed read time can include host scheduling
+and Python lock waits. vCPU paths are cached by VM process PID/start-time identity,
+and thread start times are checked at both boundaries. This reads `/proc` twice per call;
+it applies equally to C0, C2, B and MPAM and does not control scheduling.
+The host must expose readable per-thread `schedstat` accounting and vCPU thread
+names beginning with `vcpu`; the official Kunpeng 145 kernel supports this with
+`kernel.sched_schedstats=0`. Missing threads or reset counters are explicitly
+unavailable, never measured zero. Qualify with real VMs and inspect these records
+before using them. Concurrent calls share the VM observation window; sums are
+not independent per-command wait. Counters settle at scheduling boundaries,
+so they do not measure live pending-wait age. Enable it in every comparison arm;
+use a new run ID and qualification, without host apply, image rebuild or retraining.
 The sampler targets this start-to-start interval and skips missed ticks instead
 of issuing catch-up bursts. Core memory readings remain on the sampler thread;
 rich queue, filesystem, CPU and policy reporting runs in a bounded latest-only

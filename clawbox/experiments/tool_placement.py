@@ -146,6 +146,52 @@ def _write_json(path: Path, value: Any) -> None:
     path.write_text(json.dumps(value, indent=2, sort_keys=True), encoding='utf-8')
 
 
+class TrialCacheAllocation:
+    """Fixed masks for restored replicas; no classification or measured-time switching."""
+    def __init__(self, masks, root=Path('/sys/fs/resctrl')):
+        from .mpam import l3_masks
+        self.root, self.masks, self.groups = root, tuple(masks), {}
+        self.full = l3_masks(root)
+        allowed = int((root/'info/L3/cbm_mask').read_text(), 16)
+        minimum = int((root/'info/L3/min_cbm_bits').read_text())
+        if len(self.masks) != 4 or any(m <= 0 or m & ~allowed or m.bit_count() < minimum
+                                      for m in self.masks):
+            raise ValueError('study MPAM masks must be four valid hardware L3 masks')
+        if set(self.full.values()) != {allowed}:
+            raise RuntimeError('MPAM calibration requires an unrestricted parent L3 mask')
+        self.prefix = 'clawbox-study-' + uuid.uuid4().hex[:12]
+
+    def apply(self, domain, placements):
+        from .mpam import cache_domain, l3_masks
+        receipt = []
+        for i, placement in enumerate(placements):
+            mask = self.masks[i]
+            cache = cache_domain(str(placement.cpu))
+            group = self.groups.get(mask)
+            if group is None:
+                group = self.root/f'{self.prefix}-{mask:x}'
+                group.mkdir()
+                self.groups[mask] = group
+            (group/'schemata').write_text(f'L3:{cache}={mask:x}\n')
+            if l3_masks(group)[cache] != mask:
+                raise RuntimeError('MPAM study mask readback failed')
+            key = placement.domain_index, 'tool'
+            tids = {tid for tid, _ in domain._vcpu_threads[key]}
+            if not tids or not tids <= set(map(int, (domain.leaves[key]/'cgroup.threads').read_text().split())):
+                raise RuntimeError('MPAM study vCPU ownership verification failed')
+            for tid in tids:
+                (group/'tasks').write_text(f'{tid}\n')
+            if not tids <= set(map(int, (group/'tasks').read_text().split())):
+                raise RuntimeError('MPAM study task readback failed')
+            receipt.append(dict(replica=i, domain=cache, mask=hex(mask), ways=mask.bit_count(),
+                                tids=sorted(tids), group=group.name))
+        return receipt
+
+    def close(self):
+        for group in self.groups.values():
+            group.rmdir()
+
+
 def run_four_replica_trial(*, client: Any, domain: Any, snapshot_id: str,
                            placements: tuple[ReplicaPlacement, ...], ownership: Any,
                            credentials: Any, node_name: str, remote_command: str,
@@ -153,7 +199,8 @@ def run_four_replica_trial(*, client: Any, domain: Any, snapshot_id: str,
                            timeout_seconds: float, output: Path,
                            allow_internet_access: bool, network_allow_out: list[str],
                            network_deny_out: list[str], stdin_eof: bool = True,
-                           verify_state=None, runtime_vm=None, real_ssh='/usr/bin/ssh', create_gate=None) -> dict:
+                           verify_state=None, runtime_vm=None, real_ssh='/usr/bin/ssh', create_gate=None,
+                           mpam_masks=None) -> dict:
     """Restore four replicas, release SSH launches together and preserve evidence.
 
     Host monotonic release-to-last-reap time is the primary makespan. It includes
@@ -184,6 +231,7 @@ def run_four_replica_trial(*, client: Any, domain: Any, snapshot_id: str,
               'replicas': [], 'cleanup_errors': []}
     _write_json(output / 'trial.json', record)
     live: list[Any] = []
+    cache_allocation = None
     release: dict[str, int] = {}
     barrier = threading.Barrier(5, action=lambda: release.update(monotonic_ns=time.monotonic_ns(), wall_ns=time.time_ns()))
 
@@ -321,8 +369,12 @@ def run_four_replica_trial(*, client: Any, domain: Any, snapshot_id: str,
         client.run_command(runtime_vm, 'rm -rf -- '+shlex.quote(guest_root), timeout_s=20)
 
     try:
+        if mpam_masks is not None:
+            cache_allocation = TrialCacheAllocation(mpam_masks)
         with ThreadPoolExecutor(max_workers=4) as pool:
             prepared = list(pool.map(create, range(4)))
+        if cache_allocation is not None:
+            record['mpam'] = cache_allocation.apply(domain, placements)
         record['status'] = 'ready'
         _write_json(output / 'trial.json', record)
         if runtime_vm is not None:
@@ -365,6 +417,11 @@ def run_four_replica_trial(*, client: Any, domain: Any, snapshot_id: str,
                 client.kill_sandbox(vm)
             except Exception as exc:
                 record['cleanup_errors'].append(f'{client.sandbox_id(vm)}: {exc}')
+        if cache_allocation is not None:
+            try:
+                cache_allocation.close()
+            except Exception as exc:
+                record['cleanup_errors'].append(f'MPAM groups: {exc}')
         if record['cleanup_errors']:
             record['status'] = 'invalid'
         _write_json(output / 'trial.json', record)

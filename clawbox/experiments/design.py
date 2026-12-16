@@ -47,9 +47,14 @@ PLACEMENT_FIELDS = (
     'tool_call_cpu_min_duration_seconds', 'tool_call_cpu_include_smt',
     'tool_call_cpu_max_utilization', 'tool_call_cpu_poll_interval_seconds',
     'tool_call_cpu_group_order', 'tool_call_cpu_observe_wait',
+    'tool_call_cpu_spillover', 'tool_call_cpu_locality',
     'tool_call_cpu_duration_source',
+    'mpam_background_ways', 'mpam_protected_heads', 'mpam_tool_masks', 'mpam_class_policy',
+    'mpam_occupancy_interval_seconds', 'mpam_mask_priorities',
+    'mpam_defer_seconds', 'mpam_min_recent_calls',
 )
-MEASUREMENT_FIELDS = ('memory_sample_interval_seconds', 'stabilization_seconds')
+MEASUREMENT_FIELDS = ('memory_sample_interval_seconds', 'stabilization_seconds',
+                      'tool_host_scheduler_observation')
 
 
 def subset(name, source, fields, **extra):

@@ -685,10 +685,11 @@ class ColdStartPredictionProvider(RuntimePredictionProvider):
 
 
 def prediction_requires_memory(spec) -> bool:
-    """B with off/fixed admission consumes native duration targets only."""
+    """Duration placement with off/fixed admission needs no memory target."""
     from .spec_types import AdmissionPolicy
     policies = (spec.policy,) if hasattr(spec, 'policy') else spec.policies
-    return (spec.execution.tool_call_cpu_policy != 'b'
+    return ((spec.execution.tool_call_cpu_policy != 'b'
+             and getattr(spec.execution, 'mpam_class_policy', None) is None)
             or any(p.admission is AdmissionPolicy.PREDICTED for p in policies))
 
 
@@ -696,10 +697,11 @@ def resolve_command_prediction(arm, request: dict, provider):
     """Fetch once for every enabled consumer, independently of memory admission."""
     from .spec_types import AdmissionPolicy
     if (arm.policy.admission is not AdmissionPolicy.PREDICTED
-            and arm.execution.tool_call_cpu_policy != 'b'):
+            and arm.execution.tool_call_cpu_policy != 'b'
+            and getattr(arm.execution, 'mpam_class_policy', None) is None):
         return None
     if provider is None:
-        raise PredictionUnavailable('predicted admission or B CPU placement requires a prediction provider')
+        raise PredictionUnavailable('predicted admission or duration placement requires a prediction provider')
     mode = arm.resources.prediction_mode
     if mode == 'host-live':
         prediction = request.get('prediction')
