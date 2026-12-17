@@ -573,6 +573,15 @@ Missing or ambiguous process boundaries fail closed instead of updating the
 online clause KB. This mapping is performed once during post-exit collector
 analysis rather than on the Tool execution hot path.
 
+For supervised commands the Tool guest needs a ClawTune collector that accepts
+`mapping_command` and `transparent_supervisor`. The pinned host predictor alone
+does not provide this guest capability. Package the matching sidecar with
+`scripts/clawbox-guest-collector.py` and the current ToolBridge in the Tool image
+or a [startup overlay](workloads.md#apply-a-small-collector-repair-at-tool-startup).
+Qualify the changed guest and check `online_learning_valid` in the run summary.
+A first-call smoke may never invoke a supported command. Check a short replay
+with a progress adapter before using the bridge for comparisons.
+
 `admission_eta` (default `true`) includes host admission waiting in Session ETA
 for host-live shell tools. Install the updated Runtime adapter and a Tool image
 whose bridge supports execution progress events; qualification checks this and

@@ -1007,6 +1007,11 @@ to 64, and `install_timeout_seconds` defaults to 30. The archive produced by
 `scripts/package-tool-runtime-overlay.py` contains the Tool Bridge, sidecar
 sources, contracts, helper, ClawBox protocol code, and compiled jsonschema-rs
 dependency. Installation emits timing evidence and does not mutate the template.
+With host-live prediction, the guest helper must return compact observations.
+For command-native progress, the guest sidecar must also support
+`mapping_command` and `transparent_supervisor` in `begin_tool_call`.
+Use a new digest, qualification and run ID for a replacement overlay. Apply
+the same overlay to all comparison arms. No host apply or retraining is needed.
 
 `agent.driver` defaults to `openclaw`; `inference.backend` defaults to `replay`.
 Replay serves recorded model responses and executes Tools normally. `serving_sim`

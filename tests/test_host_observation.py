@@ -50,3 +50,30 @@ def test_collector_finalizes_in_memory_and_retains_only_when_requested(tmp_path)
     kept = collector('diagnostic.json').finalize(write_artifact=True)
     import json
     assert json.loads((tmp_path/'diagnostic.json').read_text()) == kept
+
+
+def test_guest_collector_maps_only_the_supervised_payload(tmp_path, monkeypatch):
+    import runpy
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    import pytest
+
+    script = Path(__file__).resolve().parents[1] / 'scripts' / 'clawbox-guest-collector.py'
+    service = runpy.run_path(str(script))['CollectorService']
+    factory = Mock()
+    monkeypatch.setitem(service.begin.__globals__, 'ClauseTelemetryCollector', factory)
+    guest = service(token='x' * 32, artifact_root=tmp_path, max_active=2, pmu_enabled=False)
+    request = dict(execution_id='exec-1', command='pytest', execution_command='exec observer',
+                   cgroup_path=str(tmp_path), trusted_root_pid=42, transparent_supervisor=True)
+    with pytest.raises(ValueError, match='invalid_mapping_command'):
+        guest.begin(request)
+    with pytest.raises(ValueError, match='invalid_transparent_supervisor'):
+        guest.begin(dict(request, transparent_supervisor='false'))
+    guest.begin(dict(request, mapping_command='pytest -q'))
+    begin = factory.return_value.begin_tool_call
+    begin.assert_called_once_with('exec-1', 'pytest', execution_command='exec observer',
+                                  mapping_command='pytest -q', transparent_supervisor=True)
+    guest.begin(dict(request, execution_id='exec-2', transparent_supervisor=False,
+                     execution_command='pytest -q'))
+    begin.assert_called_with('exec-2', 'pytest', execution_command='pytest -q')

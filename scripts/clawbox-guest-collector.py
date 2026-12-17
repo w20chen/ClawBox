@@ -237,6 +237,16 @@ class CollectorService:
         if (not execution_command
                 or len(execution_command.encode("utf-8")) > MAX_COMMAND_BYTES):
             raise ValueError("invalid_execution_command")
+        # Only supervised calls have a distinct shell subtree to map. Keep
+        # execution_command intact for whole-call accounting and verification.
+        supervised = request.get("transparent_supervisor", False)
+        if not isinstance(supervised, bool):
+            raise ValueError("invalid_transparent_supervisor")
+        if supervised:
+            payload = request.get("mapping_command")
+            if (not isinstance(payload, str) or not payload
+                    or len(payload.encode("utf-8")) > MAX_COMMAND_BYTES):
+                raise ValueError("invalid_mapping_command")
         cgroup_path = str(request.get("cgroup_path") or "")
         if not cgroup_path or Path(cgroup_path).resolve() == Path("/sys/fs/cgroup"):
             raise ValueError("invalid_cgroup_path")
@@ -261,11 +271,15 @@ class CollectorService:
                 trusted_root_pid=trusted_root_pid,
             )
             try:
-                token = collector.begin_tool_call(
-                    execution_id,
-                    command,
-                    execution_command=execution_command,
-                )
+                if supervised:
+                    token = collector.begin_tool_call(
+                        execution_id, command, execution_command=execution_command,
+                        mapping_command=payload, transparent_supervisor=True,
+                    )
+                else:
+                    token = collector.begin_tool_call(
+                        execution_id, command, execution_command=execution_command,
+                    )
             except BaseException:
                 collector.finalize(replay_execution="incomplete", write_artifact=self._retain)
                 raise
