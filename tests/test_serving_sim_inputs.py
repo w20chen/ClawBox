@@ -116,7 +116,14 @@ def test_missing_or_invalid_lengths_do_not_publish_bundle(tmp_path, field, value
     assert not (tmp_path / 'bundle').exists()
 
 
-def test_source_map_and_input_identity_reject_wrong_workload(tmp_path):
+@pytest.fixture
+def example_snapshot_binaries(monkeypatch):
+    # These examples have synthetic template IDs and no installed Cube catalogs.
+    monkeypatch.setattr('clawbox.experiments.qualification._managed_snapshot_binary_identity',
+                        lambda spec: {'test-shim': 'a' * 64, 'test-library': 'b' * 64})
+
+
+def test_source_map_and_input_identity_reject_wrong_workload(tmp_path, example_snapshot_binaries):
     source, replay, spec = prepared_source(tmp_path)
     case = spec.workload.cases[0].model_copy(update={'source_reference': str(replay)})
     spec = spec.model_copy(update={'workload': spec.workload.model_copy(update={'cases': (case,)})})
@@ -146,7 +153,8 @@ def test_source_hash_mismatch_is_not_guessed_away(tmp_path):
         prepare_serving_sim(spec, tmp_path / 'bundle')
 
 
-def test_cpu_validation_and_qualification_need_no_trajectory_files(tmp_path, monkeypatch):
+def test_cpu_validation_and_qualification_need_no_trajectory_files(
+        tmp_path, monkeypatch, example_snapshot_binaries):
     from clawbox.experiments.inputs import validate_inputs, validate_launch_inputs
     from clawbox.experiments.qualification import qualification_input_manifest, current_qualification_input_manifest
     from clawbox.experiments.spec import load_workload_cases

@@ -193,8 +193,8 @@ def test_missing_or_wrong_native_capability_fails(tmp_path):
     cache._capable(str(binary))
 
 
-def test_required_cache_needs_managed_warm_pool():
-    with pytest.raises(ValueError, match='base_template_cache requires'):
+def test_experiment_rejects_retired_required_cache():
+    with pytest.raises(ValueError, match='base_template_cache'):
         ResourcesSpec(target_node='node', pool_memory_budget_mib=4096,
                       emergency_free_memory_mib=512, base_template_cache='required')
 

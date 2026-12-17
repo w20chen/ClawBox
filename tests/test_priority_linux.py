@@ -67,20 +67,25 @@ def test_real_kernel_upstream_activation_and_low_throttling(parent):
 def test_flat_vm_defaults_and_recovery(parent, tmp_path):
     from clawbox.experiments.priority import PriorityDomain, cleanup_priority_domains
     domain = PriorityDomain(parent, concurrency=2, repetition=0,
-                            journal_directory=tmp_path, legacy=False)
+                            journal_directory=tmp_path, legacy=False,
+                            placements={0: ('0-3', 0)})
     domain.start()
+    leaf = parent/'native-vm'
     try:
         assert set(domain.priorities.values()) == {'neutral'}
-        for leaf in domain.leaves.values():
-            assert leaf.parent == parent
-            assert (leaf/'cpu.weight').read_text().strip() == '100'
-            assert (leaf/'memory.low').read_text().strip() == '0'
-            assert (leaf/'memory.high').read_text().strip() == 'max'
+        domain.prepare(0, 'tool')
+        token = domain.registry / domain.token(0, 'tool')
+        assert json.loads(token.read_text()) == {'numa_node': 0}
+        # Native leaves are created by Cube, after the placement is published.
+        assert not domain.leaves
+        leaf.mkdir()
+        assert (leaf/'cpu.weight').read_text().strip() == '100'
+        assert (leaf/'memory.low').read_text().strip() == '0'
+        assert (leaf/'memory.high').read_text().strip() == 'max'
         from clawbox.experiments.pressure import PressureControl
         from clawbox.experiments.spec import PressureControlSpec
         # This test exercises manual writes/restoration, not PSI activation.
         control = PressureControl(parent, mode='no_control', options=PressureControlSpec())
-        leaf = domain.leaves[0, 'tool']
         control.register('test', 'tool', leaf, None, None)
         vm = control.vms['test', 'tool']
         vm.modified.update(('cpu.weight', 'memory.low'))
@@ -91,6 +96,9 @@ def test_flat_vm_defaults_and_recovery(parent, tmp_path):
         assert (leaf/'memory.low').read_text().strip() == '0'
     finally:
         domain.close()
+        if leaf.exists():
+            leaf.rmdir()
+    assert not token.exists()
     # Simulate supervisor cleanup after process death, with no live VM owners.
     domain = PriorityDomain(parent, concurrency=1, repetition=0,
                             journal_directory=tmp_path, legacy=False)
@@ -103,7 +111,7 @@ def test_flat_vm_defaults_and_recovery(parent, tmp_path):
 
 def test_close_terminates_process_left_in_owned_leaf(parent):
     from clawbox.experiments.priority import PriorityDomain
-    domain = PriorityDomain(parent, concurrency=1, repetition=0, legacy=False)
+    domain = PriorityDomain(parent, concurrency=1, repetition=0, legacy=True)
     domain.start()
     leaf = domain.leaves[0, 'tool']
     program = '''
@@ -129,7 +137,7 @@ time.sleep(120)
 
 def test_prepare_terminates_stale_process_before_restore(parent):
     from clawbox.experiments.priority import PriorityDomain
-    domain = PriorityDomain(parent, concurrency=1, repetition=0, legacy=False)
+    domain = PriorityDomain(parent, concurrency=1, repetition=0, legacy=True)
     domain.leaf_release_grace_seconds = .05
     domain.leaf_kill_grace_seconds = 2
     domain.start()
@@ -235,9 +243,12 @@ while True:
         coordinators = [PolicyCoordinator(fixture_policy(name), budget_mib=384,
             emergency_free_mib=0, operation_headroom_mib=0, demand_ledger=ledger)
             for name in ('uncontrolled-resident', 'predicted-resident')]
+        # Zero-growth tool calls bypass the reservation queue. Exercise PSI
+        # with a real reservation that still fits the independent byte limit.
         coordinators[0].acquire('off', 0, .05)
+        coordinators[1].acquire('zero-growth', 0, .05)
         with pytest.raises(AdmissionTimeout):
-            coordinators[1].acquire('predicted', 0, .05)
+            coordinators[1].acquire('predicted', 1, .05)
         (domain.low/'memory.high').write_text('max')
         proc.terminate()
         proc.wait(timeout=5)
