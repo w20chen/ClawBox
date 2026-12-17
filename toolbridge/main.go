@@ -368,6 +368,7 @@ func runCommand(channel ssh.Channel, rawCommand, workdir string, timeout time.Du
 	receipt := predictionReceipt(rawCommand)
 	var finalStats *resourceStats
 	var observation map[string]any
+	var observationError string
 	progressError := ""
 	progressPolicyError := false
 	executionID := envelopeExecutionID
@@ -649,6 +650,7 @@ func runCommand(channel ssh.Channel, rawCommand, workdir string, timeout time.Du
 				_ = guestCollector.Abort(executionID)
 			} else {
 				observation = response.Observation
+				observationError = response.ObservationError
 				record.CollectorTimings = response.Timings
 				record.TelemetryEvidence = response.TelemetryEvidence
 				record.TelemetryState = "complete"
@@ -720,6 +722,9 @@ func runCommand(channel ssh.Channel, rawCommand, workdir string, timeout time.Du
 	if receipt != "" {
 		if observation == nil {
 			record.KBStatus, record.KBError = "degraded", "compact Tool observation unavailable"
+			if observationError != "" {
+				record.KBError += fmt.Sprintf(": %.256s", observationError)
+			}
 		} else {
 			postStarted := time.Now()
 			status, generation, updateErr := postKnowledge(observation)

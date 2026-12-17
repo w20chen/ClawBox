@@ -727,6 +727,7 @@ def validate_native_tool_join(
         raise ValueError(f"native Tool bridge identity mismatch; missing={missing}, extra={extra}")
 
     maintenance_fallbacks: list[str] = []
+    telemetry_loss_total = 0
     for execution_id, request in expected.items():
         records = by_id[execution_id]
         if len(records) != 1:
@@ -776,6 +777,12 @@ def validate_native_tool_join(
             _validate_non_kb_clause(clause, execution_id)
         else:
             _validate_clause(clause, execution_id)
+            # Shell observations can be partial even when the exact-ID join succeeds.
+            loss = clause.get("telemetry_loss_total")
+            count = loss.get("total") if isinstance(loss, dict) else None
+            if type(count) is not int or count < 0:
+                raise ValueError(f"{execution_id}: invalid clause telemetry loss count")
+            telemetry_loss_total += count
 
     return {
         "valid": True,
@@ -806,7 +813,7 @@ def validate_native_tool_join(
         ),
         "exact_id_join_rate": 1.0,
         "duplicate_tool_execution_count": 0,
-        "telemetry_loss_total": 0,
+        "telemetry_loss_total": telemetry_loss_total,
         "non_kb_filesystem_execution_ids": sorted(
             execution_id for execution_id, request in expected.items()
             if request.get("operation") == "filesystem"

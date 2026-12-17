@@ -31,6 +31,7 @@ type guestCollectorResponse struct {
 	Timings            map[string]any `json:"timings"`
 	TelemetryEvidence  map[string]any `json:"telemetry_evidence"`
 	Observation        map[string]any `json:"observation"`
+	ObservationError   string         `json:"observation_error"`
 	OK                 bool           `json:"ok"`
 	Version            int            `json:"v"`
 	State              string         `json:"state"`

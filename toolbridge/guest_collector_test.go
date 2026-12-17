@@ -48,6 +48,7 @@ func TestGuestCollectorClientAuthenticatedLifecycle(t *testing.T) {
 			}
 			if request["op"] == "finish" {
 				response["eligible_for_kb"] = true
+				response["observation_error"] = "ValueError: invalid observation"
 				response["collection_validity"] = "valid"
 				response["cleanup"] = "ok"
 			}
@@ -68,6 +69,9 @@ func TestGuestCollectorClientAuthenticatedLifecycle(t *testing.T) {
 	finish, err := client.Finish("exec-1", 0)
 	if err != nil || !finish.EligibleForKB || finish.CollectionValidity != "valid" {
 		t.Fatalf("finish failed: response=%+v error=%v", finish, err)
+	}
+	if finish.ObservationError != "ValueError: invalid observation" {
+		t.Fatalf("missing observation error: %+v", finish)
 	}
 	if err := client.Abort("exec-1"); err != nil {
 		t.Fatalf("abort failed: %v", err)

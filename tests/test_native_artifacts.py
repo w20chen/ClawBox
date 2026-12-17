@@ -228,6 +228,38 @@ def _artifacts(execution_id: str, digest: str) -> tuple[list[dict], dict, dict]:
     return bridge, cgroup, clause
 
 
+def test_shell_join_reports_loss_once_per_execution_with_inline_or_retained_evidence():
+    bridges, policy, cgroups, retained = [], [], {}, {}
+    for execution_id, loss in (("inline", 94), ("retained", 38)):
+        bridge, cgroup, clause = _artifacts(execution_id, "a" * 64)
+        clause["collection_validity"] = "invalid"
+        clause["calls"][0]["eligible_for_kb"] = False
+        clause["telemetry_loss_total"]["total"] = loss
+        bridge[0]["telemetry_evidence"] = clause
+        if execution_id == "retained":
+            retained[execution_id] = clause
+        bridges.extend(bridge)
+        policy.extend(_policy(execution_id, "a" * 64))
+        cgroups[execution_id] = cgroup
+    report = validate_native_tool_join(
+        bridge_records=bridges, cgroup_artifacts=cgroups,
+        clause_artifacts=retained, policy_records=policy,
+    )
+    assert report["exact_id_join_rate"] == 1
+    assert report["telemetry_loss_total"] == 132
+
+
+@pytest.mark.parametrize("loss", [None, -1, True, "0"])
+def test_shell_join_rejects_invalid_loss_counts(loss):
+    bridge, cgroup, clause = _artifacts("shell", "a" * 64)
+    clause["telemetry_loss_total"]["total"] = loss
+    with pytest.raises(ValueError, match="invalid clause telemetry loss count"):
+        validate_native_tool_join(
+            bridge_records=bridge, cgroup_artifacts={"shell": cgroup},
+            clause_artifacts={"shell": clause}, policy_records=_policy("shell", "a" * 64),
+        )
+
+
 def test_filesystem_call_allows_non_kb_clause_but_keeps_integrity_checks():
     execution_id, digest = "file-edit", "a" * 64
     bridge, cgroup, clause = _artifacts(execution_id, digest)
