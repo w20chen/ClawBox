@@ -186,7 +186,7 @@
     "template_base_sharing": "required"
   },
   "catalog_source": {
-    "base_git_revision": "ab8c654ca53fc5651120e32aeda46adde7a0e139",
+    "base_git_revision": "3eff3098fd438b9dbeb64a11d08728a0fbca5ae3",
     "includes_working_tree_changes": true,
     "note": "Current catalog source hashes use LF line endings. Historical results and real VM qualification have separate records.",
     "sha256": {
@@ -211,10 +211,10 @@
       "clawbox/cube/managed_snapshot.py": "bee7a7b166331c761fc9c05c7990d9a3d1a19f96e6aa9d3b375e6aa67b8be4be",
       "clawbox/cube/lifecycle.py": "2a1eec6ae9780d01eb223cc52a037227e67b97d5f87ecf58a24bba2f2a90a3ee",
       "clawbox/experiments/policy.py": "e6c9ee627125dbe0773ffa7d3c8fdd7dd5a7485e1ac39280a52a16e4c3b7d009",
-      "clawbox/experiments/measurements.py": "a363b464a69a885cabf00f4748e742cfedb07564b60f622a19dbb2972f3dffbc",
+      "clawbox/experiments/measurements.py": "c6654b432f42be9aebb09e156ff24a5ca20a8d0fab9a3afbda3a3e1f4ab544a4",
       "clawbox/experiments/watermark.py": "423231650b418daf75e2d848565fe93b81cc3d7d79ebc77897ef89ffc230ccc3",
       "clawbox/experiments/arrivals.py": "27a558ab4577ab7daf1635abd6fe239542fc88e64ac008b2dbd8d57696406850",
-      "clawbox/cube/client.py": "f16c5ca7d2759ab135f2da5c7f8919cf23c3fd4c4598cbfc9acb91d5795c0cb0",
+      "clawbox/cube/client.py": "70aa050d9c796898f561aa365c970eac2b1d48e7026e22ea24ea73bf2a7502aa",
       "clawbox/cube/snapshot.py": "623e055dc0f0936ac8af73d3f5b25a93aa45b8f5565fd253080de8ed51f57e4f",
       "clawbox/cube/peer_replica.py": "dca207fe30f818d1e8b1fcc63b809fadc4271ac2fc073d2acf4d7aec4173cb8e",
       "clawbox/common/execution.py": "498f71756d056e451a7f2c39a67a6caaf359b2eb1c06b57560eecf7c108252a2",

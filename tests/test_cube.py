@@ -1662,6 +1662,28 @@ def test_restore_failure_after_remote_resume_does_not_mark_vm_swapped(tmp_path) 
     assert not _Sandbox.items
 
 
+def test_connect_preserves_managed_snapshot_map_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    class FragmentedSandbox(_Sandbox):
+        attempts = 0
+
+        @classmethod
+        def connect(cls, sandbox_id, **kwargs):
+            cls.attempts += 1
+            raise RuntimeError(
+                "SnapshotOpen: managed snapshot cannot use a whole-RAM copy fallback; "
+                "increase vm.max_map_count"
+            )
+
+    monkeypatch.setattr("clawbox.cube.api_retry.time.sleep", lambda _seconds: None)
+    client = CubeSandboxClient(sandbox_class=FragmentedSandbox)
+    with pytest.raises(RuntimeError, match="sb-fragmented.*vm.max_map_count") as exc:
+        client.connect_sandbox(
+            "sb-fragmented", refresh_placement=lambda: pytest.fail("unexpected placement retry"),
+        )
+    assert FragmentedSandbox.attempts == 1
+    assert "SnapshotOpen" in str(exc.value.__cause__)
+
+
 def test_connect_republishes_assigned_capability_only_while_remote_is_paused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

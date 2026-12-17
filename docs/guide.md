@@ -1693,6 +1693,32 @@ the host's `fs.nr_open`. No image rebuild, retraining, or `host apply` is needed
 If an experiment already failed, keep its evidence and use a new run ID when
 rerunning it. See the [option reference](reference.md#cubeapi-open-file-limit).
 
+## Managed snapshot mapping limit
+
+Before a long Full1280 run with incremental managed snapshots, check the host
+limit on virtual memory areas per process. A short qualification can pass
+before repeated checkpoints fragment the memory image.
+
+```bash
+sysctl vm.max_map_count
+getconf PAGESIZE
+```
+
+For the 3 GiB Tool VM on a 4096-byte page host, 1,048,576 leaves room for
+786,432 one-page ranges, existing VMM mappings and the restore reserve.
+On an idle experiment host, use the following temporary adjustment if needed.
+It affects the entire host until reboot or another sysctl change. Record the
+old and new values and keep the same limit across comparison arms.
+
+```bash
+current=$(sysctl -n vm.max_map_count) && {
+  if [ "$current" -lt 1048576 ]; then sudo sysctl -w vm.max_map_count=1048576; fi
+} && sysctl vm.max_map_count
+```
+
+Recheck after reboot. Qualify again and use a new run ID after changing the
+host. See the [mapping budget](reference.md#managed-snapshot-mapping-limit).
+
 ## Connect the GPU serving simulator
 
 Start from a working baseline/workload pair and its verified host profile and

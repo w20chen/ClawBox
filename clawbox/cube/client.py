@@ -315,6 +315,14 @@ class CubeSandboxClient:
                 raise
 
         def reconcile_placement() -> None:
+            # The same managed lineage cannot fit on retry. A second connect
+            # can mask the map budget error with a consumed placement token.
+            if "managed snapshot cannot use a whole-RAM copy fallback; increase vm.max_map_count" in str(last_error):
+                raise RuntimeError(
+                    f"Cannot resume sandbox {sandbox_id}: managed snapshot exceeds the "
+                    "mapping budget. Check vm.max_map_count and CUBE_RESTORE_MAP_RESERVE "
+                    "before a new run (docs/guide.md, Managed snapshot mapping limit)."
+                ) from last_error
             # The current CubeSandbox SDK exposes the HTTP status (500) as
             # ``status_code`` and retains CubeMaster's application code only in
             # the message. Older/fake clients exposed 130562 directly. Accept

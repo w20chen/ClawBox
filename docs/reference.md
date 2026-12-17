@@ -1599,3 +1599,18 @@ and preserves higher configured or live limits. It uses `prlimit` from
 `util-linux`, touches only CubeAPI, and does not start or restart services.
 The setting survives reboot; images, trained models, and experiment YAML need
 no changes. A failed experiment must retain its run ID; reruns use a new one.
+
+## Managed snapshot mapping limit
+
+Linux `vm.max_map_count` is a host setting measured in mappings per process.
+Read the effective value with `sysctl vm.max_map_count`. The VMM needs its
+existing mappings plus the effective range count across all snapshot layers
+plus `CUBE_RESTORE_MAP_RESERVE` (default 4096) to stay strictly below this
+limit. The managed path rejects the whole-memory copy fallback. Check that
+lineage copy is not forced if the budget is already sufficient.
+
+Use the [host check and temporary adjustment](guide.md#managed-snapshot-mapping-limit)
+before running the 3 GiB Full1280 profile. A live sysctl adjustment requires
+host privileges and takes effect immediately without host apply, image rebuild
+or retraining. Preserve higher existing limits. Requalify under the selected
+setting and record it with a new run ID.
