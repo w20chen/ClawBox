@@ -364,11 +364,16 @@ def summarize_tool_execution_observations(
         item for item in records
         if item.get("prediction_source") in {
             "runtime_clawtune_immutable_kb", "runtime_clawtune_cold_start_kb",
+            "host_live_clawtune",
         }
     ]
+    # Host-live levels are named by the seed policy. The selector records the
+    # higher-priority choices it skipped before selecting this estimate.
     fallback_records = [
         item for item in prediction_records
-        if item.get("fallback_level") not in {"exact_command", "lattice"}
+        if (item.get("unavailable_models")
+            if item["prediction_source"] == "host_live_clawtune"
+            else item.get("fallback_level") not in {"exact_command", "lattice"})
     ]
     covered = [
         bool(item["prediction_covered_actual"])

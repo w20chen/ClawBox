@@ -228,6 +228,21 @@ def _artifacts(execution_id: str, digest: str) -> tuple[list[dict], dict, dict]:
     return bridge, cgroup, clause
 
 
+def test_summary_counts_host_live_predictions_and_policy_fallbacks():
+    primary = dict(prediction_source="host_live_clawtune",
+                   fallback_level="lattice_environment_extra", unavailable_models={})
+    summary = summarize_tool_execution_observations([
+        primary,
+        dict(primary, fallback_level="lattice_rss_proxy",
+             unavailable_models={"lattice_environment_extra": "missing clause evidence"}),
+        dict(primary, execution_scope="backend-maintenance"),
+        dict(prediction_source="non_command_fixed_host_budget"),
+    ])
+    assert summary["prediction_observation_count"] == 2
+    assert summary["prediction_fallback_count"] == 1
+    assert summary["prediction_fallback_rate"] == .5
+
+
 def test_shell_join_reports_loss_once_per_execution_with_inline_or_retained_evidence():
     bridges, policy, cgroups, retained = [], [], {}, {}
     for execution_id, loss in (("inline", 94), ("retained", 38)):

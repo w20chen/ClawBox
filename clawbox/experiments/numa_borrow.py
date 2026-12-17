@@ -589,7 +589,7 @@ class SandboxNumaBorrower:
             return record
 
     def checkpoint_destroyed(self, sandbox_id: str) -> None:
-        """Called only after native checkpoint has destroyed the live VM.
+        """Settle a confirmed VM destruction against the parent memory charge.
 
         Do not inspect or write its old pooled leaf: it may already be reused.
         The parent sample keeps residual shared cache charged after retirement.
@@ -604,6 +604,24 @@ class SandboxNumaBorrower:
                     self._borrowed.pop(sandbox_id)
             self._verified_leaves.pop(sandbox_id, None)
             self._leaf_cache.pop(sandbox_id, None)
+
+    def _leaf_reassigned(self, leaf: Path, sandbox_id: str) -> bool:
+        """Require positive evidence of a different CubeShim in this pooled leaf."""
+        try:
+            procs = leaf / "cgroup.procs"
+            pids = set(procs.read_text().split())
+            owners = set()
+            for pid in pids:
+                argv = (self.proc_root / pid / "cmdline").read_bytes().split(b"\0")
+                if Path(os.fsdecode(argv[0])).name != "containerd-shim-cube-rs":
+                    return False
+                owner = argv[argv.index(b"-id") + 1]
+                if not owner or owner == sandbox_id.encode():
+                    return False
+                owners.add(owner)
+            return len(owners) == 1 and pids == set(procs.read_text().split())
+        except (OSError, ValueError, IndexError):
+            return False
 
     def release_destroyed(self, sandbox_id: str) -> None:
         """Release accounting only after CubeSandbox proved the VM absent."""
@@ -620,6 +638,11 @@ class SandboxNumaBorrower:
                             line.split()
                             for line in (leaf / "cgroup.events").read_text().splitlines()
                         )
+                        if events.get("populated") == "1" and self._leaf_reassigned(leaf, sandbox_id):
+                            # Cube can reassign the leaf before DELETE returns.
+                            # Never reclaim or wait on the replacement VM.
+                            self.checkpoint_destroyed(sandbox_id)
+                            return
                         # A destroyed VM can leave a small amount of reclaimable
                         # file cache charged to its now-empty cgroup. Ask the
                         # kernel to reclaim it, then keep residency authoritative.

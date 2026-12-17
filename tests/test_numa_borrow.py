@@ -199,6 +199,38 @@ def test_checkpoint_accounting_failure_retains_borrow(tmp_path):
     assert borrower.borrowed() == ('sandbox-abc',)
 
 
+def test_destroy_settles_only_proven_cube_leaf_reuse(tmp_path):
+    root, leaf, proc = make_tree(tmp_path)
+    pool = WarmSnapshotPool(128, borrow_capacity_bytes=128)
+    writes = []
+
+    def write(path, value):
+        writes.append(path)
+        path.write_text(value)
+        path.with_name(path.name + '.effective').write_text(value)
+
+    borrower = SandboxNumaBorrower(root, local_node=0, shared_node=1,
+        shared_pool=pool, proc_root=proc, cgroup_mount=tmp_path/'sys/fs/cgroup', writer=write)
+    borrower.pin_local('sandbox-abc', verified_cgroup=leaf)
+    borrower.borrow('sandbox-abc', 60)
+    writes.clear()
+    (leaf/'cgroup.events').write_text('populated 1\n')
+    (leaf/'cgroup.procs').write_text('7\n')
+    (root/'memory.numa_stat').write_text('active_file N0=0 N1=90\n')
+    shim = b'/usr/bin/containerd-shim-cube-rs\0-id\0'
+    for cmd in (b'unknown', shim, shim + b'sandbox-abc'):
+        (proc/'7/cmdline').write_bytes(cmd)
+        with pytest.raises(RuntimeError, match='reservation retained'):
+            borrower.release_destroyed('sandbox-abc')
+        assert pool.borrowed_bytes == 60
+    (proc/'7/cmdline').write_bytes(shim + b'new-owner\0')
+    borrower.release_destroyed('sandbox-abc')
+    assert writes == []
+    assert borrower.borrowed() == () and pool.borrowed_bytes == 0
+    assert pool.accounted_bytes == 90
+    assert 'sandbox-abc' not in borrower._verified_leaves
+
+
 def test_return_keeps_reservation_for_residual_remote_pages(tmp_path):
     cgroup, leaf, proc = make_tree(tmp_path)
     pool = WarmSnapshotPool(128, borrow_capacity_bytes=64)
