@@ -58,6 +58,9 @@ def test_native_request_validation_preserves_size_digest_and_json_rules():
     body = prediction_payload()
     old, new = reference('predict'), protocol._validator('host-kb-predict.schema.json')
     protocol.validate_message(body, 'predict')
+    with pytest.raises(ValueError, match='invalid host KB predict: schema /') as error:
+        protocol.validate_message({**body, 'command': {'raw': 'private-payload'}}, 'predict')
+    assert 'private-payload' not in str(error.value)
     for field in body:
         row = deepcopy(body); row.pop(field)
         assert old.is_valid(row) == new.is_valid(row)

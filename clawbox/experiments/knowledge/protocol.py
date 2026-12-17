@@ -47,7 +47,10 @@ def validate_message(value, kind):
     try:
         _validator(f'host-kb-{kind}.schema.json').validate(json.loads(encoded))
     except ValidationError as exc:
-        raise ValueError(f'invalid host KB {kind}: {exc.message}') from exc
+        # The validator may print the entire command and measurements before
+        # the reason. Bridge diagnostics are bounded and persist in KB journals.
+        rule = '/'.join(map(str, exc.schema_path))
+        raise ValueError(f'invalid host KB {kind}: schema /{rule}') from None
     if kind in {'predict', 'observe'} and command_digest(value['command']) != value['command_sha256']:
         raise ValueError('logical command digest mismatch')
 
