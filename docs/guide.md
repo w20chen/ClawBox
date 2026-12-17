@@ -24,7 +24,9 @@ For the **12-engine, 900-second** comparison use the paired
 [baseline](../configs/experiments/full1280/paper12/baseline.yaml) and
 [workload](../configs/experiments/full1280/paper12/workload.yaml).
 The profile uses two 6A clusters, native GPU timing, unchanged session
-arrivals, ThunderAgent, bidirectional signals and incremental checkpoints.
+arrivals, ThunderAgent, bidirectional signals, C2 and raw incremental checkpoints.
+Several of these settings differ from the 16-engine default. For a prefetch
+comparison, keep both arms on this profile and vary only the prefetch settings.
 The CPU prepares swapped VMs using the earlier response estimate (`p25`).
 It loads private SSD pages on demand using direct reads. Fault observation
 stays enabled with `hot_prefetch_mib: 0`. To compare page prediction, use
@@ -316,8 +318,11 @@ is needed for this Shim/library update. Mount/NUMA changes still need host apply
 Keep the shared tmpfs and SSD roots configured; normal file page cache elsewhere
 on the host is unchanged. Update the host YAML field to `snapshot_store_library`.
 
-Use a new baseline/run ID. Remove `snapshot_compression_binary`, old
-`snapshot_page_management`, whole-snapshot promotion and separate base-cache
+After changing the host storage setup, run the [incremental storage probe](installation.md)
+and qualify the managed store with a new run ID. Delete `execution.snapshot_page_management`
+even when its value is `null`. Configure access sampling and the hot-page
+budget in `environment.resources.managed_snapshot`. Remove
+`snapshot_compression_binary`, whole-snapshot promotion and separate base-cache
 settings. Set `snapshot_compression: block-zstd`, checkpoint `storage: tiered`
 and `residency: next-use`. Run the ordinary validate, qualify and launch commands
 below; the qualifier checks actual managed mappings and two RAM generations.
@@ -345,9 +350,6 @@ applied `host.json`. The example identities are placeholders. Set the workload's
 YAML does not expand shell variables. Alternatively preserve the example's
 relative directory layout. Input file paths are relative to their owning YAML;
 host storage paths remain explicit absolute Linux paths.
-For explicit snapshot-branching cases, `tasks.cases[].source_reference` is a
-scenario file relative to workload.yaml, including cases with `source: synthetic`.
-The resolved run snapshot retains its absolute path for launch and resume.
 
 ```bash
 cd "$HOME/clawbox-specs"
@@ -412,20 +414,24 @@ Explicit cases take precedence over loading the manifest. Keep per-task template
 identities in `tasks.cases[].sandbox` when tasks need different images. The
 baseline's `environment.sandbox` supplies defaults for cases without overrides.
 
-For a duration-aware light/heavy-load experiment, the optional
-[pressure-duration candidate](../configs/experiments/llc/candidates/pressure-duration-v1/README.md)
-provides the configuration and complete validate/qualify/preflight/run sequence.
-It retains full LLC for long calls and only limits short calls during local
-contention. It is experimental and has no performance acceptance claim.
+Full1280 and the four LLC presets place new sessions by load. Run
+`experiment describe` and check for `load_aware affinity=False sharing_check=required`.
+The saved proof still has to match the Tool templates. Run `validate --inputs`
+to check it without creating VMs.
 
-For LLC comparisons, select one of the four independent
-[Kunpeng presets](../configs/experiments/llc/kunpeng/README.md):
-`baseline-c0.yaml`, `baseline-c2.yaml`, `baseline-b.yaml`, or
-`baseline-mpam.yaml`. Use the same `workload.yaml` for all four. C0 is the
+To measure template affinity, copy the baseline next to the original and change
+only `mechanisms.placement.template_affinity` to `true`. Keep the proof, workload,
+CPU policy and load tolerance fixed. Qualify the new input and use a fresh run ID.
+Compare `template_affinity_changes` with `session_placement_count` to see how
+often the preference changed the selected node. See the
+[placement counters](reference.md#initial-session-placement) for interpretation.
+
+For LLC comparisons, keep the [Kunpeng baseline and workload](../configs/experiments/llc/kunpeng/README.md)
+together. Use the same `--llc-policy` value for validation, qualification,
+preflight and run. Omitting the flag selects C0. C0 is the
 default and control, including the maintained Full1280 baseline; C2 and B retain
-their original placement parameters. MPAM selects feedback-v1: full LLC by
-default, measured full/restricted/full trials and bounded holds. Stable throughput
-gain is unproven. All other LLC/MPAM variants are
+their original Tool-call CPU settings. MPAM uses ClawTune to identify a high-miss call and
+a concurrent peer with higher predicted hit traffic. Speedup is unproven. All other LLC/MPAM variants are
 [deprecated](../configs/experiments/llc/DEPRECATED.md); frozen inputs/results remain.
 
 From the repository root on the prepared host:
@@ -434,9 +440,9 @@ From the repository root on the prepared host:
 policy=c0  # c0, c2, b, or mpam
 preset=configs/experiments/llc/kunpeng
 bash scripts/clawbox experiment validate \
-  --baseline "$preset/baseline-$policy.yaml" --workload "$preset/workload.yaml" --inputs
+  --baseline "$preset/baseline.yaml" --llc-policy "$policy" --workload "$preset/workload.yaml" --inputs
 bash scripts/clawbox experiment describe \
-  --baseline "$preset/baseline-$policy.yaml" --workload "$preset/workload.yaml" --json
+  --baseline "$preset/baseline.yaml" --llc-policy "$policy" --workload "$preset/workload.yaml" --json
 ```
 
 Follow the preset README's `qualify` (16 real sessions), `preflight`, and `run`
@@ -458,24 +464,22 @@ mounted resctrl filesystem exposing at least 28-way L3 for this preset. Follow
 [host recovery](installation.md#recover-after-reboot); enable boot support only
 in a coordinated maintenance window. Existing MPAM hosts need no image rebuild,
 host apply or retraining for rule changes. Such changes still require a new
-baseline identity, run ID and qualification. Feedback-v1 also requires supported
-guest PMU instructions/cycles/LLC-loads/LLC-load-misses and root perf permissions.
-Edit `mpam_class_policy.feedback` for trial widths, timing and acceptance gates;
-the [option reference](reference.md#tool-call-cpu-placement) gives units/defaults.
-Inspect `feedback_switch` and `feedback_decision` events, rejection reasons and
-actual masks. Allocation permissions overlap and apply to VM vCPU threads;
-they are not exclusive per-command cache capacity. Class-duration and isolated
-short/long allocation are deprecated, not alternate current presets.
+baseline identity, run ID and qualification. Keep `conditions.prediction_source: host-live`.
+Set `mechanisms.placement.mpam_class_policy.layout: predictive_shared` and edit
+`predictive` in the supplied MPAM baseline. The [option reference](reference.md#tool-call-cpu-placement)
+lists thresholds and units. ClawTune supplies duration and quality-gated PMU
+predictions. Cold or weak evidence keeps full width. No extra predictor is trained.
+
+Check `mpam_placement` events in sequence. An `assign` with
+`reason: pending_confirmation` runs at full width. A `predictive_decision` with
+`reason: predicted_reuse` identifies the peer, remaining overlap and limit.
+Use `switch` events to confirm membership changes and measure switching time.
+A call ending before confirmation has no decision. A run with zero restrictions
+cannot demonstrate a cache allocation benefit.
 
 For custom research settings see the
 [CPU/LLC option reference](reference.md#tool-call-cpu-placement). Editing those
 settings defines a new custom version, not the retained C2/B/MPAM policy.
-
-The [B locality variant](../configs/experiments/llc/candidates/b-locality-v1/README.md)
-is deprecated. Its last-CPU cluster preference and one-second inter-call affinity
-lease have no demonstrated performance benefit; evaluation stopped after
-qualification, before Full1280. Its files remain for historical inspection.
-Use the retained original B preset or default C0.
 
 For predicted memory admission set `mechanisms.admission.tool: predicted` and
 provide an independently validated prediction artifact. For fixed admission set
@@ -484,9 +488,9 @@ MiB value. No implicit `auto` calibration changes the baseline. The reference
 contains [prediction options](reference.md#prediction-and-evidence); training
 uses `experiment train --help` and requires separate training evidence.
 
-Future WARM/tiered baselines use `mechanisms.checkpoint.residency: next-use`;
-keep `lru` and `value` only for explicit comparison arms. Set storage
-`tiered`, and idle reclaim `wait` or `gpu`; use `inference.backend: serving_sim`.
+Use `mechanisms.checkpoint.residency: next-use` and `storage: tiered`.
+For GPU forecasts use `inference.backend: serving_sim` and idle reclaim
+`wait` or `gpu`. The separate `idle_reclaim.order` selects victims.
 Both Tool-only and pair scope are supported. Prewarming is separately selected by
 `mechanisms.restore.prewarm: eta` with `prewarm_lead_seconds: 2.0`;
 the default `off` leaves restore reactive. The lead is an explicit restore-time
@@ -811,70 +815,16 @@ alongside nonzero exits, incomplete tasks, and timing coverage. Use the same
 window rule for the no-BE reference and every policy, and label partial-run SLO
 comparisons as observations rather than completed-trace guarantees.
 
-The provisional MPAM selection as of 2026-12-17 is
-[`feedback-v1`](../configs/experiments/llc/candidates/feedback-v1/README.md), using
-small stable guest-PMU cohorts, full/restricted/full trials and bounded holds.
-It keeps C0 CPU placement and full LLC width by default, without matching tool
-names or requiring duration predictions. Its 18 completed decisions accepted
-zero holds; no stable throughput benefit has been established. Experiments are
-paused at the user's request. This is an opt-in research candidate, not a default.
-The [selection record](../configs/experiments/llc/MPAM_SELECTION.md) distinguishes
-it from historical class-duration presets and the superseded interference-v1.
-For any separately authorized future experiment, use its existing
-validate/qualify/preflight/run sequence with a new run ID. Guest counters and
-real allocation trials require verification beyond generic qualification.
-On an enabled host, feedback-setting changes require qualification, not a
-template rebuild, KB retraining or host apply. Instruction-rate decisions do
-not establish actual tool throughput improvement.
-
-For a four-replica placement study, configure `execution.tool_placement` with
-the measured target inventory, recorded prefix sequence, and host-specific CPU
-layouts described in the [option reference](reference.md#tool-placement-study).
-Use one parent session slot per group, on cores outside every replica layout.
-Groups reserve disjoint domains, including their parent slots. The default
-`isolation_domain: llc` reserves outer LLC domains; `cluster` permits more groups
-on disjoint hardware clusters that still share the upper LLC. List groups in
-parent-slot order. Set `repetitions: 1` for one packed/spread pair per tool;
-this gives no estimate of repeat variability.
-
-For MPAM capacity calibration, add `mpam_treatments` to that study. For example,
-`{name: eight, layout: spread, masks: [255, 255, 255, 255]}` allows each replica
-to allocate in the same eight LLC ways; it does not reserve eight ways per replica.
-Compare with all-16 and hardware-full masks on the identical CPU layout, with
-at least three randomized repetitions. Enable MPAM through the documented host
-boot setup first, then use the normal `experiment qualify`, `preflight`, and
-`run` commands with a new run ID. These four-copy calibration timings exclude
-restore cost and are not Full1280 throughput measurements. Qualification verifies
-native restored state, PMU evidence, allocation masks and task membership.
-
-After a run, summarize preserved trials with
-`python scripts/analyze-tool-placement.py RUN_ROOT --output NEW_DIRECTORY`
-(requires NumPy, SciPy and Matplotlib in the analysis environment). The output
-includes raw paired timing summaries, standalone plots and memory-footprint
-strata. Nonzero exits and network/environment flags remain visible; mismatched
-exit outcomes are excluded from timing comparisons. Memory footprint is a proxy
-and does not directly measure the cache working set.
-The `clean_success` subset also excludes network-command candidates, including
-common install/download commands detected in the saved command text. This
-conservative screen does not prove that a download occurred.
-The summary also separates profiling run IDs, so baselines collected under
-different isolation settings can be reviewed separately.
-Keep resident VMs and admission/runtime control off. Launch the edited YAML with
-the usual `clawbox experiment launch placement.yaml --run-id UNIQUE_ID` command.
-Qualification checks native snapshot forks, memory/filesystem restoration and
-four-event PMU coverage; normal corpus smokes check image and SSH capability.
-Every selected tool is reached through its recorded prefix. Its pre-tool snapshot
-is reused for paired trials, with fresh replicas each time. Native snapshots are
-released after those trials; invocation inputs, boundary/state witnesses, raw
-measurements and snapshot identities remain under the run's `tool-placement`
-directory. This needs a new run ID and qualification, but no image rebuild,
-retraining, or host apply when the configured CPU/NUMA pools already exist.
+The [current MPAM selection](../configs/experiments/llc/MPAM_SELECTION.md)
+keeps C0 CPU placement. It restricts allocation for a single Tool VM per LLC
+only while a predicted beneficiary remains active. Archived capacity measurements
+do not update ClawTune or change the MPAM preset.
 
 `execution.sandbox_create_concurrency` defaults to 8 VM pairs. Preparation and
 actual creation have separate limits of this size, so waiting for memory does
 not occupy an actual-create slot. Tool calls have no corresponding global
 single-worker limit. See [execution options](reference.md#execution) for Cube
-request, lifecycle-transfer, package-install, and Runtime readiness limits.
+request, lifecycle-transfer and Runtime readiness limits.
 
 For a pressure run that has a large preparation queue while CPU is already
 saturated, reduce offered `submission.concurrency_levels` first and keep arrival policy
@@ -1246,9 +1196,69 @@ rebuild or retraining; layout changes require host apply.
 
 After interruption, `experiment abort RUN_ID` cleans this run's increments and
 configuration after owned VMs stop. Old converted-template artifacts and unrelated
-data are preserved but no longer used. Separate page-idle, idle-page-reclaim,
-branching and peer-storage study controls remain rejected because they conflict
-with this backend.
+data are preserved.
+The old branching runner, forced checkpoint trials and idle-page reclaim
+settings have been removed. Start new runs from the maintained baselines.
+
+### Cross-node resume study
+
+Keep Full1280 unchanged. Use an isolated, idle host with two compute nodes,
+two local SSD domains and a shared WARM pool. This study uses raw incremental
+checkpoints. Compare `home`, `load-aware` and `cost-aware` with the same
+storage, workload and GPU timing. The managed compression policy remains
+separate. This configuration still needs real VM qualification.
+
+Use the saved peer plan if one exists. Otherwise generate it once and replace
+the review placeholders with the host's actual device identities, free-space
+budgets, NUMA assignments and saved shared-memory profile before checking it.
+
+```bash
+plan=peer.yaml
+bash scripts/clawbox experiment snapshot-storage init "$plan"
+# Review the plan before continuing. apply creates owned XFS images and a private network.
+peer() { bash scripts/clawbox --sudo experiment snapshot-storage "$@"; }
+peer check "$plan"
+peer apply "$plan"
+```
+
+After reboot, recover the host profile first, then repeat check and apply.
+Use the peer-enabled Cube installation matching the plan. For an initial
+installation on the idle study host, set `CUBE_SOURCE` to the prepared Cube
+checkout, `PYTHON` to the absolute environment interpreter and `SOCKET` to the
+reviewed absolute Cubelet control socket. The installer restarts Cube services.
+Skip the build and install on an already matching deployment.
+
+```bash
+bash scripts/build-cubesandbox-release.sh --peer-components --source "$CUBE_SOURCE"
+sudo bash scripts/install-peer-cubesandbox.sh "$CUBE_SOURCE" "$PWD" "$plan" "$SOCKET" "$PYTHON"
+```
+
+For new templates, put the verified Runtime and all Tool template IDs in
+`templates.txt`, one per line. Use fresh evidence filenames.
+
+```bash
+templates=()
+while IFS= read -r id; do templates+=(--template "$id"); done < templates.txt
+peer prepare "$plan" --control-socket "$SOCKET" "${templates[@]}" --receipt prepared.json
+peer qualify-network "$plan" --output network.json
+```
+
+Copy the applied receipt's `storage` mapping into the study baseline as
+`environment.resources.snapshot_scheduling_storage`. Use `peer-local-ssd`
+with `peer-network` and keep both nodes' capacities and transfer endpoints.
+Add `host_receipt` and
+`native_control_socket` with the actual absolute paths. Apply the
+[peer settings](reference.md#managed-snapshot-compatibility), then use the
+ordinary validate, qualify, preflight and run sequence below. Input validation
+alone cannot establish host readiness. Qualification temporarily hides the
+source SSD in Cube's mount namespace during each restore and checks the RAM
+digest for both roles in both directions. Keep the host idle for this check.
+
+After all VMs stop, preview `peer cleanup-replicas "$plan" --run-id "$id"
+--control-socket "$SOCKET"` for each owned experiment or probe ID
+(`peer_run_id` in the probe result). Preview `peer cleanup "$plan"` when
+retiring the mounts. Append `--apply` to each reviewed cleanup separately.
+Storage cleanup preserves the images.
 
 ## 5. Validate, launch, and inspect
 
@@ -1721,9 +1731,9 @@ or set it to the simulator's configured key. Remove any provider-specific
 `inference.configuration.clawtune_config` from this spec, since that field
 overrides direct model and endpoint settings.
 
-If you select a different set of cases, its reusable template-sharing proof must
-match that exact Tool template set. Set `evidence.template_base_sharing_artifact`
-to `null` to let qualification verify the selected templates with real VMs.
+After changing the set of Tool templates, [generate a matching proof](workloads.md#prove-template-sharing)
+and update `evidence.template_base_sharing_artifact`. With a null path, qualification
+probes the templates only if template affinity is enabled.
 
 The CPU runtime needs only `workload.json` and `manifest.json`; these can be copied
 to its host without either input trace or the GPU catalog. The GPU service needs
@@ -1757,7 +1767,7 @@ setting is preserved.
 Reserve its actual CPU budget separately from experiment VM CPUs.
 `--cores` bounds real simulator CPUs; `--topology` selects simulated GPUs.
 
-The bundled simulator tree is `1d67c50c346d38f632033e6f06aa081218505d5c`.
+The bundled simulator tree is `e38039ea618727b65e180aaf2fc05aa357b6f420`.
 It is based on the original `sim-release` revision
 `ab16142d9835052d5966f3c19679ce6d22789004` and includes the ClawBox scheduler
 work recorded in the provenance document. Updating ClawBox updates the source;
@@ -1897,13 +1907,44 @@ restore. The managed store keeps its single supported `next-use` residency
 mode, while `clawtune_signals.gpu_response_forecasts: false` prevents it from
 receiving GPU deadlines and selects its unknown-next-use fallback. `T+` and
 `C+` retain the selected GPU-forecast CPU policy and use
-`joint-kv`. In this mode the side channel changes only KV retention on the
-worker that owns reusable state; it supplies no route hint and no queue priority.
-ThunderAgent keeps its classifier and worker selection. Continuum keeps its own
-program ordering and estimator, with fresh external evidence revising only the
-corresponding pin deadline. The generated screening workload preserves the exact
+`joint-kv`. Both enhanced arms enable a bounded DRAM return cache on the
+original worker. ThunderAgent keeps its classifier and worker selection.
+Continuum keeps its program ordering and estimator. The generated screening workload preserves the exact
 prefix of the frozen Full1280 arrival offsets and sets a fixed observation window.
 Every method still requires a new run ID and qualification.
+
+For a cache ablation, edit `inference.configuration.serving_sim_launch` in
+each generated plus baseline. The following settings are in effect by default
+for the two generated plus arms. Other baselines leave `return_cache` unset.
+
+```yaml
+return_cache:
+  trigger: tool-finished
+  budget_mib: 4096
+  min_tokens: 16384
+  protect_after_seconds: 5.0
+  prefetch_after_seconds: 30.0
+  ttl_seconds: 120.0
+```
+
+For a turn with one `exec`, the worker checks the previous prompt after five
+seconds without a return. Under cache pressure it copies reusable attention
+and recurrent pages to a private part of its CPU tier. This leaves 48 GiB
+per standard card for Mooncake. From 30 seconds after inference finishes,
+the matching CPU completion can trigger a load even after the GPU pin expires.
+Busy links, low GPU headroom, a local hit or a poor cost estimate skip the load.
+The next request uses normal vLLM prefix matching. Parallel tools and
+maintenance completions do not trigger these copies.
+
+Compare `return_cache: null` (original pin deadlines), `trigger: demand`
+(same protection with loading at request arrival), and `trigger: tool-finished`
+(early loading). Use `trigger: timer` to isolate the timing value of the CPU
+event. Keep arrivals, CPU policy, engine count, memory budgets and timing
+fixed. Inspect `validity.json` under `collaboration.return_cache` for each
+worker's copied bytes, skipped loads and matched prefixes. Verify actual
+`kv.cached_tokens`, first-token latency and Agent Tools/s across matched runs.
+Local tokens can include data that Mooncake already had. Requalify with a new
+run ID. Compatible templates need no rebuild, host apply or training.
 
 To isolate one direction, copy the indicated generated baseline under a new
 name and keep the same workload, scheduler and resource budgets. Edit
@@ -1915,6 +1956,8 @@ and the signal fields under `execution.clawtune_signals`.
 | GPU to CPU only | `tplus` or `cplus` | `"off"` | `false` | `true` |
 | CPU to GPU only | `t0` or `c0` | `joint-kv` | `true` | `false` |
 
+Set `return_cache: null` for the original direction-only controls. It is
+required to be absent or null with `collaboration_policy: "off"`.
 Keep `runtime_session_signals: false`. Starting from the indicated baseline
 preserves the matching VM reclaim, checkpoint and restore settings. The bridge
 adds live Tool progress to `joint-kv`. To disable CPU feedback completely,

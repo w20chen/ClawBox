@@ -12,6 +12,16 @@ from clawbox.experiments.peer_transport import (
 from clawbox.experiments.snapshot_host import SnapshotStorageHostSpec, init, load
 
 
+def test_public_host_plan_roundtrips_linux_paths_on_any_cli_host(tmp_path: Path):
+    path = tmp_path / "snapshot-host.yaml"
+    init(path)
+    plan = load(path)
+    assert plan.schema_version == 2
+    assert plan.nodes["node0"].local_mount == "/mnt/clawbox-peer-node0"
+    assert plan.nodes["node1"].filesystem_uuid == "REVIEW-UUID-1"
+    assert plan.network.bandwidth_mbit_per_direction == 400000
+
+
 def test_host_plan_requires_independent_reviewed_storage(tmp_path):
     path = tmp_path / "host.yaml"
     init(path)

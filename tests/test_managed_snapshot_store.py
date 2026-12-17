@@ -667,3 +667,30 @@ def test_observed_shared_growth_reclaims_managed_objects(store):
     service.pool.spill_observed_excess()
     assert record.tier == 'ssd'
     assert service.pool.accounted_bytes <= service.capacity
+
+
+def test_peer_raw_store_needs_no_global_disk(monkeypatch):
+    from clawbox.cube.managed_snapshot import SnapshotStore
+    from clawbox.experiments.spec import ManagedSnapshotSpec
+    from types import SimpleNamespace
+    # Exercise native storage without privileged page-idle sampling.
+    monkeypatch.setattr(SnapshotStore, 'attach_tracker', lambda *args: None)
+    with tempfile.TemporaryDirectory(dir=os.environ['CLAWBOX_STORE_TEST_SSD']) as disk, \
+            tempfile.TemporaryDirectory(dir='/dev/shm') as ram:
+        roots = {str(i): Path(disk) / str(i) for i in range(2)}
+        for path in roots.values():
+            path.mkdir()
+        resources = SimpleNamespace(
+            snapshot_scheduling_storage=SimpleNamespace(topology='peer-local-ssd', local_roots=roots),
+            managed_snapshot=ManagedSnapshotSpec(library=os.environ['CLAWBOX_STORE_LIB'],
+                                                 private_storage='raw', local_compressed_mib=0),
+            compute_nodes=[SimpleNamespace(numa_node=i) for i in range(2)],
+            warm_snapshot_root=ram, cold_snapshot_root=None, warm_numa_node=2,
+            warm_memory_capacity_mib=8, cubelet_storage_root=disk)
+        service = SnapshotStore.for_experiment(resources, disk, 'peer', pool=None, emit=lambda _: None)
+        try:
+            assert service.cold is None
+            assert not service.register_lineage_async('unused', owner='vm', next_use=time.monotonic()+600)
+        finally:
+            service.close()
+        assert all((root/'cold').is_dir() for root in roots.values())

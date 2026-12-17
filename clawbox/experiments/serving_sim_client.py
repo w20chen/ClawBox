@@ -147,6 +147,9 @@ class ServingSimClient(ModelHTTPTransport):
                 raise ValueError(
                     f'serving_sim cluster {cluster_id} collaboration policy differs from experiment'
                 )
+            effective = (info.get('collaboration_stats') or {}).get('config', {}).get('return_cache')
+            if effective != launch.model_dump()['return_cache']:
+                raise ValueError(f'serving_sim cluster {cluster_id} return_cache differs from experiment')
             if info.get('scheduler_collaboration') != {
                 'protocol': 1, 'path': '/v1/scheduler/signals',
             }:

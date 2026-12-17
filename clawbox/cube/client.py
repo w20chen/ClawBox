@@ -288,7 +288,6 @@ class CubeSandboxClient:
         return sandbox
 
     def connect_sandbox(self, sandbox_id: str, *,
-                        snapshot_mechanism: str = "incremental-cow",
                         storage_domain: str | None = None,
                         refresh_placement: Callable[[], None] | None = None) -> Any:
         # Resuming the same immutable sandbox ID is idempotent. CubeMaster can
@@ -309,8 +308,7 @@ class CubeSandboxClient:
                 return self._sandbox_class.connect(
                     sandbox_id, **self._sdk_kwargs(),
                     **({"storage_domain": storage_domain} if storage_domain else {}),
-                    **({"snapshot_mechanism": snapshot_mechanism}
-                       if snapshot_mechanism != "full-copy" else {}),
+                    snapshot_mechanism="incremental-cow",
                 )
             except Exception as exc:
                 last_error = exc
@@ -363,7 +361,6 @@ class CubeSandboxClient:
 
     def crash_rollback_sandbox(
         self, sandbox_id: str, *,
-        snapshot_mechanism: str = "incremental-cow",
         before_retry: Callable[[], None] | None = None,
     ) -> Any:
         """Explicitly recover the last committed snapshot after VMM failure."""
@@ -375,8 +372,7 @@ class CubeSandboxClient:
         sandbox = retry_with_backoff(
             lambda: method(
                 sandbox_id, **self._sdk_kwargs(),
-                **({"snapshot_mechanism": snapshot_mechanism}
-                   if snapshot_mechanism != "full-copy" else {}),
+                snapshot_mechanism="incremental-cow",
             ),
             label=f"crash rollback sandbox {sandbox_id}",
             attempts=10,
@@ -796,16 +792,10 @@ class CubeSandboxClient:
     @staticmethod
     def pause_sandbox(sandbox: Any, *, tier: str | None = None,
                       memory_snapshot_path: str | None = None,
-                      generation: int | None = None,
-                      snapshot_mechanism: str = "incremental-cow") -> Mapping[str, Any] | None:
+                      generation: int | None = None) -> Mapping[str, Any]:
+        """Pause to a named incremental generation and verify its native lineage."""
         if tier is None:
-            if snapshot_mechanism != "full-copy":
-                raise ValueError("incremental-cow requires an explicit snapshot tier and path")
-            # CubeAPI returns only after Cubelet has saved the snapshot,
-            # destroyed the runtime and CubeMaster has committed PAUSED.
-            # SDK wait=True adds a redundant state query after that barrier.
-            sandbox.pause(wait=False)
-            return None
+            raise ValueError("incremental-cow requires an explicit snapshot tier and path")
         if not memory_snapshot_path or generation is None:
             raise ValueError("tiered pause requires memory_snapshot_path and generation")
         api_timing: list[dict[str, Any]] = []
@@ -815,8 +805,7 @@ class CubeSandboxClient:
                     wait=False, snapshot_tier=tier,
                     memory_snapshot_path=memory_snapshot_path,
                     snapshot_generation=generation,
-                    **({"snapshot_mechanism": snapshot_mechanism}
-                       if snapshot_mechanism != "full-copy" else {}),
+                    snapshot_mechanism="incremental-cow",
                 )
         except TypeError as exc:
             raise RuntimeError(
@@ -832,16 +821,11 @@ class CubeSandboxClient:
         if str(result["memory_snapshot_path"]) != memory_snapshot_path:
             raise RuntimeError("tiered pause used an unexpected memory snapshot path")
         from .snapshot import read_snapshot_metadata
-        if snapshot_mechanism == "incremental-cow" or "logical_bytes" not in result or "allocated_bytes" not in result:
-            try:
-                with _creation_span(api_timing, "snapshot_metadata"):
-                    metadata = read_snapshot_metadata(
-                        memory_snapshot_path, require_lineage=snapshot_mechanism == "incremental-cow",
-                    )
-            except OSError as exc:
-                raise RuntimeError("tiered pause completed without an accessible direct memory snapshot") from exc
-        else:
-            metadata = {}
+        try:
+            with _creation_span(api_timing, "snapshot_metadata"):
+                metadata = read_snapshot_metadata(memory_snapshot_path)
+        except OSError as exc:
+            raise RuntimeError("tiered pause completed without an accessible direct memory snapshot") from exc
         enriched = {**result, **metadata}
         enriched["checkpoint_api_timing"] = api_timing
         enriched.setdefault("transferred_bytes", None)

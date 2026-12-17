@@ -19,7 +19,6 @@ from threading import RLock
 from .admission_lock import AdmissionLock, ProgressLock
 from .control_timing import timed_lock, operation
 from .llc_c2 import C2Placement, cpu_times as c2_cpu_times
-from .topology import parse_cpu_list
 from .cpu_qos import CoreSchedulingGroups, CpuQosUsageSampler, apply_vcpu_qos, apply_group_idle, restore_group_idle
 import uuid
 
@@ -29,9 +28,9 @@ OFFICIAL_CGROUP = re.compile(r'^/cube_sandbox/sandbox/[0-9]+$')
 PLACEMENT_SAMPLE_MIN_BYTES = 8 * 1024 * 1024
 
 
-def tool_call_cpu_applies(execution_scope: str | None, operation: str | None, *, class_duration=False) -> bool:
+def tool_call_cpu_applies(execution_scope: str | None, operation: str | None, *, track_all_calls=False) -> bool:
     """Return whether one admitted operation is eligible for LLC placement."""
-    return execution_scope == 'agent-tool' and (operation == 'exec' or class_duration)
+    return execution_scope == 'agent-tool' and (operation == 'exec' or track_all_calls)
 
 
 def _format_cpu_list(cpus) -> str:
@@ -200,13 +199,7 @@ class PriorityDomain:
                  journal_directory: Path | None = None, legacy: bool = True,
                  topology_mode: str = 'c0',
                  mpam_class_policy: dict | None = None,
-                 mpam_background_ways: int = 14,
-                 mpam_protected_heads: tuple[str, ...] = (),
-                 mpam_tool_masks: dict[str, int | tuple[int, ...]] | None = None,
                  mpam_occupancy_interval_seconds: float = 0.0,
-                 mpam_defer_seconds: float = 0.0,
-                 mpam_min_recent_calls: int = 0,
-                 mpam_mask_priorities: dict[int, int] | None = None,
                  topology_pressure_ratio: float = .10,
                  topology_pressure_samples: int = 2,
                  topology_pressure_duration_seconds: float = 2.0,
@@ -218,9 +211,6 @@ class PriorityDomain:
                  topology_include_smt: bool = True,
                  topology_group_order: str = 'preferred',
                  topology_observe_wait: bool = False,
-                 topology_locality: dict | None = None,
-                 topology_spillover: dict | None = None,
-                 topology_compute_pools: dict | None = None,
                  qos_classes: dict[int, str] | None = None,
                  cpu_qos_policy: str = 'off',
                  cpu_qos_group_idle: bool = False,
@@ -271,21 +261,6 @@ class PriorityDomain:
         self.topology_include_smt = topology_include_smt
         self.topology_group_order = topology_group_order
         self.topology_observe_wait = topology_observe_wait
-        self.locality = None
-        if topology_locality is not None:
-            if topology_mode != 'b' or legacy or mpam_tool_masks or topology_spillover or not topology_include_smt:
-                raise ValueError('B locality requires native B with SMT siblings, no MPAM masks and no spillover')
-            from .b_locality import BLocality
-            self.locality = BLocality(self, topology_locality)
-        self.spillover = None
-        if topology_spillover is not None:
-            if topology_mode != 'b' or legacy or mpam_tool_masks:
-                raise ValueError('B spillover requires native B without MPAM masks')
-            from .llc_spillover import SameSocketSpillover
-            self.spillover = SameSocketSpillover(
-                topology_compute_pools or {}, topology_spillover,
-                lambda cpus, vcpus: physical_cluster_groups(
-                    cpus, min_physical_cores=vcpus, include_smt=topology_include_smt))
         self._wait_previous: dict[tuple[int, str], dict[int, tuple[float, int, int]]] = {}
         self._wait_observer_cpu_seconds = 0.0
         self.emit = emit or (lambda event: None)
@@ -348,27 +323,12 @@ class PriorityDomain:
         self.tokens = {(i, role): uuid.uuid4().hex for i in self.priorities for role in ('runtime','tool')}
         self.journal = journal_directory / (self.prefix+'.json') if journal_directory else None
         self.mpam = None
-        if mpam_class_policy is not None:
-            from .mpam import ClassDurationPartition
-            from .mpam_pressure import PressureDurationPartition
-            from .mpam_interference import InterferencePartition
-            from .mpam_feedback import FeedbackPartition
-            if topology_mode != 'mpam' or mpam_tool_masks or mpam_defer_seconds or mpam_min_recent_calls or mpam_mask_priorities:
-                raise ValueError('MPAM class policy cannot mix with other placement policies')
-            partition = (FeedbackPartition if mpam_class_policy.get('layout') == 'feedback_shared'
-                         else InterferencePartition if mpam_class_policy.get('layout') == 'interference_shared'
-                         else PressureDurationPartition if mpam_class_policy.get('layout') == 'pressure_shared'
-                         else ClassDurationPartition)
-            self.mpam = partition(self.prefix, mpam_class_policy, self.emit,
-                                  occupancy_interval=mpam_occupancy_interval_seconds)
-        elif topology_mode == 'mpam' or (topology_mode == 'b' and mpam_tool_masks):
-            from .mpam import CachePartition
-            self.mpam = CachePartition(self.prefix, mpam_background_ways, mpam_protected_heads,
-                                       self.emit, tool_masks=mpam_tool_masks,
-                                       occupancy_interval=mpam_occupancy_interval_seconds,
-                                       defer_seconds=mpam_defer_seconds,
-                                       min_recent_calls=mpam_min_recent_calls,
-                                       mask_priorities=mpam_mask_priorities)
+        if (topology_mode == 'mpam') != (mpam_class_policy is not None):
+            raise ValueError('mpam requires a predictive mpam_class_policy and vice versa')
+        if topology_mode == 'mpam':
+            from .mpam_predictive import PredictivePartition
+            self.mpam = PredictivePartition(self.prefix, mpam_class_policy, self.emit,
+                                            occupancy_interval=mpam_occupancy_interval_seconds)
         if topology_mode not in {'c0', 'c2', 'b', 'mpam'}:
             raise ValueError(f'unknown topology CPU placement mode: {topology_mode}')
         if topology_group_order not in {'preferred', 'utilization'}:
@@ -451,9 +411,6 @@ class PriorityDomain:
             self.placements[index] = cpus, node
             if self.topology_mode != 'c0' and cpus is None:
                 raise RuntimeError('LLC Tool-call placement requires an explicit compute CPU pool')
-            if self.spillover and (node not in self.spillover.pools
-                    or parse_cpu_list(cpus) != parse_cpu_list(self.spillover.pools[node])):
-                raise ValueError('B spillover home CPUs must match a configured compute pool')
 
     def handoff_swapped_placement(self, index: int, cpus: str, node: int, *,
                                   tool, runtime) -> None:
@@ -471,8 +428,6 @@ class PriorityDomain:
             previous = self.placements.get(index)
             self.placements[index] = cpus, node
             for key in keys:
-                if self.locality:
-                    self.locality.forget(key)
                 self._vcpu_threads.pop(key, None)
                 self._full_masks.pop(key, None)
                 self._fine_masks.pop(key, None)
@@ -487,33 +442,21 @@ class PriorityDomain:
             })
 
     def acquire_tool_call(self, index: int, execution_id: str, *, vcpus: int,
-                          prediction: dict | None = None, command: str | None = None,
+                          prediction: dict | None = None,
                           repository: str | None = None) -> dict | None:
         """Decide from the pre-call p50 and current load before releasing exec."""
         if self.topology_mode == 'c0':
             return None
         if self.topology_mode == 'mpam':
-            from .mpam import ClassDurationPartition
-            from .mpam_interference import InterferencePartition
-            if isinstance(self.mpam, ClassDurationPartition):
-                duration = tool_duration_prediction(prediction, source=self.mpam.policy.duration_source)
-                if isinstance(self.mpam, InterferencePartition):
-                    return self.mpam.acquire(index, execution_id, command, duration=duration, repository=repository)
-                return self.mpam.acquire(index, execution_id, command, duration=duration)
-            return self.mpam.acquire(index, execution_id, command)
+            duration = tool_duration_prediction(prediction, source=self.mpam.policy.duration_source)
+            return self.mpam.acquire(index, execution_id, duration=duration,
+                                     repository=repository, pmu=(prediction or {}).get('mpam_pmu'))
         if self.topology_mode == 'c2':
             with timed_lock(self._topology_sessions[index], 'cpu.session'):
                 return C2Placement._acquire_tool_call(self, index, execution_id, vcpus=vcpus)
         duration = tool_duration_prediction(prediction, source=self.topology_duration_source)
         with timed_lock(self._topology_sessions[index], 'cpu.session'):
-            event = self._acquire_tool_call(index, execution_id, vcpus=vcpus, duration=duration)
-            if self.mpam is not None:
-                try:
-                    self.mpam.acquire(index, execution_id, command)
-                except BaseException:
-                    self._release_tool_call(execution_id)
-                    raise
-            return event
+            return self._acquire_tool_call(index, execution_id, vcpus=vcpus, duration=duration)
 
     def _acquire_tool_call(self, index, execution_id, *, vcpus, duration):
         key = index, 'tool'
@@ -526,8 +469,6 @@ class PriorityDomain:
                 raise RuntimeError(f'LLC placement has no selected-NUMA CPU mask for session {index}')
             seconds = duration['predicted_duration_seconds']
             eligible = seconds is not None and seconds > self.topology_min_duration_seconds
-            if self.locality:
-                self.locality.expire(key)
             self._active_calls.setdefault(key, set()).add(execution_id)
             self._eligible_calls.setdefault(key, set())
             self._call_keys[execution_id] = key
@@ -536,24 +477,13 @@ class PriorityDomain:
             metadata = {**duration, 'minimum_duration_seconds': self.topology_min_duration_seconds,
                         'trigger': 'predicted_p50_before_exec'}
             try:
-                if self.locality and key in self._fine_masks:
-                    if eligible:
-                        self.locality.deadlines.pop(key, None)
-                    event = {'event': 'tool_call_cpu_placement', 'action': 'share_locality',
-                             'strategy': 'b-locality-v1', 'mode': 'b', 'session_index': index,
-                             'execution_id': execution_id, 'selected_cpus': self._fine_masks[key],
-                             'eligible': eligible, 'lease_deadline': self.locality.deadlines.get(key),
-                             'release_required': True, **metadata}
-                    self._record_topology_event(event)
-                elif not eligible:
+                if not eligible:
                     reason = 'prediction_unavailable' if seconds is None else 'predicted_short'
                     if seconds is not None:
                         self._total_short_bypasses += 1
                     event = self._bypass_call(index, execution_id, reason, **metadata)
                 elif key in self._expanded:
                     event = self._bypass_call(index, execution_id, 'already_expanded', **metadata)
-                elif self.locality and self.locality.cooling(key):
-                    event = self._bypass_call(index, execution_id, 'locality_cooldown', **metadata)
                 elif key in self._fine_masks:
                     event = {'event': 'tool_call_cpu_placement', 'action': 'share',
                              'session_index': index, 'execution_id': execution_id,
@@ -611,12 +541,7 @@ class PriorityDomain:
                 f'LLC placement requires at least two LLC/cluster physical-core groups in CPUs {cpus}'
             )
         self._candidate_groups.update(groups)
-        peer_groups = self.spillover.groups(node, vcpus) if self.spillover else {}
         sample_groups = set(groups)
-        if self.spillover:
-            sample_groups.update(peer_groups)
-            sample_groups.update(self.spillover.pools.values())
-            self._candidate_groups.update(sample_groups)
         measured_load = self._admission_group_utilization(sample_groups)
         capacity = tuple(group for group in groups
                          if self._group_load.get(group, 0) < self.topology_group_max_active)
@@ -624,11 +549,6 @@ class PriorityDomain:
                           if measured_load.get(group) is not None
                           and (self.topology_max_utilization is None
                                or measured_load[group] < self.topology_max_utilization))
-        spillover_selected = False
-        if not available and self.spillover:
-            available = self.spillover.available(node, peer_groups, measured_load,
-                self._group_load, self.topology_group_max_active)
-            spillover_selected = bool(available)
         if not available:
             reason = ('group_capacity' if not capacity else
                       'load_unavailable' if any(measured_load.get(g) is None for g in capacity)
@@ -641,20 +561,13 @@ class PriorityDomain:
                 group_active_assignments={g: self._group_load.get(g, 0) for g in groups},
                 candidate_group_cpu_utilization=measured_load, **(decision_metadata or {}))
         preferred = self._preferred_groups.get(key)
-        decision_counts = {g: self._group_load.get(g, 0) for g in (*groups, *peer_groups)}
+        decision_counts = {g: self._group_load.get(g, 0) for g in groups}
         def rank(item):
             preference, utilization = item != preferred, measured_load[item]
             secondary = ((utilization, preference) if self.topology_group_order == 'utilization'
                          else (preference, utilization))
             return self._group_load.get(item, 0), *secondary, item
-        locality_info = {}
-        if self.locality:
-            group, locality_info = self.locality.choose(key, groups, available)
-            if group is None:
-                return self._bypass_call(index, execution_id, locality_info['reason'],
-                    locality_observation=locality_info, **(decision_metadata or {}))
-        else:
-            group = min(available, key=rank)
+        group = min(available, key=rank)
         # Reserve group capacity atomically before releasing the registry for
         # affinity I/O. Other VMs can choose groups without overcommitting it.
         self._group_load[group] = self._group_load.get(group, 0) + 1
@@ -691,11 +604,6 @@ class PriorityDomain:
             'event': 'tool_call_cpu_placement', 'action': 'assign',
             'execution_id': execution_id, 'session_index': index,
             'compute_numa': node, 'selected_cpus': group, 'full_cpus': cpus,
-            **({'spillover': spillover_selected,
-                'execution_numa': peer_groups[group] if spillover_selected else node,
-                'memory_numa': node,
-                'spillover_thresholds': self.spillover.settings}
-               if self.spillover else {}),
             'topology_level': ('complete_llc_cluster_logical_cpus'
                                if self.topology_include_smt
                                else 'complete_llc_cluster_physical_cores'),
@@ -703,8 +611,6 @@ class PriorityDomain:
             'group_active_assignments': self._group_load[group],
             'group_max_active': self.topology_group_max_active,
             'preferred_group_reused': group == preferred,
-            **({'strategy': 'b-locality-v1', 'locality_observation': locality_info}
-               if self.locality else {}),
             'group_order': self.topology_group_order,
             'preferred_group': preferred,
             'candidate_group_active_assignments': decision_counts,
@@ -735,15 +641,11 @@ class PriorityDomain:
             for lock in session_locks:
                 guards.enter_context(lock)
             self._finish_topology_teardown(cancel_calls)
-            if self.mpam is not None:
-                self.mpam.stop(cancel_calls)
 
     def _finish_topology_teardown(self, cancel_calls):
         if self.topology_mode == 'c2':
             return C2Placement._finish_topology_teardown(self, cancel_calls)
         with self._topology_lock:
-            if self.locality:
-                self.locality.stop()
             if cancel_calls and self._call_keys:
                 event = {
                     'event': 'tool_call_cpu_placement', 'action': 'cancel_for_teardown',
@@ -776,8 +678,6 @@ class PriorityDomain:
                 return None
             raise RuntimeError(f'no Tool-call CPU assignment for completion: {execution_id}')
         with timed_lock(self._topology_sessions[key[0]], 'cpu.session'):
-            if self.mpam is not None:
-                self.mpam.release(execution_id, if_assigned=True)
             return self._release_tool_call(execution_id)
 
     def _release_binding_slot(self, key):
@@ -801,8 +701,6 @@ class PriorityDomain:
                 if self._topology_stopping:
                     return None
                 raise RuntimeError(f'no Tool-call CPU assignment for completion: {execution_id}')
-            if self.locality:
-                return self.locality.release(execution_id)
             active = self._active_calls[key]
             eligible = self._eligible_calls[key]
             restore = key in self._fine_masks and not (eligible - {execution_id})
@@ -878,21 +776,12 @@ class PriorityDomain:
 
     def sample_topology_placement(self) -> list[dict]:
         if self.topology_mode == 'mpam':
-            from .mpam_interference import InterferencePartition
-            if isinstance(self.mpam, InterferencePartition):
-                return self.mpam.sample()
-            from .mpam_pressure import PressureDurationPartition
-            if isinstance(self.mpam, PressureDurationPartition):
-                loads = self._sample_group_utilization(self.mpam.cpu_pools())
-                return self.mpam.sample(load_by_pool=loads)
             return self.mpam.sample()
         if self.topology_mode == 'c2':
             return C2Placement.sample_topology_placement(self)
         started, cpu_started = time.monotonic(), time.thread_time()
         try:
             changes = self._sample_topology_placement()
-            if self.mpam is not None:
-                changes.extend(self.mpam.sample())
             return changes
         finally:
             self._poll_count += 1
@@ -982,18 +871,9 @@ class PriorityDomain:
                     with self._topology_io():
                         populated = leaf is not None and bool((leaf/'cgroup.procs').read_text().strip())
                 except FileNotFoundError:
-                    if self.locality:
-                        self.locality.forget(key)
                     continue
                 if not populated:
-                    if self.locality:
-                        self.locality.forget(key)
                     continue
-                if self.locality:
-                    expired = self.locality.expire(key)
-                    if expired is not None:
-                        changes.append(expired)
-                        continue
                 try:
                     with self._topology_io():
                         total = _pressure_total(leaf/'cpu.pressure')
@@ -1006,8 +886,6 @@ class PriorityDomain:
                         continue
                     self._expanded.add(key)
                     _, elapsed = self._release_binding_slot(key)
-                    if self.locality:
-                        self.locality.expanded(key)
                     event = {'bound_seconds': elapsed, 'slot_released': True,
                         'event': 'tool_call_cpu_placement', 'action': 'expand',
                         'session_index': index, 'role': role, 'mode': self.topology_mode,
@@ -1044,8 +922,6 @@ class PriorityDomain:
                     continue
                 self._expanded.add(key)
                 _, elapsed = self._release_binding_slot(key)
-                if self.locality:
-                    self.locality.expanded(key)
                 event = {'bound_seconds': elapsed, 'slot_released': True,
                     'event': 'tool_call_cpu_placement', 'action': 'expand',
                     'session_index': index, 'role': role, 'mode': self.topology_mode,
@@ -1068,9 +944,6 @@ class PriorityDomain:
         return {
             'mode': self.topology_mode,
             'scope': 'agent_tool_exec',
-            **({'strategy': 'b-locality-v1', 'locality': self.locality.settings.model_dump()}
-               if self.locality else {}),
-            **({'mpam': self.mpam.summary()} if self.mpam is not None else {}),
             'pressure_ratio': self.topology_pressure_ratio,
             'pressure_samples': self.topology_pressure_samples,
             'pressure_duration_seconds': self.topology_pressure_duration_seconds,
@@ -1092,7 +965,6 @@ class PriorityDomain:
             'include_smt': self.topology_include_smt,
             'group_order': self.topology_group_order,
             'observe_wait': self.topology_observe_wait,
-            'spillover': self.spillover.settings if self.spillover else None,
             'wait_observer_thread_cpu_seconds': self._wait_observer_cpu_seconds,
             'assignments': self._total_call_assignments,
             'capacity_bypasses': self._total_capacity_bypasses,
@@ -1190,25 +1062,8 @@ class PriorityDomain:
     def token(self, index: int, role: str) -> str:
         return self.tokens[index, role]
 
-    def register_replica_slot(self, index: int, cpu: int, numa_node: int) -> None:
-        """Register an extra native VM slot inside the worker's existing domain."""
-        with self._topology_lock:
-            if self.legacy or index in self.priorities:
-                raise ValueError('replica slots require a new index in the native domain')
-            if self.cpu_qos_policy == 'idle_core':
-                raise ValueError('idle_core does not support unlabelled placement replica slots')
-            self.priorities[index] = 'neutral'
-            self.qos_classes[index] = 'neutral'
-            for role in ('runtime', 'tool'):
-                self.tokens[index, role] = uuid.uuid4().hex
-            self.configure_topology_placement(index, str(cpu), numa_node)
-            self._journal(update=True)
-
     def prepare(self, index: int, role: str):
         if not self.legacy:
-            if self.locality:
-                with self._topology_sessions[index], self._topology_lock:
-                    self.locality.forget((index, role))
             self._vcpu_threads.pop((index, role), None)
             self.leaves.pop((index, role), None)
             _cpus, node = self.placements.get(index, (None, None))
@@ -1359,14 +1214,6 @@ class PriorityDomain:
                 f'CubeSandbox native cgroup excludes requested CPUs at {actual}: '
                 f'requested={required_cpus}, effective={cpus}'
             )
-        if self.spillover and role == 'tool':
-            socket = self.spillover.topology[configured_node][0]
-            peer_cpus = set().union(*(parse_cpu_list(pool)
-                for node, pool in self.spillover.pools.items()
-                if self.spillover.topology[node][0] == socket))
-            if not peer_cpus <= parse_cpu_list(cpus):
-                raise RuntimeError('B spillover peer CPUs are outside the native VM cpuset; '
-                                   'include the reviewed compute pools in the host plan and requalify')
         effective_mems = parse_cpu_list(mems)
         if effective_mems != {configured_node}:
             raise RuntimeError(

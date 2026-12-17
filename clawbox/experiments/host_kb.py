@@ -108,7 +108,8 @@ def _transactional(operation):
 class HostKnowledgeManager:
     def __init__(self, seed_path, root, *, run_id, attempt_id, arm_id,
                  clawtune_revision, metadata, memory_measurement='cgroup_v2_environment_union_v1',
-                 prepared_seed=None):
+                 prepared_seed=None, mpam_prediction=False):
+        self.mpam_prediction = mpam_prediction
         self.metrics = []
         self.seed = prepared_seed if prepared_seed is not None else SharedSeed(Path(seed_path))
         self.root = Path(root)
@@ -274,6 +275,13 @@ class HostKnowledgeManager:
                 view_revision=revision, prediction_receipt=receipt, prediction=prediction,
                 admission_prediction={k: v for k, v in selected.items() if k != 'models'})
             validate_message(response, 'prediction')
+            if self.mpam_prediction:
+                # Bind native ToolKB estimates to the same private claim as duration.
+                # The guest-facing admission and the native call_load schema are unchanged.
+                targets = prediction['tool']['pmu']['targets']
+                selected = {**selected, 'mpam_pmu': {name: targets[name] for name in (
+                    'llc_miss_rate', 'llc_read_misses_per_cpu_second', 'llc_read_accesses_per_cpu_second')}}
+
             item = dict(request_digest=request_digest, response=response, selected=selected,
                         command_sha256=payload['command_sha256'], command=payload['command'],
                         tool_name=payload['tool_name'], call_key=key, execution_id=None,

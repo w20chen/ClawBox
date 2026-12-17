@@ -1,18 +1,16 @@
 """Real local HTTP/SSE checks; no native simulator or VM dependencies."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-import ast
 import asyncio
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-from pathlib import Path
 from queue import Empty, Queue
 import select
 import socket
 from threading import Event, Lock, Thread
 import time
 from types import SimpleNamespace
-from typing import Any
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -25,7 +23,8 @@ from clawbox.experiments.serving_sim_client import (
     ServingSimClient, assign_trace_clusters, serving_sim_bases,
 )
 from clawbox.experiments.spec import PolicySpec
-from clawbox.experiments.spec_types import EvictionPolicy
+from clawbox.experiments.model_wait import ModelWait
+from clawbox.experiments.session_binding import SessionResources
 from clawbox.integrations.serving_sim_source import (
     SERVING_SIM_REVISION, SERVING_SIM_UPSTREAM_REVISION,
 )
@@ -484,6 +483,8 @@ def test_service_must_use_actual_agent_prompts(client_factory, source):
 
 @pytest.mark.parametrize('override,reason', [
     ({'adapter_protocol': 3}, 'protocol 4'),
+    ({'collaboration_stats': {'config': {'return_cache': {'budget_mib': 4096}}}},
+     'return_cache differs'),
     ({'response_forecast': {}}, 'forecast configuration differs'),
     ({'response_forecast': dict(protocol=1, interval_seconds=.5, window_seconds=5.,
                                validity_seconds=2., target='native_response_ready',
@@ -818,7 +819,7 @@ def test_cancel_between_gateway_production_and_client_registration_never_submits
 
 def worker_prewarm_environment(*, reclaim="gpu_aware_pressure", runtime_snapshot=True,
                                prewarm="eta", timing=None):
-    """Run the actual nested worker callbacks with a stub native VM boundary."""
+    """Run the model wait callbacks with a stub native VM boundary."""
     policy = PolicySpec(name="gpu", admission="predicted", reclamation="snapshot_pause",
                         eviction=reclaim, restore="reactive", runtime_snapshot=runtime_snapshot,
                         gpu_prewarm=prewarm, snapshot_timing=timing)
@@ -828,48 +829,33 @@ def worker_prewarm_environment(*, reclaim="gpu_aware_pressure", runtime_snapshot
     coordinator.register("session", tool)
     coordinator.register_runtime("session", runtime)
     coordinator.begin_model_wait("session", "request")
-    events, restored, tool_ready = [], [], []
+    events, restored = [], []
     executor = PolicyEventExecutor(workers=1, preparation_spec=timing, preparation_emit=events.append)
     wait_lock = Lock()
 
     def restore(_arm, _sid, vm, _coordinator, _events, *, role, speculative):
-        assert environment['tool_prewarm_gate'].locked() if role == 'tool' else wait_lock.locked()
+        assert environment.tool_prewarm_gate.locked() if role == 'tool' else wait_lock.locked()
         assert vm is {"runtime": runtime, "tool": tool}[role]
         restored.append(role)
         vm.resident = True
 
-    environment = dict(Any=Any, time=time, shlex=__import__("shlex"),
-        EvictionPolicy=EvictionPolicy,
-        arm=SimpleNamespace(
-            policy=policy,
-            resources=SimpleNamespace(lifecycle_reservation_mib=lambda amount, *, restoring: amount),
-            sandbox=SimpleNamespace(memory_mib=4),
-            runtime=SimpleNamespace(memory_mib=4),
-        ),
-        coordinator=coordinator, session_id="session", runtime_snapshot_enabled=runtime_snapshot,
-        runtime_lifecycle=runtime, lifecycle=tool, session_binding=None,
-        runtime_executor=object(), RELAY_CHECKPOINT_URL="http://127.0.0.1:8766/checkpoint",
-        _execute_idempotent=lambda *_args: SimpleNamespace(exit_code=0),
-        observe_openclaw_agent_pid=lambda _phase: 42, _record_time_span=lambda *_args, **_kwargs: None,
-        timeline={}, wait_lock=wait_lock, generated_model_requests_lock=Lock(),
-        tool_prewarm_gate=Lock(), ExitStack=__import__('contextlib').ExitStack,
-        wait_states={"request": {"request_id": "request"}},
-        pair_wait_state={"runtime_agent_pid_before_pause": 42},
-        generated_model_requests=set(), completed_model_requests=set(),
-        self=SimpleNamespace(_restore_with_one_victim=restore),
-        prepare_restored_tool=lambda **kwargs: tool_ready.append(kwargs), tool_ready=tool_ready,
+    arm = SimpleNamespace(
+        policy=policy,
+        resources=SimpleNamespace(lifecycle_reservation_mib=lambda amount, *, restoring: amount),
+        sandbox=SimpleNamespace(memory_mib=4), runtime=SimpleNamespace(memory_mib=4),
+    )
+    environment = ModelWait(
+        session_id="session", session=SessionResources(arm, coordinator, None),
+        signals=SimpleNamespace(turn=1, publish=lambda *a, **kw: None),
+        runtime_snapshot_enabled=runtime_snapshot, runtime_lifecycle=runtime, lifecycle=tool,
+        session_binding=None, reconnect_relay=lambda: SimpleNamespace(exit_code=0),
+        observe_openclaw_agent_pid=lambda _phase: 42, timeline={}, wait_lock=wait_lock,
+        tool_prewarm_gate=Lock(), wait_states={"request": {"request_id": "request"}},
+        agent_pid_before_pause=42,
+        restore=restore, prepare_restored_tool=Mock(), progress_event=lambda *args: None,
         events=SimpleNamespace(write=events.append), policy_events=executor,
-        page_prefetch=None,
-        snapshot_preparation=None, page_profile_selected=False,
-        arm_cancel=None, prewarm_stopping=__import__('threading').Event(),
-        pause_for_model_wait=lambda _event: None)
-    source = Path(__file__).resolve().parents[1] / "clawbox/experiments/worker.py"
-    tree = ast.parse(source.read_text(encoding="utf-8"))
-    names = {"on_model_signal", "prewarm_pair_from_gpu", "restore_runtime_for_model_wait_locked"}
-    callbacks = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name in names]
-    assert len(callbacks) == len(names)
-    module = ast.fix_missing_locations(ast.Module(body=callbacks, type_ignores=[]))
-    exec(compile(module, str(source), "exec"), environment)
+        arm_cancel=None, prewarm_stopping=Event(),
+    )
     return environment, restored, events, executor
 
 
@@ -880,11 +866,10 @@ def test_worker_runtime_restore_publishes_runtime_cost_then_ready(with_estimate)
                                prewarm_memory_budget_mib=32) if with_estimate else None
     env, restored, events, executor = worker_prewarm_environment(timing=timing)
     sent = []
-    env.update(scheduler_turn=1,
-               publish_scheduler_signal=lambda kind, **fields: sent.append((kind, fields)))
+    env.signals.publish = lambda kind, **fields: sent.append((kind, fields))
     try:
-        with env['wait_lock']:
-            env['restore_runtime_for_model_wait_locked']({'request_id': 'request'}, phase='response')
+        with env.wait_lock:
+            env.restore_runtime_locked({'request_id': 'request'}, phase='response')
         assert restored == ['runtime']
         assert [kind for kind, _ in sent] == (
             ['runtime.restore_eta', 'runtime.ready'] if with_estimate else ['runtime.ready'])
@@ -892,6 +877,45 @@ def test_worker_runtime_restore_publishes_runtime_cost_then_ready(with_estimate)
             assert sent[0][1]['remaining_s'] == 5.
             diagnostic = next(e for e in events if e['event'] == 'runtime_restore_forecast')
             assert diagnostic['seconds'] == {'queue': 2., 'restore': 3., 'ready': 0.}
+    finally:
+        executor.close()
+
+
+@pytest.mark.parametrize('failure', ['relay', 'pid'])
+def test_failed_runtime_reconnect_never_publishes_ready(failure):
+    env, restored, events, executor = worker_prewarm_environment()
+    env.signals.publish = Mock()
+    if failure == 'relay':
+        env.reconnect_relay = lambda: SimpleNamespace(exit_code=1, stderr='relay failed')
+    else:
+        env.observe_openclaw_agent_pid = lambda phase: 43
+    try:
+        with env.wait_lock, pytest.raises(RuntimeError, match='relay failed|PID changed'):
+            env.restore_runtime_locked({'request_id': 'request'}, phase='response')
+        assert restored == ['runtime']
+        env.signals.publish.assert_not_called()
+        assert 'runtime_restore_completed_at' not in env.wait_states['request']
+    finally:
+        executor.close()
+
+
+def test_runtime_ready_belongs_to_destination_after_peer_restore():
+    env, restored, events, executor = worker_prewarm_environment()
+    source = env.session.coordinator
+    destination = Mock()
+    env.session_binding = SimpleNamespace(event=lambda name, **kw: dict(event=name, **kw))
+
+    def migrate(arm, session_id, vm, coordinator, *args, **kw):
+        assert coordinator is source
+        vm.resident = True
+        env.session.coordinator = destination
+
+    env.restore = migrate
+    try:
+        with env.wait_lock:
+            env.restore_runtime_locked({'request_id': 'request'}, phase='response')
+        assert destination.observe_restore_ready.call_args.args[:2] == ('session', 'runtime')
+        assert events[-1]['event'] == 'session_runtime_resume_ready'
     finally:
         executor.close()
 
@@ -904,33 +928,36 @@ def test_worker_runtime_restore_publishes_runtime_cost_then_ready(with_estimate)
 ])
 def test_worker_gpu_boundary_prewarms_both_vms(signal_event, runtime_resident, tool_resident, expected):
     env, restored, events, executor = worker_prewarm_environment()
-    env["runtime_lifecycle"].resident = runtime_resident
-    env["lifecycle"].resident = tool_resident
+    env.runtime_lifecycle.resident = runtime_resident
+    env.lifecycle.resident = tool_resident
     try:
         signal = {"session_id": "session", "request_id": "request",
                   "event": signal_event, "role": "A", **forecast(), "t": 2.}
-        env["on_model_signal"](signal)
-        env["on_model_signal"](signal)  # duplicate delivery must not repeat either restore
+        env.on_model_signal(signal)
+        env.on_model_signal(signal)  # duplicate delivery must not repeat either restore
     finally:
         executor.close()
     executor.check()
     assert restored == expected
-    assert env["runtime_lifecycle"].resident
-    assert env["lifecycle"].resident
-    assert env["tool_ready"] == ([] if tool_resident else [{"request_id": "request"}])
+    assert env.runtime_lifecycle.resident
+    assert env.lifecycle.resident
+    if tool_resident:
+        env.prepare_restored_tool.assert_not_called()
+    else:
+        env.prepare_restored_tool.assert_called_once_with(request_id="request")
     if not tool_resident:
-        assert env["wait_states"]["request"]["restore_request_id"] == "request"
-        assert env["wait_states"]["request"]["restore_completed_at"] >= env["wait_states"]["request"]["restore_started_at"]
+        assert env.wait_states["request"]["restore_request_id"] == "request"
+        assert env.wait_states["request"]["restore_completed_at"] >= env.wait_states["request"]["restore_started_at"]
     if not runtime_resident:
-        assert env["wait_states"]["request"]["runtime_restore_request_id"] == "request"
+        assert env.wait_states["request"]["runtime_restore_request_id"] == "request"
     assert any(event["event"] == "model_relay_reconnected" for event in events) is (not runtime_resident)
     ready = [event for event in events if event["event"] == "gpu_pair_prewarm_ready"]
     assert len(ready) == 1 and ready[0]["trigger"] == signal_event
-    assert not env["coordinator"]._sessions["session"].tool_active
-    assert not env["coordinator"]._sessions["session"].response_ready
+    assert not env.session.coordinator._sessions["session"].tool_active
+    assert not env.session.coordinator._sessions["session"].response_ready
     # The ordinary response-ready path observes the already resident Runtime.
-    with env["wait_lock"]:
-        env["restore_runtime_for_model_wait_locked"]({"request_id": "request"}, phase="response")
+    with env.wait_lock:
+        env.restore_runtime_locked({"request_id": "request"}, phase="response")
     assert restored == expected
 
 
@@ -940,9 +967,9 @@ def test_worker_tool_prewarm_readiness_failure_is_not_reported_ready():
     def fail_readiness(**kwargs):
         raise RuntimeError("Tool bridge unavailable")
 
-    env["prepare_restored_tool"] = fail_readiness
+    env.prepare_restored_tool = fail_readiness
     try:
-        env["on_model_signal"]({**forecast(), "session_id": "session", "request_id": "request",
+        env.on_model_signal({**forecast(), "session_id": "session", "request_id": "request",
                                "role": "D", "t": 2.})
     finally:
         executor.close()
@@ -955,7 +982,7 @@ def test_worker_tool_prewarm_readiness_failure_is_not_reported_ready():
 
 def test_worker_gpu_prewarm_defers_tool_when_restore_admission_is_blocked():
     env, restored, events, executor = worker_prewarm_environment()
-    env["coordinator"].restore_queue_observation = lambda _sid, _amount: {
+    env.session.coordinator.restore_queue_observation = lambda _sid, _amount: {
         "blocked": True,
         "reasons": ["configured_memory_budget"],
         "queued_requests": 15,
@@ -963,15 +990,15 @@ def test_worker_gpu_prewarm_defers_tool_when_restore_admission_is_blocked():
         "progress_prefix_total_bytes": 4 * 1024 * 1024,
     }
     try:
-        env["on_model_signal"]({"session_id": "session", "request_id": "request",
+        env.on_model_signal({"session_id": "session", "request_id": "request",
                                 "event": "response_forecast", "role": "A",
                                 **forecast(), "t": 2.})
     finally:
         executor.close()
     executor.check()
     assert restored == ["runtime"]
-    assert env["runtime_lifecycle"].resident
-    assert not env["lifecycle"].resident
+    assert env.runtime_lifecycle.resident
+    assert not env.lifecycle.resident
     deferred = [event for event in events if event["event"] == "gpu_tool_prewarm_deferred"]
     assert len(deferred) == 1
     assert deferred[0]["runtime_ready"] is True
@@ -986,74 +1013,71 @@ def test_prewarm_releases_runtime_during_tool_bridge_setup():
     def slow_bridge(**kw):
         started.set()
         assert finish.wait(5)
-    env['prepare_restored_tool'] = slow_bridge
+    env.prepare_restored_tool = slow_bridge
     try:
-        env['on_model_signal']({'session_id': 'session', 'request_id': 'request',
+        env.on_model_signal({'session_id': 'session', 'request_id': 'request',
                                 'role': 'A', 't': 2., **forecast()})
         assert started.wait(3)
-        assert env['runtime_lifecycle'].resident
-        assert env['tool_prewarm_gate'].locked()
-        assert env['wait_lock'].acquire(timeout=1)
-        env['wait_lock'].release()
+        assert env.runtime_lifecycle.resident
+        assert env.tool_prewarm_gate.locked()
+        assert env.wait_lock.acquire(timeout=1)
+        env.wait_lock.release()
     finally:
         finish.set()
         executor.close()
     executor.check()
     assert restored == ['runtime', 'tool']
-    assert not env['tool_prewarm_gate'].locked()
+    assert not env.tool_prewarm_gate.locked()
 
 
 def test_worker_queued_prewarm_yields_to_an_already_generated_response():
     env, restored, events, executor = worker_prewarm_environment()
-    env["wait_lock"].acquire()
+    env.wait_lock.acquire()
     try:
-        env["on_model_signal"]({"session_id": "session", "request_id": "request",
+        env.on_model_signal({"session_id": "session", "request_id": "request",
                                "event": "response_forecast", "role": "D", **forecast(), "t": 2.})
         # This is the completion callback's ordering: publish generation before
         # waiting for the lifecycle lock so queued prewarm does not duplicate it.
-        with env["generated_model_requests_lock"]:
-            env["generated_model_requests"].add("request")
-        env["coordinator"].complete_model_wait("session", "request")
+        with env.generated_model_requests_lock:
+            env.generated_model_requests.add("request")
+        env.session.coordinator.complete_model_wait("session", "request")
     finally:
-        env["wait_lock"].release()
+        env.wait_lock.release()
         executor.close()
     executor.check()
     assert not restored
     assert not any(event["event"] == "gpu_pair_prewarm_ready" for event in events)
 
 
-def test_worker_stale_prewarm_preserves_page_preparation():
+def test_worker_blocked_signal_cancels_stale_prewarm():
     env, restored, events, executor = worker_prewarm_environment()
-    cancelled = []
-    env['snapshot_preparation'] = SimpleNamespace(
-        cancel=cancelled.append, observe=lambda *args: None)
     event = dict(forecast(), session_id='session', request_id='request', t=2.)
-    env['wait_lock'].acquire()
+    env.wait_lock.acquire()
     try:
-        env['on_model_signal'](event)
-        env['on_model_signal'](dict(event, remaining_s=None, phase='blocked'))
+        env.on_model_signal(event)
+        env.on_model_signal(dict(event, remaining_s=None, phase='blocked'))
     finally:
-        env['wait_lock'].release()
+        env.wait_lock.release()
         executor.close()
     executor.check()
-    assert not restored and not cancelled
+    assert not restored
 
 
 def test_worker_deferred_tool_prewarm_retries_on_fresh_eta():
     env, restored, events, executor = worker_prewarm_environment()
     blocked, deferred = [True], Event()
-    env['coordinator'].restore_queue_observation = lambda *_: {'blocked': blocked[0]}
+    env.session.coordinator.restore_queue_observation = lambda *_: {'blocked': blocked[0]}
     def write(event):
         events.append(event)
         if event['event'] == 'gpu_tool_prewarm_deferred':
             deferred.set()
-    env['events'].write = write
+    env.events.write = write
     event = dict(forecast(), session_id='session', request_id='request', t=2.)
     try:
-        env['on_model_signal'](event)
+        env.on_model_signal(event)
         assert deferred.wait(1)
         blocked[0] = False
-        env['on_model_signal'](event)
+        env.on_model_signal(event)
     finally:
         executor.close()
     executor.check()

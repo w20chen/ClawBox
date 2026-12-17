@@ -33,6 +33,10 @@ def method_baseline(source: dict[str, Any], method: str, *,
     result['name'] = f"{source['name']}-{method}"
     launch = result['inference']['configuration']['serving_sim_launch']
     launch.update(scheduling_policy=scheduling, collaboration_policy=collaboration)
+    if enhanced:
+        launch['return_cache'] = launch.get('return_cache') or dict(trigger='tool-finished', budget_mib=4096)
+    else:
+        launch.pop('return_cache', None)
     signals = result['execution']['clawtune_signals']
     signals.update(gpu_scheduler_bridge=enhanced, gpu_response_forecasts=enhanced,
                    runtime_session_signals=False)
@@ -116,13 +120,19 @@ def main() -> int:
     baseline = yaml.safe_load(args.baseline.read_text(encoding='utf-8'))
     workload = yaml.safe_load(args.workload.read_text(encoding='utf-8'))
     written = {}
+    receipts = {}
     for method in METHODS:
         path = args.output / f'baseline-{method}.yaml'
-        path.write_text(yaml.safe_dump(method_baseline(
+        row = method_baseline(
             baseline, method,
             tool_runtime_overlay=args.tool_runtime_overlay,
-            tool_runtime_overlay_sha256=args.tool_runtime_overlay_sha256), sort_keys=False),
-                        encoding='utf-8')
+            tool_runtime_overlay_sha256=args.tool_runtime_overlay_sha256)
+        launch = row['inference']['configuration']['serving_sim_launch']
+        receipts[method] = dict(scheduling_policy=launch['scheduling_policy'],
+                                collaboration_policy=launch['collaboration_policy'],
+                                return_cache=launch.get('return_cache'),
+                                bidirectional_coordination=METHODS[method][2])
+        path.write_text(yaml.safe_dump(row, sort_keys=False), encoding='utf-8')
         written[path.name] = digest(path)
     screen = args.output / 'workload-screen.yaml'
     screen.write_text(yaml.safe_dump(screen_workload(
@@ -132,10 +142,7 @@ def main() -> int:
         'schema_version': 1,
         'source': {'baseline': str(args.baseline.resolve()), 'baseline_sha256': digest(args.baseline),
                    'workload': str(args.workload.resolve()), 'workload_sha256': digest(args.workload)},
-        'methods': {name: {'scheduling_policy': values[0],
-                           'collaboration_policy': values[1],
-                           'bidirectional_coordination': values[2]}
-                    for name, values in METHODS.items()},
+        'methods': receipts,
         'screen': {'concurrency': args.screen_concurrency, 'seconds': args.screen_seconds,
                    'arrivals': 'unchanged prefix of frozen Full1280 offsets'},
         'tool_runtime_overlay': (

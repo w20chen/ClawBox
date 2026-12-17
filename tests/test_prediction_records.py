@@ -2,7 +2,7 @@ from clawbox.experiments.prediction_records import (
     PredictionRecordBuffer,
     compact_prediction_records,
 )
-from clawbox.experiments.worker import summarize_tool_execution_observations
+from clawbox.experiments.measurements import summarize_tool_execution_observations
 
 
 def test_completed_evidence_is_encoded_and_materializes_in_admission_order():

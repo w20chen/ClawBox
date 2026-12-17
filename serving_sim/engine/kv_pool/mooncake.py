@@ -580,6 +580,10 @@ class MooncakeStore:
             connector_cls = WriteBackMooncakeStoreConnector
         hybrid = ecfg.get("cache_layout") == "hybrid"
         seg = ecfg["cpu_tier_bytes"] if hybrid else ecfg["tier_blocks"] * ecfg["block"] * ecfg["kv_bytes_per_token"]
+        # The per-owner return cache is a partition of this same host budget.
+        reserve = self.e.sim.cfg.get("collaboration", {}).get("return_cache")
+        if reserve:
+            seg -= reserve["budget_mib"] << 20
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
             # the deployment's MOONCAKE_CONFIG_PATH file (vLLM distributed/mooncake_store.py), embedded mode
             json.dump(dict(metadata_server="P2PHANDSHAKE", master_server_address="sim-master:50051", protocol="rdma",

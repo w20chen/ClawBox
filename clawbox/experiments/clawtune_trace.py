@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
 
-from clawbox.replay.lifecycle import CommandResult
+from clawbox.common.execution import CommandResult
 
 
 _EXECUTION_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")

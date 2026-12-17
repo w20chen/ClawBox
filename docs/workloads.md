@@ -288,8 +288,8 @@ it requires neither host apply nor predictor retraining.
 
 ## Prove template sharing
 
-Template-aware placement requires physical RAM-base sharing evidence for the
-exact Tool templates. Create it once and retain the raw artifacts:
+You can verify physical RAM-base sharing with template affinity on or off.
+The proof covers the exact Tool template set. Keep the raw artifacts with it.
 
 ```bash
 bash scripts/clawbox --sudo experiment prove-template-sharing --baseline baseline.yaml --workload workload.yaml \
@@ -344,12 +344,9 @@ delay. Changing it requires a new run ID and does not require an image rebuild.
 Both URLs default to unset and apply only when
 `sandbox.allow_internet_access: false`. With Tool internet enabled, ClawBox
 removes its APT proxy file and uses official PyPI directly, so an unavailable
-cache cannot delay or reject dependency resolution. The optional install limit
-counts active apt/apt-get/pip commands across the arm; it defaults to unlimited.
-Other commands are unaffected. For high-concurrency direct downloads, set a
-small explicit limit such as 8 and choose it for the available outbound path
-rather than treating the example as a measured optimum. Recorded commands stay
-unchanged.
+cache cannot delay or reject dependency resolution. Package installation
+uses ordinary Tool admission. Keep the recorded commands, arrival schedule
+and offered concurrency fixed when comparing cache settings.
 
 Start the caches before launching. Changing these settings requires a new run
 ID and qualification, without host apply, image rebuild, or retraining. Stop

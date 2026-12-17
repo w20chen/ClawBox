@@ -77,8 +77,10 @@ class SessionPlacement:
         self.sessions = {}
         self.suspended = {}
         self.waiting = set()
+        self.session_placement_count = 0
+        self.same_template_colocations = 0
         self.template_affinity_decisions = 0
-        self.template_cache_hits = 0
+        self.template_affinity_changes = 0
         self._memory_feedback = {}
         # A session waiting for capacity repeatedly releases the admission
         # condition, but 1,280 simultaneous waiters create a wake-up herd that
@@ -184,7 +186,7 @@ class SessionPlacement:
                     same_template_peers = sum(
                         item[0] == key and item[2] == template_id
                         for item in self.sessions.values()
-                    )
+                    ) if template_id else 0
                     evidence = dict(cpu[key], offered_vcpus=offered, cpu_capacity=self.capacity[key],
                                     resident_bytes=used, outstanding_bytes=pending,
                                     memory_budget_bytes=c.budget_bytes, safety_reasons=list(reasons),
@@ -205,7 +207,9 @@ class SessionPlacement:
                 # all nodes rather than permanently waiting on one domain.
                 feasible = [item for item in candidates if not item[0]]
                 ranked = feasible or candidates
-                best_pressure = min(item[1] for item in ranked)
+                # Compare both choices on the same observation, before reserving CPU.
+                ordinary = min(ranked, key=lambda item: item[:3])
+                _, best_pressure, ordinary_key, _ = ordinary
                 affinity_applied = bool(
                     fixed is None and template_aware and template_id
                     and template_sharing_supported and feasible
@@ -223,13 +227,11 @@ class SessionPlacement:
                         ),
                     )
                 else:
-                    _, score, key, evidence = min(ranked, key=lambda x: x[:3])
+                    _, score, key, evidence = ordinary
+                changed = key != ordinary_key
+                colocated = evidence["same_template_peers"] > 0
                 c = self.domains[key].coordinator
                 self.sessions[session_id] = key, vcpus, template_id
-                if template_aware:
-                    self.template_affinity_decisions += 1
-                if affinity_applied and evidence["same_template_peers"]:
-                    self.template_cache_hits += 1
             try:
                 admission_info = {}
                 c.acquire(session_id, memory_mib, remaining, wait_class='create', admission_info=admission_info,
@@ -250,12 +252,19 @@ class SessionPlacement:
                 self.emit({'event':'session_placement', 'session_id':session_id, 'compute_domain':key,
                            'after_pause_session':admission_info.get('after_pause_session'),
                            'score':score, 'wait_seconds':time.monotonic()-started,
+                           'without_affinity_domain': ordinary_key,
+                           'without_affinity_score': best_pressure,
+                           'same_template_colocated': colocated,
+                           'template_affinity_changed': changed,
                            'template_aware_requested':template_aware,
                            'template_affinity_applied':affinity_applied,
                            'template_affinity_reason':(
-                               'verified_shared_base' if affinity_applied else
-                               'sharing_not_verified' if template_aware and not template_sharing_supported else
-                               'disabled_or_no_template'
+                               'disabled' if not template_aware else
+                               'fixed_placement' if fixed is not None else
+                               'no_template' if not template_id else
+                               'sharing_not_verified' if not template_sharing_supported else
+                               'no_feasible_node' if not feasible else
+                               'changed_node' if changed else 'same_choice'
                            ),
                            'candidates':{item[2]:item[3] for item in candidates}, **evidence})
             except BaseException:
@@ -265,6 +274,12 @@ class SessionPlacement:
                     self.sessions.pop(session_id)
                     self.condition.notify_all()
                 raise
+            # Count committed placements only. Admission can time out and retry.
+            with self.condition:
+                self.session_placement_count += 1
+                self.same_template_colocations += int(colocated)
+                self.template_affinity_decisions += int(affinity_applied)
+                self.template_affinity_changes += int(changed)
             return key
 
     def sample(self, *, memory_by_domain=None, queue_by_domain=None,

@@ -96,7 +96,6 @@ PY
     [runtime]="/usr/local/services/cubetoolbox/cube-shim/bin/cube-runtime"
     [component-shim]="/data/cubelet/root/component_versions/cube-shim/v0.7.0-clawbox-standalone/bin/containerd-shim-cube-rs"
     [component-runtime]="/data/cubelet/root/component_versions/cube-shim/v0.7.0-clawbox-standalone/bin/cube-runtime"
-    [codec]="/usr/local/bin/clawbox-zstd-page-snapshot"
   )
   builds[component-shim]=${builds[shim]}
   builds[component-runtime]=${builds[runtime]}
@@ -105,8 +104,6 @@ PY
   done
   install -d -m 700 /data/clawbox-backend-backups
   backup=$(mktemp -d /data/clawbox-backend-backups/lifecycle-XXXXXXXX)
-  bash "$project/scripts/build-zstd-page-snapshot.sh" "$backup/codec-new"
-  builds[codec]="$backup/codec-new"
   for key in "${!targets[@]}"; do cp -p "${targets[$key]}" "$backup/$key"; done
   config=/etc/systemd/system/cube-sandbox-cubelet.service.d/lifecycle-memory.conf
   had_config=0

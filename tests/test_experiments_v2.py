@@ -13,17 +13,22 @@ from pydantic import ValidationError
 
 from clawbox.experiments import ExperimentSpec, expand_matrix, load_experiment, spec_digest
 from clawbox.replay.trace import load_trace
+from clawbox.experiments.arrivals import session_case_for, session_offer_offsets
+from clawbox.experiments.measurements import ArmActivityTracker, EventWriter, build_time_spans
+from clawbox.experiments.tool_admission import prepare_tool_admission
+from clawbox.experiments.watermark import WatermarkController
 from clawbox.experiments.worker import (
-    ArmActivityTracker, EventWriter, ExperimentWorker,
+    ExperimentWorker,
     _execute_idempotent,
-    _runtime_network_deny_out, build_time_spans,
-    WatermarkController, policy_event_workers, policy_operation_headroom_mib,
+    _runtime_network_deny_out,
+    policy_event_workers,
+    policy_operation_headroom_mib,
     policy_progress_budget_mib,
-    read_priority_memory_charge, session_case_for, session_offer_offsets,
+    read_priority_memory_charge,
 )
 from clawbox.experiments.snapshot_pool import WarmSnapshotPool
 from clawbox.experiments.numa_borrow import NumaBorrowRecord
-from clawbox.replay.lifecycle import CommandResult
+from clawbox.common.execution import CommandResult
 from clawbox.experiments.spec import (
     ExecutionSpec, ReclamationPolicy, SandboxSpec, WorkloadCase, WorkloadSpec,
     load_workload_cases, resolve_case_sandbox,
@@ -1025,17 +1030,15 @@ def test_paused_tool_is_restored_before_growth_admission_and_routing():
             calls.append(("route", candidate.resident, amount)) or True
         )
     )
-    worker = object.__new__(ExperimentWorker)
 
     def restore(*_args, **_kwargs):
         calls.append(("restore", lifecycle.resident))
         lifecycle.resident = True
 
-    worker._restore_with_one_victim = restore
     arm = SimpleNamespace(execution=SimpleNamespace(arm_timeout_seconds=30))
 
-    result = worker._prepare_tool_admission(
-        arm, "session", lifecycle, coordinator, SimpleNamespace(),
+    result = prepare_tool_admission(
+        restore, arm, "session", lifecycle, coordinator, SimpleNamespace(),
         watermark, 3, wait_for_admission=lambda operation: operation(),
         on_restored=lambda: calls.append(("restore_ready", lifecycle.resident)),
     )
@@ -1066,14 +1069,17 @@ def test_configured_small_tool_bypass_skips_routing_and_records_no_claim():
             "small bypass routed to shared memory"
         ),
     )
-    worker = object.__new__(ExperimentWorker)
+
+    def restore(*args):
+        pytest.fail("resident tool was restored")
+
     arm = SimpleNamespace(
         execution=SimpleNamespace(arm_timeout_seconds=30),
         resources=SimpleNamespace(small_tool_admission_bypass_mib=4),
     )
 
-    result = worker._prepare_tool_admission(
-        arm, "session", lifecycle, coordinator, SimpleNamespace(),
+    result = prepare_tool_admission(
+        restore, arm, "session", lifecycle, coordinator, SimpleNamespace(),
         watermark, 4, wait_for_admission=lambda operation: operation(),
     )
 
@@ -1082,7 +1088,7 @@ def test_configured_small_tool_bypass_skips_routing_and_records_no_claim():
 
 
 def test_tool_closed_during_admission_releases_new_claim():
-    from clawbox.replay.lifecycle import LifecycleError
+    from clawbox.common.execution import LifecycleError
 
     lifecycle = SimpleNamespace(resident=True)
     released = []
@@ -1093,7 +1099,10 @@ def test_tool_closed_during_admission_releases_new_claim():
             (session, local, total_mib)
         ),
     )
-    worker = object.__new__(ExperimentWorker)
+
+    def restore(*args):
+        pytest.fail("resident tool was restored")
+
     arm = SimpleNamespace(execution=SimpleNamespace(arm_timeout_seconds=30))
 
     def wait_while_cleanup_closes_vm(operation):
@@ -1102,8 +1111,8 @@ def test_tool_closed_during_admission_releases_new_claim():
         return result
 
     with pytest.raises(LifecycleError, match="unavailable while waiting"):
-        worker._prepare_tool_admission(
-            arm, "session", lifecycle, coordinator, SimpleNamespace(), None, 3,
+        prepare_tool_admission(
+            restore, arm, "session", lifecycle, coordinator, SimpleNamespace(), None, 3,
             wait_for_admission=wait_while_cleanup_closes_vm,
         )
     assert released == [("session", 3, 3)]
@@ -1119,18 +1128,16 @@ def test_failed_tool_restore_does_not_reserve_growth():
     watermark = SimpleNamespace(
         route_progress_to_shared=lambda *_args: calls.append("route")
     )
-    worker = object.__new__(ExperimentWorker)
 
     def restore(*_args, **_kwargs):
         calls.append("restore")
         raise RuntimeError("restore failed")
 
-    worker._restore_with_one_victim = restore
     arm = SimpleNamespace(execution=SimpleNamespace(arm_timeout_seconds=30))
 
     with pytest.raises(RuntimeError, match="restore failed"):
-        worker._prepare_tool_admission(
-            arm, "session", lifecycle, coordinator, SimpleNamespace(),
+        prepare_tool_admission(
+            restore, arm, "session", lifecycle, coordinator, SimpleNamespace(),
             watermark, 3, wait_for_admission=lambda operation: operation(),
         )
 
@@ -1139,8 +1146,10 @@ def test_failed_tool_restore_does_not_reserve_growth():
 
 def test_failed_restored_bridge_readiness_does_not_reserve_growth():
     lifecycle = SimpleNamespace(resident=False)
-    worker = object.__new__(ExperimentWorker)
-    worker._restore_with_one_victim = lambda *args: setattr(lifecycle, 'resident', True)
+
+    def restore(*args):
+        lifecycle.resident = True
+
     coordinator = SimpleNamespace(set_tool_active=lambda *args: None)
     arm = SimpleNamespace(execution=SimpleNamespace(arm_timeout_seconds=30))
 
@@ -1148,8 +1157,8 @@ def test_failed_restored_bridge_readiness_does_not_reserve_growth():
         raise RuntimeError('restored bridge unavailable')
 
     with pytest.raises(RuntimeError, match='restored bridge unavailable'):
-        worker._prepare_tool_admission(
-            arm, 'session', lifecycle, coordinator, SimpleNamespace(), None, 3,
+        prepare_tool_admission(
+            restore, arm, 'session', lifecycle, coordinator, SimpleNamespace(), None, 3,
             on_restored=fail_readiness,
             wait_for_admission=lambda operation: pytest.fail('reserved before readiness'),
         )

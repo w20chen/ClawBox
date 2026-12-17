@@ -26,14 +26,14 @@ parser.add_argument("--output", required=True, type=Path)
 parser.add_argument("--helper-image", required=True)
 parser.add_argument("--require-local-numa", type=int)
 parser.add_argument("--expected-memory-mib", type=int, default=3072)
-parser.add_argument("--snapshot-mechanism", choices=("full-copy", "incremental-cow"),
-                    default="full-copy")
 parser.add_argument("--rounds", type=int, default=2)
 parser.add_argument("--ready-timeout", type=float, default=0,
                     help="wait only for the explicit no-ready-template-replica precondition")
 args = parser.parse_args()
 if args.rounds < 2:
     parser.error("--rounds must be at least 2 (the last generation spills to COLD)")
+if args.output.exists():
+    parser.error(f"{args.output} already exists, choose a fresh --output path")
 owner = "tier-gate-" + uuid.uuid4().hex[:12]
 report = {"owner": owner, "template": args.template, "checks": [], "passed": False}
 vm = None
@@ -144,8 +144,7 @@ try:
         warm.parent.mkdir(parents=True, exist_ok=True)
         started = time.monotonic()
         manifest = CubeSandboxClient.pause_sandbox(
-            vm, tier="warm", memory_snapshot_path=str(warm), generation=generation,
-            snapshot_mechanism=args.snapshot_mechanism)
+            vm, tier="warm", memory_snapshot_path=str(warm), generation=generation)
         report["checks"].append({"phase": "checkpoint-warm", "manifest": manifest, "seconds": time.monotonic()-started})
         evidence("paused-warm", warm)
         backing = warm
@@ -164,10 +163,7 @@ try:
                     raise RuntimeError(f"COLD snapshot retains {cold_pages} cached pages")
             backing = cold
         started = time.monotonic()
-        vm = Sandbox.connect(
-            vm.sandbox_id,
-            **({"snapshot_mechanism": "incremental-cow"}
-               if args.snapshot_mechanism == "incremental-cow" else {}))
+        vm = Sandbox.connect(vm.sandbox_id, snapshot_mechanism="incremental-cow")
         restore_ready = time.monotonic() - started
         sampler = SandboxRSSSampler(vm.sandbox_id)
         sampler.start()
@@ -190,7 +186,7 @@ try:
     steady = checkpoints[1:]
     restores = [item for item in report["checks"] if item["phase"].startswith("restore-")]
     report["summary"] = {
-        "snapshot_mechanism": args.snapshot_mechanism,
+        "snapshot_mechanism": "incremental-cow",
         "rounds": args.rounds,
         "checkpoint_p50_seconds": percentile([item["seconds"] for item in checkpoints], .5),
         "checkpoint_p95_seconds": percentile([item["seconds"] for item in checkpoints], .95),
@@ -212,6 +208,11 @@ finally:
             report["cleanup"] = "killed-owned-sandbox"
         except Exception as exc:
             report["cleanup_error"] = str(exc)
+            report["passed"] = False
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(report, indent=2) + "\n")
+    with args.output.open("x", encoding="utf-8") as output:
+        json.dump(report, output, indent=2)
+        output.write("\n")
     print(json.dumps({key: value for key, value in report.items() if key != "checks"}))
+if "cleanup_error" in report:
+    raise SystemExit(f"Cleanup failed for {report['sandbox_id']}. Check the owned sandbox before retrying.")

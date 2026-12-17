@@ -6,31 +6,6 @@ from clawbox.experiments import runtime_qualification as module
 from clawbox.cube import CubeSandboxClient
 
 
-@pytest.mark.parametrize('guest_ok', [True, False])
-def test_spillover_probe_returns_home_even_when_guest_check_fails(tmp_path, monkeypatch, guest_ok):
-    from clawbox.experiments import llc_spillover
-    from clawbox.experiments.spec import ToolCallCpuSpilloverSpec
-    monkeypatch.setattr(llc_spillover, 'SameSocketSpillover',
-        lambda *a, **kw: SimpleNamespace(groups=lambda *a: {'80-87': 1}))
-    (tmp_path/'cpuset.mems.effective').write_text('0')
-    applied = []
-    domain = SimpleNamespace(placements={0: ('0-79', 0)}, leaves={(0, 'tool'): tmp_path},
-        _apply_thread_affinity=lambda index, role, cpus: applied.append(cpus) or [{'cpus_allowed': cpus}])
-    spec = SimpleNamespace(execution=SimpleNamespace(
-        tool_call_cpu_spillover=ToolCallCpuSpilloverSpec(), tool_call_cpu_include_smt=True),
-        resources=SimpleNamespace(compute_nodes=()), sandbox=SimpleNamespace(vcpu=2))
-    vm = SimpleNamespace(sandbox=SimpleNamespace(commands=SimpleNamespace(
-        run=lambda *a, **kw: SimpleNamespace(exit_code=0 if guest_ok else 1))))
-    if guest_ok:
-        result = module._spillover_affinity_probe(spec, domain, 0, vm)
-        assert result['passed'] and result['execution_numa'] == 1
-        assert result['memory_nodes_before_remote_after'] == ['0', '0', '0']
-    else:
-        with pytest.raises(RuntimeError, match='guest liveness'):
-            module._spillover_affinity_probe(spec, domain, 0, vm)
-    assert applied == ['80-87', '0-79']
-
-
 def test_runtime_qualification_uses_first_configured_compute_node():
     resources = SimpleNamespace(
         compute_nodes=(

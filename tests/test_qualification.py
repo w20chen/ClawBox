@@ -15,7 +15,7 @@ from clawbox.experiments.qualification import (
     live_borrow_roundtrip_test, qualification_spec, snapshot_roundtrip_test,
     qualification_input_manifest, template_base_sharing_test, validate_receipt,
 )
-from clawbox.experiments.worker import session_worker_count
+from clawbox.experiments.arrivals import session_worker_count
 from clawbox.experiments.numa_borrow import NumaBorrowRecord
 from clawbox.experiments.spec import (
     expand_matrix, load_experiment, load_workload_cases, spec_digest,
@@ -24,15 +24,6 @@ from clawbox.experiments.spec import (
 
 EXAMPLE = Path("tests/fixtures/experiments/getting-started.yaml")
 
-
-def test_spillover_requires_its_own_real_affinity_evidence():
-    from clawbox.experiments.spec import ToolCallCpuSpilloverSpec
-    spec = worker_fixture(EXAMPLE)
-    spec = spec.model_copy(update={'execution': spec.execution.model_copy(update={
-        'tool_call_cpu_spillover': ToolCallCpuSpilloverSpec()})})
-    assert 'spillover_affinity_verified' in qualification_module._probe_mismatches(spec, {})
-    evidence = {'runtime_control_test': {'spillover_affinity_verified': True}}
-    assert 'spillover_affinity_verified' not in qualification_module._probe_mismatches(spec, evidence)
 
 
 @pytest.fixture(autouse=True)
@@ -43,23 +34,6 @@ def model_binary_identity(monkeypatch):
                         lambda spec: {'test-shim': 'a'*64, 'test-library': 'b'*64})
 
 
-def test_warm_restore_receipt_requires_success_for_each_node_and_both_roles():
-    import copy
-    module = qualification_module
-    restored = {"operation": "restore", "status": "ok", "storage_observations": {
-        "warm_expansion_fallback": {"tier": "cold"}}}
-    leaf = {"passed": True, "pair_checkpoint_verified": True,
-            "timings": [restored], "runtime_timings": [restored]}
-    evidence = {"passed": True, "templates": {"tpl": {"passed": True,
-        "nodes": {"node0": leaf, "node1": copy.deepcopy(leaf)}}}}
-    assert module._warm_restore_fallback_proven(evidence)
-    node1 = evidence["templates"]["tpl"]["nodes"]["node1"]
-    node1["runtime_timings"] = []
-    assert not module._warm_restore_fallback_proven(evidence)
-    node1["runtime_timings"] = [dict(restored, status="error")]
-    assert not module._warm_restore_fallback_proven(evidence)
-    assert not module._warm_restore_fallback_proven({"passed": True,
-        "cold_relocation_verified": True})  # Old background-spill-only receipt.
 
 
 @pytest.mark.parametrize('assignment,count,tool_mib,tool_cpus', [
@@ -247,8 +221,9 @@ def test_qualification_rejects_populated_vm_domain_before_expensive_work(
     qualification_module.require_empty_vm_domain(tmp_path)
 
 
+@pytest.mark.parametrize('prove', [False, True])
 def test_template_sharing_probe_releases_each_pair_before_next_template(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prove,
 ) -> None:
     spec = worker_fixture(EXAMPLE)
     cases = []
@@ -263,7 +238,9 @@ def test_template_sharing_probe_releases_each_pair_before_next_template(
     spec = spec.model_copy(update={
         "workload": spec.workload.model_copy(update={"cases": tuple(cases)}),
         "execution": spec.execution.model_copy(update={"sandbox_create_concurrency": 1}),
-        "resources": spec.resources.model_copy(update={"template_base_sharing": "required"}),
+        "resources": spec.resources.model_copy(update={
+            "template_base_sharing": "disabled" if prove else "required",
+        }),
     })
     active = 0
     peak = 0
@@ -334,7 +311,7 @@ def test_template_sharing_probe_releases_each_pair_before_next_template(
     }), encoding="utf-8")
 
     result = template_base_sharing_test(
-        spec, artifact_root=tmp_path / "probe", prior_results=(prior,),
+        spec, artifact_root=tmp_path / "probe", prior_results=(prior,), prove=prove,
     )
 
     assert result["passed"] is True
@@ -596,19 +573,10 @@ def test_receipt_reuses_capability_across_scheduling_and_same_image_template_cha
         validate_receipt(spec, path)
 
 
-@pytest.mark.parametrize('page_backend', [None, 'page_cache', 'warm_blocks'])
 def test_receipt_reuse_rehashes_inputs_without_repeating_semantic_validation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, page_backend,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     spec = worker_fixture(EXAMPLE)
-    if page_backend is not None:
-        from clawbox.experiments.spec import SnapshotPageManagementSpec
-        shim = tmp_path / 'shim'
-        shim.write_bytes(b'CLAWBOX_WARM_BLOCKS_V1')
-        pages = SnapshotPageManagementSpec(prefetch_budget_mib=128,
-            backend=page_backend, warm_cache_vmm_binary=str(shim))
-        spec = spec.model_copy(update={'execution': spec.execution.model_copy(
-            update={'snapshot_page_management': pages})})
     semantic_manifest = qualification_input_manifest(spec)
     assert current_qualification_input_manifest(spec) == semantic_manifest
     path = tmp_path / "qualification.json"
@@ -1023,3 +991,65 @@ def test_borrow_probe_shell_enforces_bound_and_stops_before_dd(tmp_path, free, m
         assert result.returncode == 0
         assert result.stdout.strip() == f'CLAWBOX_ALLOCATION_MIB={expected}'
         assert f'count={expected}\n' in witness.read_text()
+
+
+@pytest.mark.skipif(__import__('os').name != 'posix', reason='managed store requires Linux')
+@pytest.mark.parametrize('corrupt', [False, True])
+def test_peer_qualification_checks_both_new_generations_with_source_hidden(tmp_path, monkeypatch, corrupt):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from clawbox.cube import peer_replica
+    from clawbox.experiments.managed_snapshot_qualification import _peer_roundtrip
+
+    nodes = [SimpleNamespace(node_id=f'n{i}', cpus=str(i), numa_node=i) for i in range(2)]
+    roots = {n.node_id: tmp_path / n.node_id for n in nodes}
+    for root in roots.values():
+        root.mkdir()
+    domain = SimpleNamespace(placements={})
+    vm = SimpleNamespace(storage_domain='n0', peer_control_socket='socket', role='tool')
+    hidden, restored = [], []
+
+    @contextmanager
+    def isolate(socket, source):
+        hidden.append(source)
+        receipt = {'restored': False}
+        try:
+            yield receipt
+        finally:
+            hidden.pop()
+            receipt['restored'] = True
+
+    def checkpoint():
+        vm._replica_memory_path = roots[vm.storage_domain] / 'ram'
+        Path(str(vm._replica_memory_path) + '.lineage.json').write_text(json.dumps(
+            dict(full_base=False, transferred_bytes=4096)))
+
+    def bind(ready):
+        vm.storage_domain = ready['target']
+        return dict(snapshot_id=ready['snapshot_id'], memory_path=roots[vm.storage_domain] / 'ram')
+
+    def restore():
+        assert hidden == ['n0' if vm.storage_domain == 'n1' else 'n1']
+        assert vm.cold_snapshot_root == str(roots[vm.storage_domain] / 'cold')
+        assert domain.placements[0] == (str(vm.snapshot_home_node), vm.snapshot_home_node)
+        restored.append(vm.storage_domain)
+
+    def digest(signal):
+        if signal == 'USR2':
+            return len(restored) + 1
+        return 0 if corrupt and len(restored) == 2 else len(restored)
+
+    monkeypatch.setattr(peer_replica, 'source_domain_unavailable', isolate)
+    vm.checkpoint_and_evict = checkpoint
+    vm.export_paused_generation = lambda: dict(snapshot_id=len(restored) + 1)
+    vm.bind_replica, vm.restore = bind, restore
+    store = SimpleNamespace(spec=SimpleNamespace(local_roots=roots),
+                            stage_replica=lambda manifest, target: dict(manifest, target=target))
+    if corrupt:
+        with pytest.raises(RuntimeError, match='digest mismatch'):
+            _peer_roundtrip(vm, domain, nodes, store, digest)
+    else:
+        proofs = _peer_roundtrip(vm, domain, nodes, store, digest)
+        assert [p['digest'] for p in proofs] == [1, 2]
+    assert restored == ['n1', 'n0']
+    assert not hidden

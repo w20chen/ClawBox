@@ -786,8 +786,9 @@ def test_incremental_pause_cannot_silently_use_legacy_api() -> None:
     with pytest.raises(ValueError, match="explicit snapshot tier"):
         CubeSandboxClient.pause_sandbox(sandbox)
     assert sandbox.state == "running"
-    CubeSandboxClient.pause_sandbox(sandbox, snapshot_mechanism="full-copy")
-    assert sandbox.state == "paused"
+    with pytest.raises(TypeError, match="snapshot_mechanism"):
+        CubeSandboxClient.pause_sandbox(sandbox, snapshot_mechanism="full-copy")
+    assert sandbox.state == "running"
 
 
 def test_pause_uses_synchronous_server_completion_and_validates_lineage(monkeypatch) -> None:
@@ -798,8 +799,8 @@ def test_pause_uses_synchronous_server_completion_and_validates_lineage(monkeypa
         calls.append(kwargs)
         return {"tier": "warm", "generation": 1, "memory_snapshot_path": "/warm/vm/g1.mem"}
 
-    def validate(path, *, require_lineage):
-        assert path == "/warm/vm/g1.mem" and require_lineage
+    def validate(path):
+        assert path == "/warm/vm/g1.mem"
         raise RuntimeError("invalid native RAM lineage")
 
     monkeypatch.setattr(snapshot, "read_snapshot_metadata", validate)
@@ -809,6 +810,7 @@ def test_pause_uses_synchronous_server_completion_and_validates_lineage(monkeypa
             memory_snapshot_path="/warm/vm/g1.mem", generation=1,
         )
     assert calls[0]["wait"] is False
+    assert calls[0]["snapshot_mechanism"] == "incremental-cow"
 
 
 
@@ -866,6 +868,8 @@ def test_lifecycle_preserves_id_across_pause_restore_and_executor(tmp_path) -> N
             return super().create(**kwargs)
         @classmethod
         def connect(cls, sandbox_id, **kwargs):
+            assert kwargs["snapshot_mechanism"] == "incremental-cow"
+            assert lifecycle.state.value == "restoring"
             calls.append('connect')
             return super().connect(sandbox_id, **kwargs)
     client = CubeSandboxClient(sandbox_class=Routed)
@@ -1088,7 +1092,7 @@ def test_cold_lifecycle_retains_warm_ancestor_accounting(tmp_path, return_to_war
             first.unlink()
             Path(str(first) + '.lineage.json').unlink()
             shutil.rmtree(Path(str(first) + '.layers'))
-        result.update(read_snapshot_metadata(str(head), require_lineage=True))
+        result.update(read_snapshot_metadata(str(head)))
         return result
 
     client.pause_sandbox = publish_child
@@ -1957,6 +1961,24 @@ def test_crash_rollback_retry_deadline_does_not_start_an_expired_attempt(
     assert prepared == []
 
 
+@pytest.fixture
+def accounted_increment(monkeypatch):
+    # Pool tests use exact byte budgets independent of filesystem block size.
+    def pause(sandbox, *, wait, snapshot_mechanism, memory_snapshot_path,
+              snapshot_generation, snapshot_tier):
+        assert snapshot_mechanism == "incremental-cow" and not wait
+        sandbox.state = "paused"
+        return dict(memory_snapshot_path=memory_snapshot_path,
+                    generation=snapshot_generation, tier=snapshot_tier)
+
+    monkeypatch.setattr(_Sandbox, "pause", pause)
+    monkeypatch.setattr("clawbox.cube.snapshot.read_snapshot_metadata", lambda path: {
+        "logical_bytes": 1024, "allocated_bytes": 1024, "transferred_bytes": 1024,
+        "snapshot_mechanism": "incremental-cow",
+    })
+
+
+@pytest.mark.usefixtures("accounted_increment")
 def test_crash_rollback_preserves_retained_warm_generation_until_close(
     tmp_path: Path,
 ) -> None:
@@ -1969,7 +1991,6 @@ def test_crash_rollback_preserves_retained_warm_generation_until_close(
         warm_snapshot_root=str(tmp_path / "warm"),
         cold_snapshot_root=str(tmp_path / "cold"),
         snapshot_pool=pool, snapshot_reservation_bytes=1024,
-        snapshot_mechanism="full-copy", lazy_restore=True,
         prepare_cgroup=lambda: prepared.append(True),
     )
     lifecycle.start()
@@ -1999,6 +2020,7 @@ def test_crash_rollback_preserves_retained_warm_generation_until_close(
 
 
 @pytest.mark.parametrize("capacity", [0, 512])
+@pytest.mark.usefixtures("accounted_increment")
 def test_disabled_or_undersized_warm_pool_checkpoints_to_ssd(capacity) -> None:
     _Sandbox.items = {}
     client = CubeSandboxClient(sandbox_class=_Sandbox)
@@ -2007,7 +2029,6 @@ def test_disabled_or_undersized_warm_pool_checkpoints_to_ssd(capacity) -> None:
         client, template="tpl", node_name="node-a", ownership=_owner(),
         warm_snapshot_root="/warm", cold_snapshot_root="/cold",
         snapshot_pool=pool, snapshot_reservation_bytes=1024,
-        snapshot_mechanism="full-copy",
     )
     lifecycle.start()
     lifecycle.checkpoint_and_evict(tier=SnapshotTier.WARM)
@@ -2019,6 +2040,7 @@ def test_disabled_or_undersized_warm_pool_checkpoints_to_ssd(capacity) -> None:
 
 
 @pytest.mark.parametrize("capacity, expected_tier", [(1024, SnapshotTier.COLD), (2048, SnapshotTier.WARM)])
+@pytest.mark.usefixtures("accounted_increment")
 def test_lazy_restore_retains_warm_until_next_commit_or_close(capacity, expected_tier):
     _Sandbox.items = {}
     client = CubeSandboxClient(sandbox_class=_Sandbox)
@@ -2026,8 +2048,7 @@ def test_lazy_restore_retains_warm_until_next_commit_or_close(capacity, expected
     lifecycle = CubeSandboxLifecycle(
         client, template="tpl", node_name="node-a", ownership=_owner(),
         warm_snapshot_root="/warm", cold_snapshot_root="/cold",
-        snapshot_pool=pool, snapshot_reservation_bytes=1024, lazy_restore=True,
-        snapshot_mechanism="full-copy",
+        snapshot_pool=pool, snapshot_reservation_bytes=1024,
     )
     lifecycle.start()
     lifecycle.checkpoint_and_evict(tier=SnapshotTier.WARM)
@@ -2043,486 +2064,7 @@ def test_lazy_restore_retains_warm_until_next_commit_or_close(capacity, expected
     assert pool.committed_bytes == pool.reserved_bytes == 0
 
 
-def test_compressed_restore_charges_expanded_raw_for_runtime(
-    tmp_path, monkeypatch,
-) -> None:
-    import clawbox.cube.snapshot as snapshot_module
-    import clawbox.cube.snapshot_compression as compression_module
-
-    _Sandbox.items = {}
-    pool = WarmSnapshotPool(1200)
-    lifecycle = CubeSandboxLifecycle(
-        CubeSandboxClient(sandbox_class=_Sandbox),
-        template="tpl", node_name="node-a", ownership=_owner(),
-        warm_snapshot_root=str(tmp_path / "warm"),
-        cold_snapshot_root=str(tmp_path / "cold"),
-        snapshot_pool=pool, snapshot_reservation_bytes=1024,
-        snapshot_mechanism="full-copy", lazy_restore=True,
-        snapshot_compression="zstd-page",
-        snapshot_compression_binary="/bin/true",
-        storage_observation=lambda: {"unique_allocated_bytes": 1024},
-    )
-
-    def compress(_path, *, binary, native_snapshot_metrics=None):
-        assert binary == "/bin/true"
-        return {
-            "baseline_allocated_bytes": 900,
-            "compressed_allocated_bytes": 20,
-            "raw_native_allocated_bytes": 1024,
-            "compressed_container_allocated_bytes": 16,
-            "compression_manifest_allocated_bytes": 4,
-        }
-
-    def decompress(_path, *, binary):
-        assert binary == "/bin/true"
-        assert pool.expansion_reserved_bytes == 900
-        return {"wall_seconds": 0.1}
-
-    monkeypatch.setattr(compression_module, "compress_snapshot", compress)
-    monkeypatch.setattr(compression_module, "decompress_snapshot", decompress)
-    monkeypatch.setattr(
-        snapshot_module, "read_snapshot_metadata",
-        lambda *_args, **_kwargs: {"allocated_bytes": 1024},
-    )
-
-    lifecycle.start()
-    lifecycle.checkpoint_and_evict(tier=SnapshotTier.WARM)
-    manifest = pool.manifest(lifecycle._snapshot_key)
-    assert manifest.allocated_bytes == 144
-    assert manifest.compressed_allocated_bytes == 144
-    assert manifest.raw_allocated_bytes == 1024
-    assert manifest.expansion_allocated_bytes == 900
-    assert not manifest.expanded
-
-    lifecycle.restore()
-
-    manifest = pool.manifest(lifecycle._snapshot_key)
-    assert manifest.expanded and manifest.retained_by_vm
-    assert manifest.allocated_bytes == manifest.raw_allocated_bytes == 1024
-    assert manifest.compressed_allocated_bytes == 0
-    assert pool.expansion_reserved_bytes == 0
-    assert pool.accounted_bytes == 1024
-    observations = lifecycle.timings[-1]["storage_observations"]
-    assert observations["after_expansion_reserve"]["unique_allocated_bytes"] == 1024
-    assert observations["after_raw_accounting"]["unique_allocated_bytes"] == 1024
-    assert observations["after_runtime_retain"]["unique_allocated_bytes"] == 1024
-    lifecycle.close()
-    assert pool.accounted_bytes == 0
-
-
-def test_compressed_restore_capacity_failure_precedes_decompression(
-    tmp_path, monkeypatch,
-) -> None:
-    import clawbox.cube.snapshot as snapshot_module
-    import clawbox.cube.snapshot_compression as compression_module
-
-    _Sandbox.items = {}
-    pool = WarmSnapshotPool(1100)
-    client = CubeSandboxClient(sandbox_class=_Sandbox)
-    lifecycle = CubeSandboxLifecycle(
-        client,
-        template="tpl", node_name="node-a", ownership=_owner(),
-        warm_snapshot_root=str(tmp_path / "warm"),
-        cold_snapshot_root=str(tmp_path / "cold"),
-        snapshot_pool=pool, snapshot_reservation_bytes=1024,
-        snapshot_storage="warm-only",
-        snapshot_mechanism="full-copy", snapshot_compression="zstd-page",
-        snapshot_compression_binary="/bin/true",
-    )
-    calls = []
-    connect_calls = 0
-    original_connect = client.connect_sandbox
-
-    def count_connect(*args, **kwargs):
-        nonlocal connect_calls
-        connect_calls += 1
-        return original_connect(*args, **kwargs)
-
-    client.connect_sandbox = count_connect
-    client.get_sandbox_state = lambda *_args, **_kwargs: (_ for _ in ()).throw(
-        RuntimeError("state query unavailable")
-    )
-
-    monkeypatch.setattr(
-        compression_module, "compress_snapshot",
-        lambda _path, **_kwargs: {
-            "baseline_allocated_bytes": 5000,
-            "compressed_allocated_bytes": 20,
-            "raw_native_allocated_bytes": 5024,
-            "compressed_container_allocated_bytes": 16,
-            "compression_manifest_allocated_bytes": 4,
-        },
-    )
-
-    def decompress(*args, **kwargs):
-        calls.append((args, kwargs))
-        return {"wall_seconds": 0.1}
-
-    monkeypatch.setattr(compression_module, "decompress_snapshot", decompress)
-    monkeypatch.setattr(
-        snapshot_module, "read_snapshot_metadata",
-        lambda *_args, **_kwargs: {"allocated_bytes": 5024},
-    )
-
-    lifecycle.start()
-    lifecycle.checkpoint_and_evict(tier=SnapshotTier.WARM)
-    with pytest.raises((WarmSnapshotTooLarge, WarmCapacityError)):
-        lifecycle.restore()
-    assert calls == []
-    assert connect_calls == 0
-    assert lifecycle.state.value == "swapped"
-    assert pool.expansion_reserved_bytes == 0
-    assert pool.manifest(lifecycle._snapshot_key).compressed_allocated_bytes == 44
-    lifecycle.close()
-
-
-def test_compressed_restore_retry_reuses_expansion_reservation(
-    tmp_path, monkeypatch,
-) -> None:
-    import clawbox.cube.snapshot as snapshot_module
-    import clawbox.cube.snapshot_compression as compression_module
-
-    _Sandbox.items = {}
-    pool = WarmSnapshotPool(1200)
-    lifecycle = CubeSandboxLifecycle(
-        CubeSandboxClient(sandbox_class=_Sandbox),
-        template="tpl", node_name="node-a", ownership=_owner(),
-        warm_snapshot_root=str(tmp_path / "warm"),
-        cold_snapshot_root=str(tmp_path / "cold"),
-        snapshot_pool=pool, snapshot_reservation_bytes=1024,
-        snapshot_mechanism="full-copy", snapshot_compression="zstd-page",
-        snapshot_compression_binary="/bin/true",
-    )
-    monkeypatch.setattr(
-        compression_module, "compress_snapshot",
-        lambda _path, **_kwargs: {
-            "baseline_allocated_bytes": 900,
-            "compressed_allocated_bytes": 20,
-            "raw_native_allocated_bytes": 1024,
-            "compressed_container_allocated_bytes": 16,
-            "compression_manifest_allocated_bytes": 4,
-        },
-    )
-    calls = 0
-
-    def decompress(_path, *, binary):
-        nonlocal calls
-        calls += 1
-        assert pool.expansion_reserved_bytes == 900
-        if calls == 1:
-            raise RuntimeError("partial expansion")
-        return {"wall_seconds": 0.1}
-
-    monkeypatch.setattr(compression_module, "decompress_snapshot", decompress)
-    monkeypatch.setattr(
-        snapshot_module, "read_snapshot_metadata",
-        lambda *_args, **_kwargs: {"allocated_bytes": 1024},
-    )
-
-    lifecycle.start()
-    lifecycle.checkpoint_and_evict(tier=SnapshotTier.WARM)
-    with pytest.raises(RuntimeError, match="partial expansion"):
-        lifecycle.restore()
-    assert pool.expansion_reserved_bytes == 900
-    assert lifecycle.state.value == "swapped"
-
-    lifecycle.restore()
-    assert calls == 2
-    assert pool.expansion_reserved_bytes == 0
-    assert pool.manifest(lifecycle._snapshot_key).allocated_bytes == 1024
-    assert pool.manifest(lifecycle._snapshot_key).expansion_allocated_bytes == 0
-    lifecycle.close()
-
-
-def test_compressed_restore_failure_after_expansion_keeps_raw_charged(
-    tmp_path, monkeypatch,
-) -> None:
-    import clawbox.cube.snapshot as snapshot_module
-    import clawbox.cube.snapshot_compression as compression_module
-
-    _Sandbox.items = {}
-    client = CubeSandboxClient(sandbox_class=_Sandbox)
-    pool = WarmSnapshotPool(1200)
-    lifecycle = CubeSandboxLifecycle(
-        client, template="tpl", node_name="node-a", ownership=_owner(),
-        warm_snapshot_root=str(tmp_path / "warm"),
-        cold_snapshot_root=str(tmp_path / "cold"),
-        snapshot_pool=pool, snapshot_reservation_bytes=1024,
-        snapshot_mechanism="full-copy", snapshot_compression="zstd-page",
-        snapshot_compression_binary="/bin/true",
-    )
-    monkeypatch.setattr(
-        compression_module, "compress_snapshot",
-        lambda _path, **_kwargs: {
-            "baseline_allocated_bytes": 900,
-            "compressed_allocated_bytes": 20,
-            "raw_native_allocated_bytes": 1024,
-            "compressed_container_allocated_bytes": 16,
-            "compression_manifest_allocated_bytes": 4,
-        },
-    )
-    monkeypatch.setattr(
-        compression_module, "decompress_snapshot",
-        lambda _path, **_kwargs: {"wall_seconds": 0.1},
-    )
-    monkeypatch.setattr(
-        snapshot_module, "read_snapshot_metadata",
-        lambda *_args, **_kwargs: {"allocated_bytes": 1024},
-    )
-
-    original_connect = client.connect_sandbox
-    connect_calls = 0
-
-    def fail_once_after_expansion(sandbox_id, **kwargs):
-        nonlocal connect_calls
-        connect_calls += 1
-        _Sandbox.items[sandbox_id].state = "paused"
-        if connect_calls == 1:
-            raise RuntimeError("response lost after expansion")
-        return original_connect(sandbox_id, **kwargs)
-
-    lifecycle.start()
-    lifecycle.checkpoint_and_evict(tier=SnapshotTier.WARM)
-    client.connect_sandbox = fail_once_after_expansion
-    with pytest.raises(RuntimeError, match="response lost"):
-        lifecycle.restore()
-
-    manifest = pool.manifest(lifecycle._snapshot_key)
-    assert manifest.expanded
-    assert manifest.allocated_bytes == 1024
-    assert manifest.expansion_allocated_bytes == 0
-    assert not manifest.retained_by_vm
-    assert pool.expansion_reserved_bytes == 0
-    assert pool.accounted_bytes == 1024
-    assert lifecycle.state.value == "swapped"
-
-    lifecycle.restore()
-    assert connect_calls == 2
-    assert pool.manifest(lifecycle._snapshot_key).retained_by_vm
-    lifecycle.close()
-    assert pool.accounted_bytes == 0
-
-
-def test_compressed_spill_from_full_warm_does_not_reserve_raw(
-    tmp_path, monkeypatch,
-) -> None:
-    import clawbox.cube.snapshot as snapshot_module
-    import clawbox.cube.snapshot_compression as compression_module
-
-    _Sandbox.items = {}
-    pool = WarmSnapshotPool(1200)
-    lifecycle = CubeSandboxLifecycle(
-        CubeSandboxClient(sandbox_class=_Sandbox),
-        template="tpl", node_name="node-a", ownership=_owner(),
-        warm_snapshot_root=str(tmp_path / "warm"),
-        cold_snapshot_root=str(tmp_path / "cold"),
-        snapshot_pool=pool, snapshot_reservation_bytes=1024,
-        snapshot_mechanism="full-copy", snapshot_compression="zstd-page",
-        snapshot_compression_binary="/bin/true",
-    )
-
-    def compression(_path, **kwargs):
-        return {
-            "baseline_allocated_bytes": 900,
-            "compressed_allocated_bytes": 20,
-            "raw_native_allocated_bytes": 1024,
-            "compressed_container_allocated_bytes": 16,
-            "compression_manifest_allocated_bytes": 4,
-        }
-
-    def decompress(_path, *, binary):
-        pytest.fail("spill must decode on COLD, never expand WARM")
-
-    monkeypatch.setattr(compression_module, "compress_snapshot", compression)
-    monkeypatch.setattr(compression_module, "decompress_snapshot", decompress)
-    monkeypatch.setattr(
-        snapshot_module, "read_snapshot_metadata",
-        lambda *_args, **_kwargs: {"allocated_bytes": 1024},
-    )
-
-    lifecycle.start()
-    lifecycle.checkpoint_and_evict(tier=SnapshotTier.WARM)
-    from clawbox.experiments.snapshot_pool import SnapshotKey
-    other = SnapshotKey("other-writer", "tool", 1)
-    pool.reserve(other, pool.capacity_bytes - pool.accounted_bytes)
-    assert pool.accounted_bytes == pool.capacity_bytes
-    spilled = pool.spill_for_admission(1)
-
-    assert [item.key for item in spilled] == [lifecycle._snapshot_key] or (
-        len(spilled) == 1 and spilled[0].generation == 1
-    )
-    assert lifecycle.tier is SnapshotTier.COLD
-    assert pool.committed_bytes == 0
-    assert pool.expansion_reserved_bytes == 0
-    event = next(item for item in lifecycle.timings if item["operation"] == "spill")
-    assert event["snapshot_metrics"]["compression"]["baseline_allocated_bytes"] == 900
-    pool.abort(other)
-    lifecycle.close()
-
-
-@pytest.mark.parametrize("storage,fail_spill", [("tiered", False), ("tiered", True), ("warm-only", False)])
-def test_compressed_restore_with_no_warm_headroom_honors_storage_policy(
-    tmp_path, monkeypatch, storage, fail_spill,
-) -> None:
-    import clawbox.cube.snapshot as snapshot_module
-    import clawbox.cube.snapshot_compression as compression_module
-
-    _Sandbox.items = {}
-    client = CubeSandboxClient(sandbox_class=_Sandbox)
-    pool = WarmSnapshotPool(1200)
-    lifecycle = CubeSandboxLifecycle(
-        client, template="tpl", node_name="node-a", ownership=_owner(),
-        warm_snapshot_root=str(tmp_path / "warm"),
-        cold_snapshot_root=str(tmp_path / "cold"),
-        snapshot_pool=pool, snapshot_reservation_bytes=1024,
-        snapshot_storage=storage, snapshot_mechanism="full-copy",
-        snapshot_compression="zstd-page", snapshot_compression_binary="/bin/true",
-    )
-    compressed = []
-    def compress(path, **_kwargs):
-        compressed.append(path)
-        return {
-            "baseline_allocated_bytes": 900, "compressed_allocated_bytes": 20,
-            "raw_native_allocated_bytes": 1024, "compressed_container_allocated_bytes": 16,
-            "compression_manifest_allocated_bytes": 4,
-        }
-    monkeypatch.setattr(compression_module, "compress_snapshot", compress)
-    monkeypatch.setattr(snapshot_module, "read_snapshot_metadata",
-                        lambda *_a, **_k: {"allocated_bytes": 1024})
-    expanded = []
-
-    def decompress(path, **_kwargs):
-        assert str(path).startswith(str(tmp_path / "cold"))
-        assert pool.expansion_reserved_bytes == 0
-        expanded.append(path)
-        return {"wall_seconds": .1}
-
-    monkeypatch.setattr(compression_module, "decompress_snapshot", decompress)
-    reserve = pool.reserve_expansion_for_restore
-    timeouts = []
-
-    def bounded_reserve(*args, timeout_s=120):
-        timeouts.append(timeout_s)
-        # Keep the warm-only negative case fast while checking its real policy.
-        return reserve(*args, timeout_s=0)
-
-    monkeypatch.setattr(pool, "reserve_expansion_for_restore", bounded_reserve)
-    lifecycle.start()
-    lifecycle.checkpoint_and_evict(tier=SnapshotTier.WARM)
-    key = lifecycle._snapshot_key
-    original_charge = pool.committed_bytes
-    other = SnapshotKey("unavailable-writer", "tool", 1)
-    pool.reserve(other, pool.capacity_bytes - pool.accounted_bytes)
-    relocate = client.relocate_snapshot
-
-    if fail_spill:
-        def failed_relocate(*_args, **_kwargs):
-            raise RuntimeError("COLD relocation failed")
-        monkeypatch.setattr(client, "relocate_snapshot", failed_relocate)
-        with pytest.raises(RuntimeError, match="COLD relocation failed"):
-            lifecycle.restore()
-        assert lifecycle.state.value == "swapped"
-        assert lifecycle.tier is SnapshotTier.WARM
-        assert pool.committed_bytes == original_charge
-        assert pool.manifest(key).pinned == 0
-        assert not expanded
-        monkeypatch.setattr(client, "relocate_snapshot", relocate)
-
-    if storage == "warm-only":
-        with pytest.raises(WarmCapacityError, match="no spillable"):
-            lifecycle.restore()
-        assert timeouts == [120]
-        assert lifecycle.state.value == "swapped"
-        assert lifecycle.tier is SnapshotTier.WARM
-        assert pool.committed_bytes == original_charge
-        assert pool.manifest(key).pinned == 0
-        assert not expanded
-    else:
-        lifecycle.restore()
-        assert all(timeout == 0 for timeout in timeouts)
-        assert lifecycle.state.value == "running"
-        assert lifecycle._snapshot_tier is SnapshotTier.COLD
-        assert pool.committed_bytes == 0
-        assert pool.expansion_reserved_bytes == 0
-        assert len(expanded) == 1
-        assert lifecycle.timings[-1]["storage_observations"]["warm_expansion_fallback"]["tier"] == "cold"
-    pool.abort(other)
-    lifecycle.close()
-    assert pool.accounted_bytes == 0
-    assert len(compressed) == 1  # No recompression immediately before COLD restore.
-
-
-def test_compressed_spill_retry_keeps_original_compressed_charge(
-    tmp_path, monkeypatch,
-) -> None:
-    import clawbox.cube.snapshot as snapshot_module
-    import clawbox.cube.snapshot_compression as compression_module
-
-    _Sandbox.items = {}
-    client = CubeSandboxClient(sandbox_class=_Sandbox)
-    pool = WarmSnapshotPool(1200)
-    lifecycle = CubeSandboxLifecycle(
-        client, template="tpl", node_name="node-a", ownership=_owner(),
-        warm_snapshot_root=str(tmp_path / "warm"),
-        cold_snapshot_root=str(tmp_path / "cold"),
-        snapshot_pool=pool, snapshot_reservation_bytes=1024,
-        snapshot_mechanism="full-copy", snapshot_compression="zstd-page",
-        snapshot_compression_binary="/bin/true",
-    )
-    monkeypatch.setattr(
-        compression_module, "compress_snapshot",
-        lambda _path, **_kwargs: {
-            "baseline_allocated_bytes": 900,
-            "compressed_allocated_bytes": 20,
-            "raw_native_allocated_bytes": 1024,
-            "compressed_container_allocated_bytes": 16,
-            "compression_manifest_allocated_bytes": 4,
-        },
-    )
-    decompress_calls = 0
-
-    def decompress(_path, *, binary):
-        nonlocal decompress_calls
-        decompress_calls += 1
-        pytest.fail("spill must not expand on WARM")
-
-    monkeypatch.setattr(compression_module, "decompress_snapshot", decompress)
-    monkeypatch.setattr(
-        snapshot_module, "read_snapshot_metadata",
-        lambda *_args, **_kwargs: {"allocated_bytes": 1024},
-    )
-    original_relocate = client.relocate_snapshot
-    relocate_calls = 0
-
-    def fail_relocate_once(*args, **kwargs):
-        nonlocal relocate_calls
-        relocate_calls += 1
-        if relocate_calls == 1:
-            raise RuntimeError("relocation response lost")
-        return original_relocate(*args, **kwargs)
-
-    client.relocate_snapshot = fail_relocate_once
-    lifecycle.start()
-    lifecycle.checkpoint_and_evict(tier=SnapshotTier.WARM)
-    with pytest.raises(RuntimeError, match="relocation response lost"):
-        pool.spill_for_admission(pool.capacity_bytes)
-
-    manifest = pool.manifest(lifecycle._snapshot_key)
-    assert not manifest.expanded
-    assert manifest.allocated_bytes == 144
-    assert manifest.expansion_allocated_bytes == 900
-    assert pool.expansion_reserved_bytes == 0
-    assert lifecycle.state.value == "swapped"
-
-    spilled = pool.spill_for_admission(pool.capacity_bytes)
-    assert len(spilled) == 1
-    assert decompress_calls == 0
-    assert relocate_calls == 2
-    assert lifecycle.tier is SnapshotTier.COLD
-    assert pool.committed_bytes == 0
-    lifecycle.close()
-
-
+@pytest.mark.usefixtures("accounted_increment")
 def test_warm_overflow_spills_authoritative_lru_to_cold() -> None:
     _Sandbox.items = {}
     client = CubeSandboxClient(sandbox_class=_Sandbox)
@@ -2536,7 +2078,6 @@ def test_warm_overflow_spills_authoritative_lru_to_cold() -> None:
             client, template="tpl", node_name="node-a", ownership=owner,
             warm_snapshot_root="/warm", cold_snapshot_root="/cold",
             snapshot_pool=pool, snapshot_reservation_bytes=1024,
-            snapshot_mechanism="full-copy",
         )
         for owner in owners
     ]
@@ -2550,40 +2091,8 @@ def test_warm_overflow_spills_authoritative_lru_to_cold() -> None:
     assert spill["tier_from"] == "warm" and spill["tier_to"] == "cold"
 
 
-def test_cold_ready_callback_runs_after_lifecycle_lock_is_released() -> None:
-    _Sandbox.items = {}
-    client = CubeSandboxClient(sandbox_class=_Sandbox)
-    pool = WarmSnapshotPool(1024, clock=lambda: 1.0)
-    lifecycles = [
-        CubeSandboxLifecycle(
-            client, template="tpl", node_name="node-a",
-            ownership=Ownership(
-                "run", "attempt", "task", "experiment", f"session-{index}", "policy",
-            ),
-            warm_snapshot_root="/warm", cold_snapshot_root="/cold",
-            snapshot_pool=pool, snapshot_reservation_bytes=1024,
-            snapshot_mechanism="full-copy",
-        )
-        for index in (1, 2)
-    ]
-    observed = []
-
-    def cold_ready(generation):
-        acquired = lifecycles[0]._lock.acquire(blocking=False)
-        observed.append((generation, acquired))
-        if acquired:
-            lifecycles[0]._lock.release()
-
-    lifecycles[0].set_snapshot_cold_ready(cold_ready)
-    for lifecycle in lifecycles:
-        lifecycle.start()
-        lifecycle.checkpoint_and_evict(tier=SnapshotTier.WARM)
-    assert observed == [(1, True)]
-    for lifecycle in lifecycles:
-        lifecycle.close()
-
-
 @pytest.mark.parametrize("operation", ["restore", "close"])
+@pytest.mark.usefixtures("accounted_increment")
 def test_lifecycle_consumption_waits_for_selected_spill(operation: str) -> None:
     _Sandbox.items = {}
     client = CubeSandboxClient(sandbox_class=_Sandbox)
@@ -2592,7 +2101,6 @@ def test_lifecycle_consumption_waits_for_selected_spill(operation: str) -> None:
         client, template="tpl", node_name="node-a", ownership=_owner(),
         warm_snapshot_root="/warm", cold_snapshot_root="/cold",
         snapshot_pool=pool, snapshot_reservation_bytes=1024,
-        snapshot_mechanism="full-copy",
     )
     lifecycle.start()
     lifecycle.checkpoint_and_evict(tier=SnapshotTier.WARM)
@@ -2744,7 +2252,8 @@ def test_openclaw_snapshot_pauses_runtime_and_restores_it_before_model_response(
     from clawbox.experiments.memory import SandboxRSSSampler
     proc_root = tmp_path / "proc"
     proc_root.mkdir()
-    monkeypatch.setattr(worker_module, "SandboxRSSSampler",
+    from clawbox.experiments import tool_admission
+    monkeypatch.setattr(tool_admission, "SandboxRSSSampler",
                         lambda sandbox_id, **kw: SandboxRSSSampler(sandbox_id, proc_root=proc_root, **kw))
     # Emulate only cgroup I/O; exercise the real demand ledger and independent
     # OFF runtime controller through the complete worker lifecycle.
@@ -2777,7 +2286,7 @@ def test_openclaw_snapshot_pauses_runtime_and_restores_it_before_model_response(
     monkeypatch.setattr(worker_module, 'PriorityDomain', FakePriorityDomain)
     def unexpected_process_scan(*args):
         raise AssertionError('Tool admission rescanned /proc despite a verified VM leaf')
-    monkeypatch.setattr(worker_module, 'locate_cgroup', unexpected_process_scan)
+    monkeypatch.setattr(tool_admission, 'locate_cgroup', unexpected_process_scan)
     trace = tmp_path / "openclaw-snapshot.jsonl"
     write_spans(trace, llm_spans(
         [{"role": "user", "content": "hello"}],
@@ -3147,7 +2656,7 @@ def test_lifecycle_records_create_stage_breakdown() -> None:
     assert all(value >= 0 for value in stages.values())
 
 
-def test_lifecycle_records_host_physical_memory_reclamation() -> None:
+def test_lifecycle_records_host_physical_memory_reclamation(tmp_path) -> None:
     _Sandbox.items = {}
     samples = iter([
         {"metric": "host_meminfo_memavailable", "host_used_bytes": 100},
@@ -3159,7 +2668,7 @@ def test_lifecycle_records_host_physical_memory_reclamation() -> None:
         CubeSandboxClient(sandbox_class=_Sandbox), template="tpl",
         node_name="node-a", ownership=_owner(),
         physical_observation=lambda: next(samples),
-        snapshot_mechanism="full-copy",
+        cold_snapshot_root=str(tmp_path),
     )
     lifecycle.start()
     lifecycle.checkpoint_and_evict()
@@ -3333,6 +2842,7 @@ def test_cleanup_rejects_non_positive_worker_count() -> None:
 
 
 @pytest.mark.parametrize("capacity,borrowed,expected", [(1536, 0, False), (2048, 1024, False), (2048, 0, True)])
+@pytest.mark.usefixtures("accounted_increment")
 def test_idle_pair_reserves_both_snapshots_before_either_pause(tmp_path, capacity, borrowed, expected):
     from clawbox.experiments.policy import PolicyCoordinator
     from clawbox.experiments.spec import PolicySpec
@@ -3342,7 +2852,7 @@ def test_idle_pair_reserves_both_snapshots_before_either_pause(tmp_path, capacit
     if borrowed:
         pool.reserve_borrow("borrower", borrowed)
     vms = [CubeSandboxLifecycle(client, template="tpl", node_name="node-a", ownership=_owner(),
-            role=role, snapshot_mechanism="full-copy", snapshot_storage="warm-only",
+            role=role, snapshot_storage="warm-only",
             warm_snapshot_root=str(tmp_path), snapshot_pool=pool, snapshot_reservation_bytes=1024)
            for role in ("tool", "runtime")]
     for vm in vms:
@@ -3370,6 +2880,7 @@ def test_idle_pair_reserves_both_snapshots_before_either_pause(tmp_path, capacit
     assert pool.reserved_bytes == pool.committed_bytes == 0
 
 
+@pytest.mark.usefixtures("accounted_increment")
 def test_next_use_pair_warm_rejection_falls_back_together_to_cold(tmp_path):
     """A second WARM rejection must not leave a half-WARM paused pair."""
     from clawbox.experiments.policy import PolicyCoordinator
@@ -3381,7 +2892,7 @@ def test_next_use_pair_warm_rejection_falls_back_together_to_cold(tmp_path):
     vms = [
         CubeSandboxLifecycle(
             client, template="tpl", node_name="node-a", ownership=_owner(),
-            role=role, snapshot_mechanism="full-copy",
+            role=role,
             snapshot_storage="tiered",
             warm_snapshot_root=str(tmp_path / "warm"),
             cold_snapshot_root=str(tmp_path / "cold"),
@@ -3451,22 +2962,17 @@ def test_public_snapshot_qualification_uses_managed_backend(tmp_path, monkeypatc
     assert calls == [(spec, tmp_path/'probe', None)]
 
 
-def _cold_next_use_lifecycle(tmp_path, monkeypatch, *, capacity=100, compressed=False):
-    import clawbox.cube.snapshot as snapshot_module
+def _cold_next_use_lifecycle(tmp_path):
     from clawbox.cube.lifecycle import SandboxState
 
     client = CubeSandboxClient(sandbox_class=_Sandbox)
-    pool = WarmSnapshotPool(capacity, next_use_aware=True)
+    pool = WarmSnapshotPool(100, next_use_aware=True)
     lifecycle = CubeSandboxLifecycle(
         client, template="tpl", node_name="node-a", ownership=_owner(),
         warm_snapshot_root=str(tmp_path / "warm"),
         cold_snapshot_root=str(tmp_path / "cold"),
         snapshot_pool=pool, snapshot_reservation_bytes=80,
-        snapshot_mechanism="full-copy",
-        snapshot_compression="zstd-page" if compressed else "none",
-        snapshot_compression_binary="/bin/true",
         next_use_residency=True,
-        restore_promotion="if_fit",
     )
     key = SnapshotKey(lifecycle.ownership.session_id, lifecycle.role, 1)
     lifecycle.sandbox_id = "sandbox-promote"
@@ -3480,252 +2986,17 @@ def _cold_next_use_lifecycle(tmp_path, monkeypatch, *, capacity=100, compressed=
         tmp_path / "cold" / "sandbox-promote" / "tool-g1.mem"
     )
     lifecycle.set_snapshot_next_use(120, revision=1)
-    monkeypatch.setattr(snapshot_module, "read_snapshot_metadata", lambda *_a, **_k: {
-        "logical_bytes": 60,
-        "allocated_bytes": 60,
-        "transferred_bytes": 60,
-    })
     return lifecycle, client, pool, key
 
 
-def test_next_use_can_restore_cold_without_relocation(tmp_path, monkeypatch):
-    lifecycle, client, pool, key = _cold_next_use_lifecycle(tmp_path, monkeypatch)
-    lifecycle.restore_promotion = "off"
+def test_next_use_can_restore_cold_without_relocation(tmp_path):
+    lifecycle, client, pool, key = _cold_next_use_lifecycle(tmp_path)
     client.relocate_snapshot = lambda *a, **kw: pytest.fail("promotion is disabled")
     client.connect_sandbox = lambda *a, **kw: SimpleNamespace(state="running")
     lifecycle.restore()
     assert lifecycle._snapshot_tier is SnapshotTier.COLD
     with pytest.raises(KeyError):
         pool.manifest(key)
-
-
-def test_promotion_does_not_require_next_use_ranking(tmp_path, monkeypatch):
-    lifecycle, client, pool, key = _cold_next_use_lifecycle(tmp_path, monkeypatch)
-    lifecycle.next_use_residency = False
-    calls = []
-    client.relocate_snapshot = lambda *a, **kw: (calls.append(kw) or {
-        "tier": kw["tier"], "generation": kw["generation"],
-        "memory_snapshot_path": kw["memory_snapshot_path"]})
-    lifecycle._promote_cold_snapshot_if_fit()
-    assert len(calls) == 1
-    assert lifecycle._snapshot_tier is SnapshotTier.WARM
-
-
-def test_next_use_cold_restore_promotes_whole_snapshot_before_connect(tmp_path, monkeypatch):
-    lifecycle, client, pool, key = _cold_next_use_lifecycle(tmp_path, monkeypatch)
-    calls = []
-
-    def relocate(_sandbox, **kwargs):
-        calls.append(("relocate", kwargs["tier"], kwargs["memory_snapshot_path"]))
-        return {
-            "tier": kwargs["tier"], "generation": kwargs["generation"],
-            "memory_snapshot_path": kwargs["memory_snapshot_path"],
-        }
-
-    def connect(sandbox_id, **_kwargs):
-        calls.append(("connect", sandbox_id))
-        return SimpleNamespace(state="running")
-
-    client.relocate_snapshot = relocate
-    client.connect_sandbox = connect
-    lifecycle.restore()
-
-    assert [item[0] for item in calls] == ["relocate", "connect"]
-    manifest = pool.manifest(key)
-    assert manifest.tier is SnapshotTier.WARM
-    assert manifest.retained_by_vm
-    assert manifest.path.startswith(str(tmp_path / "warm"))
-    assert lifecycle._snapshot_tier is SnapshotTier.WARM
-    promotion = next(t for t in lifecycle.timings if t["operation"] == "promote")
-    assert promotion["status"] == "ok"
-    assert promotion["tier_from"] == "cold" and promotion["tier_to"] == "warm"
-
-
-def test_next_use_cold_restore_does_not_spill_to_make_promotion_space(tmp_path, monkeypatch):
-    lifecycle, client, pool, _key = _cold_next_use_lifecycle(tmp_path, monkeypatch)
-    other = SnapshotKey("other", "tool", 1)
-    pool.reserve(other, 50)
-    pool.commit(
-        other, path="/warm/other", logical_bytes=50,
-        allocated_bytes=50, transferred_bytes=50,
-    )
-    calls = []
-    client.relocate_snapshot = lambda *_a, **_k: calls.append("relocate")
-    client.connect_sandbox = lambda sandbox_id, **_k: (
-        calls.append("connect") or SimpleNamespace(state="running")
-    )
-
-    lifecycle.restore()
-
-    assert calls == ["connect"]
-    assert pool.manifest(other).path == "/warm/other"
-    promotion = next(t for t in lifecycle.timings if t["operation"] == "promote")
-    assert promotion["status"] == "skipped"
-    assert promotion["snapshot_metrics"]["reason"] == "insufficient_free_warm_capacity"
-
-
-def test_next_use_promotion_failure_aborts_capacity_reservation(tmp_path, monkeypatch):
-    lifecycle, client, pool, _key = _cold_next_use_lifecycle(tmp_path, monkeypatch)
-    client.relocate_snapshot = lambda *_a, **_k: (_ for _ in ()).throw(
-        RuntimeError("relocation failed")
-    )
-    with pytest.raises(RuntimeError, match="relocation failed"):
-        lifecycle.restore()
-    assert pool.reserved_bytes == 0
-    assert lifecycle.state.value == "swapped"
-    assert next(t for t in lifecycle.timings if t["operation"] == "promote")["status"] == "error"
-
-
-def test_next_use_compressed_cold_snapshot_expands_before_promotion(tmp_path, monkeypatch):
-    import clawbox.cube.snapshot_compression as compression_module
-    import clawbox.cube.snapshot as snapshot_module
-    lifecycle, client, pool, key = _cold_next_use_lifecycle(
-        tmp_path, monkeypatch, capacity=130, compressed=True,
-    )
-    calls = []
-    monkeypatch.setattr(
-        snapshot_module, "read_snapshot_metadata",
-        lambda *_a, **_k: ({
-            "logical_bytes": 120,
-            "allocated_bytes": 40,
-            "raw_allocated_bytes": 120,
-            "transferred_bytes": 120,
-            "compression": {"baseline_allocated_bytes": 120},
-        } if "decompress" not in calls else {
-            "logical_bytes": 120,
-            "allocated_bytes": 120,
-            "transferred_bytes": 120,
-        }),
-    )
-    monkeypatch.setattr(
-        compression_module, "decompress_snapshot",
-        lambda *_a, **_k: calls.append("decompress") or {"wall_seconds": .1},
-    )
-
-    def relocate(_sandbox, **kwargs):
-        calls.append("relocate")
-        return {
-            "tier": kwargs["tier"], "generation": kwargs["generation"],
-            "memory_snapshot_path": kwargs["memory_snapshot_path"],
-        }
-
-    client.relocate_snapshot = relocate
-    client.connect_sandbox = lambda *_a, **_k: (
-        calls.append("connect") or SimpleNamespace(state="running")
-    )
-    lifecycle.restore()
-    assert calls[:3] == ["decompress", "relocate", "connect"]
-    assert pool.manifest(key).expanded
-    promotion = next(t for t in lifecycle.timings if t["operation"] == "promote")
-    assert promotion["snapshot_metrics"]["reservation_bytes"] == 120
-
-
-def test_next_use_compressed_promotion_reserves_reused_parent_expansion(
-    tmp_path, monkeypatch,
-):
-    import clawbox.cube.snapshot_compression as compression_module
-    import clawbox.cube.snapshot as snapshot_module
-
-    lifecycle, client, pool, key = _cold_next_use_lifecycle(
-        tmp_path, monkeypatch, capacity=230, compressed=True,
-    )
-    calls = []
-    monkeypatch.setattr(
-        snapshot_module, "read_snapshot_metadata",
-        lambda *_a, **_k: ({
-            "logical_bytes": 220,
-            "allocated_bytes": 40,
-            "raw_allocated_bytes": 120,
-            "transferred_bytes": 120,
-            "compression": {
-                "baseline_allocated_bytes": 120,
-                "compressed_allocated_bytes": 40,
-                "decompression_allocated_bytes": 220,
-            },
-        } if "decompress" not in calls else {
-            "logical_bytes": 220,
-            "allocated_bytes": 220,
-            "transferred_bytes": 120,
-        }),
-    )
-    monkeypatch.setattr(
-        compression_module, "decompress_snapshot",
-        lambda *_a, **_k: calls.append("decompress") or {"wall_seconds": .1},
-    )
-    client.relocate_snapshot = lambda _sandbox, **kwargs: (
-        calls.append("relocate") or {
-            "tier": kwargs["tier"],
-            "generation": kwargs["generation"],
-            "memory_snapshot_path": kwargs["memory_snapshot_path"],
-        }
-    )
-    client.connect_sandbox = lambda *_a, **_k: (
-        calls.append("connect") or SimpleNamespace(state="running")
-    )
-
-    lifecycle.restore()
-
-    assert calls == ["decompress", "relocate", "connect"]
-    assert pool.manifest(key).allocated_bytes == 220
-    promotion = next(t for t in lifecycle.timings if t["operation"] == "promote")
-    assert promotion["snapshot_metrics"]["reservation_bytes"] == 220
-
-
-def test_next_use_compressed_promotion_reserves_sparse_owned_materialization(
-    tmp_path, monkeypatch,
-):
-    import clawbox.cube.snapshot_compression as compression_module
-    import clawbox.cube.snapshot as snapshot_module
-
-    decompressed = 747_794_432
-    owned_logical = 1_812_430_848
-    lifecycle, client, pool, key = _cold_next_use_lifecycle(
-        tmp_path, monkeypatch, capacity=1_900_000_000, compressed=True,
-    )
-    calls = []
-    monkeypatch.setattr(
-        snapshot_module, "read_snapshot_metadata",
-        lambda *_a, **_k: ({
-            "logical_bytes": 2_500_000_000,
-            "allocated_bytes": 200_000_000,
-            "raw_allocated_bytes": 500_000_000,
-            "owned_logical_bytes": owned_logical,
-            "owned_allocated_bytes": decompressed,
-            "transferred_bytes": 200_000_000,
-            "compression": {
-                "baseline_allocated_bytes": 500_000_000,
-                "compressed_allocated_bytes": 200_000_000,
-                "decompression_allocated_bytes": decompressed,
-            },
-        } if "decompress" not in calls else {
-            "logical_bytes": 2_500_000_000,
-            "allocated_bytes": owned_logical,
-            "owned_logical_bytes": owned_logical,
-            "owned_allocated_bytes": owned_logical,
-            "transferred_bytes": owned_logical,
-        }),
-    )
-    monkeypatch.setattr(
-        compression_module, "decompress_snapshot",
-        lambda *_a, **_k: calls.append("decompress") or {"wall_seconds": .1},
-    )
-    client.relocate_snapshot = lambda _sandbox, **kwargs: (
-        calls.append("relocate") or {
-            "tier": kwargs["tier"],
-            "generation": kwargs["generation"],
-            "memory_snapshot_path": kwargs["memory_snapshot_path"],
-        }
-    )
-    client.connect_sandbox = lambda *_a, **_k: (
-        calls.append("connect") or SimpleNamespace(state="running")
-    )
-
-    lifecycle.restore()
-
-    assert calls == ["decompress", "relocate", "connect"]
-    assert pool.manifest(key).allocated_bytes == owned_logical
-    promotion = next(t for t in lifecycle.timings if t["operation"] == "promote")
-    assert promotion["snapshot_metrics"]["reservation_bytes"] == owned_logical
 
 
 def test_owned_materialization_headroom_is_summed_per_overlapping_layer():

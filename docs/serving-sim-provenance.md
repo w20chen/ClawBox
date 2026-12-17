@@ -8,11 +8,14 @@ setup and experiments do not clone or import `agent-sched-bench-gpu`.
 - Imported source snapshot: `9303d0acfab68138b6716e6e8fdb4a524b57b4d7`
 - Imported scope: all 124 tracked files in the original `serving_sim/` tree
 - Current bundled Git tree (`git rev-parse HEAD:serving_sim`) after local changes:
-  `1d67c50c346d38f632033e6f06aa081218505d5c`. Receipts identify this tree separately
+  `e38039ea618727b65e180aaf2fc05aa357b6f420`. Receipts identify this tree separately
   from the upstream base. The joined service and its load client omit final-turn
   hints. The scheduler protocol rejects those hints. The Dynamo router and
   ThunderAgent shim release retained programs on client termination. Rebuild
   the shim before using ThunderAgent.
+- ClawBox adds an optional per-worker DRAM partition and CPU-triggered hybrid
+  page transfers in `policies/return_cache.py`. This uses native vLLM block
+  allocation and simulated FIFO links. Existing matching shims can be reused.
 - License file: none was present in the source snapshot; ClawBox does not assign a license to those files
 
 The snapshot contains these ClawBox development commits after the original base:

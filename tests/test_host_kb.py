@@ -10,7 +10,7 @@ from tool_resource.runtime_kb import CompletedCall, ClauseObservation, RuntimeTo
 from tool_time.lattice_kb import LatticeTimeKB
 
 
-def setup_manager(tmp_path):
+def setup_manager(tmp_path, *, mpam_prediction=False):
     call = CompletedCall('repo', 'exec', 'sleep 1', 1., 2.)
     row = ClauseObservation('repo', 'sleep', ('sleep', '1'), 1., 2., latency_ms=1000.)
     seed = tmp_path / 'seed'
@@ -19,7 +19,7 @@ def setup_manager(tmp_path):
         'clause-lattice-time-kb.json': LatticeTimeKB.fit([row]).to_json_obj()}, provenance={})
     def make():
         return HostKnowledgeManager(seed, tmp_path / 'kb', run_id='run', attempt_id='attempt', arm_id='arm',
-            clawtune_revision='test', metadata=lambda repo, models, command, digest: {'models': models})
+            clawtune_revision='test', mpam_prediction=mpam_prediction, metadata=lambda repo, models, command, digest: {'models': models})
     return make
 
 
@@ -46,6 +46,42 @@ def test_llc_duration_uses_selected_canonical_host_prediction_receipt(tmp_path, 
     assert duration['duration_prediction_model'] == source
     assert duration['duration_prediction_backend'] == target['backend']
     assert duration['predicted_duration_seconds'] == target['p50'] / 1000
+
+
+def test_mpam_claim_uses_only_existing_toolkb_receipt(tmp_path, clawtune_shell_parser, monkeypatch):
+    manager = setup_manager(tmp_path, mpam_prediction=True)()
+    manager.reserve('a', 'repo')
+    queries = []
+    for i in range(2):
+        # Exercise the pinned native ToolKB on completed, quality-gated history.
+        observation = CompletedCall('repo', 'exec', 'sleep 1', i*10., i*10.+1.,
+                                    pmu_eligible=True, pmu_llc_miss_rate=.7,
+                                    pmu_llc_read_accesses_per_cpu_second=10e6,
+                                    pmu_llc_read_misses_per_cpu_second=7e6)
+        scope = manager.scopes['a']
+        scope.view = scope.view.successor(observation, ())
+    native = RuntimeToolResourceKB.predict_pmu_samples
+
+    def samples(self, query):
+        queries.append(query.command)
+        return native(self, query)
+
+    monkeypatch.setattr(RuntimeToolResourceKB, 'predict_pmu_samples', samples)
+    request = prediction_payload()
+    result = manager.predict('a', request)
+    assert 'mpam_pmu' not in result['admission_prediction']
+    claim = dict(execution_id='e', prediction_receipt=result['prediction_receipt'],
+                 command=request['command'], command_sha256=request['command_sha256'])
+    original = result['prediction']['tool']['pmu']['targets']
+    pmu = manager.claim('a', claim)['mpam_pmu']
+    assert pmu == {name: original[name] for name in (
+        'llc_miss_rate', 'llc_read_misses_per_cpu_second', 'llc_read_accesses_per_cpu_second')}
+    from clawbox.experiments.mpam_predictive import predicted_profile
+    profile, reason = predicted_profile(pmu, 2)
+    assert reason is None and profile['context'] == ['repo', 'exact_command']
+    assert profile['misses_per_cpu_second'] == 7e6 and profile['hits_per_cpu_second'] == 3e6
+    assert manager.claim('a', claim)['mpam_pmu'] == pmu
+    assert queries == [request['command']]
 
 
 def test_durable_learning_lost_ack_and_isolation(tmp_path):

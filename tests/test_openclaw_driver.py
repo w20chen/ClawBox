@@ -50,7 +50,7 @@ from clawbox.experiments.openclaw_driver import (
     split_native_ssh_target,
     compact_policy_control_records,
 )
-from clawbox.replay.lifecycle import CommandResult
+from clawbox.common.execution import CommandResult
 from clawbox.experiments.runtime_model_relay import RUNTIME_MODEL_RELAY_SCRIPT
 
 
@@ -648,10 +648,9 @@ def test_openclaw_full_audit_or_failure_retains_runtime_logs(
 
 
 @pytest.mark.parametrize("timeout_seconds", [60, 21600, None])
-@pytest.mark.parametrize("placement_timeout", [None, 86400])
 @pytest.mark.parametrize("native_stat", [False, True, 'notification'])
 def test_openclaw_runner_detaches_agent_when_runtime_can_pause(
-    monkeypatch, tmp_path: Path, timeout_seconds, placement_timeout, native_stat,
+    monkeypatch, tmp_path: Path, timeout_seconds, native_stat,
 ) -> None:
     commands: list[str] = []
     probes = []
@@ -681,8 +680,7 @@ def test_openclaw_runner_detaches_agent_when_runtime_can_pause(
     monkeypatch.setenv("OPENCLAW_API_KEY", "secret")
     result = run_openclaw(
         prompt="Create /workspace/result.txt", session_id="session-a",
-        configuration={"base_url": "http://model.test/v1", "model": "test-model",
-                       "tool_placement_control_timeout_seconds": placement_timeout},
+        configuration={"base_url": "http://model.test/v1", "model": "test-model"},
         ssh=NativeSSHConfig(
             target="executor@192.0.2.20:2222",
             identity_private_key="PRIVATE KEY\n",
@@ -701,7 +699,7 @@ def test_openclaw_runner_detaches_agent_when_runtime_can_pause(
     launch = next(command for command in commands if "nohup /bin/sh" in command)
     assert "agent.exit" in launch
     assert "agent.pid" in launch
-    admission_timeout = placement_timeout or max(3600, (timeout_seconds or 0) + 60)
+    admission_timeout = max(3600, (timeout_seconds or 0) + 60)
     assert f"CLAWBOX_POLICY_ADMISSION_TIMEOUT_SECONDS={admission_timeout} " in launch
     assert "CLAWBOX_TOOL_TIMEOUT_SECONDS=300 " in launch
     assert "--import=/state/openclaw/session-a/bin/openclaw-auth.mjs" in launch

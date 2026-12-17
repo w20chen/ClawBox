@@ -1,17 +1,15 @@
 # Deprecated LLC/MPAM variants
 
 As of 2026-12-17, only C0 (default), original C2, original B and MPAM
-feedback-v1 are retained project choices. All other LLC/MPAM policy variants
-are **deprecated**: class-duration/nested and short-isolated allocation,
+clawtune-predictive-v1 are retained project choices. All other LLC/MPAM policy variants
+are **deprecated**: feedback-v1, class-duration/nested and short-isolated allocation,
 pressure-duration, interference-v1, P1/exact-command mappings, MPAM24equal,
 H70/T12, B75/B87.5, cross-LLC B/spillover, early background limits and B+MPAM
 hybrids, and B locality v1. Fixed SQLGlot/Dask 12-way assignments are deprecated calibration
 inputs, not selectable final policies.
 
-Deprecated means historical reproduction only, not a maintained or recommended
-new-experiment preset. Existing shared implementation and low-level fields
-remain available to read old configurations; no compatibility layer is added.
-Do not infer that their presence makes them supported strategy selections.
+Removed algorithms and fields require the original experiment revision for
+reproduction. The current CLI rejects their configuration fields.
 Frozen input bytes, results and original selection labels remain evidence of
 their original date. This status record supersedes those historical labels.
 

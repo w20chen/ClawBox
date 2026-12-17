@@ -123,18 +123,23 @@ def test_joint_kv_settings_reach_managed_service(tmp_path, scheduler):
     config = configuration()
     config['serving_sim_launch'].update(
         scheduling_policy=scheduler, collaboration_policy='joint-kv',
+        return_cache={'budget_mib': 2048, 'trigger': 'demand'},
         collaboration_forecast_horizon_seconds=40., collaboration_event_grace_seconds=7.,
         collaboration_late_grace_seconds=3.,
     )
     service = ServingSimProcess(config, tmp_path)
     command = service._command(service.layouts[0])
     assert command[command.index('--collaboration-policy') + 1] == 'joint-kv'
+    assert json.loads(command[command.index('--return-cache') + 1]) == dict(
+        budget_mib=2048, trigger='demand', min_tokens=16384, protect_after_seconds=5.,
+        prefetch_after_seconds=30., ttl_seconds=120.)
     for key, value in [('forecast-horizon', 40.), ('event-grace', 7.), ('late-grace', 3.)]:
         assert float(command[command.index(f'--collaboration-{key}-seconds') + 1]) == value
     assert '--collaboration-short-output-tokens' not in command
 
 
 @pytest.mark.parametrize('invalid', [
+    {'return_cache': {}},
     {'collaboration_policy': 'joint-kv'},  # native
     {'collaboration_policy': 'joint'},
     {'collaboration_short_output_tokens': 128},

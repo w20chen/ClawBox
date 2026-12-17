@@ -1,0 +1,381 @@
+"""Runtime recovery, GPU-triggered pair prewarm and model response delivery."""
+from __future__ import annotations
+
+from contextlib import ExitStack
+from dataclasses import dataclass, field
+from threading import Event, Lock
+import time
+from typing import Any, Callable
+
+from .admission import cancellable_admission
+from .control_timing import timed_lock, trace_scope
+from .measurements import _record_time_span
+from .policy import PolicyEventExecutor
+from .scheduler_signals import SchedulerSignals
+from .session_binding import SessionBinding, SessionResources, tool_lifecycle_lock
+from .spec import EvictionPolicy, ReclamationPolicy
+
+
+@dataclass(slots=True, eq=False)
+class ModelWait:
+    """One session's model callbacks. Keep the Tool gate separate from Runtime delivery."""
+
+    session_id: str
+    session: SessionResources
+    runtime_lifecycle: Any
+    lifecycle: Any
+    runtime_snapshot_enabled: bool
+    session_binding: SessionBinding | None
+    events: Any
+    policy_events: PolicyEventExecutor
+    signals: SchedulerSignals
+    timeline: dict[str, Any]
+    wait_lock: Lock
+    tool_prewarm_gate: Lock
+    prewarm_stopping: Event
+    arm_cancel: Event | None
+    progress_event: Callable
+    restore: Callable
+    reconnect_relay: Callable
+    observe_openclaw_agent_pid: Callable
+    prepare_restored_tool: Callable
+    wait_states: dict[str, dict[str, Any]] = field(default_factory=dict)
+    agent_pid_before_pause: int | None = None
+    generated_model_requests: set[str] = field(default_factory=set)
+    generated_model_requests_lock: Lock = field(default_factory=Lock)
+    _consumes_gpu_signals: bool = field(init=False)
+
+    def __post_init__(self) -> None:
+        # Peer migration changes the memory domain. The arm's policy is frozen.
+        self._consumes_gpu_signals = self.session.arm.policy.consumes_gpu_signals
+
+    def pause_for_model_wait(self, event: dict[str, Any]) -> None:
+        if self.arm_cancel is not None and self.arm_cancel.is_set():
+            return
+        try:
+            # Recheck live pressure; the queued event may be stale.
+            # Candidate selection/claim shares the Tool admission lock.
+            if self.session.coordinator.blocked_demand_pressure():
+                self.session.coordinator.relieve_pressure(context='idle_reclaim')
+        except Exception as exc:
+            self.events.write({"event": "policy_event_failed", "session_id": self.session_id,
+                          "operation": "pause", "error": str(exc),
+                          "error_type": type(exc).__name__})
+            raise
+
+    def restore_runtime_locked(
+        self, event: dict[str, Any], *, phase: str, speculative: bool = False,
+    ) -> None:
+        """Restore Runtime while the caller holds ``self.wait_lock``."""
+        if not self.runtime_snapshot_enabled:
+            return
+        if self.runtime_lifecycle.resident:
+            return
+        started = time.time()
+        resume_started_monotonic = time.monotonic()
+        runtime_forecast = self.session.coordinator.runtime_restore_forecast(self.session_id)
+        if runtime_forecast is not None:
+            eta = runtime_forecast['remaining_s']
+            self.events.write({'event': 'runtime_restore_forecast', 'session_id': self.session_id,
+                          'request_id': event.get('request_id'),
+                          'turn_id': max(1, self.signals.turn), **runtime_forecast})
+            self.signals.publish(
+                'runtime.restore_eta', turn_id=max(1, self.signals.turn),
+                remaining_s=eta, valid_for_s=max(1., eta),
+            )
+        agent_pid_before = self.agent_pid_before_pause
+        self.restore(
+            self.session.arm, self.session_id, self.runtime_lifecycle, self.session.coordinator, self.events,
+            role="runtime", speculative=speculative,
+        )
+        ready_started_monotonic = time.monotonic()
+        relay_started = time.time()
+        relay_result = self.reconnect_relay()
+        if relay_result.exit_code:
+            raise RuntimeError(
+                "Runtime model relay checkpoint notification failed: "
+                f"{relay_result.stderr[-1000:]}"
+            )
+        relay_finished = time.time()
+        _record_time_span(
+            self.timeline, "model.relay_reconnect",
+            relay_started, relay_finished,
+            role="runtime", operation="model_relay_reconnect",
+            execution_id=str(event.get("request_id") or ""),
+        )
+        self.events.write({
+            "event": "model_relay_reconnected",
+            "session_id": self.session_id,
+            "request_id": event.get("request_id"),
+            "service_seconds": max(0.0, relay_finished - relay_started),
+        })
+        agent_pid_after = self.observe_openclaw_agent_pid(
+            f"after_runtime_restore_{phase}"
+        )
+        if agent_pid_before is not None and agent_pid_before != agent_pid_after:
+            raise RuntimeError(
+                "OpenClaw agent PID changed across Runtime pause/restore: "
+                f"{agent_pid_before} -> {agent_pid_after}"
+            )
+        finished = time.time()
+        # Runtime restore can commit a peer migration. Charge readiness to the new owner.
+        self.session.coordinator.observe_restore_ready(
+            self.session_id, 'runtime', time.monotonic() - ready_started_monotonic,
+        )
+        self.signals.publish('runtime.ready', turn_id=max(1, self.signals.turn))
+        if self.session_binding is not None:
+            self.events.write(self.session_binding.event('session_runtime_resume_ready',
+                role='runtime', request_id=event.get('request_id'),
+                service_seconds=time.monotonic()-resume_started_monotonic,
+                agent_pid=agent_pid_after))
+        self.wait_states.setdefault(str(event["request_id"]), {}).update({
+            "runtime_restore_started_at": started,
+            "runtime_restore_completed_at": finished,
+            "runtime_restore_request_id": event.get("request_id"),
+            "runtime_agent_pid_after_restore": agent_pid_after,
+            "runtime_agent_pid_before_pause": agent_pid_before,
+        })
+
+    def on_model_request_started(self, event: dict[str, Any]) -> None:
+        """Register actual waiting synchronously; enqueue only blocking policy work."""
+        request_id = str(event.get("request_id"))
+        turn_id = int(event.get('replay_index', 0)) + 1
+        self.signals.start_turn(turn_id)
+        self.progress_event('model_start', request_id)
+        with tool_lifecycle_lock(self.tool_prewarm_gate, self.wait_lock), self.generated_model_requests_lock:
+            if request_id in self.generated_model_requests:
+                return
+            self.wait_states.setdefault(request_id, {}).update(request_id=request_id,
+                              request_started_at=event.get("request_started_at"))
+            if self.session.arm.policy.eviction in {EvictionPolicy.WAIT_AWARE_PRESSURE, EvictionPolicy.GPU_AWARE_PRESSURE}:
+                self.session.coordinator.begin_model_wait(self.session_id, request_id)
+        self.events.write({
+            "event": "model_wait_started",
+            "session_id": self.session_id,
+            "request_id": request_id,
+            "request_started_at": event.get("request_started_at"),
+            "oracle_model_wait_seconds": event.get("oracle_model_wait_seconds"),
+            "oracle_model_wait_source": event.get("oracle_model_wait_source"),
+        })
+        if self.session.arm.policy.reclamation is not ReclamationPolicy.RESIDENT:
+            self.policy_events.submit_coalesced(
+                (self.session.coordinator, "memory-pressure"),
+                self.pause_for_model_wait, event,
+            )
+
+    def prewarm_pair_from_gpu(self, event: dict[str, Any]) -> None:
+        if self.prewarm_stopping.is_set() or (self.arm_cancel is not None and self.arm_cancel.is_set()):
+            return
+        request_id = str(event["request_id"])
+        trigger = str(event["event"])
+        operation = f"gpu_{trigger}"
+        arm = self.session.arm
+        timing = arm.policy.snapshot_timing
+        queued_admission = timing is not None and timing.admission_mode == 'queued'
+        if timing is not None and not queued_admission:
+            for vm, memory_mib in ((self.runtime_lifecycle, arm.runtime.memory_mib),
+                                   (self.lifecycle, arm.sandbox.memory_mib)):
+                if vm.resident:
+                    continue
+                amount = arm.resources.lifecycle_reservation_mib(memory_mib, restoring=vm)
+                if self.session.coordinator.restore_queue_observation(self.session_id, amount)['blocked']:
+                    return
+        # Do not hold wait_lock while an already-claimed checkpoint finishes.
+        if not self.session.coordinator.wait_for_gpu_prewarm(self.session_id, request_id):
+            return
+        if self.arm_cancel is not None and self.arm_cancel.is_set():
+            return
+        with self.tool_prewarm_gate, ExitStack() as runtime_phase, cancellable_admission(
+                (lambda: self.prewarm_stopping.is_set()
+                 or (self.arm_cancel is not None and self.arm_cancel.is_set()))
+                if queued_admission else None):
+            runtime_phase.enter_context(self.wait_lock)
+            if self.prewarm_stopping.is_set():
+                return
+            with self.generated_model_requests_lock:
+                if request_id not in self.wait_states or request_id in self.generated_model_requests:
+                    return
+            if not self.session.coordinator.wait_for_gpu_prewarm(self.session_id, request_id, claim=True):
+                return
+            self.events.write({"event": "gpu_pair_prewarm_started", "session_id": self.session_id,
+                          "request_id": request_id, "source": event.get("source"),
+                          "trigger": trigger, "gpu_virtual_time": event.get("t"),
+                          "admission_mode": "queued" if queued_admission else "idle_only"})
+            # Runtime chooses the pair's resume placement first when
+            # peer placement is enabled. Tool then uses that domain.
+            self.restore_runtime_locked(event, phase=operation, speculative=True)
+            if not self.lifecycle.resident:
+                # Keep the Tool gate through bridge readiness. Once the
+                # Runtime relay is reconnected the HTTP producer can
+                # deliver the response independently. Peer moves still
+                # need pair-wide serialization for placement changes.
+                if self.session_binding is None:
+                    runtime_phase.close()
+                    self.events.write({"event": "prewarm_runtime_released",
+                                  "session_id": self.session_id, "request_id": request_id})
+                arm = self.session.arm
+                reservation_mib = arm.resources.lifecycle_reservation_mib(
+                    arm.sandbox.memory_mib, restoring=self.lifecycle,
+                )
+                admission = (None if queued_admission else self.session.coordinator.restore_queue_observation(
+                    self.session_id, reservation_mib,
+                ))
+                if admission is not None and admission["blocked"]:
+                    self.events.write({
+                        "event": "gpu_tool_prewarm_deferred",
+                        "session_id": self.session_id,
+                        "request_id": request_id,
+                        "source": event.get("source"),
+                        "trigger": trigger,
+                        "reason": "restore_admission_blocked",
+                        "runtime_ready": self.runtime_lifecycle.resident,
+                        "tool_ready": False,
+                        "admission": admission,
+                    })
+                    return
+                started = time.time()
+                self.restore(
+                    arm, self.session_id, self.lifecycle, self.session.coordinator, self.events,
+                    role="tool", speculative=True,
+                )
+                self.prepare_restored_tool(request_id=request_id)
+                finished = time.time()
+                if self.session_binding is None:
+                    runtime_phase.enter_context(self.wait_lock)
+                self.wait_states.setdefault(request_id, {}).update(restore_request_id=request_id,
+                                  restore_started_at=started, restore_completed_at=finished)
+                _record_time_span(self.timeline, "model.tool_prewarm", started, finished,
+                                  role="tool", operation=operation,
+                                  execution_id=request_id)
+            self.session.coordinator.complete_gpu_prewarm(self.session_id, request_id)
+            self.events.write({"event": "gpu_pair_prewarm_ready", "session_id": self.session_id,
+                          "request_id": request_id, "source": event.get("source"),
+                          "trigger": trigger, "gpu_virtual_time": event.get("t")})
+
+    def on_model_signal(self, event: dict[str, Any]) -> None:
+        if not self._consumes_gpu_signals or (self.arm_cancel is not None and self.arm_cancel.is_set()):
+            return
+        request_id = str(event["request_id"])
+        decision = self.session.coordinator.observe_gpu_signal(self.session_id, request_id, event)
+        # The client owns the buffered transport timestamp log. Keep
+        # the same phase/edge/summary observations there instead of
+        # duplicating every queue-rank refresh on disk.
+        should_log = decision.get("should_log", True)
+        event["_clawbox_log_signal"] = should_log
+        event["_clawbox_queued_observations_suppressed"] = decision.get(
+            "queued_observations_suppressed", 0,
+        )
+        if should_log:
+            self.events.write({
+                "event": "gpu_policy_observation", "session_id": self.session_id,
+                "request_id": event["request_id"], "signal": event["event"],
+                "signal_sequence": event.get("signal_sequence"), "decision": decision,
+            })
+        should_prewarm = decision.get("should_prewarm")
+        if self.policy_events.preparation is not None and decision.get('accepted'):
+            self.policy_events.preparation.submit(
+                (self.session_id, request_id),
+                lambda rid=request_id: self.session.coordinator.prewarm_plan(self.session_id, rid),
+                lambda ev=dict(event): self.prewarm_pair_from_gpu(ev),
+            )
+        elif should_prewarm:
+            self.policy_events.submit_coalesced(
+                (self.session_id, "gpu_prewarm", request_id), self.prewarm_pair_from_gpu, event,
+            )
+        if not should_prewarm and decision.get("should_recheck_pressure"):
+            self.policy_events.submit_coalesced(
+                (self.session_id, "gpu_pressure"), self.pause_for_model_wait, event,
+            )
+
+    def before_model_response_ready(self, step: int | None, message: dict[str, Any],
+                                    event: dict[str, Any]) -> dict[str, Any]:
+        # Restore admission runs outside the Tool HTTP callbacks. Give
+        # it its own timing scope so real resource waits do not vanish
+        # into the model-return residual when detailed tracing is off.
+        with trace_scope('model_response_timing', self.events.write, self.session_id,
+                         request_id=event.get('request_id'), model_step=step):
+            return self.prepare_model_response(step, message, event)
+
+    def prepare_model_response(self, step: int | None, message: dict[str, Any],
+                               event: dict[str, Any]) -> dict[str, Any]:
+        request_id = str(event.get("request_id"))
+        self.progress_event('model_end', request_id)
+        response_ready_monotonic = time.monotonic()
+        snapshot_outcome = (self.session.coordinator.snapshot_wait_outcome(self.session_id, request_id)
+                            if self.session.arm.policy.snapshot_timing is not None else {})
+        if self.policy_events.preparation is not None:
+            self.policy_events.preparation.cancel((self.session_id, request_id))
+        # Publish generation before waiting for the lifecycle lock.
+        # A queued eager-pause callback must not start checkpointing a
+        # Runtime after its model response already exists.
+        with self.generated_model_requests_lock:
+            self.generated_model_requests.add(request_id)
+        self.session.coordinator.complete_model_wait(self.session_id, request_id)
+        self.events.write({
+            "event": "model_response_ready",
+            "session_id": self.session_id,
+            "request_id": request_id,
+            "model_step": step,
+        })
+        # A paused Runtime cannot receive the pending HTTP response.
+        # Restore it synchronously in the gateway producer before the
+        # response becomes visible to OpenClaw. A Tool not already
+        # prewarmed by response ETA resumes on the next SSH invocation.
+        with timed_lock(self.wait_lock, 'model_response.lifecycle'):
+            for vm, prefix in ((self.lifecycle, ""), (self.runtime_lifecycle, "runtime_")):
+                timing = next((t for t in reversed(vm.timings)
+                               if t.get("operation") == "checkpoint"
+                               and t.get("status", "ok") != "error"
+                               and t.get("started_unix_s", 0) >= float(event["request_started_at"])), None)
+                if timing is not None:
+                    self.wait_states.setdefault(str(event["request_id"]), {}).update({
+                        prefix + "pause_request_id": request_id,
+                        prefix + "pause_started_at": timing["started_unix_s"],
+                        prefix + "pause_completed_at": timing["completed_unix_s"],
+                    })
+            self.restore_runtime_locked(
+                event, phase="response",
+            )
+            if self.session.arm.policy.snapshot_timing is not None:
+                self.events.write({'event': 'snapshot_response_timing', 'session_id': self.session_id,
+                              'request_id': request_id, **snapshot_outcome,
+                              'response_to_runtime_ready_seconds': time.monotonic() - response_ready_monotonic})
+            started = float(event["request_started_at"])
+            generated = float(event["model_generated_at"])
+            actual_wait = max(0.0, generated - started)
+            request_state = self.wait_states.get(request_id, {})
+            return {
+                "request_id": event.get("request_id"),
+                "model_step": step,
+                "runtime_snapshot_enabled": self.runtime_snapshot_enabled,
+                "tool_snapshot_performed": (
+                    str(request_state.get("pause_request_id")) == request_id
+                ),
+                "runtime_snapshot_performed": (
+                    str(request_state.get("runtime_pause_request_id")) == request_id
+                ),
+                "actual_wait_seconds": actual_wait,
+                "tool_pause_started_at": request_state.get("pause_started_at"),
+                "tool_pause_completed_at": request_state.get("pause_completed_at"),
+                "restore_started_at": request_state.get("restore_started_at"),
+                "restore_completed_at": request_state.get("restore_completed_at"),
+                "runtime_pause_started_at": request_state.get(
+                    "runtime_pause_started_at"
+                ),
+                "runtime_pause_completed_at": request_state.get(
+                    "runtime_pause_completed_at"
+                ),
+                "runtime_restore_started_at": request_state.get(
+                    "runtime_restore_started_at"
+                ),
+                "runtime_restore_completed_at": request_state.get(
+                    "runtime_restore_completed_at"
+                ),
+                "runtime_agent_pid_before_pause": request_state.get(
+                    "runtime_agent_pid_before_pause"
+                ),
+                "runtime_agent_pid_after_restore": request_state.get(
+                    "runtime_agent_pid_after_restore"
+                ),
+                "tool_call_count": len(message.get("tool_calls") or []),
+            }

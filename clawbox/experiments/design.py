@@ -33,7 +33,6 @@ RESOURCE_FIELDS = {
 }
 EVIDENCE_FIELDS = ('prediction_artifact', 'snapshot_residency_costs',
                    'template_base_sharing_artifact')
-REMOVED_FIELDS = ('memory_action_costs',)
 DERIVED_FIELDS = ('memory_scheduling', 'snapshot_mechanism', 'snapshot_storage',
                   'snapshot_destination', 'template_base_sharing', 'observe_predictions', 'lazy_restore', 'physical_live_limit_mib',
                   'prediction_mode', 'lifecycle_admission', 'proactive_cache_reclaim',
@@ -47,11 +46,8 @@ PLACEMENT_FIELDS = (
     'tool_call_cpu_min_duration_seconds', 'tool_call_cpu_include_smt',
     'tool_call_cpu_max_utilization', 'tool_call_cpu_poll_interval_seconds',
     'tool_call_cpu_group_order', 'tool_call_cpu_observe_wait',
-    'tool_call_cpu_spillover', 'tool_call_cpu_locality',
     'tool_call_cpu_duration_source',
-    'mpam_background_ways', 'mpam_protected_heads', 'mpam_tool_masks', 'mpam_class_policy',
-    'mpam_occupancy_interval_seconds', 'mpam_mask_priorities',
-    'mpam_defer_seconds', 'mpam_min_recent_calls',
+    'mpam_class_policy', 'mpam_occupancy_interval_seconds',
 )
 MEASUREMENT_FIELDS = ('memory_sample_interval_seconds', 'stabilization_seconds',
                       'tool_host_scheduler_observation')
@@ -74,7 +70,6 @@ Runtime = subset('Runtime', ResourcesSpec, RESOURCE_FIELDS['runtime'],
 Placement = subset('Placement', ExecutionSpec, PLACEMENT_FIELDS,
                    policy=(Literal[
                        'os_default', 'round_robin', 'explicit', 'load_aware',
-                       'affinity', 'snapshot_aware',
                    ], 'round_robin'),
                    template_affinity=(bool, False))
 IdleReclaim = subset('IdleReclaim', ResourcesSpec, RESOURCE_FIELDS['idle_reclaim'],
@@ -129,7 +124,7 @@ class Mechanisms(StrictFrozenModel):
 owned = {key for fields in RESOURCE_FIELDS.values() for key in fields}
 EnvironmentResources = subset('EnvironmentResources', ResourcesSpec,
                               set(ResourcesSpec.model_fields) - owned - set(EVIDENCE_FIELDS)
-                              - set(REMOVED_FIELDS) - set(DERIVED_FIELDS))
+                              - set(DERIVED_FIELDS))
 DesignExecution = subset('DesignExecution', ExecutionSpec,
                           set(ExecutionSpec.model_fields) - set(PLACEMENT_FIELDS) - set(MEASUREMENT_FIELDS) - {'placement_policy'})
 Evidence = subset('Evidence', ResourcesSpec, EVIDENCE_FIELDS)
@@ -254,28 +249,25 @@ def lower_arm(design, name, m):
         raise ValueError(f'{name}: cpu_release_boost requires fixed LOCAL NUMA placement; configure compute_nodes or local_numa_node and use managed placement')
     if shared['borrow'] != 'off' and not r['shared_memory_borrow_limit_mib']:
         raise ValueError(f'{name}: borrowing requires a positive environment shared_memory_borrow_limit_mib')
-    if snapshots and ck['residency'] in {'value', 'next-use'} and ck['storage'] != 'tiered':
-        raise ValueError(
-            f"{name}: {ck['residency']} residency requires idle reclaim and tiered storage"
-        )
-    if snapshots and ck['storage'] != 'disk' and (not r['warm_memory_capacity_mib'] or not r['warm_snapshot_root']):
+    if snapshots and (not r['warm_memory_capacity_mib'] or not r['warm_snapshot_root']):
         raise ValueError(f'{name}: WARM storage requires configured pool capacity and path')
     peer_storage = (r.get('snapshot_scheduling_storage') or {}).get('topology') == 'peer-local-ssd'
     if pl['resume_policy'] != 'home' and (
             not snapshots or idle['scope'] != 'agent_and_tool' or os_deployment or not peer_storage):
         raise ValueError(f'{name}: non-home resume requires peer-local-ssd, managed deployment and agent_and_tool idle reclaim')
-    if snapshots and ck['storage'] in {'disk', 'tiered'} and not r['cold_snapshot_root'] and not peer_storage:
-        raise ValueError(f'{name}: disk/tiered snapshots require cold_snapshot_root')
+    if snapshots and not r['cold_snapshot_root'] and not peer_storage:
+        raise ValueError(f'{name}: tiered snapshots require cold_snapshot_root')
     if shared['borrow'] == 'off':
         r['shared_memory_borrow_limit_mib'] = None
         r['shared_memory_resident_headroom_mib'] = None
     # Borrowing and idle checkpointing serve different execution contexts.
     # Do not flatten them into a synthetic seconds/GiB comparison.
-    r['memory_action_costs'] = None
     r['memory_scheduling'] = ('joint' if shared['borrow'] == 'pressure' else
                               'static' if shared['borrow'] == 'hard' else
                               'snapshot_only' if snapshots else 'local_only')
-    r['template_base_sharing'] = 'required' if pl['template_affinity'] else 'disabled'
+    # A supplied proof binds the workload even for a load-only control arm.
+    sharing_required = pl['template_affinity'] or r['template_base_sharing_artifact'] is not None
+    r['template_base_sharing'] = 'required' if sharing_required else 'disabled'
     r['snapshot_mechanism'] = ck['mechanism']
     # This internal flag retains WARM accounting; it is not a backend loading switch.
     r['lazy_restore'] = True
@@ -321,7 +313,7 @@ def lower_arm(design, name, m):
              gpu_signals=False,
              gpu_response_forecasts=design.execution.clawtune_signals.gpu_response_forecasts,
              template_aware_placement=pl['template_affinity'],
-             snapshot_aware_residency=snapshots and ck['residency'] == 'value',
+             snapshot_aware_residency=False,
              snapshot_next_use_residency=(
                  snapshots and design.inference.backend == 'serving_sim'
                  and design.execution.clawtune_signals.gpu_response_forecasts
@@ -334,11 +326,6 @@ def lower_arm(design, name, m):
 
 def compile_design(raw):
     d = Design.model_validate(raw)
-    for name in ('snapshot_branching', 'snapshot_page_profile', 'snapshot_checkpoint_gate', 'idle_page_reclaim'):
-        if getattr(d.execution, name) is not None:
-            raise ValueError(f'{name} is incompatible with managed snapshots; remove the old study setting')
-    if d.environment.resources.snapshot_scheduling_storage is not None:
-        raise ValueError('snapshot_scheduling_storage is incompatible with managed snapshots; use warm_snapshot_root and cold_snapshot_root')
     # Validate the physical environment before any arm disables borrowing or
     # removes NUMA placement. Also fill aggregate capacities from compute_nodes
     # before calculating the common physical cgroup limit.
@@ -408,10 +395,8 @@ def design_overview(spec):
             requirements.append('progress-enabled Toolbridge; relevant PSI and measured release history for CPU boost')
         if p.reclamation.value == 'snapshot_pause':
             requirements.append('snapshot/restore qualification; actual outstanding model requests')
-        if p.template_aware_placement:
+        if resolved.resources.template_base_sharing == 'required':
             requirements.append('physical template-base sharing qualification')
-        if p.snapshot_restore_promotion == 'if_fit':
-            requirements.append('qualified cross-tier snapshot relocation for restore promotion')
         if p.snapshot_next_use_residency:
             requirements.append(
                 'serving_sim response_forecast feed with expiry; online GPU signals; idle reclaim; '

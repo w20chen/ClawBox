@@ -110,7 +110,7 @@ def test_subagent_config_requires_live_host_kb_and_explicit_runtime_residency():
 def test_gateway_mode_launches_native_subagents_and_drains_before_cleanup(monkeypatch, tmp_path, fallback, execution_mode):
     from test_openclaw_driver import PolicySession
     from clawbox.experiments.openclaw_driver import run_openclaw, NativeSSHConfig
-    from clawbox.replay.lifecycle import CommandResult
+    from clawbox.common.execution import CommandResult
     commands = []
     detached = execution_mode != 'sync'
     class Runtime:
@@ -197,6 +197,7 @@ def test_pressure_pause_records_all_waiting_request_ids():
     exec(compile(ast.Module(body=[callback], type_ignores=[]), str(source), 'exec'), env)
     vm = SimpleNamespace(timings=[], tier=SimpleNamespace(value='warm'))
     state = SimpleNamespace(session_id='pair', lifecycle=vm, runtime_lifecycle=vm,
+                            runtime_checkpoint_decision=None, snapshot_victim_selection=None,
                             model_waits={'root': object(), 'child': object()})
     env['record_pressure_pause'](state, .1, None, 'pressure')
     assert records[0]['request_id'] is None

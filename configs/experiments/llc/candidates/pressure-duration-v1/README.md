@@ -1,5 +1,5 @@
 > **DEPRECATED (2026-12-17):** historical reproduction only. Use C0 by default
-> or the retained MPAM feedback-v1. This notice supersedes earlier selection labels.
+> or the retained MPAM clawtune-predictive-v1. This notice supersedes earlier selection labels.
 > See [deprecation record](../../DEPRECATED.md).
 
 # Pressure-duration MPAM candidate

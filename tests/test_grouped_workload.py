@@ -7,7 +7,7 @@ import random
 import pytest
 
 from clawbox.experiments.spec import ExperimentSpec, expand_matrix
-from clawbox.experiments.worker import session_case_for, session_offer_offsets, session_worker_count
+from clawbox.experiments.arrivals import session_case_for, session_offer_offsets, session_worker_count
 from clawbox.experiments.qualification import qualification_spec
 from test_experiments_v2 import raw_spec
 

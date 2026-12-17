@@ -6,6 +6,7 @@ ambiguous restore fences the pair and never launches a second copy at home.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from threading import RLock
 from typing import Any
@@ -13,6 +14,30 @@ import math
 import time
 import uuid
 from pathlib import Path
+
+
+@contextmanager
+def tool_lifecycle_lock(tool_gate, lifecycle_lock):
+    """Join any Tool prewarm before entering the normal lifecycle section.
+
+    Release the gate on entry.  Tool admission may temporarily drop the
+    lifecycle lock while waiting for another command to release memory.
+    """
+    with tool_gate:
+        lifecycle_lock.acquire()
+    try:
+        yield
+    finally:
+        lifecycle_lock.release()
+
+
+@dataclass(slots=True)
+class SessionResources:
+    """Current case and memory policy shared by callbacks across peer handoff."""
+
+    arm: Any
+    coordinator: Any
+    controller: Any
 
 
 @dataclass

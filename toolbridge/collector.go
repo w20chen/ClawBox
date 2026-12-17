@@ -30,9 +30,11 @@ package main
 // that observes the real tool processes.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -182,22 +184,33 @@ func readProcStat(pid int) (state string, pgrp int, utime, stime int64, ok bool)
 	return fields[0], pgrp, utime, stime, true
 }
 
+// procKiB reads one named /proc field without splitting the entire file.
+func procKiB(data []byte, key string) (int64, bool) {
+	for line := range bytes.Lines(data) {
+		value, found := bytes.CutPrefix(line, []byte(key))
+		if !found {
+			continue
+		}
+		for field := range bytes.FieldsSeq(value) {
+			kib, err := strconv.ParseInt(string(field), 10, 64)
+			if err != nil || kib < 0 {
+				return 0, false
+			}
+			return kib, true
+		}
+		break
+	}
+	return 0, false
+}
+
 // readProcStatusVMRSS reads the current VmRSS in KiB from /proc/<pid>/status.
 func readProcStatusVMRSS(pid int) int64 {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
 	if err != nil {
 		return 0
 	}
-	for _, line := range strings.Split(string(data), "\n") {
-		if strings.HasPrefix(line, "VmRSS:") {
-			fields := strings.Fields(line)
-			if len(fields) >= 2 {
-				kb, _ := strconv.ParseInt(fields[1], 10, 64)
-				return kb
-			}
-		}
-	}
-	return 0
+	kib, _ := procKiB(data, "VmRSS:")
+	return kib
 }
 
 // readGuestUsedMemory measures the whole Cube guest environment. This is a
@@ -208,20 +221,13 @@ func readGuestUsedMemory() (int64, bool) {
 	if err != nil {
 		return 0, false
 	}
-	var totalKiB, availableKiB int64 = -1, -1
-	for _, line := range strings.Split(string(data), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			continue
-		}
-		switch strings.TrimSuffix(fields[0], ":") {
-		case "MemTotal":
-			totalKiB, _ = strconv.ParseInt(fields[1], 10, 64)
-		case "MemAvailable":
-			availableKiB, _ = strconv.ParseInt(fields[1], 10, 64)
-		}
-	}
-	if totalKiB < 0 || availableKiB < 0 || availableKiB > totalKiB {
+	return parseGuestUsedMemory(data)
+}
+
+func parseGuestUsedMemory(data []byte) (int64, bool) {
+	totalKiB, totalOK := procKiB(data, "MemTotal:")
+	availableKiB, availableOK := procKiB(data, "MemAvailable:")
+	if !totalOK || !availableOK || availableKiB > totalKiB || totalKiB-availableKiB > math.MaxInt64/1024 {
 		return 0, false
 	}
 	return (totalKiB - availableKiB) * 1024, true

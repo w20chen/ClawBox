@@ -1,0 +1,265 @@
+{
+  "schema_version": 1,
+  "selection_date": "2026-12-17",
+  "status": "four_retained_policies_others_deprecated",
+  "recommended_control": "c0",
+  "changes_full1280_standard": true,
+  "workload": "workload.yaml",
+  "host_config": "host.yaml",
+  "creation_standard": "/home/weitianc/.config/clawbox/standards/creation-145-20261108/manifest.json",
+  "historical_results": "../history/runs-20261214-16.json",
+  "archived_previous_preset": "../archive/mpam-p1-20261216/manifest.json",
+  "policies": {
+    "c0": {
+      "baseline": "baseline-c0.yaml",
+      "role": "default_control",
+      "selected_policy_source_run": "full1280-mpam-c0sched39-w1800-20261216-40",
+      "source_input": "../history/selected-inputs/c0sched39.yaml",
+      "source_input_sha256": "f7d76a8a19caa2c0a415579a742374b112146614df76f60c92914daf028d5ac9",
+      "policy_parameters": {
+        "placement_cpu_overcommit": 1024.0,
+        "template_balance_slack": 0.1,
+        "resume_policy": "home",
+        "migration_threshold_seconds": 0.25,
+        "tool_call_cpu_policy": "c0",
+        "cpu_qos_policy": "off",
+        "cpu_qos_group_idle": false,
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false,
+        "session_compute_nodes": [],
+        "session_cpu_slots": [],
+        "policy": "load_aware",
+        "template_affinity": true
+      },
+      "baseline_sha256": "e7d1cd1db4eb4a485f4366bb8078608d22d0d53b0f704a3a4d9f61974c4324d9",
+      "normalization": [
+        "display name"
+      ],
+      "new_catalog_real_vm_qualification": "not_run; required before a new performance experiment",
+      "performance_claim": "control"
+    },
+    "c2": {
+      "baseline": "baseline-c2.yaml",
+      "role": "retained_reference",
+      "selected_policy_source_run": "full1280-mpam-c2-w1800-20261215-26",
+      "source_input": "../history/selected-inputs/c2.yaml",
+      "source_input_sha256": "987b9d3bf8db6e83eedf9ce64f0a6f42a39d7c991368056ca9ff01c2670db25f",
+      "policy_parameters": {
+        "placement_cpu_overcommit": 1024.0,
+        "template_balance_slack": 0.1,
+        "resume_policy": "home",
+        "migration_threshold_seconds": 0.25,
+        "tool_call_cpu_policy": "c2",
+        "cpu_qos_policy": "off",
+        "cpu_qos_group_idle": false,
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false,
+        "session_compute_nodes": [],
+        "session_cpu_slots": [],
+        "policy": "load_aware",
+        "template_affinity": true
+      },
+      "baseline_sha256": "9ea0581115ee801fa0f2fbf5823437bd7d9095ba234b6f3568af5d0bcfb5e780",
+      "normalization": [
+        "display name",
+        "host vCPU scheduler observation enabled to match C0/MPAM"
+      ],
+      "new_catalog_real_vm_qualification": "not_run; required before a new performance experiment",
+      "performance_claim": "no_verified_joint_throughput_and_latency_gain"
+    },
+    "b": {
+      "baseline": "baseline-b.yaml",
+      "role": "retained_reference",
+      "selected_policy_source_run": "full1280-mpam-b-smt-w1800-20261215-24",
+      "source_input": "../history/selected-inputs/b-smt.yaml",
+      "source_input_sha256": "615cd132b9d23abb027b4c18958d2c72251b695c7fd82e7723757981ffd44286",
+      "policy_parameters": {
+        "placement_cpu_overcommit": 1024.0,
+        "template_balance_slack": 0.1,
+        "resume_policy": "home",
+        "migration_threshold_seconds": 0.25,
+        "tool_call_cpu_policy": "b",
+        "cpu_qos_policy": "off",
+        "cpu_qos_group_idle": false,
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": true,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false,
+        "session_compute_nodes": [],
+        "session_cpu_slots": [],
+        "policy": "load_aware",
+        "template_affinity": true
+      },
+      "baseline_sha256": "15ac7b904b67131806198a883d569711370fa3d28c2fe8feaa02da7ed4253e14",
+      "normalization": [
+        "display name",
+        "host vCPU scheduler observation enabled to match C0/MPAM"
+      ],
+      "new_catalog_real_vm_qualification": "not_run; required before a new performance experiment",
+      "performance_claim": "no_verified_joint_throughput_and_latency_gain"
+    },
+    "mpam": {
+      "baseline": "baseline-mpam.yaml",
+      "role": "retained_research_candidate",
+      "strategy": "feedback-v1",
+      "predecessor_archive": "../archive/class-duration-v1-20261217/manifest.json",
+      "policy_parameters": {
+        "placement_cpu_overcommit": 1024.0,
+        "template_balance_slack": 0.1,
+        "resume_policy": "home",
+        "migration_threshold_seconds": 0.25,
+        "tool_call_cpu_policy": "mpam",
+        "cpu_qos_policy": "off",
+        "cpu_qos_group_idle": false,
+        "tool_call_cpu_pressure_ratio": 0.1,
+        "tool_call_cpu_pressure_samples": 2,
+        "tool_call_cpu_pressure_duration_seconds": 2.0,
+        "tool_call_cpu_group_max_active": 2,
+        "tool_call_cpu_min_duration_seconds": 1.0,
+        "tool_call_cpu_duration_source": "tool",
+        "tool_call_cpu_max_utilization": null,
+        "tool_call_cpu_poll_interval_seconds": 0.25,
+        "tool_call_cpu_include_smt": false,
+        "tool_call_cpu_group_order": "preferred",
+        "tool_call_cpu_observe_wait": false,
+        "session_compute_nodes": [],
+        "session_cpu_slots": [],
+        "policy": "load_aware",
+        "template_affinity": true,
+        "mpam_class_policy": {
+          "layout": "feedback_shared",
+          "feedback": {
+            "enabled": true,
+            "candidate_ways": [
+              8,
+              4,
+              2
+            ],
+            "min_active_vms": 4,
+            "cohort_vms": 4,
+            "min_age_seconds": 5,
+            "sample_seconds": 1,
+            "window_seconds": 4,
+            "settle_seconds": 1,
+            "hold_seconds": 30,
+            "cooldown_seconds": 15,
+            "min_gain": 0.02,
+            "max_donor_loss": 0.05,
+            "max_baseline_drift": 0.2,
+            "min_counter_running": 0.95,
+            "confirmations": 2,
+            "donor_vms": 2,
+            "min_window_seconds": 1,
+            "random_seed": 20261216,
+            "min_peer_miss_reduction": 0.01
+          }
+        }
+      },
+      "baseline_sha256": "70ee4aa8054119e96f3450e9dee85939a20685b8d5bf1de675964373fbb0fbae",
+      "new_catalog_real_vm_qualification": "not_run; required before a new performance experiment",
+      "performance_claim": "no_established_stable_gain; 18 decisions, zero accepted holds in diagnostic screen",
+      "evidence": "../../../../.artifacts/mpam-feedback-20261216/RESULTS.md"
+    }
+  },
+  "shared_inputs_sha256": {
+    "workload.yaml": "2c9597a75a2e3719d44f27bc87bc3e51398658756c7134770b2359d360b67e49",
+    "host.yaml": "0d69e9fca7ccaa5f7fce5eee9b7d7972da4e88e4a191af1702c1de139c3e8ab3"
+  },
+  "comparison_contract": {
+    "offered_sessions": 1280,
+    "measurement_window_seconds": 1800,
+    "dependency_install_concurrency_cap": null,
+    "optimization_slot_waiting": false,
+    "host_smt": "enabled for all four",
+    "gpu": "serving_sim qwen36-r2; 8A x 2; native; time_scale=1; tpot_ms=null; decode_time_scale=null",
+    "kernel": "6.6.0-145.1.28.165.oe2403sp1.aarch64",
+    "unified_nonplacement_settings_source": "full1280-mpam-c0sched39-w1800-20261216-40",
+    "all_sessions_finished": false,
+    "timing_note": "Fixed inference configuration, not fixed realized LLM latency. Original arrivals retained."
+  },
+  "catalog_source": {
+    "base_git_revision": "46239dc148e4f36043d9c4b4d2b2e71ac78a67d1",
+    "includes_working_tree_changes": true,
+    "note": "Current catalog assembly hashes; not historical performance source or a qualification receipt.",
+    "sha256": {
+      "clawbox/experiments/configuration.py": "f209d967c2bed443bee267a16f1b7b8edf904ac21058a40533a8734853ca290c",
+      "clawbox/experiments/design.py": "3e635d7112ab45c6869141fc1dcd28c7cfd3b869433abe876564ff4926c2838b",
+      "clawbox/experiments/spec.py": "4e9660afaa70e32b28fabd16d897f4b81e7cf2af0cac441e8ec764aa284a315a",
+      "clawbox/experiments/priority.py": "0b730205473babeaa87ec8c6fa799c1a3f14c9cfa2c4c3aa0f9ebed3f9a276e1",
+      "clawbox/experiments/llc_c2.py": "10b4d675c4a336d7e64813424d8d664d915af0c9825ee1500cf6884911a9b339",
+      "clawbox/experiments/mpam.py": "810c4c312730c4c12af2b9da73b923d90a4000d0a7eef70fd6d30c724b3fda55",
+      "clawbox/experiments/worker.py": "7faf8351e40def71724fe18c15d273bbd830da5862acc944a0bf676352b61216",
+      "clawbox/experiments/host_scheduler.py": "38b5b93cd58aedd8988cd45296ce4fd5f83825ae114455c52c8128b56f17a8cc",
+      "clawbox/experiments/qualification.py": "38689c93d8353f67f770eebeddd719178ce0c2a1377b72fe1acdac77e1e9fee9",
+      "clawbox/experiments/runtime_qualification.py": "dc6d9a1303373c423dea60b80d38f87e73cf946472027aed3c9418917fd37ea6",
+      "clawbox/experiments/prediction.py": "01723e823079124eb6e486a2bca2b0dec6b8bcca8ace0fb347e661c0ec5020f0",
+      "clawbox/experiments/inputs.py": "f7a6c2ae9b53581cc81395e35a3eee4fc500ae7c2355273de091ef8270687445",
+      "clawbox/experiments/serving_sim_inputs.py": "193331e19a8b981906c23c950d5b92e41f7e65e1276c2d2c01aa7e49952c19eb",
+      "clawbox/experiments/mpam_feedback.py": "24b4b9ebf137640fe7c4ceba62586ea821c65e527aa0f3d60a7f257a065f27b4"
+    }
+  },
+  "default_policy": "c0",
+  "default_baseline": "baseline-c0.yaml",
+  "deprecated_variants": [
+    {
+      "strategy": "b-locality-v1",
+      "status": "deprecated",
+      "reference": "../candidates/b-locality-v1/README.md"
+    },
+    {
+      "strategy": "class-duration-v1",
+      "status": "deprecated",
+      "reference": "../archive/class-duration-v1-20261217/DEPRECATED.md"
+    },
+    {
+      "strategy": "pressure-duration-v1",
+      "status": "deprecated",
+      "reference": "../candidates/pressure-duration-v1/README.md"
+    },
+    {
+      "strategy": "interference-v1",
+      "status": "deprecated",
+      "reference": "../candidates/interference-v1/README.md"
+    },
+    {
+      "strategy": "MPAM-P1",
+      "status": "deprecated",
+      "reference": "../archive/mpam-p1-20261216/DEPRECATED.md"
+    },
+    {
+      "strategy": "MPAM24equal",
+      "status": "deprecated",
+      "reference": "../archive/mpam24equal-20261216/DEPRECATED.md"
+    },
+    {
+      "strategy": "other-LLC-variants",
+      "status": "deprecated",
+      "reference": "../DEPRECATED.md"
+    }
+  ]
+}

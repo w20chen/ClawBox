@@ -296,10 +296,12 @@ configuration changes. To reconstruct an editable plan from an existing profile,
 use `host init NEW.yaml --from-profile PROFILE.json`. `host init` never overwrites
 an existing plan.
 
-For tiered snapshots, verify the configured storage:
+Verify incremental snapshots on the configured storage. The default two
+rounds check a WARM restore, then a WARM-to-COLD spill and restore. The
+probe checks the guest's state after each restore. Use a fresh output path.
 
 ```bash
-python scripts/validate-tiered-storage.py \
+PYTHONPATH=. python scripts/validate-tiered-storage.py \
   --template "$CLAWBOX_TOOL_TEMPLATE" --node "$CUBE_NODE" \
   --warm "$CLAWBOX_WARM_ROOT" --cold "$CLAWBOX_COLD_ROOT" \
   --helper-image "$CLAWBOX_TOOL_IMAGE" \

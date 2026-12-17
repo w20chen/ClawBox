@@ -86,6 +86,7 @@ def main(argv=None):
     parser.add_argument('--collaboration-forecast-horizon-seconds', type=float, default=120.)
     parser.add_argument('--collaboration-event-grace-seconds', type=float, default=5.)
     parser.add_argument('--collaboration-late-grace-seconds', type=float, default=2.)
+    parser.add_argument('--return-cache', help='JSON configuration for joint-kv DRAM protection and prefetch')
     speed = parser.add_mutually_exclusive_group()
     speed.add_argument('--decode-time-scale', type=float,
                        help='positive finite decode-time multiplier; non-physical, default: calibrated timing')
@@ -123,6 +124,12 @@ def main(argv=None):
                 raise ValueError('retention-only requires --scheduling-policy thunderagent')
             if args.scheduling_policy == 'native':
                 raise ValueError('joint-kv requires --scheduling-policy thunderagent or continuum')
+        return_cache = None
+        if args.return_cache is not None:
+            from .return_cache import ReturnCacheSpec
+            if args.collaboration_policy != 'joint-kv':
+                raise ValueError('--return-cache requires --collaboration-policy joint-kv')
+            return_cache = ReturnCacheSpec.model_validate_json(args.return_cache).model_dump()
         require_host()
         if (not all(math.isfinite(v) and v > 0 for v in (args.forecast_interval_seconds,
                 args.forecast_window_seconds, args.forecast_validity_seconds))
@@ -198,6 +205,7 @@ def main(argv=None):
                              decode_time_scale=args.decode_time_scale, tpot_ms=args.tpot_ms,
                              scheduling_policy=args.scheduling_policy,
                              collaboration_policy=args.collaboration_policy,
+                             return_cache=return_cache,
                              collaboration_forecast_horizon_s=args.collaboration_forecast_horizon_seconds,
                              collaboration_event_grace_s=args.collaboration_event_grace_seconds,
                              collaboration_late_grace_s=args.collaboration_late_grace_seconds,

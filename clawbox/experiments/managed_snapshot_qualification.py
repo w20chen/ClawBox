@@ -15,8 +15,45 @@ from clawbox.cube.managed_snapshot import SnapshotStore, file_resident_bytes
 from .snapshot_pool import WarmSnapshotPool
 
 
-def probe(spec, artifact_root, node=None):
-    from .qualification import _native_probe_domain, _native_probe_options
+def _peer_roundtrip(vm, domain, nodes, store, digest):
+    """Restore a new raw generation in each direction with the source SSD hidden."""
+    from clawbox.cube.peer_replica import source_domain_unavailable
+    home = vm.storage_domain
+    remote, = [node for node in nodes if node.node_id != home]
+    proofs = []
+    for target in (remote, next(node for node in nodes if node.node_id == home)):
+        source = vm.storage_domain
+        expected = digest('USR2')
+        vm.checkpoint_and_evict()
+        lineage = json.loads(Path(str(vm._replica_memory_path) + '.lineage.json').read_text())
+        if lineage.get('full_base') is not False or not lineage.get('transferred_bytes'):
+            raise RuntimeError('peer qualification requires a nonempty incremental checkpoint')
+        manifest = vm.export_paused_generation()
+        ready = store.stage_replica(manifest, target.node_id)
+        imported = vm.bind_replica(ready)
+        root = Path(store.spec.local_roots[target.node_id]).resolve()
+        if (vm.storage_domain != target.node_id or imported['snapshot_id'] != manifest['snapshot_id']
+                or not Path(imported['memory_path']).resolve().is_relative_to(root)):
+            raise RuntimeError('peer import did not bind the requested local generation')
+        vm.cold_snapshot_root = str(root / 'cold')
+        vm.snapshot_home_node = target.numa_node
+        # This probe owns a single paused VM. prepare() and verify() use
+        # this placement when Cube recreates the native cgroup.
+        domain.placements[0] = (target.cpus, target.numa_node)
+        with source_domain_unavailable(vm.peer_control_socket, source) as isolation:
+            vm.restore()
+            if digest('USR1') != expected:
+                raise RuntimeError(f'{vm.role} peer restore RAM digest mismatch')
+        if not isolation['restored']:
+            raise RuntimeError('peer source isolation was not released')
+        proofs.append(dict(role=vm.role, source=source, target=target.node_id,
+                           snapshot_id=manifest['snapshot_id'], digest=expected,
+                           isolation=isolation, transfer=ready.get('transfer')))
+    return proofs
+
+
+def probe(spec, artifact_root, node=None, *, peer_nodes=()):
+    from .qualification import _native_probe_domain, _native_probe_options, _peer_probe_options
     from .congestion import locate_cgroup
     artifact_root.mkdir(parents=True, exist_ok=False)
     probe_id = 'managed-snapshot-'+uuid.uuid4().hex[:12]
@@ -29,8 +66,14 @@ def probe(spec, artifact_root, node=None):
         events.append(event)
         with (artifact_root/'store-events.jsonl').open('a') as stream:
             stream.write(json.dumps(event)+'\n')
-    store = SnapshotStore.for_experiment(spec.resources, artifact_root, probe_id, pool=pool, emit=emit)
     buffered = spec.resources.managed_snapshot.raw_restore_io == 'buffered'
+    peer_options = _peer_probe_options(spec, node)
+    peer_proofs = []
+    if peer_options:
+        from .peer_transport import PeerReplicaStore
+        peer_store = PeerReplicaStore(spec.resources.snapshot_scheduling_storage,
+                                      emit=emit, run_id=probe_id)
+    store = SnapshotStore.for_experiment(spec.resources, artifact_root, probe_id, pool=pool, emit=emit)
     domain = _native_probe_domain(spec, node)
     failure = None
     try:
@@ -45,7 +88,7 @@ def probe(spec, artifact_root, node=None):
                 snapshot_pool=pool, managed_snapshot_store=store,
                 snapshot_home_node=spec.resources.local_numa_node,
                 snapshot_hot_prefetch_bytes=spec.resources.managed_snapshot.hot_prefetch_mib*1024**2,
-                **_native_probe_options(domain, role))
+                **peer_options, **_native_probe_options(domain, role))
             vm.start()
             cgroup = locate_cgroup(vm.sandbox_id, Path(spec.resources.local_memory_cgroup))
             # Original template creation must not enter the managed restore path.
@@ -56,7 +99,7 @@ def probe(spec, artifact_root, node=None):
 data=bytearray(os.urandom(8*1024*1024))
 p=pathlib.Path('/tmp/clawbox-managed-witness')
 signal.signal(signal.SIGUSR1,lambda *_:p.write_text(hashlib.sha256(data).hexdigest()))
-signal.signal(signal.SIGUSR2,lambda *_:(data.__setitem__(slice(0,4096),b'Z'*4096),p.write_text(hashlib.sha256(data).hexdigest())))
+signal.signal(signal.SIGUSR2,lambda *_:(data.__setitem__(slice(0,4096),os.urandom(4096)),p.write_text(hashlib.sha256(data).hexdigest())))
 p.write_text(hashlib.sha256(data).hexdigest())
 time.sleep(600)
 """
@@ -137,6 +180,12 @@ time.sleep(600)
             ))
             proofs.append(dict(role=role, generation=1, digest=actual,
                 shared_bytes=store.used, tier='ssd_raw', private_restore_verified=True))
+            if peer_options:
+                # Packing a transferred layer could alter a hardlinked replica.
+                # Exercise only the raw objects selected for peer experiments.
+                peer_proofs.extend(_peer_roundtrip(vm, domain, peer_nodes, peer_store, digest))
+                vm.close()
+                continue
             expected = digest('USR2')
 
             # Independently exercise all relocation primitives even in a raw-only arm.
@@ -241,20 +290,25 @@ time.sleep(600)
     if failure is None and len(raw_io_proofs) != 2:
         failure = RuntimeError(
             f'expected Tool and Runtime raw direct-I/O proofs; got {len(raw_io_proofs)}')
-    if failure is None and len(cold_io_proofs) != 2:
+    if failure is None and peer_options and len(peer_proofs) != 4:
+        failure = RuntimeError('missing bidirectional Runtime or Tool peer restore evidence')
+    if failure is None and not peer_options and len(cold_io_proofs) != 2:
         failure = RuntimeError(
             f'expected Tool and Runtime COLD direct-I/O proofs; got {len(cold_io_proofs)}')
     direct_io_verified = failure is None
     result = dict(required=True, passed=failure is None, mechanism='incremental-cow', storage='tiered',
         managed_store_verified=failure is None, incremental_delta_verified=failure is None,
-        cold_relocation_verified=failure is None,
+        cold_relocation_verified=failure is None and not peer_options,
         direct_cold_checkpoint_verified=direct_io_verified,
-        cold_direct_io_verified=direct_io_verified,
+        cold_direct_io_verified=direct_io_verified and not peer_options,
         raw_cold_direct_io_verified=failure is None and not buffered,
         raw_buffered_restore_verified=failure is None and buffered,
         private_restore_verified=failure is None, original_template_path_verified=failure is None,
         raw_io_proofs=raw_io_proofs, cold_io_proofs=cold_io_proofs, proofs=proofs,
         failure=str(failure) if failure else None)
+    if peer_options:
+        result.update(peer_bidirectional_restore_verified=failure is None,
+                      peer_proofs=peer_proofs, peer_run_id=probe_id)
     (artifact_root/'result.json').write_text(json.dumps(result, indent=2))
     if failure is not None:
         raise RuntimeError(f'managed snapshot qualification failed; inspect {artifact_root}/result.json') from failure

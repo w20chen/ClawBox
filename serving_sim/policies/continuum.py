@@ -99,6 +99,8 @@ class Continuum:
             return False
         if ready:
             completed[key] = observed
+            if kind == "tool.finished" and getattr(state, "return_cache", None) is not None:
+                state.return_cache.tool_finished(event)
             replaced = records.pop(key, None)
             if replaced is not None and replaced.expires != float("inf"):
                 state._count("collaboration_forecast_replaced")
@@ -157,9 +159,8 @@ class ContinuumRetention(Continuum):
     """Continuum KV lifetime management without its queue or victim policy.
 
     ThunderAgent already chooses the worker and vLLM's native FCFS scheduler
-    already controls card-local admission.  The joint policy must therefore
-    consume CPU signals only through KV pin lifetime, rather than silently
-    replacing either of those mature scheduling decisions.
+    already controls card-local admission. Pins and optional return-cache
+    transfers preserve both scheduling decisions.
     """
 
     def install(self, scheduler_cls) -> None:

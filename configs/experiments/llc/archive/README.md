@@ -1,7 +1,7 @@
 # Deprecated LLC configurations
 
 All variants in this archive are deprecated as current configurations. C0 is
-the default; original C2/B and MPAM feedback-v1 are the retained alternatives.
+the default; original C2/B and MPAM clawtune-predictive-v1 are the retained alternatives.
 See [current selections](../kunpeng/README.md) and [deprecation record](../DEPRECATED.md).
 
 Frozen YAML/JSON/README files preserve original bytes, hashes and dated labels.

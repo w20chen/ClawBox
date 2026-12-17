@@ -120,6 +120,8 @@ class ServingSimProcess:
             '--host', '127.0.0.1', '--port', str(layout['port']), '--k', '1',
             '--api-key-env', self.configuration.get('api_key_env', 'OPENCLAW_API_KEY'),
         ]
+        if self.spec.return_cache is not None:
+            command += ['--return-cache', self.spec.return_cache.model_dump_json()]
         if self.spec.tokenizer_dir:
             command += ['--tokenizer-dir', self.spec.tokenizer_dir]
         for name in ('decode_time_scale', 'tpot_ms'):
@@ -151,6 +153,7 @@ class ServingSimProcess:
         self.receipt['simulator_source'] = 'clawbox-bundled'
         self.receipt['scheduling_policy'] = self.spec.scheduling_policy
         self.receipt['collaboration_policy'] = self.spec.collaboration_policy
+        self.receipt['return_cache'] = self.spec.model_dump()['return_cache']
         self.root.mkdir(parents=True, exist_ok=False)
         try:
             if sys.platform != 'linux':

@@ -10,7 +10,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, Protocol
 
-from .lifecycle import CommandResult, LifecycleError
+from clawbox.common.execution import CommandResult, LifecycleError
 
 
 _TOKEN = re.compile(r"^[A-Za-z0-9_.:/@+-]{1,255}$")

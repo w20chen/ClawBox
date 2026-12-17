@@ -610,6 +610,7 @@ def create_app(out: Path, topology: str | dict, trace_catalog: Path, *, v0: floa
                scheduling_policy: str = 'native', continuum_profile: Path | None = None,
                collaboration_policy: str = 'off', collaboration_forecast_horizon_s: float = 120.,
                collaboration_event_grace_s: float = 5., collaboration_late_grace_s: float = 2.,
+               return_cache: dict | None = None,
                cpu_refill_mode: str = 'off', cpu_refill_feedback_interval_seconds: float = 1.,
                cpu_refill_activation_floor_utilization: float = 0.,
                cpu_refill_enter_utilization: float = .90, cpu_refill_exit_utilization: float = .95,
@@ -641,6 +642,7 @@ def create_app(out: Path, topology: str | dict, trace_catalog: Path, *, v0: floa
         configure_policy(cfg, scheduling_policy, continuum_profile)
         from serving_sim.policies.collaboration import configure_collaboration
         configure_collaboration(cfg, collaboration_policy,
+                                return_cache=return_cache,
                                 forecast_horizon_s=collaboration_forecast_horizon_s,
                                 event_grace_s=collaboration_event_grace_s,
                                 late_grace_s=collaboration_late_grace_s)

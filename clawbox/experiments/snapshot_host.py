@@ -801,7 +801,7 @@ def cleanup_replicas(spec: SnapshotStorageHostSpec, run_id: str, control_socket:
                 continue
             manifest = Path(str(memory) + ".zstd-pages.json")
             directory = Path(str(memory) + ".zstd-pages")
-            if not directory.resolve().is_relative_to(warm):
+            if directory.is_symlink() or manifest.is_symlink() or not directory.resolve().is_relative_to(warm):
                 raise RuntimeError("compressed generation directory escapes shared DRAM")
             if manifest.exists():
                 document = json.loads(manifest.read_text())
@@ -820,9 +820,13 @@ def cleanup_replicas(spec: SnapshotStorageHostSpec, run_id: str, control_socket:
     native_result = native_control(control_socket, "/cleanup", {"run_id": run_id, "apply": True})
     if not native_result.get("native_references_released"):
         raise RuntimeError("native cleanup did not prove references released; replica bytes are preserved")
-    from clawbox.cube.snapshot_compression import remove_compressed_snapshot
+    # Remove only reviewed siblings of the owned RAM path. Never follow paths
+    # listed in an old codec manifest during cleanup.
     for memory in compressed_paths:
-        remove_compressed_snapshot(memory)
+        directory = Path(memory + ".zstd-pages")
+        if directory.exists():
+            shutil.rmtree(directory)
+        Path(memory + ".zstd-pages.json").unlink(missing_ok=True)
     removed_objects, preserved_objects, removed_shared_aliases = [], [], []
     for candidate in candidates:
         package = Path(candidate["path"])

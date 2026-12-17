@@ -346,10 +346,10 @@ def test_actual_worker_uses_dynamic_queue_and_preserves_runtime_then_tool():
     from test_gpu_policy import forecast
     env, restored, events, executor = worker_prewarm_environment(timing=timing(poll_interval_seconds=.01))
     try:
-        env['on_model_signal']({'session_id': 'session', 'request_id': 'request', **forecast()})
+        env.on_model_signal({'session_id': 'session', 'request_id': 'request', **forecast()})
         with executor.preparation._condition:
             assert executor.preparation._condition.wait_for(
-                lambda: env['coordinator']._sessions['session'].model_waits['request'].gpu_prewarm_complete,
+                lambda: env.session.coordinator._sessions['session'].model_waits['request'].gpu_prewarm_complete,
                 timeout=2)
         executor.check()
         assert restored == ['runtime', 'tool']
@@ -370,8 +370,8 @@ def test_queued_worker_waits_for_real_admission_before_native_restore(stopping):
 
     env, restored, events, executor = worker_prewarm_environment(
         timing=timing(admission_mode='queued', poll_interval_seconds=.01))
-    c = env['coordinator']
-    for vm in (env['runtime_lifecycle'], env['lifecycle']):
+    c = env.session.coordinator
+    for vm in (env.runtime_lifecycle, env.lifecycle):
         vm.configured_memory_bytes = 4 * 1024**2
     c.acquire('occupied', 32, 2, wait_class='restore')
     older_joined, prewarm_joined, older_granted = Event(), Event(), Event()
@@ -402,13 +402,13 @@ def test_queued_worker_waits_for_real_admission_before_native_restore(stopping):
         assert speculative
         coordinator.restore(sid, 4, native, 3, speculative=speculative)
 
-    env['self']._restore_with_one_victim = restore
+    env.restore = restore
     held = True
     with ThreadPoolExecutor(1) as pool:
         prior = pool.submit(older_demand)
         try:
             assert older_joined.wait(2)
-            env['on_model_signal']({'session_id': 'session', 'request_id': 'request', **forecast()})
+            env.on_model_signal({'session_id': 'session', 'request_id': 'request', **forecast()})
             assert prewarm_joined.wait(2)
             assert restored == []
             assert set(c.demand.claims) == {('occupied', 'restore')}
@@ -420,7 +420,7 @@ def test_queued_worker_waits_for_real_admission_before_native_restore(stopping):
             c.complete_model_wait('session', 'request')
             assert executor.preparation.metrics()['reserved_mib'] == 8
             if stopping:
-                env['prewarm_stopping'].set()
+                env.prewarm_stopping.set()
                 with executor.preparation._condition:
                     assert executor.preparation._condition.wait_for(
                         lambda: not executor.preparation._items, timeout=2)

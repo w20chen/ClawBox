@@ -76,7 +76,9 @@ def emit_overview(value: dict[str, Any]) -> None:
             print(' | '.join((arm['name'],
                 m['admission']['tool'],
                 f"memory={m['runtime']['memory_protection']} cpu={m['runtime']['cpu_release_boost']} reclaim={m['runtime']['proactive_memory_reclaim']}",
-                m['placement']['policy'] + f" affinity={m['placement']['template_affinity']}",
+                m['placement']['policy'] + f" llc={m['placement']['tool_call_cpu_policy']}"
+                + f" affinity={m['placement']['template_affinity']}"
+                + f" sharing_check={arm['effective_resources']['template_base_sharing']}",
                 m['idle_reclaim']['policy'] + '/' + m['idle_reclaim']['scope'],
                 m['shared_memory']['borrow'],
                 '/'.join(m['checkpoint'][k] for k in ('mechanism', 'storage', 'residency')),
@@ -94,6 +96,8 @@ def configuration_arguments(command):
     command.add_argument('spec', type=Path, nargs='?', help='internal resolved run snapshot')
     command.add_argument('--baseline', type=Path, help='baseline YAML with all system and policy settings')
     command.add_argument('--workload', type=Path, help='workload YAML with tasks and submission settings')
+    command.add_argument('--llc-policy', choices=('c0', 'c2', 'b', 'mpam'),
+                         help='select one policy from a C0 baseline with llc_presets')
     readiness_arguments(command)
 
 
@@ -108,7 +112,9 @@ def configured_spec(args):
     if baseline is not None or workload is not None:
         if baseline is None or workload is None or args.spec is not None:
             raise ValueError('supply both --baseline and --workload, without a positional snapshot')
-        return load_configuration(baseline, workload)
+        return load_configuration(baseline, workload, llc_policy=getattr(args, 'llc_policy', None))
+    if getattr(args, 'llc_policy', None) is not None:
+        raise ValueError('--llc-policy requires --baseline and --workload, frozen snapshots cannot be changed')
     if args.spec is None:
         raise ValueError('supply --baseline BASELINE.yaml --workload WORKLOAD.yaml')
     return load_experiment(args.spec)
@@ -798,7 +804,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             result = template_base_sharing_test(
                 spec, artifact_root=artifact_root,
-                prior_results=tuple(args.resume_result),
+                prior_results=tuple(args.resume_result), prove=True,
             )
             payload = write_template_base_sharing_artifact(
                 spec, result, artifact_root=artifact_root, output=args.output,
@@ -843,6 +849,8 @@ def main(argv: list[str] | None = None) -> int:
             }
             if args.command == "validate" and args.inputs:
                 from clawbox.experiments.inputs import validate_inputs
+                from clawbox.experiments.qualification import check_template_sharing_evidence
+                check_template_sharing_evidence(spec)
                 result["inputs"] = validate_inputs(spec)
             if args.command == "plan":
                 result["arms"] = [arm.model_dump(mode="json") for arm in arms]

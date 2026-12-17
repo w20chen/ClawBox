@@ -106,7 +106,7 @@ def test_cold_start_prediction_accepts_general_seed_and_new_environment(tmp_path
 @pytest.mark.parametrize('value,expected', [(0, 0), (.1, 1), (100.5, 51)])
 def test_reservation_scale_does_not_change_model_prediction(value, expected):
     from clawbox.experiments.spec import ExperimentSpec, expand_matrix
-    from clawbox.experiments.worker import ExperimentWorker
+    from clawbox.experiments.tool_admission import tool_reservation_mib
     from test_experiments_v2 import raw_spec
     raw = raw_spec()
     raw['policies'] = [dict(name='prediction', admission='predicted', runtime_control='off',
@@ -115,7 +115,7 @@ def test_reservation_scale_does_not_change_model_prediction(value, expected):
     arm = expand_matrix(ExperimentSpec.model_validate(raw))[0]
     prediction = {'admission_prediction_target': 'host_cgroup_memory_current_increment',
                   'predicted_incremental_memory_mib': value}
-    assert ExperimentWorker._tool_reservation_mib(None, arm, prediction=prediction) == expected
+    assert tool_reservation_mib(arm, prediction=prediction) == expected
     assert prediction['predicted_incremental_memory_mib'] == value
     for invalid in (0, -1, float('inf'), float('nan')):
         raw['resources']['prediction_reservation_scale'] = invalid
@@ -126,7 +126,7 @@ def test_reservation_scale_does_not_change_model_prediction(value, expected):
 @pytest.mark.parametrize('mode', ['fixed', 'predicted'])
 def test_non_command_budget_is_identical_and_unscaled_across_admission_arms(mode):
     from clawbox.experiments.spec import ExperimentSpec, expand_matrix
-    from clawbox.experiments.worker import ExperimentWorker
+    from clawbox.experiments.tool_admission import tool_reservation_mib
     from test_experiments_v2 import raw_spec
     raw = raw_spec()
     raw['policies'] = [dict(name=mode, admission=mode, runtime_control='off',
@@ -137,11 +137,11 @@ def test_non_command_budget_is_identical_and_unscaled_across_admission_arms(mode
     prediction = dict(prediction_source='non_command_fixed_host_budget',
                       admission_prediction_target='host_cgroup_memory_current_increment',
                       predicted_incremental_memory_mib=128)
-    assert ExperimentWorker._tool_reservation_mib(None, arm, prediction=prediction) == 128
+    assert tool_reservation_mib(arm, prediction=prediction) == 128
     if mode == 'fixed':
         # Managed exec calls do not carry the non-command marker and must use
         # the independently calibrated fixed reservation.
-        assert ExperimentWorker._tool_reservation_mib(None, arm, prediction=None) == 630
+        assert tool_reservation_mib(arm, prediction=None) == 630
 
 
 def model(backend, value):

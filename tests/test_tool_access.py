@@ -1,13 +1,10 @@
 from types import SimpleNamespace
 from threading import Event
-import json
 
 import numpy as np
 import pytest
 
 from clawbox.experiments.tool_access import ToolAccessHistory, tool_profile_key
-from clawbox.experiments.spec import SnapshotPageManagementSpec
-from clawbox.experiments.page_prefetch import SnapshotPagePrefetchController
 
 
 class VM:
@@ -323,88 +320,6 @@ def test_batched_pagemap_preserves_midpoints_across_holes_and_ranges(tmp_path, m
     if not hasattr(t.os, 'pread'):
         pytest.skip('requires POSIX pread')
     assert np.array_equal(t.scan_sampled_pages(ranges, 256, tmp_path), t.scan_pages(selected, tmp_path))
-
-
-def test_hotset_prefetch_excludes_cold_and_superseded_pages(tmp_path):
-    vm, backend = VM(), Backend()
-    spec = SnapshotPageManagementSpec(candidate_source='tool_access', candidate_chunk_kib=4,
-        prefetch_budget_mib=1, per_vm_prefetch_mib=1, max_inflight_mib=1)
-    controller = SnapshotPagePrefetchController(spec, emit=lambda _: None, access_backend=backend)
-    old, new = tmp_path / 'old', tmp_path / 'new'
-    old.write_bytes(b'a' * 8192)
-    new.write_bytes(b'b' * 8192)
-    snapshot = tmp_path / 'head'
-    (tmp_path / 'head.lineage.json').write_text(json.dumps(dict(schema_version=2, logical_bytes=8192,
-        layers=[dict(name='000000.mem', external_path=str(old), ranges=[dict(gpa=4096, offset=0, length=8192)]),
-                dict(name='000001.mem', external_path=str(new), ranges=[dict(gpa=4096, offset=0, length=4096)])])))
-    selected = []
-    controller._prepare_blocks = lambda _s, ranges, _m, _c, _v: selected.extend(ranges) or {}
-    try:
-        assert controller.prefetch_snapshot(snapshot, 'tool', Event(), vm=vm)['reason'] == 'working_set_unobserved'
-        backend.rows[vm] = [(4096, 10), (8192, 11)]
-        controller.tool_begin(vm, 'a', None)
-        backend.idle.remove(10)
-        controller.tool_end(vm, 'a')
-        controller.prefetch_snapshot(snapshot, 'tool', Event(), vm=vm)
-        assert [(r.path, r.gpa, r.length) for r in selected] == [(new, 4096, 4096)]
-    finally:
-        controller.close(wait=True)
-
-
-@pytest.mark.parametrize('options', [dict(candidate_chunk_kib=128), dict(access_history_steps=0)])
-def test_hotset_rejects_misleading_or_invalid_configuration(options):
-    values = dict(candidate_source='tool_access', candidate_chunk_kib=4, prefetch_budget_mib=1)
-    values.update(options)
-    with pytest.raises(ValueError):
-        SnapshotPageManagementSpec(**values)
-
-
-@pytest.mark.parametrize('retained', [True, False])
-def test_controller_prepares_same_ranges_and_releases_only_control(tmp_path, monkeypatch, retained):
-    from clawbox.experiments import pinned_cache, memory
-    from clawbox.experiments.snapshot_pool import WarmSnapshotPool
-    from clawbox.experiments.page_prefetch import FileRange
-    mapped = []
-    class Mapping:
-        def __init__(self, path, offset, length, node):
-            self.offset, self.length, self.node = offset, length, node
-            self.resident_before = 0
-            self.closed = False
-            mapped.append(self)
-        def close(self, *, discard=True):
-            self.closed, self.discard = True, discard
-    monkeypatch.setattr(pinned_cache, 'FileMapping', Mapping)
-    original = pinned_cache.PinnedPageCache
-    monkeypatch.setattr(pinned_cache, 'PinnedPageCache',
-        lambda *a, **kw: original(*a, **kw, mapping_factory=Mapping))
-    monkeypatch.setattr(memory, 'read_numa_meminfo', lambda _: (8*1024*1024, 7*1024*1024))
-    spec = SnapshotPageManagementSpec(candidate_source='tool_access', candidate_chunk_kib=4,
-        backend='pinned_page_cache' if retained else 'page_cache', warm_cache_mib=1,
-        shared_node_limit_mib=4, prefetch_budget_mib=1, per_vm_prefetch_mib=1,
-        max_inflight_mib=1, prefetch_merge_kib=64)
-    pool = WarmSnapshotPool(2*1024*1024)
-    controller = SnapshotPagePrefetchController(spec, emit=lambda _: None,
-        access_backend=Backend(), pool=pool, warm_node=2)
-    path = tmp_path / 'ram'
-    path.write_bytes(b'a'*8192)
-    vm = VM()
-    controller.working_set._profiles[vm] = {0: 1, 4096: 1}
-    ranges = [FileRange(path, offset, 4096, 0, offset) for offset in (0, 4096)]
-    try:
-        result = controller._prepare_blocks(path, ranges, {}, Event(), vm)
-        assert result['learned_selected_bytes'] == 8192
-        assert result['prepared_io_range_count'] == 1
-        assert result['preparation_io_metric'] == 'newly_resident_file_cache_bytes'
-        assert len(mapped) == 1 and mapped[0].node == 2
-        assert mapped[0].closed is not retained
-        if not retained:
-            assert mapped[0].discard is False
-        cancel = Event()
-        cancel.set()
-        assert controller._prepare_blocks(path, ranges, {}, cancel, vm)['selected_bytes'] == 0
-    finally:
-        controller.close(wait=True)
-    assert mapped[0].closed and pool.accounted_bytes == 0
 
 
 def test_background_sampling_never_blocks_execution_and_discards_late_arm():

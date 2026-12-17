@@ -80,7 +80,7 @@ def test_sampling_failure_cannot_look_like_success(tmp_path):
 
 
 def test_borrow_candidate_uses_local_residency_not_configured_capacity():
-    from clawbox.experiments.worker import WatermarkController
+    from clawbox.experiments.watermark import WatermarkController
     from threading import Lock
     c = object.__new__(WatermarkController)
     large = SimpleNamespace(resident=True, sandbox_id='large', configured_memory_bytes=1000)

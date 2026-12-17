@@ -98,6 +98,7 @@ class ContinuumState:
         self.clock = clock
         self.first_entry: dict[str, float] = {}
         self.pins: dict[str, Pin] = {}
+        self.return_cache = None
         self.pin_history: list[dict] = []
         self.latest_finished: dict[str, int] = {}
         self.released_programs: set[str] = set()
@@ -171,6 +172,8 @@ class ContinuumState:
         request.continuum_finished = False
         if request.continuum_released:
             return False  # cancellation RPC can overtake a frontend request
+        if self.return_cache is not None:
+            self.return_cache.arrive(request)
         if any(r.job_id == request.job_id and not r.is_finished()
                for r in self.scheduler.requests.values()):
             raise ValueError("Continuum expects sequential turns within each program")
@@ -223,6 +226,8 @@ class ContinuumState:
         self.latest_finished[request.job_id] = request.continuum_step_index
         if request.status.name in {"FINISHED_STOPPED", "FINISHED_LENGTH_CAPPED"}:
             self.estimator.request_finished(request, defer_program_finish=True)
+            if self.return_cache is not None:
+                self.return_cache.finished(request)
 
     def retain(self, request: Any) -> bool:
         job_id = request.job_id
@@ -255,6 +260,8 @@ class ContinuumState:
         from vllm.v1.request import RequestStatus
 
         self.released_programs.add(job_id)
+        if self.return_cache is not None:
+            self.return_cache.discard(job_id)
         self._collaboration_deadlines.pop(job_id, None)
         self._collaboration_completed.pop(job_id, None)
         self.collaboration_turns.pop(job_id, None)

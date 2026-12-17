@@ -4,4 +4,5 @@
 *.go text eol=lf
 Dockerfile* text eol=lf
 deploy/cubesandbox/*.patch whitespace=-blank-at-eol,-space-before-tab
-examples/traces/llc-shared-chase-*.jsonl -text
+# Preserve the archived input bytes covered by the historical SHA-256.
+configs/experiments/llc/archive/feedback-v1-20261217/baseline-mpam.yaml -text

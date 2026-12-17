@@ -19,6 +19,8 @@ import subprocess
 import time
 import uuid
 
+from .snapshot_lineage import authoritative_ranges, layer_path
+
 BLOCK = 65536
 ALIGN = 4096
 CODEC_CONCURRENCY = 4
@@ -237,7 +239,9 @@ class SnapshotStore:
     @classmethod
     def for_experiment(cls, resources, artifact_root, run_id, *, pool, emit):
         settings = resources.managed_snapshot
-        if not (resources.warm_snapshot_root and resources.cold_snapshot_root
+        storage = getattr(resources, 'snapshot_scheduling_storage', None)
+        peer = storage is not None and storage.topology == 'peer-local-ssd'
+        if not (resources.warm_snapshot_root and (resources.cold_snapshot_root or peer)
                 and resources.warm_numa_node is not None and resources.warm_memory_capacity_mib >= 4):
             raise ValueError('snapshots require tmpfs warm_snapshot_root, disk cold_snapshot_root, '
                              'warm_numa_node and warm_memory_capacity_mib >= 4; apply the host layout')
@@ -252,10 +256,16 @@ class SnapshotStore:
                 str(Path(root).resolve(strict=True))], text=True).strip()
             if kind != 'tmpfs':
                 raise ValueError(f'{root} must be tmpfs; apply the host memory layout')
-        kind = subprocess.check_output(['findmnt', '-n', '-o', 'FSTYPE', '--target',
-            str(Path(resources.cold_snapshot_root).resolve(strict=True))], text=True).strip()
-        if kind in {'tmpfs', 'ramfs'}:
-            raise ValueError('cold_snapshot_root must be disk backed')
+        # Peer VMs write raw increments below their own node root.
+        cold_roots = storage.local_roots.values() if peer else [resources.cold_snapshot_root]
+        for root in cold_roots:
+            path = Path(root).resolve(strict=True)
+            kind = subprocess.check_output(['findmnt', '-n', '-o', 'FSTYPE', '--target',
+                str(path)], text=True).strip()
+            if kind in {'tmpfs', 'ramfs'}:
+                raise ValueError('cold_snapshot_root must be disk backed')
+            if peer:
+                (path / 'cold').mkdir(exist_ok=True)
         suffix = 'clawbox-pages-'+uuid.uuid4().hex
         if settings.restore_fault_history and (
                 not hasattr(C.CDLL(settings.library), 'cb_fault_window_bytes')
@@ -264,7 +274,7 @@ class SnapshotStore:
                                'with bash scripts/build-snapshot-store.sh OUTPUT')
         result = cls(library=settings.library, root=Path(artifact_root)/suffix,
             shared_root=Path(resources.warm_snapshot_root)/suffix,
-            cold_root=Path(resources.cold_snapshot_root)/suffix,
+            cold_root=None if peer else Path(resources.cold_snapshot_root)/suffix,
             shared_node=resources.warm_numa_node,
             capacity_bytes=resources.warm_memory_capacity_mib*1024**2,
             local_roots={node: Path(settings.local_root)/(suffix+'-node'+str(node)) for node in nodes}
@@ -298,10 +308,12 @@ class SnapshotStore:
         self._boot_history = {}
         self._fault_windows = {}
         self.tool_gaps = deque(maxlen=32)
-        self.root, self.shared, self.cold = map(Path, (root, shared_root, cold_root))
+        self.root, self.shared = Path(root), Path(shared_root)
+        self.cold = Path(cold_root) if cold_root else None
         self.registry = self.root/'objects'
         self.local_roots = {int(n): Path(p) for n, p in (local_roots or {}).items()}
-        for path in (self.registry, self.shared, self.cold, *self.local_roots.values()):
+        self._store_dirs = tuple(p for p in (self.shared, self.cold, *self.local_roots.values()) if p)
+        for path in (self.registry, *self._store_dirs):
             path.mkdir(parents=True, exist_ok=False)
         self.shared_node, self.capacity, self.pool = shared_node, capacity_bytes, pool
         self.local_capacity = local_capacity_bytes
@@ -354,7 +366,7 @@ class SnapshotStore:
         import psutil
         atomic_json(self.root/'store.json', dict(
             owner=dict(pid=os.getpid(), create_time=psutil.Process().create_time()),
-            directories=[str(p.resolve()) for p in (self.shared, self.cold, *self.local_roots.values())]))
+            directories=[str(p.resolve()) for p in self._store_dirs]))
 
     @contextmanager
     def _operation(self):
@@ -499,6 +511,8 @@ class SnapshotStore:
         if tier == 'local_compressed':
             return self.local_roots[home_node]/(key+'-'+uuid.uuid4().hex+'.pack'), home_node
         if tier == 'ssd':
+            if self.cold is None:
+                raise RuntimeError('peer-local-ssd has no shared SSD for packed objects')
             return self.cold/(key+'-'+uuid.uuid4().hex+'.pack'), -1
         raise ValueError('unknown snapshot tier')
 
@@ -1053,13 +1067,12 @@ class SnapshotStore:
     def _arm_fault_windows(self, vm, snapshot, layers):
         # A private layer belongs to one VM. Never put tracking files beside
         # an external base or change the immutable contents of the layer.
-        from clawbox.experiments.page_prefetch import _layer_path
         windows = []
         self._fault_windows[vm.sandbox_id] = windows
         for layer in layers:
             if layer.get('external_path') or not layer.get('ranges'):
                 continue
-            source = _layer_path(snapshot, layer)
+            source = layer_path(snapshot, layer)
             path = Path(str(source) + '.fault-window')
             with path.open('xb') as f:
                 windows.append((path, layer['ranges']))
@@ -1115,7 +1128,6 @@ class SnapshotStore:
         if not path:
             return
         from bisect import bisect_right
-        from clawbox.experiments.page_prefetch import authoritative_ranges
         # Demand restore already reads/decodes a full 64 KiB object block. Once
         # one historically hot 4 KiB page selects that block, materialize the
         # other authoritative private pages from the same block while budget
@@ -1132,7 +1144,7 @@ class SnapshotStore:
                 hot = dict(Counter(hot) + Counter(learned))
         # Query each layer's identity at most once. Both passes must see
         # the same authoritative owner, even across a block split by a delta.
-        ranges, _ = authoritative_ranges(snapshot, document) if hot and budget_bytes else ((), 0)
+        ranges = authoritative_ranges(snapshot, document) if hot and budget_bytes else ()
         starts = [item.gpa for item in ranges]
         private = {}
 
@@ -1270,7 +1282,7 @@ class SnapshotStore:
                     raise RuntimeError('stop owned VMs before closing snapshot storage') from exc
             if self.config_path:
                 self.config_path.unlink(missing_ok=True)
-            for path in (self.shared, self.cold, *self.local_roots.values()):
+            for path in self._store_dirs:
                 shutil.rmtree(path)
             self.records.clear(); self.charges.clear(); self._lineage_pins.clear()
             self._object_locks.clear()

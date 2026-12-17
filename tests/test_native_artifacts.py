@@ -179,12 +179,12 @@ def test_artifact_limit_is_256_mib_and_error_reports_actual_size(monkeypatch):
         _decode_framed_artifacts(stream)
 
 
-from clawbox.experiments.worker import (
+from clawbox.experiments.measurements import (
     enrich_tool_execution_observations,
     summarize_tool_execution_observations,
 )
 from clawbox.experiments.openclaw_driver import NativeSSHConfig
-from clawbox.replay.lifecycle import CommandResult
+from clawbox.common.execution import CommandResult
 
 
 def _policy(

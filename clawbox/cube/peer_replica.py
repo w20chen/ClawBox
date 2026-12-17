@@ -226,7 +226,6 @@ def export_snapshot(control_socket: str, *, storage_domain: str,
     runtime_sources: set[str] = set()
     inspected: set[str] = set()
     shared_root = Path(shared_dram_root) if shared_dram_root else None
-    virtual_paths: dict[str, str] = {}
     previous_runtime_path = metadata_root / "peer-runtime.json"
     previous_runtime = (json.loads(previous_runtime_path.read_text())
                         if previous_runtime_path.exists() else {})
@@ -254,12 +253,8 @@ def export_snapshot(control_socket: str, *, storage_domain: str,
         anchor = hashlib.sha256(parent.encode()).hexdigest()[:24]
         return "payload/" + anchor + "/" + path.name
 
-    compression_path = Path(str(memory) + ".zstd-pages.json") if memory else None
-    if compression_path and compression_path.exists():
-        compression = json.loads(compression_path.read_text())
-        for group in compression["groups"]:
-            for raw in group["paths"]:
-                virtual_paths[raw] = relative_payload(Path(raw))
+    if memory and Path(str(memory) + ".zstd-pages.json").exists():
+        raise RuntimeError("peer migration requires raw incremental RAM layers")
 
     def add(path: Path, relative: str | None = None, *, runtime: bool = False):
         original = str(path)
@@ -273,8 +268,7 @@ def export_snapshot(control_socket: str, *, storage_domain: str,
         if not preparation and not shared and not _inside(path, Path(domain_root)):
             raise RuntimeError(f"snapshot payload escapes owning storage domain {storage_domain}: {path}")
         info = _metadata(path)
-        # Preserve sibling names: native discovers .lineage.json and the
-        # compressor discovers .zstd-pages.json by appending to the RAM path.
+        # Preserve sibling names for native lineage discovery.
         relative = relative or relative_payload(path)
         obj = {**info, "source_path": original, "relative_path": relative,
                "storage_domain": "shared_dram" if shared else storage_domain}
@@ -319,15 +313,13 @@ def export_snapshot(control_socket: str, *, storage_domain: str,
             if not raw.startswith("/") or raw.startswith(("/dev/", "/proc/", "/sys/", "/run/")):
                 return
             path = Path(raw)
-            if raw in virtual_paths:
-                return
             # RunCubeSandboxRequest's container_path is a guest mount target.
             # Its generic path fields are HTTP routes, guest sandbox paths or
             # lifecycle hooks; VM backing files live in snapshot/config.json.
             if key == "container_path" or (key == "path" and document and document.name == "sandbox_spec.json"):
                 return
             # Only actual host payload fields; guest mount destinations and argv
-            # are not host dependencies. Lists of compressed paths keep their key.
+            # are not host dependencies.
             payload = key in {"path", "paths", "file", "kernel", "firmware", "initramfs",
                               "external_path", "container", "host_path", "shared_dir"}
             if not payload:
@@ -360,18 +352,12 @@ def export_snapshot(control_socket: str, *, storage_domain: str,
         if path.is_file() and path.name not in {"catalog.json", "peer-runtime.json"}:
             add(path, "metadata/" + path.relative_to(metadata_root).as_posix())
     if memory:
-        if memory.exists():
-            add(memory)
-        for suffix in (".lineage.json", ".compression.json", ".zstd.json"):
-            candidate = Path(str(memory) + suffix)
-            if candidate.exists():
-                add(candidate)
-        # Compressed containers and relocated per-layer files sit beside the
-        # main path. Manifest JSON discovers exact external dependencies.
+        add(memory)
+        # Include the native sidecars and every local incremental layer.
         for candidate in memory.parent.glob(memory.name + "*"):
             if candidate.is_file():
                 add(candidate)
-            elif candidate.is_dir() and candidate.name.endswith((".layers", ".zstd-pages")):
+            elif candidate.is_dir() and candidate.name.endswith(".layers"):
                 for layer in candidate.rglob("*"):
                     if layer.is_file():
                         add(layer)
@@ -403,7 +389,6 @@ def export_snapshot(control_socket: str, *, storage_domain: str,
     return {"schema_version": 1, "snapshot_id": catalog["snapshot_id"],
             "source_domain": storage_domain, "source_root": domain_root,
             "objects": objects, "directories": directories,
-            "virtual_paths": virtual_paths,
             "shared_dram_root": shared_dram_root,
             "native": {"catalog": catalog, "source_paths": source_paths,
                        "rootfs_path": str(rootfs), "memory_path": str(memory) if memory else None,
@@ -414,11 +399,9 @@ def export_snapshot(control_socket: str, *, storage_domain: str,
                                             if x["storage_domain"] != "shared_dram"}.values())}
 
 
-def import_replica(control_socket: str, ready: dict, domain_root: str,
-                   compression_binary: str = "clawbox-zstd-page-snapshot") -> dict:
+def import_replica(control_socket: str, ready: dict, domain_root: str) -> dict:
     started = time.monotonic()
     phases = {"catalog_lookup_s": 0.0, "metadata_alias_rewrite_s": 0.0,
-              "shared_decompress_s": 0.0, "target_decompress_s": 0.0,
               "native_import_s": 0.0}
     if ready.get("state") != "ready":
         raise ValueError("native import requires a verified ready replica")
@@ -448,15 +431,8 @@ def import_replica(control_socket: str, ready: dict, domain_root: str,
     # Shared RAM keeps real tmpfs hardlinks: native incremental checkpoints
     # hardlink predecessor layers, so SSD symlinks would break successor lineage.
     # Only lineage JSON is private; its external SSD paths are rebound below.
-    original_memory = native.get("memory_path")
-    shared_memory = bool(original_memory and shared_root and _inside(Path(original_memory).parent, Path(shared_root)))
     shared_alias_root = (Path(shared_root) / ".peer-replicas" / ready["storage_domain"] /
                          str(ready.get("manifest_id") or hashlib.sha256(str(package).encode()).hexdigest())) if shared_root else None
-    if shared_memory and Path(original_memory + ".zstd-pages.json").exists():
-        from .snapshot_compression import decompress_snapshot
-        phase_started = time.monotonic()
-        decompress_snapshot(original_memory, binary=compression_binary)
-        phases["shared_decompress_s"] = time.monotonic() - phase_started
     phase_started = time.monotonic()
     for obj in manifest["objects"]:
         if obj.get("storage_domain") != "shared_dram":
@@ -464,23 +440,12 @@ def import_replica(control_socket: str, ready: dict, domain_root: str,
         source = Path(obj["source_path"])
         destination = shared_alias_root / obj["relative_path"]
         destination.parent.mkdir(parents=True, exist_ok=True)
-        if not source.exists():
-            # Compressed containers/manifest consumed during shared decompression.
-            continue
         if destination.suffix == ".json":
             shutil.copyfile(source, destination)
         elif not destination.exists():
             os.link(source, destination)
         paths[obj["relative_path"]] = str(destination)
     replacements = {source: paths[relative] for source, relative in native["source_paths"].items()}
-    for source, relative in manifest.get("virtual_paths", {}).items():
-        destination = package / relative
-        if shared_root and _inside(Path(source).parent, Path(shared_root)):
-            destination = shared_alias_root / relative
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            if not destination.exists():
-                os.link(source, destination)
-        replacements[source] = str(destination)
     for source, relative in manifest.get("directories", {}).items():
         destination = package / relative
         destination.mkdir(parents=True, exist_ok=True)
@@ -505,11 +470,6 @@ def import_replica(control_socket: str, ready: dict, domain_root: str,
                 path.write_text(json.dumps(rewrite(json.loads(path.read_text()))), encoding="utf-8")
     memory_path = replacements.get(native["memory_path"], "")
     phases["metadata_alias_rewrite_s"] = time.monotonic() - phase_started
-    if memory_path and Path(memory_path + ".zstd-pages.json").exists():
-        from .snapshot_compression import decompress_snapshot
-        phase_started = time.monotonic()
-        decompress_snapshot(memory_path, binary=compression_binary)
-        phases["target_decompress_s"] = time.monotonic() - phase_started
     phase_started = time.monotonic()
     result = native_control(control_socket, "/import", {
         "storage_domain": ready["storage_domain"], "catalog": native["catalog"],
@@ -518,8 +478,6 @@ def import_replica(control_socket: str, ready: dict, domain_root: str,
         "metadata_path": str(package / "metadata"),
         # Include all file aliases: PMEM config and versioned component paths
         # are independently generated by native restore and need the same map.
-        # Decompression consumes container/manifest paths. They are no longer
-        # runtime dependencies; retain only the materialized local closure.
         "runtime_paths": {source: target for source, target in replacements.items()
                           if Path(target).exists()},
         "run_id": ready.get("run_id") or native["catalog"].get("clawbox_run_id", ""),

@@ -22,7 +22,6 @@
   "tool_template": "tpl-97a81027d4c3412a8e11b8ae",
   "host_config": "/home/weitianc/.config/clawbox/standards/e2e-final-20261203/host.yaml",
   "creation_standard": "/home/weitianc/.config/clawbox/standards/e2e-final-20261203/creation-standard.json",
-  "host_frozen_inputs": "/home/weitianc/.config/clawbox/standards/full1280-main16-c0-20261217",
   "host_template_inventory": "/home/weitianc/.config/clawbox/standards/e2e-final-20261203/template-retention-verification.json",
   "native_source": "/data/clawbox-raw-direct-restore-20261205/CubeSandbox",
   "native_revision": "cc4e78883339e97257089156fe6058dafbc0a2c7",
@@ -33,7 +32,7 @@
   "snapshot_policy_limits": "Hot-page evidence is from bounded address sampling. The Full1280 screening is a scale and mechanism test, not a matched throughput A/B. Cross-VM template-and-Tool fallback has one natural observation and is retained as a safe fallback rather than a claimed result.",
   "qualification_schema_version": 30,
   "qualification_receipt": null,
-  "qualification": "C0 revision has not been real-VM qualified; new qualification and run ID required. Historical C2 evidence is preserved separately.",
+  "qualification": "C0 with load-aware initial placement and template affinity off requires fresh real-VM qualification and a new run ID.",
   "selected_full1280_screening": {
     "run_id": "full1280-snapshot-final-20261206-01",
     "validated_clawbox_revision": "3df5456f877de29ef99ce5be29c32ea399faaf9e",
@@ -81,10 +80,17 @@
     "scope": "historical collector overhead reference; not evidence for the selected 16-engine predictive snapshot policy"
   },
   "tool_call_cpu_policy": "c0",
-  "baseline_sha256": "1bfb6087ed09382f84740275e7abd6fe5b2f83ade9d45e47c663456cd08cddc0",
+  "baseline_sha256": "0e65679f22f205d67b88c1158278939db43f718493bfc28d100a1fa49cbe553b",
   "historical_c2_qualification": {
     "manifest": "../../llc/archive/full1280-before-c0-20261217/manifest.json",
     "baseline_sha256": "987b9d3bf8db6e83eedf9ce64f0a6f42a39d7c991368056ca9ff01c2670db25f",
     "scope": "Prior C2 configuration; does not qualify current C0 baseline."
-  }
+  },
+  "historical_c0_before_cleanup": {
+    "host_frozen_inputs": "/home/weitianc/.config/clawbox/standards/full1280-main16-c0-20261217",
+    "baseline_sha256": "1bfb6087ed09382f84740275e7abd6fe5b2f83ade9d45e47c663456cd08cddc0",
+    "scope": "Frozen host copy contains retired execution fields. Use baseline.yaml and workload.yaml in this directory for new runs."
+  },
+  "template_affinity": false,
+  "template_base_sharing": "required"
 }

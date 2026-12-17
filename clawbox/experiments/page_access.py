@@ -212,7 +212,7 @@ def _intersections(
 def discover_virtual_ranges(
     *, cgroup: Path, snapshot: Path, proc_root: Path = Path("/proc"),
     warm_root: Path | None = None, cold_root: Path | None = None,
-    layout=None,
+    layout=None, config_path: Path = Path("/run/clawbox-snapshot-store.json"),
 ) -> tuple[list[_VirtualRange], list[int]]:
     if layout is None:
         layout = _lineage_layout(snapshot, warm_root=warm_root, cold_root=cold_root)
@@ -241,9 +241,8 @@ def discover_virtual_ranges(
             if selected:
                 matched = True
                 found.extend(selected)
-        config = Path('/run/clawbox-snapshot-store.json')
-        if config.exists():
-            registry = Path(json.loads(config.read_text())['registry'])
+        if config_path.exists():
+            registry = Path(json.loads(config_path.read_text())['registry'])
             mappings = registry/f'vm-{pid}.json'
             if mappings.exists():
                 for item in json.loads(mappings.read_text()):
@@ -534,74 +533,3 @@ class _PageIdleSegment:
             if self._samples is not None:
                 self._samples.close()
                 self._samples = None
-
-
-class SnapshotPageProfiler:
-    """Own the sequence of live intervals for one session role."""
-
-    def __init__(
-        self, *, output: Path, session_id: str, case_id: str, role: str,
-        interval_s: float, max_windows: int,
-        warm_root: Path | None = None, cold_root: Path | None = None,
-        proc_root: Path = Path("/proc"),
-        page_idle: Path = Path("/sys/kernel/mm/page_idle/bitmap"),
-    ) -> None:
-        self.output = output
-        self.session_id = session_id
-        self.case_id = case_id
-        self.role = role
-        self.interval_s = interval_s
-        self.max_windows = max_windows
-        self.warm_root = warm_root
-        self.cold_root = cold_root
-        self.proc_root = proc_root
-        self.page_idle = page_idle
-        self._segment: _PageIdleSegment | None = None
-        self._sequence = 0
-
-    def start(
-        self, *, cgroup: Path, generation: int, tier: str,
-        snapshot_path: str,
-    ) -> dict[str, Any]:
-        if self._segment is not None:
-            raise RuntimeError("snapshot page profiler already has an active generation")
-        snapshot = Path(snapshot_path)
-        ranges, pids = discover_virtual_ranges(
-            cgroup=cgroup, snapshot=snapshot, proc_root=self.proc_root,
-            warm_root=self.warm_root, cold_root=self.cold_root,
-        )
-        self._sequence += 1
-        segment_output = self.output / f"g{generation}-{self._sequence:02d}"
-        segment = _PageIdleSegment(
-            output=segment_output, ranges=ranges, pids=pids,
-            generation=generation, tier=tier,
-            interval_s=self.interval_s, max_windows=self.max_windows,
-            proc_root=self.proc_root, page_idle=self.page_idle,
-            snapshot=snapshot,
-        )
-        segment.start()
-        self._segment = segment
-        return {
-            "event": "snapshot_page_profile_started",
-            "session_id": self.session_id,
-            "case_id": self.case_id,
-            "role": self.role,
-            "generation": generation,
-            "tier": tier,
-            "pids": pids,
-            "range_count": len(ranges),
-            "artifact": str(segment_output),
-        }
-
-    def stop(self, *, reason: str) -> dict[str, Any] | None:
-        segment, self._segment = self._segment, None
-        if segment is None:
-            return None
-        return {
-            "event": "snapshot_page_profile_stopped",
-            "session_id": self.session_id,
-            "case_id": self.case_id,
-            "role": self.role,
-            "artifact": str(segment.output),
-            **segment.stop(reason=reason),
-        }

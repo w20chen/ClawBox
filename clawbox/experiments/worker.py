@@ -1,35 +1,29 @@
 from __future__ import annotations
 
 import argparse
-import concurrent.futures
 import csv
 import hashlib
 import ipaddress
 import importlib.metadata
 import json
-import math
 import os
 import platform
-import random
 import statistics
 import subprocess
 import base64
 import shlex
-import shutil
 import sys
 import time
 import traceback
 import urllib.parse
-from collections import Counter
 from contextlib import ExitStack, contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from dataclasses import asdict, replace
 from functools import lru_cache
 from pathlib import Path
-from queue import Empty, SimpleQueue
-from threading import Event, Lock, RLock, Semaphore, Thread
+from threading import Event, Lock, Semaphore
 from types import SimpleNamespace
-from typing import Any, Callable, Literal
+from typing import Any
 
 _WORKER_MODULE_STARTED_MONOTONIC = time.monotonic()
 _WORKER_MODULE_STARTED_PROCESS_CPU = time.process_time()
@@ -38,14 +32,24 @@ from clawbox.cube import (
     CubeCommandExecutor, CubeSandboxClient, CubeSandboxLifecycle,
     OwnedSandboxJournal, Ownership,
 )
+from .arrivals import session_case_for, session_offer_offsets, session_worker_count
+from .scheduler_signals import SchedulerSignals
+from .tool_completion import ToolReservations, bind_tool_completion
+from .measurements import (
+    ArmActivityTracker, CgroupCpuSampler, EventWriter, _record_time_span,
+    aggregate_admission_queue_snapshots, build_time_spans,
+    enrich_tool_execution_observations, observed_tool_concurrency, percentile,
+    summarize_tool_execution_observations,
+)
+from .watermark import WatermarkController
 from .llm_config import resolve_llm_configuration
 from clawbox.replay.trace import find_recordings, load_trace
-from clawbox.replay.lifecycle import CommandResult, LifecycleError
+from clawbox.common.execution import CommandResult
 
 from .memory import (
     cgroup_memory_evidence,
     CgroupMemorySampler, NodeMemorySampler, NumaCgroupMemorySampler,
-    LatestOnlyReporter, NumaNodeMemorySampler, SandboxRSSSampler,
+    LatestOnlyReporter, NumaNodeMemorySampler,
     PeriodicCallback,
 )
 from .clawtune_trace import ClawTuneTraceWriter
@@ -53,29 +57,29 @@ from .model_gateway import ManagedModelGateway, SessionGatewayState
 from .serving_sim_client import ServingSimClient
 from .serving_sim_inputs import serving_sim_case_binding
 from .native_artifacts import collect_and_validate_native_tool_artifacts
-from .numa_borrow import (
-    NumaBorrowUnavailable, NumaRebindIncomplete, SandboxNumaBorrower,
-)
+from .numa_borrow import SandboxNumaBorrower
 from .openclaw_driver import (
     NativeSSHConfig, NativeSSHRoute, native_ssh_host_key_alias, native_ssh_route,
-    native_tool_bridge_setup_command, openclaw_real_ssh_path,
+    native_tool_bridge_setup_command,
     native_tool_workspace_setup_command,
     run_openclaw,
 )
 from .policy import PolicyCoordinator, PolicyEventExecutor, PressureReclaimRejected
-from .congestion import locate_cgroup
-from .control_timing import monitor_gc, span, timed_lock, trace_callback, trace_scope, operation, timing_details, worker_cyclic_gc
+from .control_timing import monitor_gc, span, timed_lock, trace_callback, trace_scope, timing_details, worker_cyclic_gc
 from .pressure import PressureControl
 from .prediction_records import PredictionRecordBuffer, compact_prediction_records
-from .priority import PriorityDomain, tool_call_cpu_applies
+from .priority import PriorityDomain
 from .spec_types import RuntimeControl
-from .snapshot_pool import WarmCapacityError, WarmSnapshotPool
+from .snapshot_pool import WarmSnapshotPool
 from .topology import place_session
 from .numa_placement import CpuMonitor, SessionPlacement
-from .session_binding import SessionBinding, PeerCpuAccounting, choose_resume
-from .spec_types import ArrivalSchedule, InferenceBackend, SessionAssignment, SnapshotTier
+from .session_binding import PeerCpuAccounting, SessionBinding, SessionResources, tool_lifecycle_lock
+from .model_wait import ModelWait
+from .tool_admission import ToolRoute, bind_tool_admission, native_ssh_identity_command
+from .peer_resume import bind_peer_resume
+from .spec_types import SessionAssignment
 from .policy_control import PolicyControlServer
-from .prediction import P50PredictionProvider, PredictionUnavailable, prediction_provider_type, prediction_requires_memory
+from .prediction import P50PredictionProvider, prediction_provider_type, prediction_requires_memory
 from .admission import DemandLedger
 from .memory_charge import MemoryChargeSample, read_memory_charge as read_priority_memory_charge
 from .runtime_model_relay import RELAY_CHECKPOINT_URL
@@ -85,58 +89,10 @@ from .results import (
     summary_arm_entry, utcnow,
 )
 from .spec import (
-    AdmissionPolicy, AgentDriver, EvictionPolicy, ExperimentArm, ExperimentSpec,
+    AdmissionPolicy, AgentDriver, ExperimentArm, ExperimentSpec,
     ReclamationPolicy, RestorePolicy, expand_matrix, load_experiment,
     resolve_case_sandbox,
 )
-
-
-def _clawtune_tool_progress_update(
-    message: dict[str, Any], *, received_at: float, finishing_lead_s: float,
-) -> dict[str, Any] | None:
-    """Age one fresh launcher ETA exactly once and classify finishing."""
-    if message.get('type') != 'execution.progress':
-        return None
-    payload = message.get('payload') or {}
-    execution_id = str((message.get('identity') or {}).get('execution_id') or '')
-    remaining_ms = payload.get('remaining_duration_ms')
-    observed_at = message.get('observed_at')
-    if (not execution_id or not isinstance(remaining_ms, (int, float))
-            or isinstance(remaining_ms, bool) or not math.isfinite(float(remaining_ms))
-            or remaining_ms <= 0 or not isinstance(observed_at, (int, float))
-            or isinstance(observed_at, bool) or not math.isfinite(float(observed_at))):
-        return None
-    source_age = max(0., received_at - float(observed_at))
-    remaining = max(.001, float(remaining_ms) / 1000. - source_age)
-    expires_at = message.get('expires_at')
-    valid_for = (max(.05, float(expires_at) - received_at)
-                 if isinstance(expires_at, (int, float))
-                 and not isinstance(expires_at, bool) and math.isfinite(float(expires_at))
-                 else 2.)
-    return {
-        'execution_id': execution_id,
-        'observed_at': float(observed_at),
-        'remaining_s': remaining,
-        'valid_for_s': valid_for,
-        'finishing': remaining <= finishing_lead_s,
-    }
-
-
-def _scheduler_forecast_at_admission(
-    duration: float | None, *, live_bridge: bool,
-) -> tuple[float | None, bool]:
-    """Retain every usable forecast; publish early only without live re-anchoring."""
-    if duration is None:
-        return None, False
-    forecast = float(duration)
-    return forecast, not live_bridge
-
-
-def _scheduler_signal_required(collaboration_policy: str, event: str) -> bool:
-    """Every router needs actual session teardown, even without coordination."""
-    if event in {'program.finished', 'program.cancelled'}:
-        return True
-    return collaboration_policy == 'joint-kv' and event not in {'turn.started', 'tool.started'}
 
 
 @lru_cache(maxsize=4)
@@ -218,23 +174,6 @@ def _install_tool_runtime_overlay(client, sandbox, executor, overlay, *,
     return evidence
 
 
-def native_ssh_identity_command(route: NativeSSHRoute, session_id: str) -> str:
-    """Build the strict identity probe used before Agent Tool execution."""
-    identity_file = f"/state/openclaw/{session_id}/ssh/id_ed25519"
-    known_hosts_file = f"/state/openclaw/{session_id}/ssh/known_hosts"
-    endpoint_host = f"[{route.host}]" if ":" in route.host else route.host
-    return shlex.join([
-        openclaw_real_ssh_path(session_id), "-i", identity_file,
-        "-o", f"UserKnownHostsFile={known_hosts_file}",
-        "-o", "StrictHostKeyChecking=yes",
-        "-o", "UpdateHostKeys=no",
-        "-o", f"HostKeyAlias={native_ssh_host_key_alias(route.sandbox_id)}",
-        "-o", "BatchMode=yes", "-o", "ConnectTimeout=2",
-        "-p", str(route.port), f"executor@{endpoint_host}",
-        'printf %s "$TASK_ID"',
-    ])
-
-
 def start_sandbox_pair(tool_lifecycle: CubeSandboxLifecycle,
                        runtime_lifecycle: CubeSandboxLifecycle):
     """Start one Tool/Runtime pair concurrently and retain per-VM timings."""
@@ -284,95 +223,6 @@ def warm_runtime_ssh_route(
         "Runtime native SSH warmup did not reach the intended Tool identity "
         f"for {session_id}: {last_error}"
     )
-
-
-class CgroupCpuSampler:
-    """Measure actual CPU consumed by the experiment parent cgroup."""
-
-    def __init__(self, cgroup: Path) -> None:
-        self.stat_path = cgroup / "cpu.stat"
-        cpus = (cgroup / "cpuset.cpus.effective").read_text(encoding="utf-8").strip()
-        self.capacity_cores = sum(
-            (int(end) - int(start) + 1) if separator else 1
-            for item in cpus.split(",") if item
-            for start, separator, end in [item.partition("-")]
-        )
-        if self.capacity_cores < 1:
-            raise RuntimeError(f"experiment cgroup has no effective CPUs: {cgroup}")
-        self.samples: list[tuple[float, dict[str, int]]] = []
-        self.sample()
-
-    def _read(self) -> dict[str, int]:
-        values: dict[str, int] = {}
-        for line in self.stat_path.read_text(encoding="utf-8").splitlines():
-            name, value = line.split()
-            values[name] = int(value)
-        if "usage_usec" not in values:
-            raise RuntimeError(f"cgroup CPU accounting is unavailable: {self.stat_path}")
-        return values
-
-    def sample(self) -> dict[str, int | float | None]:
-        now = time.monotonic()
-        values = self._read()
-        average_cores = None
-        if self.samples:
-            previous_time, previous = self.samples[-1]
-            elapsed_usec = (now - previous_time) * 1_000_000
-            if elapsed_usec > 0:
-                average_cores = max(
-                    0.0, (values["usage_usec"] - previous["usage_usec"]) / elapsed_usec
-                )
-        self.samples.append((now, values))
-        return {
-            "capacity_cores": self.capacity_cores,
-            "average_cores": average_cores,
-            "utilization_fraction": (
-                average_cores / self.capacity_cores
-                if average_cores is not None else None
-            ),
-            **values,
-        }
-
-    def summary(self) -> dict[str, int | float | None]:
-        self.sample()
-        first_time, first = self.samples[0]
-        last_time, last = self.samples[-1]
-        elapsed = max(0.0, last_time - first_time)
-        mean_cores = (
-            max(0.0, last["usage_usec"] - first["usage_usec"]) / (elapsed * 1_000_000)
-            if elapsed > 0 else None
-        )
-        interval_cores = [
-            max(0.0, (current[1]["usage_usec"] - previous[1]["usage_usec"])
-                / ((current[0] - previous[0]) * 1_000_000))
-            for previous, current in zip(self.samples, self.samples[1:])
-            if current[0] > previous[0]
-        ]
-        return {
-            "measurement": "cgroup_v2_cpu_stat",
-            "capacity_cores": self.capacity_cores,
-            "elapsed_seconds": elapsed,
-            "mean_cores": mean_cores,
-            "peak_interval_cores": max(interval_cores) if interval_cores else None,
-            "mean_utilization_fraction": (
-                mean_cores / self.capacity_cores if mean_cores is not None else None
-            ),
-            "peak_interval_utilization_fraction": (
-                max(interval_cores) / self.capacity_cores if interval_cores else None
-            ),
-            "usage_usec_delta": max(0, last["usage_usec"] - first["usage_usec"]),
-            "user_usec_delta": max(0, last.get("user_usec", 0) - first.get("user_usec", 0)),
-            "system_usec_delta": max(
-                0, last.get("system_usec", 0) - first.get("system_usec", 0)
-            ),
-            "nr_throttled_delta": max(
-                0, last.get("nr_throttled", 0) - first.get("nr_throttled", 0)
-            ),
-            "throttled_usec_delta": max(
-                0, last.get("throttled_usec", 0) - first.get("throttled_usec", 0)
-            ),
-            "sample_count": len(self.samples),
-        }
 
 
 class ArmInfrastructureError(RuntimeError):
@@ -458,102 +308,6 @@ def drain_policy_futures(pending: list[Any], lock: Any, timeout_s: float | None)
             consumed += 1
 
 
-def wait_for_admission_without_lifecycle_lock(
-    lifecycle_lock: Any, operation: Any,
-) -> Any:
-    """Run a blocking memory admission while its completion path stays runnable.
-
-    The caller owns ``lifecycle_lock`` through a surrounding context manager.
-    Reacquiring in ``finally`` preserves that context even when admission fails.
-    """
-    lifecycle_lock.release()
-    try:
-        return operation()
-    finally:
-        with span('admission.lifecycle_reacquire'):
-            lifecycle_lock.acquire()
-
-
-def session_case_for(arm: ExperimentArm, session_index: int) -> Any:
-    cases = arm.session_cases or (arm.case,)
-    if arm.session_assignment is SessionAssignment.GROUPED:
-        return cases[session_index // arm.rollouts_per_case]
-    if arm.session_assignment is SessionAssignment.UNIQUE:
-        if session_index >= len(cases):
-            raise IndexError("unique session assignment exhausted workload cases")
-        return cases[session_index]
-    return cases[session_index % len(cases)]
-
-
-def session_worker_count(arm: ExperimentArm) -> int:
-    """Bound live sessions without reducing offered or covered sessions."""
-    limit = min(arm.concurrency, arm.execution.max_active_sessions or arm.concurrency)
-    if arm.execution.session_cpu_slots:
-        limit = min(limit, len(arm.execution.session_cpu_slots))
-    return limit
-
-
-def session_offer_offsets(arm: ExperimentArm) -> tuple[float, ...]:
-    """Return deterministic offered-arrival offsets shared by compared policies."""
-    count = arm.concurrency
-    if arm.execution.session_arrival_offsets_seconds is not None:
-        offsets = arm.execution.session_arrival_offsets_seconds
-        if len(offsets) != count:
-            raise ValueError('session_arrival_offsets_seconds must match arm concurrency')
-        return tuple(offsets)
-    schedule = arm.execution.arrival_schedule
-    group_size = arm.rollouts_per_case if arm.session_assignment is SessionAssignment.GROUPED else 1
-    group_count = count // group_size
-    if schedule is ArrivalSchedule.BURST:
-        return (0.0,) * count
-    if schedule is ArrivalSchedule.FIXED_STAGGER:
-        return tuple((index // group_size) * arm.execution.stagger_interval_seconds
-                     for index in range(count))
-    if schedule is ArrivalSchedule.NORMAL:
-        seed_material = json.dumps({'random_seed': arm.execution.random_seed,
-            'repetition': arm.repetition, 'group_case_ids': [session_case_for(arm, i*group_size).case_id
-                                                          for i in range(group_count)]},
-            sort_keys=True, separators=(',', ':'))
-        generator = random.Random(int(hashlib.sha256(seed_material.encode()).hexdigest()[:16], 16))
-        draws = sorted(generator.gauss(0., arm.execution.normal_arrival_std_seconds)
-                       for _ in range(group_count))
-        return tuple(value-draws[0] for value in draws for _ in range(group_size))
-    if group_count == 1:
-        return (0.0,) * count
-    selected = [session_case_for(arm, index) for index in range(count)]
-    expected_window = arm.execution.poisson_arrival_window_seconds
-    if expected_window is None:
-        time_scale = float(arm.inference.configuration.get("time_scale", 1.0))
-        durations = []
-        for case in selected:
-            recorded = case.metadata.get("recorded_duration_seconds")
-            if arm.inference.backend.value == 'serving_sim':
-                recorded = serving_sim_case_binding(arm.inference.configuration, case.case_id)['recorded_duration_seconds']
-            if recorded is None:
-                actions = load_trace(Path(
-                    case.replay_trace_reference or case.source_reference
-                ))
-                recorded = (
-                    max(action.start_s + action.duration_s for action in actions)
-                    - min(action.start_s for action in actions)
-                )
-            durations.append(max(1.0, float(recorded) * time_scale))
-        expected_window = statistics.median(durations) * arm.execution.poisson_arrival_window_fraction
-    mean_interval = expected_window / (group_count - 1)
-    seed_material = json.dumps({
-        "random_seed": arm.execution.random_seed,
-        "repetition": arm.repetition,
-        "concurrency": arm.concurrency,
-        "case_ids": [case.case_id for case in selected],
-    }, sort_keys=True, separators=(",", ":"))
-    seed = int(hashlib.sha256(seed_material.encode()).hexdigest()[:16], 16)
-    generator = random.Random(seed)
-    offsets = [0.0]
-    for _ in range(1, group_count):
-        offsets.append(offsets[-1] + generator.expovariate(1.0 / mean_interval))
-    return tuple(value for value in offsets for _ in range(group_size))
-
-
 def ensure_worker_fd_limit(concurrency: int) -> tuple[int | None, int | None]:
     """Reserve enough descriptors for concurrent VM control and Agent streams."""
     if os.name != "posix":
@@ -582,21 +336,6 @@ def worker_thread_scheduling(interval_seconds):
         yield
     finally:
         sys.setswitchinterval(previous)
-
-
-@contextmanager
-def tool_lifecycle_lock(tool_gate, lifecycle_lock):
-    """Join any Tool prewarm before entering the normal lifecycle section.
-
-    Release the gate on entry.  Tool admission may temporarily drop the
-    lifecycle lock while waiting for another command to release memory.
-    """
-    with tool_gate:
-        lifecycle_lock.acquire()
-    try:
-        yield
-    finally:
-        lifecycle_lock.release()
 
 
 @contextmanager
@@ -644,601 +383,6 @@ def policy_event_workers(arm: ExperimentArm) -> int:
 
 class OpenClawAgentUnavailable(RuntimeError):
     """The session's Runtime agent is no longer a safe checkpoint victim."""
-
-
-class WatermarkController:
-    """Enforce LOW/HIGH LOCAL hysteresis with shared-memory OOM protection."""
-
-    def __init__(self, arm: ExperimentArm, coordinator: PolicyCoordinator,
-                 sampler: NumaCgroupMemorySampler, borrower: SandboxNumaBorrower | None,
-                 events: "EventWriter", *, shared_pool: WarmSnapshotPool | None = None,
-                 node_id: str | None = None) -> None:
-        self.arm = arm
-        self.coordinator = coordinator
-        self.sampler = sampler
-        self.borrower = borrower
-        self.shared_pool = shared_pool if shared_pool is not None else borrower.shared_pool
-        self.node_id = node_id if node_id is not None else (borrower.node_id if borrower else None)
-        self.events = events
-        self.low = arm.resources.local_memory_low_watermark_mib * 1024 * 1024
-        self.high = arm.resources.local_memory_high_watermark_mib * 1024 * 1024
-        self.hard = arm.resources.local_memory_capacity_mib * 1024 * 1024
-        self._lifecycles: dict[str, tuple[CubeSandboxLifecycle, CubeSandboxLifecycle]] = {}
-        self._lock = RLock()
-        self._borrow_lock = Lock()
-        self._stop = Event()
-        self._thread: Thread | None = None
-        self._error: Exception | None = None
-        self.high_crossings = 0
-        self.high_overshoot_byte_seconds = 0.0
-        self.hard_overshoot_byte_seconds = 0.0
-        self.high_overshoot_seconds = 0.0
-        self.hard_overshoot_seconds = 0.0
-        self.peak_local_bytes = 0
-        self.peak_admission_bytes = 0
-        self.peak_shared_live_bytes = 0
-        self.peak_combined_live_bytes = 0
-        self.peak_shared_total_bytes = 0
-        self.borrow_count = 0
-        self.borrow_service_seconds = 0.0
-        self.return_count = 0
-        self.return_release_count = 0
-        self.return_service_seconds = 0.0
-        self.reclaim_rejection_count = 0
-        self.checkpoint_timeout_count = 0
-        self.low_route_fast_path_count = 0
-        self._last_reactive_borrow_local_bytes: int | None = None
-        self.memory_scheduling = getattr(arm.resources, 'memory_scheduling', 'static')
-        self.borrow_cooldown = getattr(arm.resources, 'borrow_cooldown_seconds', 5.)
-        self.return_cooldown = getattr(arm.resources, 'return_cooldown_seconds', 5.)
-        self._last_borrow = float('-inf')
-        self._last_return = float('-inf')
-        self._last_borrow_effect: dict[str, Any] | None = None
-        self._last_borrow_rejection: str | None = None
-
-    def register(self, session_id: str, tool: CubeSandboxLifecycle,
-                 runtime: CubeSandboxLifecycle) -> None:
-        with self._lock:
-            self._lifecycles[session_id] = (tool, runtime)
-
-    def unregister(self, session_id: str) -> None:
-        with self._lock:
-            self._lifecycles.pop(session_id, None)
-
-    def start(self) -> None:
-        self._thread = Thread(target=self._run, name="memory-watermarks", daemon=True)
-        self._thread.start()
-
-    def stop(self) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=30)
-            if self._thread.is_alive():
-                raise RuntimeError("memory watermark controller did not stop")
-        if self._error is not None:
-            raise RuntimeError(f"memory watermark controller failed: {self._error}") from self._error
-
-    @operation('prepare.borrow')
-    def _record_borrow(self, lifecycle: CubeSandboxLifecycle, *, reason: str) -> bool:
-        # Rebinding a populated VM can spend seconds in the kernel.  A borrow
-        # already in flight is pressure relief for this NUMA domain; making
-        # every concurrent tool request queue behind the same mutex only moves
-        # the admission queue into memory preparation and creates a long tail.
-        # Let those callers return to the ordinary admission wait, which
-        # rechecks capacity after the in-flight rebind publishes its relief.
-        if not self._borrow_lock.acquire(blocking=False):
-            self._last_borrow_rejection = 'borrow_in_progress'
-            return False
-        try:
-            self._last_borrow_rejection = None
-            binding = getattr(lifecycle, '_session_binding', None)
-            if binding is not None and binding.restore_domain.borrower is not self.borrower:
-                self._last_borrow_rejection = 'session_changed_domain'
-                return False
-            if self.borrower is None or self.memory_scheduling in {'local_only', 'snapshot_only'}:
-                self._last_borrow_rejection = 'borrowing_disabled'
-                return False
-            if (lifecycle.sandbox_id in set(self.borrower.borrowed())
-                    and self.borrower.allocates_shared(lifecycle.sandbox_id)):
-                return True
-            if self.memory_scheduling == 'joint' and time.monotonic()-self._last_borrow < self.borrow_cooldown:
-                self._last_borrow_rejection = 'borrow_cooldown'
-                return False
-            try:
-                record = lifecycle.borrow_shared()
-                if record is None:
-                    self._last_borrow_rejection = 'lifecycle_not_resident'
-                    return False
-            except WarmCapacityError:
-                self._last_borrow_rejection = 'shared_capacity_unavailable'
-                return False
-            except NumaRebindIncomplete as exc:
-                self._last_borrow_rejection = 'borrow_rebind_incomplete'
-                quarantined = lifecycle.quarantine_incomplete_rebind()
-                self.events.write({
-                    'event': 'shared_memory_borrow_rejected',
-                    'role': lifecycle.role,
-                    'reason': self._last_borrow_rejection,
-                    'sandbox_id': lifecycle.sandbox_id,
-                    'error': str(exc),
-                    'quarantined': quarantined,
-                    'reservation_retained': True,
-                })
-                return False
-            except NumaBorrowUnavailable as exc:
-                self._last_borrow_rejection = 'borrow_rebind_unavailable'
-                self.events.write({
-                    'event': 'shared_memory_borrow_rejected',
-                    'role': lifecycle.role,
-                    'reason': self._last_borrow_rejection,
-                    'sandbox_id': lifecycle.sandbox_id,
-                    'error': str(exc),
-                })
-                return False
-            self.borrow_count += 1
-            self._last_borrow = time.monotonic()
-            self.borrow_service_seconds += record.service_seconds
-            self._last_borrow_effect = asdict(record)
-            self.events.write({
-                "event": "shared_memory_borrowed",
-                "role": lifecycle.role,
-                "reason": reason,
-                **asdict(record),
-            })
-            return True
-        finally:
-            self._borrow_lock.release()
-
-    def _decision(self, action: str, reason: str, *,
-                  context: Literal[
-                      'active_progress', 'idle_reclaim', 'low_watermark_return',
-                  ],
-                  attempted_actions: tuple[str, ...],
-                  effect: dict[str, Any] | None = None):
-        primary_action = {
-            'active_progress': 'borrow',
-            'idle_reclaim': 'reclaim',
-            'low_watermark_return': 'return',
-        }[context]
-        fallback_used = bool(
-            attempted_actions
-            and (
-                attempted_actions[0] != primary_action
-                or len(attempted_actions) > 1
-            )
-        )
-        record = {'event': 'memory_scheduling_decision',
-            'compute_node': self.node_id, 'action': action, 'reason': reason,
-            'policy': self.memory_scheduling,
-            'selection_policy': 'context-first', 'context': context,
-            'primary_action': primary_action,
-            'attempted_actions': list(attempted_actions),
-            'fallback_used': fallback_used,
-            'physical_effect': effect}
-        if not getattr(self.events, 'compact_diagnostics', False):
-            record['pool'] = self.shared_pool.snapshot()
-        self.events.write(record)
-
-    def _reclaim_one(self, *, reason: str,
-                     tier: SnapshotTier | None = None,
-                     exclude: str = "") -> bool:
-        """Keep one timed-out Cube victim from killing the shared controller."""
-        try:
-            if tier is None:
-                return self.coordinator.evict_one_for_watermark(exclude=exclude)
-            return self.coordinator.evict_one_for_watermark(tier=tier, exclude=exclude)
-        except Exception as exc:
-            # Cube reports a server-side request timeout as ApiError(408).
-            # The lifecycle has already reconciled the remote state and keeps
-            # an ambiguous VM UNKNOWN; PolicyCoordinator also excludes the
-            # claimed victim when it releases the claim.  This is therefore a
-            # candidate failure, not a failure of this shared controller.
-            checkpoint_timeout = (
-                type(exc).__name__ == 'ApiError'
-                and getattr(exc, 'status_code', None) == 408
-            )
-            if not checkpoint_timeout and not isinstance(
-                    exc, PressureReclaimRejected):
-                raise
-            self.reclaim_rejection_count += 1
-            if checkpoint_timeout:
-                self.checkpoint_timeout_count += 1
-            self.events.write({
-                'event': 'memory_pressure_reclaim_rejected',
-                'compute_node': self.node_id,
-                'action': 'reclaim',
-                'reason': reason,
-                'rejection_reason': (
-                    'cube_checkpoint_http_timeout' if checkpoint_timeout
-                    else 'pressure_candidate_unavailable'
-                ),
-                'status_code': getattr(exc, 'status_code', None),
-                'error_type': type(exc).__name__,
-                'error': str(exc),
-                'controller_continues': True,
-            })
-            return False
-
-    def _next_borrow_candidate(self) -> CubeSandboxLifecycle | None:
-        if self.borrower is None:
-            return None
-        # Ranking reads every candidate's NUMA cgroup. Under pressure this can
-        # consume seconds only to choose a VM that reserve_borrow must reject.
-        # Include potentially reclaimable snapshot storage in this bound;
-        # reservation reclaims it and rechecks capacity under the pool lock.
-        headroom = self.shared_pool.borrow_headroom_bytes
-        if self.shared_pool.managed_store_reclaim is not None:
-            headroom = self.shared_pool.borrow_reclaim_headroom_bytes
-        if headroom == 0:
-            self._last_borrow_rejection = 'shared_capacity_unavailable'
-            return None
-        borrowed = {sandbox_id for sandbox_id in self.borrower.borrowed()
-                    if self.borrower.allocates_shared(sandbox_id)}
-        with self._lock:
-            candidates = [
-                lifecycle
-                for session in self._lifecycles.values()
-                for lifecycle in session
-                if lifecycle.resident and lifecycle.sandbox_id not in borrowed
-                and 0 < (lifecycle.configured_memory_bytes or 0) <= headroom
-            ]
-        if not candidates:
-            self._last_borrow_rejection = 'no_capacity_eligible_borrow_candidate'
-        ranked = []
-        for candidate in candidates:
-            observation = candidate.observe_borrow_candidate()
-            if observation is not None:  # checkpoint/cleanup may have won the lifecycle lock
-                ranked.append((-observation.local_bytes, candidate.sandbox_id or "", candidate))
-        return min(ranked, key=lambda item: item[:2])[2] if ranked else None
-
-    @operation('prepare.joint_reclaim')
-    def _joint_relieve_pressure(self, *,
-                               preferred_borrow: CubeSandboxLifecycle | None = None,
-                               defer_reclaim: bool = False,
-                               context: Literal['active_progress', 'idle_reclaim'],
-                               exclude: str = "",
-                               reason: str) -> str:
-        """Try each safe action once in the order required by its context."""
-        if context not in {'active_progress', 'idle_reclaim'}:
-            raise ValueError(f"unknown pressure-relief context: {context}")
-        self._last_borrow_rejection = None
-        borrowing_enabled = (self.borrower is not None
-                             and self.memory_scheduling not in {'local_only', 'snapshot_only'})
-        borrow_available = borrowing_enabled and not self._borrow_lock.locked()
-        if borrowing_enabled and not borrow_available:
-            self._last_borrow_rejection = 'borrow_in_progress'
-        # A borrow already in flight is the active request's primary relief.
-        # Do not checkpoint an unrelated idle session while that action is
-        # merely pending. The ordinary admission loop will recheck capacity.
-        if context == 'active_progress' and borrowing_enabled and not borrow_available:
-            self._decision(
-                'wait', self._last_borrow_rejection or reason,
-                context=context, attempted_actions=(),
-            )
-            return 'wait'
-
-        order = (
-            ('borrow', 'reclaim')
-            if context == 'active_progress'
-            else ('reclaim', 'borrow')
-        )
-        attempted: list[str] = []
-        for action in order:
-            if action == 'reclaim':
-                if defer_reclaim:
-                    # Prediction is a routing hint. The normal Tool admission check
-                    # below the routing call accounts for all outstanding claims.
-                    self._decision('defer', 'tool_admission_recheck', context=context,
-                                   attempted_actions=tuple(attempted))
-                    return 'defer'
-                attempted.append(action)
-                if self._reclaim_one(reason=reason, exclude=exclude):
-                    self._decision(
-                        'reclaim', reason, context=context,
-                        attempted_actions=tuple(attempted),
-                    )
-                    return 'reclaim'
-            if action == 'borrow':
-                if not borrow_available:
-                    continue
-                if context == 'active_progress' and preferred_borrow is None:
-                    continue
-                attempted.append(action)
-                borrowed = (
-                    self._record_borrow(preferred_borrow, reason=reason)
-                    if preferred_borrow is not None else self._borrow_one()
-                )
-                if borrowed:
-                    self._decision(
-                        'borrow', reason, context=context,
-                        attempted_actions=tuple(attempted),
-                        effect=self._last_borrow_effect,
-                    )
-                    return 'borrow'
-        self._decision(
-            'wait', self._last_borrow_rejection or reason,
-            context=context, attempted_actions=tuple(attempted),
-        )
-        return 'wait'
-
-    @operation('prepare.route')
-    def route_progress_to_shared(self, lifecycle: CubeSandboxLifecycle,
-                                 predicted_increment_mib: int, *,
-                                 session_id: str) -> bool:
-        """Borrow before an existing Tool's prediction would cross LOCAL HARD."""
-        if self.borrower is None or self.memory_scheduling in {'local_only', 'snapshot_only'}:
-            return False
-        if (lifecycle.sandbox_id in set(self.borrower.borrowed())
-                and self.borrower.allocates_shared(lifecycle.sandbox_id)):
-            return True
-        # The watermark thread samples this domain every configured interval
-        # and ``peak_local_bytes`` never decreases.  While that observed peak
-        # plus every nominal pending claim still fits below LOW, this request
-        # cannot require a HIGH/HARD routing action.  Avoid taking the global
-        # admission condition and rereading NUMA files for every Tool call in
-        # that abundant-capacity interval.  Once the conservative upper bound
-        # reaches LOW, retain the exact locked check below.
-        if self.progress_fits_below_low(predicted_increment_mib):
-            return False
-        if not self.coordinator.local_commitment_exceeds(
-                predicted_increment_mib,
-                self.high if self.memory_scheduling == 'joint' else self.hard):
-            return False
-        if not getattr(lifecycle, 'resident', True):
-            return False
-        if self.memory_scheduling == 'joint':
-            action = self._joint_relieve_pressure(
-                preferred_borrow=lifecycle, context='active_progress',
-                exclude=session_id, reason='predicted_local_high_guard',
-                defer_reclaim=self.arm.policy.defer_tool_reclaim,
-            )
-            return action == 'borrow'
-        # Lack of shared capacity means wait on LOCAL admission, not fabricate
-        # shared headroom or invalidate an otherwise healthy execution.
-        borrowed = self._record_borrow(lifecycle, reason=(
-            'predicted_local_high_guard' if self.memory_scheduling == 'joint'
-            else 'predicted_local_hard_guard'))
-        return borrowed
-
-    @operation('prepare.below_low')
-    def progress_fits_below_low(self, predicted_increment_mib: int) -> bool:
-        """Use sampled peak plus nominal claims for the no-pressure fast path."""
-        demand = getattr(self.coordinator, 'demand', None)
-        capacity_claims = getattr(self.coordinator, '_capacity_claims', None)
-        if demand is not None and not capacity_claims:
-            pending = demand.pending_upper_bound(
-                getattr(self.coordinator, 'demand_scope', None),
-            )
-            predicted = predicted_increment_mib * 1024 * 1024
-            headroom = int(getattr(
-                self.coordinator, 'operation_headroom_bytes', 0,
-            ))
-            if max(self.peak_local_bytes, self.peak_admission_bytes) + pending + predicted + headroom <= self.low:
-                self.low_route_fast_path_count += 1
-                return True
-        return False
-
-    def _borrow_one(self) -> bool:
-        candidate = self._next_borrow_candidate()
-        return bool(candidate is not None and self._record_borrow(candidate, reason=(
-            'local_high_or_blocked_demand' if self.memory_scheduling == 'joint'
-            else 'observed_local_hard_guard')))
-
-    def _return_one(self, local_used_bytes: int) -> bool:
-        """Return one VM only when observed shared pages fit below LOCAL HIGH."""
-        if self.borrower is None or self.memory_scheduling != 'joint':
-            return False
-        now = time.monotonic()
-        if now - max(self._last_borrow, self._last_return) < self.return_cooldown:
-            return False
-        borrowed = set(self.borrower.borrowed())
-        if not borrowed:
-            return False
-        with self._lock:
-            lifecycles = {
-                lifecycle.sandbox_id: (session_id, lifecycle)
-                for session_id, session in self._lifecycles.items()
-                for lifecycle in session
-                if lifecycle.resident and lifecycle.sandbox_id in borrowed
-            }
-        candidates = []
-        for sandbox_id, (session_id, lifecycle) in lifecycles.items():
-            # Observe through the lifecycle lock.  A session can finish and
-            # remove its cgroup after the registry snapshot above; in that
-            # case it is no longer a return candidate, not a controller-wide
-            # failure.
-            observation = lifecycle.observe_borrow_candidate()
-            if observation is None:
-                continue
-            # A residual shared page keeps the capacity reservation alive, but
-            # a VM already rebound to LOCAL is not another return candidate.
-            if observation.effective_mems != str(self.borrower.shared_node):
-                continue
-            if local_used_bytes + observation.shared_bytes <= self.high:
-                candidates.append((observation.shared_bytes, sandbox_id,
-                                   session_id, lifecycle, observation))
-        if not candidates:
-            return False
-        record = None
-        before = None
-        lifecycle = None
-        for _shared, _sandbox_id, session_id, candidate, observation in sorted(candidates):
-            binding = getattr(candidate, '_session_binding', None)
-            if binding is not None and binding.restore_domain.borrower is not self.borrower:
-                continue
-            coordinate_tool = candidate.role == "tool"
-            if coordinate_tool and not self.coordinator.claim_memory_return(session_id):
-                continue
-            try:
-                try:
-                    record = candidate.return_local_memory()
-                except NumaRebindIncomplete as exc:
-                    quarantined = candidate.quarantine_incomplete_rebind()
-                    self.events.write({
-                        'event': 'shared_memory_return_rejected',
-                        'role': candidate.role,
-                        'reason': 'return_rebind_incomplete',
-                        'sandbox_id': candidate.sandbox_id,
-                        'error': str(exc),
-                        'quarantined': quarantined,
-                        'reservation_retained': True,
-                    })
-                    record = None
-            finally:
-                if coordinate_tool:
-                    self.coordinator.release_memory_return(session_id)
-            if record is not None:
-                lifecycle = candidate
-                before = observation
-                break
-        if record is None or lifecycle is None or before is None:
-            return False
-        self.return_count += 1
-        self.return_release_count += int(record.reservation_released)
-        self.return_service_seconds += record.service_seconds
-        self._last_return = time.monotonic()
-        effect = asdict(record)
-        effect['eligibility_observation'] = asdict(before)
-        self.events.write({
-            'event': 'shared_memory_returned', 'role': lifecycle.role,
-            'reason': 'local_low_hysteresis', **asdict(record),
-        })
-        self._decision(
-            'return', 'local_low_hysteresis', context='low_watermark_return',
-            attempted_actions=('return',), effect=effect,
-        )
-        return True
-
-    def _run(self) -> None:
-        previous = time.monotonic()
-        above_high = False
-        try:
-            while not self._stop.wait(self.sampler.interval_s):
-                now = time.monotonic()
-                elapsed = max(0.0, now - previous)
-                previous = now
-                above_high = self._sample_once(elapsed, above_high)
-        except Exception as exc:
-            self._error = exc
-            try:
-                self.events.write({
-                    'event': 'memory_watermark_controller_failed',
-                    'compute_node': self.node_id,
-                    'error_type': type(exc).__name__,
-                    'error': str(exc),
-                })
-            except Exception:
-                pass
-
-    def _sample_once(self, elapsed: float, above_high: bool) -> bool:
-        """Apply one deterministic watermark decision; split out for audit tests."""
-        local, shared, combined = self.sampler.tier_usage()
-        charged_local = local
-        local, local_free = self.sampler.pressure_usage(charged_local)
-        accounted_excess = self.shared_pool.observe_shared_live(shared)
-        if accounted_excess:
-            try:
-                spilled = self.shared_pool.spill_observed_excess()
-            except WarmCapacityError as exc:
-                self.events.write({
-                    "event": "warm_resident_headroom_blocked",
-                    "compute_node": self.node_id,
-                    "accounted_excess_bytes": accounted_excess,
-                    "shared_live_used_bytes": shared,
-                    "error": str(exc),
-                })
-            else:
-                self.events.write({
-                    "event": "warm_resident_headroom_restored",
-                    "compute_node": self.node_id,
-                    "accounted_excess_bytes": accounted_excess,
-                    "shared_live_used_bytes": shared,
-                    "spilled_generations": len(spilled),
-                    "spilled_allocated_bytes": sum(
-                        item.allocated_bytes for item in spilled
-                    ),
-                })
-        pool = self.shared_pool.snapshot()
-        snapshot_claim = (int(pool["reserved_bytes"]) + int(pool["committed_bytes"])
-                          + int(pool["managed_snapshot_bytes"]))
-        # Current shared residency already includes its pre-run cache. Only
-        # pre-existing WARM files lie outside this sample and the run ledger.
-        # Try the existing asynchronous spill path before treating a measured
-        # overage as irrecoverable.
-        external_warm = int(pool["external_warm_bytes"])
-        shared_total = shared + snapshot_claim + external_warm
-        if pool.get('shared_accounting_basis') == 'whole_numa_physical':
-            shared_total = int(pool['physical_shared_used_bytes'])
-        self.peak_local_bytes = max(self.peak_local_bytes, charged_local)
-        self.peak_admission_bytes = max(self.peak_admission_bytes, local)
-        self.peak_shared_live_bytes = max(self.peak_shared_live_bytes, shared)
-        self.peak_combined_live_bytes = max(self.peak_combined_live_bytes, combined)
-        self.peak_shared_total_bytes = max(self.peak_shared_total_bytes, shared_total)
-        shared_limit = int(pool.get('physical_shared_limit_bytes', pool['capacity_bytes']))
-        if shared_total > shared_limit:
-            raise RuntimeError(
-                "shared NUMA physical capacity exceeded after spill: "
-                f"live={shared} snapshot_claim={snapshot_claim} "
-                f"external_warm={external_warm} "
-                f"capacity={shared_limit}"
-            )
-        self.high_overshoot_byte_seconds += max(0, local - self.high) * elapsed
-        self.hard_overshoot_byte_seconds += max(0, local - self.hard) * elapsed
-        if local > self.high:
-            self.high_overshoot_seconds += elapsed
-        if local > self.hard:
-            self.hard_overshoot_seconds += elapsed
-        if local >= self.high and not above_high:
-            above_high = True
-            self.coordinator.set_new_session_admission_blocked(True)
-            self.high_crossings += 1
-            self.events.write({
-                "event": "local_high_watermark_crossed", "compute_node": self.node_id,
-                "local_used_bytes": charged_local, "shared_live_used_bytes": shared,
-                "admission_used_bytes": local, "local_free_bytes": local_free,
-                "combined_live_used_bytes": combined,
-            })
-        if local <= self.low and above_high:
-            above_high = False
-            self.coordinator.set_new_session_admission_blocked(False)
-            self.events.write({
-                "event": "local_low_watermark_reached", "compute_node": self.node_id,
-                "local_used_bytes": charged_local, "shared_live_used_bytes": shared,
-                "admission_used_bytes": local, "local_free_bytes": local_free,
-            })
-        blocked_demand = (
-            self.coordinator.blocked_demand_pressure()
-            if self.memory_scheduling == 'joint' else False
-        )
-        if local <= self.low and not above_high and not blocked_demand:
-            if self._return_one(local):
-                return above_high
-        joint_pressure = self.memory_scheduling == 'joint' and (
-            above_high or blocked_demand)
-        if joint_pressure:
-            self._joint_relieve_pressure(reason=(
-                'local_high_or_blocked_demand' if above_high
-                else 'blocked_demand_below_high'
-            ), context='idle_reclaim')
-            return above_high
-        if above_high and self.arm.policy.reclamation is ReclamationPolicy.SNAPSHOT_PAUSE:
-            if self._joint_relieve_pressure(
-                    reason="local_high_watermark", context='idle_reclaim') != "wait":
-                return above_high
-        if self.memory_scheduling in {'local_only', 'snapshot_only'}:
-            return above_high
-        if local >= self.hard:
-            # cpuset rebinding redirects future faults but can leave existing
-            # pages on LOCAL. Borrow again only
-            # when LOCAL keeps growing, not every 200 ms while the same pages
-            # remain charged on the original compute node.
-            growth_step = 64 * 1024 * 1024
-            if (self._last_reactive_borrow_local_bytes is None
-                    or local >= self._last_reactive_borrow_local_bytes + growth_step):
-                if not self._borrow_one():
-                    raise RuntimeError("LOCAL hard watermark reached with no borrowable VM")
-                self._last_reactive_borrow_local_bytes = local
-        return above_high
 
 
 def _network_target(endpoint: str, *, label: str) -> str:
@@ -1361,125 +505,6 @@ def atomic_marker(path: Path, digest: str) -> None:
     os.replace(temporary, path)
 
 
-def percentile(values: list[float], quantile: float) -> float | None:
-    if not values:
-        return None
-    ordered = sorted(values)
-    position = (len(ordered) - 1) * quantile
-    lower = int(position)
-    upper = min(lower + 1, len(ordered) - 1)
-    return ordered[lower] + (ordered[upper] - ordered[lower]) * (position - lower)
-
-
-def _make_time_span(
-    name: str, start: Any, end: Any, *, role: str | None = None,
-    operation: str | None = None, execution_id: str | None = None,
-    start_monotonic: Any = None, end_monotonic: Any = None,
-    service_seconds: Any = None, status: str | None = None,
-    state_before: str | None = None, state_after: str | None = None,
-    error_type: str | None = None, predicted_wait_seconds: Any = None,
-    prediction_source: str | None = None,
-    execution_scope: str | None = None,
-) -> dict[str, Any] | None:
-    """Render one span with wall and, when available, monotonic timing.
-
-    Wall-clock fields make JSONL/results easy to correlate across processes;
-    monotonic fields keep durations valid when the system clock is adjusted.
-    Optional lifecycle fields are retained only when they are well-typed so a
-    malformed observer record cannot make a result look like valid evidence.
-    """
-    if (
-        isinstance(start, bool) or not isinstance(start, (int, float))
-        or isinstance(end, bool) or not isinstance(end, (int, float))
-        or not math.isfinite(float(start)) or not math.isfinite(float(end))
-    ):
-        return None
-    start_wall = float(start)
-    end_wall = float(end)
-    start_mono = (
-        float(start_monotonic)
-        if isinstance(start_monotonic, (int, float))
-        and not isinstance(start_monotonic, bool)
-        and math.isfinite(float(start_monotonic))
-        else None
-    )
-    end_mono = (
-        float(end_monotonic)
-        if isinstance(end_monotonic, (int, float))
-        and not isinstance(end_monotonic, bool)
-        and math.isfinite(float(end_monotonic))
-        else None
-    )
-    duration = (
-        max(0.0, end_mono - start_mono)
-        if start_mono is not None and end_mono is not None
-        else max(0.0, end_wall - start_wall)
-    )
-    span: dict[str, Any] = {
-        "name": str(name),
-        "start_unix_s": start_wall,
-        "end_unix_s": end_wall,
-        "duration_seconds": duration,
-    }
-    optional = {
-        "role": role,
-        "operation": operation,
-        "execution_id": execution_id,
-        "execution_scope": execution_scope,
-        "start_monotonic_s": start_mono,
-        "end_monotonic_s": end_mono,
-        "service_seconds": service_seconds,
-        "status": status,
-        "state_before": state_before,
-        "state_after": state_after,
-        "error_type": error_type,
-        "predicted_wait_seconds": predicted_wait_seconds,
-        "prediction_source": prediction_source,
-    }
-    for key, value in optional.items():
-        if value is not None:
-            span[key] = value
-    return span
-
-
-def _record_time_span(timeline: dict[str, Any], name: str, start: Any, end: Any,
-                      **kwargs: Any) -> None:
-    span = _make_time_span(name, start, end, **kwargs)
-    if span is not None:
-        timeline.setdefault("recorded_time_spans", []).append(span)
-
-
-def observed_tool_concurrency(sessions, *, execution_scope=None):
-    """Sweep completed Tool operation intervals, not offered Agent counts.
-
-    Timestamps originate in Runtime VMs; clock synchronization remains a
-    prerequisite for cross-VM overlap. Failed sessions may lack complete spans.
-    """
-    edges = []
-    for session in sessions:
-        for span in session.get('timeline', {}).get('recorded_time_spans', []):
-            if span['name'] != 'tool.operation':
-                continue
-            if execution_scope is not None and span.get('execution_scope') != execution_scope:
-                continue
-            start, end = span['start_unix_s'], span['end_unix_s']
-            if end > start:
-                edges.extend([(start, 1), (end, -1)])
-    active = peak = 0
-    area = 0.
-    previous = min((t for t, _ in edges), default=0.)
-    for timestamp, delta in sorted(edges):
-        area += active * (timestamp-previous)
-        active += delta
-        peak = max(peak, active)
-        previous = timestamp
-    window = max((t for t, _ in edges), default=0.)-min((t for t, _ in edges), default=0.)
-    return {'peak': peak if edges else None, 'mean_over_tool_window': area/window if window else None,
-            'interval_count': len(edges)//2, 'scope': 'completed_tool_operation_intervals',
-            'execution_scope': execution_scope or 'all_admitted_operations_including_backend_maintenance',
-            'clock_requirement': 'synchronized_runtime_vm_wall_clocks'}
-
-
 def _execute_idempotent(executor: Any, command: str, timeout_s: float,
                         *, attempts: int = 8) -> CommandResult:
     """Retry read-only/setup Cube command streams during high fan-out.
@@ -1499,623 +524,6 @@ def _execute_idempotent(executor: Any, command: str, timeout_s: float,
     raise RuntimeError(
         f"idempotent Cube command transport failed after {attempts} attempts"
     ) from last_error
-
-
-def build_time_spans(timeline: dict[str, Any]) -> list[dict[str, Any]]:
-    """Build stable, machine-readable spans from session lifecycle markers."""
-    pairs = (
-        ("session", "session_started", "session_finished"),
-        ("sandbox.create.queue", "sandbox_create_gate_wait_start",
-         "sandbox_create_gate_acquired"),
-        ("sandbox.create", "sandbox_create_start", "sandbox_ready"),
-        ("sandbox.tool.create", "tool_create_start", "tool_ready"),
-        ("sandbox.runtime.create", "runtime_create_start", "runtime_ready"),
-        ("agent", "agent_execution_start", "final_agent_completion"),
-        ("agent.to_final_response", "agent_execution_start", "final_response_observed"),
-        ("validation", "validation_start", "validation_end"),
-        ("sandbox.cleanup", "sandbox_cleanup_start", "sandbox_cleanup_end"),
-    )
-    spans: list[dict[str, float | str]] = []
-    for name, start_key, end_key in pairs:
-        start = timeline.get(start_key)
-        end = timeline.get(end_key)
-        if not isinstance(start, (int, float)) or not isinstance(end, (int, float)):
-            continue
-        span = _make_time_span(name, start, end)
-        if span is not None:
-            spans.append(span)
-    for item in timeline.get("recorded_time_spans", []):
-        if isinstance(item, dict) and item.get("name"):
-            spans.append(dict(item))
-    for item in timeline.get("lifecycle_timings", []):
-        if not isinstance(item, dict):
-            continue
-        operation = str(item.get("operation") or "").strip()
-        if not operation:
-            continue
-        role = str(item.get("role") or "sandbox").strip() or "sandbox"
-        span = _make_time_span(
-            f"sandbox.{role}.{operation}",
-            item.get("started_unix_s"), item.get("completed_unix_s"),
-            role=role, operation=operation,
-            start_monotonic=item.get("started_monotonic_s"),
-            end_monotonic=item.get("completed_monotonic_s"),
-            service_seconds=item.get("service_seconds"),
-            status=item.get("status"), state_before=item.get("state_before"),
-            state_after=item.get("state_after"), error_type=item.get("error_type"),
-        )
-        if span is not None:
-            for key in (
-                "host_memory_before", "host_memory_after",
-                "host_observed_reclaimed_bytes", "host_observed_growth_bytes",
-            ):
-                if item.get(key) is not None:
-                    span[key] = item[key]
-            spans.append(span)
-    return spans
-
-
-def enrich_tool_execution_observations(
-    records: list[dict[str, Any]],
-    cgroup_artifacts: dict[str, dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Attach validated guest execution measurements to admission records."""
-    expected_ids = {str(item.get("execution_id") or "") for item in records}
-    if "" in expected_ids or expected_ids != set(cgroup_artifacts):
-        raise RuntimeError(
-            "prediction/cgroup execution identity mismatch: "
-            f"predictions={sorted(expected_ids)!r} "
-            f"cgroups={sorted(cgroup_artifacts)!r}"
-        )
-    enriched: list[dict[str, Any]] = []
-    for item in records:
-        execution_id = str(item["execution_id"])
-        cgroup = cgroup_artifacts[execution_id]
-        actual_mib = (float(cgroup["memory_rss_peak_bytes"]) / (1024.0 * 1024.0)
-                      if cgroup.get("memory_rss_peak_bytes") is not None else None)
-        duration = max(0.0, float(cgroup["ts_end"]) - float(cgroup["ts_start"]))
-        row = dict(item)
-        row.update({
-            "actual_measured_memory_mib": actual_mib,
-            "actual_memory_metric": "tool_guest_cgroup_v2_memory_rss_peak_bytes",
-            "actual_execution_duration_seconds": duration,
-            "actual_cpu_utilization_avg_cores": cgroup.get("cpu_utilization_avg_cores"),
-            "telemetry_validity": cgroup.get("sampling_quality", "unknown"),
-            "telemetry_eligible_for_kb": cgroup.get("eligible_for_kb"),
-        })
-        if cgroup.get("memory_eligible") is True and cgroup.get("memory_measurement") == "guest_memtotal_minus_memavailable":
-            extra = cgroup.get("memory_extra_peak_bytes")
-            if isinstance(extra, (int, float)) and math.isfinite(extra) and extra >= 0:
-                row["actual_extra_memory_mib"] = extra / 1024**2
-                if row.get("prediction_quantile") == 0.5:
-                    value = row.get("predicted_guest_extra_memory_mib")
-                    if value is not None:
-                        row["p50_extra_memory_error_mib"] = float(value) - extra / 1024**2
-        row["memory_unavailable_reason"] = cgroup.get("memory_unavailable_reason")
-        predicted_guest = row.get("predicted_guest_memory_p90_mib")
-        if predicted_guest is not None and actual_mib is not None:
-            predicted_mib = float(predicted_guest)
-            signed_error = predicted_mib - actual_mib
-            row.update({
-                "prediction_error_mib": signed_error,
-                "prediction_absolute_error_mib": abs(signed_error),
-                "prediction_underestimate_mib": max(0.0, -signed_error),
-                "prediction_covered_actual": predicted_mib >= actual_mib,
-            })
-        predicted_host = row.get("predicted_incremental_memory_mib")
-        actual_host = row.get("actual_host_execution_increment_mib")
-        if (predicted_host is not None and actual_host is not None
-                and row.get("admission_prediction_target") == "host_cgroup_memory_current_increment"):
-            host_error = float(predicted_host) - float(actual_host)
-            row.update({
-                "host_increment_prediction_error_mib": host_error,
-                "host_increment_prediction_absolute_error_mib": abs(host_error),
-                "host_increment_prediction_covered_actual": host_error >= 0,
-            })
-        enriched.append(row)
-    records[:] = enriched
-    return enriched
-
-
-def summarize_tool_execution_observations(
-    records: list[dict[str, Any]],
-) -> dict[str, Any]:
-    """Produce paper-facing prediction and telemetry aggregates."""
-    # Backend probes are admitted and measured, but are not logical Agent Tool
-    # calls and must not dilute command-prediction statistics.
-    records = [
-        item for item in records
-        if item.get("execution_scope", "agent-tool") == "agent-tool"
-    ]
-    errors = [
-        float(item["prediction_error_mib"])
-        for item in records if item.get("prediction_error_mib") is not None
-    ]
-    absolute_errors = [
-        float(item["prediction_absolute_error_mib"])
-        for item in records if item.get("prediction_absolute_error_mib") is not None
-    ]
-    underestimates = [
-        float(item["prediction_underestimate_mib"])
-        for item in records if item.get("prediction_underestimate_mib") is not None
-    ]
-    prediction_records = [
-        item for item in records
-        if item.get("prediction_source") in {
-            "runtime_clawtune_immutable_kb", "runtime_clawtune_cold_start_kb",
-        }
-    ]
-    fallback_records = [
-        item for item in prediction_records
-        if item.get("fallback_level") not in {"exact_command", "lattice"}
-    ]
-    covered = [
-        bool(item["prediction_covered_actual"])
-        for item in records if item.get("prediction_covered_actual") is not None
-    ]
-    relative_errors = [
-        float(item["prediction_absolute_error_mib"])
-        / float(item["actual_measured_memory_mib"])
-        for item in records
-        if item.get("prediction_absolute_error_mib") is not None
-        and float(item.get("actual_measured_memory_mib") or 0) > 0
-    ]
-    over_reservation_ratios = [
-        float(item["admitted_reservation_mib"])
-        / float(item["actual_host_execution_increment_mib"])
-        for item in records
-        if item.get("admitted_reservation_mib") is not None
-        and float(item.get("actual_host_execution_increment_mib") or 0) > 0
-    ]
-    pinball_losses = []
-    for item in records:
-        predicted = item.get("predicted_guest_memory_p90_mib")
-        actual = item.get("actual_measured_memory_mib")
-        if predicted is None or actual is None:
-            continue
-        residual = float(actual) - float(predicted)
-        pinball_losses.append(0.9 * residual if residual >= 0 else -0.1 * residual)
-    host_coverage = [
-        bool(item["host_increment_prediction_covered_actual"])
-        for item in records
-        if item.get("host_increment_prediction_covered_actual") is not None
-    ]
-
-    def distribution(field: str) -> dict[str, int]:
-        result: dict[str, int] = {}
-        for item in records:
-            value = str(item.get(field) or "unknown")
-            result[value] = result.get(value, 0) + 1
-        return result
-
-    return {
-        "p50_extra_memory_measured_count": sum(r.get("p50_extra_memory_error_mib") is not None for r in records),
-        "p50_extra_memory_mae_mib": (statistics.fmean(abs(r["p50_extra_memory_error_mib"]) for r in records
-            if r.get("p50_extra_memory_error_mib") is not None) if any(r.get("p50_extra_memory_error_mib") is not None for r in records) else None),
-        "p50_source_counts": distribution("fallback_level"),
-        "tool_execution_observation_count": len(records),
-        "telemetry_valid_count": sum(
-            item.get("telemetry_validity") == "valid" for item in records
-        ),
-        "telemetry_invalid_count": sum(
-            item.get("telemetry_validity") != "valid" for item in records
-        ),
-        "prediction_observation_count": len(prediction_records),
-        "prediction_fallback_count": len(fallback_records),
-        "prediction_fallback_rate": (
-            len(fallback_records) / len(prediction_records)
-            if prediction_records else None
-        ),
-        "prediction_error_mean_mib": statistics.fmean(errors) if errors else None,
-        "prediction_error_p90_mib": percentile(errors, 0.90),
-        "prediction_absolute_error_p90_mib": percentile(absolute_errors, 0.90),
-        "prediction_underestimate_p90_mib": percentile(underestimates, 0.90),
-        "prediction_coverage_fraction": (
-            sum(covered) / len(covered) if covered else None
-        ),
-        "prediction_exceedance_rate": (
-            1.0 - sum(covered) / len(covered) if covered else None
-        ),
-        "prediction_relative_absolute_error_mean": (
-            statistics.fmean(relative_errors) if relative_errors else None
-        ),
-        "reservation_over_actual_mean_ratio": (
-            statistics.fmean(over_reservation_ratios)
-            if over_reservation_ratios else None
-        ),
-        "prediction_p90_pinball_loss_mean_mib": (
-            statistics.fmean(pinball_losses) if pinball_losses else None
-        ),
-        "host_increment_prediction_coverage_fraction": (
-            sum(host_coverage) / len(host_coverage) if host_coverage else None
-        ),
-        "host_increment_prediction_exceedance_rate": (
-            1.0 - sum(host_coverage) / len(host_coverage)
-            if host_coverage else None
-        ),
-        "prediction_source_distribution": distribution("prediction_source"),
-        "prediction_fallback_level_distribution": distribution("fallback_level"),
-    }
-
-
-class ArmActivityTracker:
-    """In-memory task/queue state derived from existing transition events."""
-
-    _MAX_PENDING_TRANSITIONS = 4096
-
-    _EVENTS = frozenset({
-        'session_dispatched', 'sandbox_prepare_gate_wait_started',
-        'sandbox_prepare_gate_acquired', 'sandbox_prepare_gate_released',
-        'sandbox_create_gate_wait_started', 'sandbox_create_gate_acquired',
-        'pair_ready', 'agent_runnable', 'model_wait_started', 'model_response_ready',
-        'tool_admission_queued', 'tool_admitted', 'tool_progress_timing',
-        'tool_completed', 'tool_admission_abandoned', 'tool_admission_failed',
-        'session_complete', 'session_failed',
-    })
-
-    def __init__(self, total_sessions: int) -> None:
-        self.total_sessions = total_sessions
-        self.started_monotonic = time.monotonic()
-        self.lock = RLock()
-        self.pending = SimpleQueue()
-        self.dropped_transitions = 0
-        self.offered: set[str] = set()
-        self.vm_create_waiting: dict[str, float] = {}
-        self.vm_creating: dict[str, float] = {}
-        self.agent_starting: dict[str, float] = {}
-        self.activated: set[str] = set()
-        self.ever_activated: set[str] = set()
-        self.llm_waiting: dict[str, float] = {}
-        self.tool_admission_waiting: dict[str, tuple[str, float]] = {}
-        self.tool_admitted_waiting_start: dict[str, tuple[str, float]] = {}
-        self.tool_executing: dict[str, tuple[str, float]] = {}
-        self.vm_prepare_waiting: dict[str, float] = {}
-        self.vm_preparing: dict[str, float] = {}
-        self.completed: set[str] = set()
-        self.failed: set[str] = set()
-
-    @staticmethod
-    def _oldest(values: Any, now: float) -> float:
-        starts = [
-            value[1] if isinstance(value, tuple) else value
-            for value in values
-        ]
-        return max(0.0, now - min(starts)) if starts else 0.0
-
-    def _drop_session_operations(self, session_id: str) -> None:
-        for operations in (
-            self.tool_admission_waiting,
-            self.tool_admitted_waiting_start,
-            self.tool_executing,
-        ):
-            for execution_id in [
-                key for key, value in operations.items() if value[0] == session_id
-            ]:
-                operations.pop(execution_id, None)
-
-    def observe(self, event: dict[str, Any], *, now: float | None = None) -> None:
-        if event.get('event') not in self._EVENTS or not event.get('session_id'):
-            return
-        # Producers never wait behind a reporting snapshot. A snapshot drains
-        # these compact transitions before reading the resulting state.
-        record = {key: event[key] for key in
-                  ('event','session_id','execution_id','phase','valid') if key in event}
-        if self.pending.qsize() >= self._MAX_PENDING_TRANSITIONS:
-            # This tracker is reporting-only. Bound its work and memory under
-            # high event rates instead of delaying the actual memory sampler.
-            self.dropped_transitions += 1
-            return
-        self.pending.put((record, time.monotonic() if now is None else now))
-
-    def _apply(self, event: dict[str, Any], *, now: float) -> None:
-        now = time.monotonic() if now is None else now
-        name = str(event.get("event") or "")
-        session_id = str(event.get("session_id") or "")
-        execution_id = str(event.get("execution_id") or "")
-        if not session_id:
-            return
-        with self.lock:
-            if name == "session_dispatched":
-                self.offered.add(session_id)
-            elif name == "sandbox_prepare_gate_wait_started":
-                self.vm_prepare_waiting[session_id] = now
-            elif name == "sandbox_prepare_gate_acquired":
-                self.vm_prepare_waiting.pop(session_id, None)
-                self.vm_preparing[session_id] = now
-            elif name == "sandbox_prepare_gate_released":
-                self.vm_preparing.pop(session_id, None)
-            elif name == "sandbox_create_gate_wait_started":
-                self.vm_create_waiting[session_id] = now
-            elif name == "sandbox_create_gate_acquired":
-                self.vm_create_waiting.pop(session_id, None)
-                self.vm_creating[session_id] = now
-            elif name == "pair_ready":
-                self.vm_creating.pop(session_id, None)
-                self.agent_starting[session_id] = now
-            elif name == "agent_runnable":
-                self.vm_creating.pop(session_id, None)
-                self.agent_starting.pop(session_id, None)
-                self.activated.add(session_id)
-                self.ever_activated.add(session_id)
-            elif name == "model_wait_started":
-                self.llm_waiting[session_id] = now
-            elif name == "model_response_ready":
-                self.llm_waiting.pop(session_id, None)
-            elif name == "tool_admission_queued" and execution_id:
-                self.tool_admission_waiting[execution_id] = (session_id, now)
-            elif name == "tool_admitted" and execution_id:
-                self.tool_admission_waiting.pop(execution_id, None)
-                self.tool_admitted_waiting_start[execution_id] = (session_id, now)
-            elif name == "tool_progress_timing" and execution_id:
-                if event.get("phase") == "start":
-                    self.tool_admission_waiting.pop(execution_id, None)
-                    self.tool_admitted_waiting_start.pop(execution_id, None)
-                    self.tool_executing[execution_id] = (session_id, now)
-                elif event.get("phase") == "end":
-                    self.tool_executing.pop(execution_id, None)
-            elif name in {
-                "tool_completed", "tool_admission_abandoned", "tool_admission_failed",
-            } and execution_id:
-                self.tool_admission_waiting.pop(execution_id, None)
-                self.tool_admitted_waiting_start.pop(execution_id, None)
-                self.tool_executing.pop(execution_id, None)
-            elif name in {"session_complete", "session_failed"}:
-                self.vm_prepare_waiting.pop(session_id, None)
-                self.vm_preparing.pop(session_id, None)
-                self.vm_create_waiting.pop(session_id, None)
-                self.vm_creating.pop(session_id, None)
-                self.agent_starting.pop(session_id, None)
-                self.llm_waiting.pop(session_id, None)
-                self.activated.discard(session_id)
-                self._drop_session_operations(session_id)
-                if name == "session_complete" and event.get("valid") is True:
-                    self.completed.add(session_id)
-                    self.failed.discard(session_id)
-                else:
-                    self.failed.add(session_id)
-                    self.completed.discard(session_id)
-
-    def snapshot(self) -> dict[str, Any]:
-        now = time.monotonic()
-        with self.lock:
-            pending_before = self.pending.qsize()
-            for _ in range(min(pending_before, self._MAX_PENDING_TRANSITIONS)):
-                event, observed = self.pending.get_nowait()
-                self._apply(event, now=observed)
-            elapsed = max(now - self.started_monotonic, 1e-9)
-            terminal = self.completed | self.failed
-            active = self.activated - terminal
-            return {
-                "measurement": (
-                    "partial" if self.dropped_transitions or self.pending.qsize()
-                    else "exact"
-                ),
-                "pending_transitions": self.pending.qsize(),
-                "dropped_transitions": self.dropped_transitions,
-                "total_sessions": self.total_sessions,
-                "not_yet_offered_sessions": max(
-                    0, self.total_sessions - len(self.offered)
-                ),
-                "offered_sessions": len(self.offered),
-                "offered_not_activated_sessions": len(
-                    self.offered - self.ever_activated - terminal
-                ),
-                "vm_prepare_waiting_sessions": len(self.vm_prepare_waiting),
-                "vm_prepare_wait_oldest_seconds": self._oldest(
-                    self.vm_prepare_waiting.values(), now
-                ),
-                "vm_preparing_sessions": len(self.vm_preparing),
-                "vm_create_waiting_sessions": len(self.vm_create_waiting),
-                "vm_create_wait_oldest_seconds": self._oldest(
-                    self.vm_create_waiting.values(), now
-                ),
-                "vm_creating_sessions": len(self.vm_creating),
-                "pair_ready_agent_starting_sessions": len(self.agent_starting),
-                "agent_starting_oldest_seconds": self._oldest(
-                    self.agent_starting.values(), now
-                ),
-                "activated_running_sessions": len(active),
-                "idle_at_llm_sessions": len(set(self.llm_waiting) & active),
-                "agent_active_sessions": len(active - set(self.llm_waiting)),
-                "tool_admission_waiting_operations": len(
-                    self.tool_admission_waiting
-                ),
-                "tool_admission_waiting_tasks": len({
-                    value[0] for value in self.tool_admission_waiting.values()
-                }),
-                "tool_admission_wait_oldest_seconds": self._oldest(
-                    self.tool_admission_waiting.values(), now
-                ),
-                "tool_admitted_waiting_start_operations": len(
-                    self.tool_admitted_waiting_start
-                ),
-                "tool_executing_operations": len(self.tool_executing),
-                "tool_executing_tasks": len({
-                    value[0] for value in self.tool_executing.values()
-                }),
-                "completed_sessions": len(self.completed),
-                "failed_sessions": len(self.failed),
-                "offered_rate_per_second": len(self.offered) / elapsed,
-                "activation_rate_per_second": (
-                    len(self.ever_activated) / elapsed
-                ),
-                "completion_rate_per_second": len(terminal) / elapsed,
-            }
-
-
-def aggregate_admission_queue_snapshots(
-    domains: dict[str, Any], *, blocking: bool = True,
-) -> dict[str, Any]:
-    """Combine disjoint per-NUMA queues without re-reading kernel state."""
-    unavailable = []
-    per_domain = {}
-    for name, domain in domains.items():
-        snapshot = domain.coordinator.queue_snapshot(blocking=blocking)
-        if snapshot is None:
-            unavailable.append(name)
-            snapshot = {"measurement": "unavailable_admission_lock_busy"}
-        per_domain[name] = snapshot
-    by_class: Counter[str] = Counter()
-    blockers: Counter[str] = Counter()
-    summed = Counter()
-    for snapshot in per_domain.values():
-        by_class.update(snapshot.get("admission_queue_depth_by_class", {}))
-        blockers.update(snapshot.get("admission_queue_last_blockers", {}))
-        for field in (
-            "admission_queue_depth", "admission_queue_tasks",
-            "tool_admission_queue_tasks", "admission_queue_resident_vms",
-            "registered_sessions", "model_waiting_sessions",
-            "tool_active_sessions", "eviction_in_progress_sessions",
-        ):
-            summed[field] += int(snapshot.get(field, 0))
-    totals = dict(summed)
-    if unavailable:
-        totals = {field: None for field in (
-            "admission_queue_depth", "admission_queue_tasks",
-            "tool_admission_queue_tasks", "admission_queue_resident_vms",
-            "registered_sessions", "model_waiting_sessions",
-            "tool_active_sessions", "eviction_in_progress_sessions",
-        )}
-    return {
-        **totals,
-        "measurement": "partial" if unavailable else "exact",
-        "unavailable_domains": unavailable,
-        "admission_queue_depth_by_class": dict(by_class),
-        "admission_queue_last_blockers": dict(blockers),
-        "admission_queue_oldest_seconds": None if unavailable else max(
-            (float(value.get("admission_queue_oldest_seconds", 0.0))
-             for value in per_domain.values()),
-            default=0.0,
-        ),
-        "per_domain": per_domain,
-    }
-
-
-class EventWriter:
-    _FLUSH_EVENT_COUNT = 128
-    _FLUSH_INTERVAL_SECONDS = 0.25
-
-    def __init__(self, path: Path, *,
-                 compact_diagnostics: bool = False,
-                 activity_tracker: ArmActivityTracker | None = None,
-                 context: dict[str, Any] | None = None,
-                 session_case_ids: dict[str, str] | None = None) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self.path = path
-        self.compact_diagnostics = compact_diagnostics
-        self.lock = Lock()
-        self.sequence = 0
-        self.activity_tracker = activity_tracker
-        self.context = dict(context or {})
-        self.session_case_ids = dict(session_case_ids or {})
-        self.stream = self.path.open("a", encoding="utf-8", buffering=1024 * 1024)
-        self.last_flush = time.monotonic()
-        self.closed = False
-        self.error = None
-        self.pending = SimpleQueue()
-        self.writer = Thread(target=self._write_pending, name='experiment-events', daemon=True)
-        self.writer.start()
-
-    def _check_error(self):
-        if self.error is not None:
-            raise RuntimeError('experiment event log write failed') from self.error
-
-    def _write_pending(self):
-        rows = []
-        def save():
-            if self.error is None:
-                try:
-                    if rows:
-                        self.stream.write(''.join(rows))
-                    self.stream.flush()
-                except Exception as exc:
-                    self.error = exc
-            rows.clear()
-            self.last_flush = time.monotonic()
-        try:
-            while True:
-                try:
-                    item = self.pending.get(timeout=self._FLUSH_INTERVAL_SECONDS)
-                except Empty:
-                    if rows:
-                        save()
-                    continue
-                if item is None:
-                    save()
-                    break
-                if isinstance(item, Event):
-                    save()
-                    item.set()
-                else:
-                    payload, queued_ns, prepared_ns = item
-                    delay_ns = time.monotonic_ns()-queued_ns
-                    rows.append(f'{{"sequence_no":{self.sequence},'
-                                f'"event_writer_lock_wait_ns":0,'
-                                f'"event_writer_prepare_ns":{prepared_ns},'
-                                f'"event_writer_queue_delay_ns":{delay_ns},' + payload[1:] + '\n')
-                    self.sequence += 1
-                    if (len(rows) >= self._FLUSH_EVENT_COUNT
-                            or time.monotonic()-self.last_flush >= self._FLUSH_INTERVAL_SECONDS):
-                        save()
-        finally:
-            try:
-                self.stream.close()
-            except Exception as exc:
-                self.error = self.error or exc
-
-    def write(self, event: dict[str, Any]) -> None:
-        # Occurrence timestamps stay producer-side; only the consumer assigns
-        # file sequence numbers. SimpleQueue.put does not wait for the writer.
-        monotonic_ns = time.monotonic_ns()
-        wall_time = utcnow().isoformat()
-        wall_time_ns = str(time.time_ns())
-        self._check_error()
-        if self.closed:
-            raise RuntimeError('event writer is closed')
-        row = {
-            'schema_version': 1,
-            'wall_time': wall_time,
-            'wall_time_ns': wall_time_ns,
-            'monotonic_time_ns': str(monotonic_ns),
-            **self.context,
-            **event,
-        }
-        session_id = str(row.get('session_id') or '')
-        if session_id and 'case_id' not in row:
-            case_id = self.session_case_ids.get(session_id)
-            if case_id is not None:
-                row['case_id'] = case_id
-        # Snapshot nested payloads before enqueueing. Encoding and file I/O
-        # must not hold the lock shared by all experiment callbacks.
-        payload = json.dumps(row, sort_keys=True, separators=(',', ':'))
-        if self.activity_tracker is not None:
-            self.activity_tracker.observe(event, now=monotonic_ns / 1_000_000_000)
-        queued_ns = time.monotonic_ns()
-        self.pending.put((payload, queued_ns, queued_ns-monotonic_ns))
-        # Normal close follows producer shutdown. Reject a late shutdown-racing
-        # write rather than returning success for an event after the sentinel.
-        if self.closed:
-            raise RuntimeError('event writer is closed')
-
-    def flush(self) -> None:
-        barrier = Event()
-        with self.lock:
-            closed = self.closed
-            if not closed:
-                self.pending.put(barrier)
-        if closed:
-            self.writer.join()
-        else:
-            barrier.wait()
-        self._check_error()
-
-    def close(self) -> None:
-        with self.lock:
-            if not self.closed:
-                self.closed = True
-                self.pending.put(None)
-        self.writer.join()
-        self._check_error()
 
 
 class ExperimentWorker:
@@ -2170,12 +578,6 @@ class ExperimentWorker:
     def _run(self, *, arm_ids: set[str] | None = None,
              write_summary: bool = True) -> list[ResultEnvelope]:
         self.output_root.mkdir(parents=True, exist_ok=True)
-        if self.spec.execution.snapshot_page_profile is not None:
-            from .page_access import validate_page_idle_host
-            atomic_json(
-                self.output_root / "page-access" / "host-capability.json",
-                validate_page_idle_host(),
-            )
         control_host = os.environ.get("CLAWBOX_CONTROL_HOST", "").strip()
         policy_port = int(os.environ.get("CLAWBOX_POLICY_PORT", "18080"))
         gateway_host = os.environ.get("CLAWBOX_MODEL_GATEWAY_HOST", control_host).strip()
@@ -2192,7 +594,6 @@ class ExperimentWorker:
         self._fd_limit = ensure_worker_fd_limit(max(arm.concurrency for arm in arms))
         requires_control = any(
             arm.agent.driver is AgentDriver.OPENCLAW
-            and arm.execution.snapshot_branching is None
             for arm in arms
         )
         if requires_control and not control_host:
@@ -2268,19 +669,6 @@ class ExperimentWorker:
         started_at = utcnow()
         started = time.monotonic()
         started_process_cpu = time.process_time()
-        if arm.execution.snapshot_branching is not None:
-            from .snapshot_scheduling import SnapshotSchedulingRunner
-
-            if arm.sandbox.image_digest:
-                self.client.validate_template_image(
-                    arm.sandbox.template, arm.sandbox.image_digest,
-                )
-            return SnapshotSchedulingRunner(
-                arm=arm, client=self.client,
-                run_id=self.run_id, attempt_id=self.attempt_id,
-                task_uid=self.task_uid, experiment_id=self.spec.experiment_id,
-                output_root=self.output_root,
-            ).run(result_path=result_path, marker_path=marker_path)
         session_cases = arm.session_cases or (arm.case,)
         tool_sandboxes = {
             resolve_case_sandbox(case, arm.sandbox).template:
@@ -2359,6 +747,7 @@ class ExperimentWorker:
                 observation_mode=arm.execution.kb_observation_mode,
                 cyclic_gc_enabled=arm.execution.worker_cyclic_gc_enabled,
                 thread_switch_interval_seconds=arm.execution.worker_thread_switch_interval_seconds,
+                mpam_prediction=arm.execution.mpam_class_policy is not None,
                 metadata=AdmissionMetadata(str(arm.resources.prediction_artifact),
                     {repo: provider.evaluation_sandbox_identity for repo, provider in by_repo.items()},
                     require_memory=prediction_requires_memory(arm)))
@@ -2382,7 +771,6 @@ class ExperimentWorker:
                 for index in range(arm.concurrency)
             },
         )
-        page_prefetch = None
         managed_store = None
         shared_borrow_mib = arm.resources.shared_memory_borrow_limit_mib
         sampler = (
@@ -2591,8 +979,6 @@ class ExperimentWorker:
                 reclaim_cache=(reclaim_local_cache if isinstance(sampler, CgroupMemorySampler)
                                and arm.resources.proactive_cache_reclaim else None),
                 on_pressure_pause=record_pressure_pause,
-                idle_page_reclaim=arm.execution.idle_page_reclaim,
-                on_page_reclaim=events.write,
             )
             numa_borrower = (
                 SandboxNumaBorrower(
@@ -2779,7 +1165,6 @@ class ExperimentWorker:
         sandbox_prepare_gate = Semaphore(create_limit)
         self._runtime_memory = None
         self._priority_domain = None
-        self._tool_placement_catalog = None
         if arm.resources.local_memory_cgroup:
             # All supported policies use neutral per-VM leaves.
             self._priority_domain = PriorityDomain(Path(arm.resources.local_memory_cgroup),
@@ -2795,15 +1180,9 @@ class ExperimentWorker:
                 ),
                 journal_directory=self.output_root/'priority-domains',
                 topology_mode=arm.execution.tool_call_cpu_policy,
-                mpam_background_ways=arm.execution.mpam_background_ways,
                 mpam_class_policy=(arm.execution.mpam_class_policy.model_dump()
                                    if arm.execution.mpam_class_policy is not None else None),
-                mpam_protected_heads=arm.execution.mpam_protected_heads,
-                mpam_tool_masks=arm.execution.mpam_tool_masks,
                 mpam_occupancy_interval_seconds=arm.execution.mpam_occupancy_interval_seconds,
-                mpam_defer_seconds=arm.execution.mpam_defer_seconds,
-                mpam_min_recent_calls=arm.execution.mpam_min_recent_calls,
-                mpam_mask_priorities=arm.execution.mpam_mask_priorities,
                 topology_pressure_ratio=arm.execution.tool_call_cpu_pressure_ratio,
                 topology_pressure_samples=arm.execution.tool_call_cpu_pressure_samples,
                 topology_pressure_duration_seconds=arm.execution.tool_call_cpu_pressure_duration_seconds,
@@ -2815,12 +1194,6 @@ class ExperimentWorker:
                 topology_include_smt=arm.execution.tool_call_cpu_include_smt,
                 topology_group_order=arm.execution.tool_call_cpu_group_order,
                 topology_observe_wait=arm.execution.tool_call_cpu_observe_wait,
-                topology_locality=(arm.execution.tool_call_cpu_locality.model_dump()
-                    if arm.execution.tool_call_cpu_locality is not None else None),
-                topology_spillover=(arm.execution.tool_call_cpu_spillover.model_dump()
-                    if arm.execution.tool_call_cpu_spillover is not None else None),
-                topology_compute_pools={node.numa_node: node.cpus
-                    for node in arm.resources.compute_nodes},
                 emit=events.write,
                 placements={i: (session_domain(i).cpus,
                                 session_domain(i).arm.resources.local_numa_node)
@@ -2829,10 +1202,6 @@ class ExperimentWorker:
                     and not arm.policy.template_aware_placement else {})
             try:
                 self._priority_domain.start()
-                if arm.execution.tool_placement is not None:
-                    from .tool_placement_study import StudyCatalog
-                    self._tool_placement_catalog = StudyCatalog(arm, self.output_root/'tool-placement')
-                    self._tool_placement_catalog.register(self._priority_domain)
                 self._runtime_memory = PressureControl(
                     Path(arm.resources.local_memory_cgroup), mode=arm.policy.runtime_control,
                     options=arm.resources.pressure_control,
@@ -2915,8 +1284,6 @@ class ExperimentWorker:
                     self.serving_sim.check()
                 if self._runtime_memory is not None:
                     self._runtime_memory.check()
-                if page_prefetch is not None:
-                    page_prefetch.check()
                 if managed_store is not None:
                     managed_store.check()
                 for domain in domains.values():
@@ -3024,7 +1391,6 @@ class ExperimentWorker:
                     creation_preparation_release=preparation_release,
                     offered_offset_seconds=offer_offsets[index],
                     telemetry_warmup_pool=telemetry_warmup_pool,
-                    page_prefetch=page_prefetch,
                     managed_store=managed_store,
                     arm_cancel=arm_cancel, session_binding=binding,
                     session_placement=placement, peer_store=peer_store, peer_cpu=peer_cpu,
@@ -3149,13 +1515,6 @@ class ExperimentWorker:
             telemetry_warmup_pool.shutdown(
                 wait=not interrupted, cancel_futures=interrupted,
             )
-            if page_prefetch is not None:
-                try:
-                    page_prefetch.close(wait=not interrupted, cancel=interrupted)
-                    page_prefetch.check()
-                except Exception as exc:
-                    infrastructure_error = infrastructure_error or exc
-                    failure = failure or exc
             # Rich reporting reads live policy/queue helpers. Detach it before
             # those helpers close; the core sampler continues through VM
             # cleanup and records the complete memory series independently.
@@ -3547,10 +1906,11 @@ class ExperimentWorker:
                     for key, binding in session_bindings.items()
                 },
                 "template_aware_placement": arm.policy.template_aware_placement,
-                "template_affinity_decisions": (
-                    placement.template_affinity_decisions if placement else 0
-                ),
-                "template_cache_hits": placement.template_cache_hits if placement else 0,
+                "template_sharing_required": arm.resources.template_base_sharing == "required",
+                "session_placement_count": placement.session_placement_count if placement else 0,
+                "same_template_colocations": placement.same_template_colocations if placement else 0,
+                "template_affinity_decisions": placement.template_affinity_decisions if placement else 0,
+                "template_affinity_changes": placement.template_affinity_changes if placement else 0,
                 "tool_call_cpu_policy": (
                     self._priority_domain.topology_summary() if self._priority_domain else None
                 ),
@@ -3645,13 +2005,6 @@ class ExperimentWorker:
                     for item in sessions
                     if item.get("runtime_trace_root")
                 },
-                **{
-                    f"snapshot_page_profile:{item['session_id']}": str(
-                        item["snapshot_page_profile_root"]
-                    )
-                    for item in sessions
-                    if item.get("snapshot_page_profile_root")
-                },
             },
         )
         # Result first, complete marker second. A crash between them retries the
@@ -3678,8 +2031,7 @@ class ExperimentWorker:
                      creation_preparation_release=None,
                       offered_offset_seconds: float | None = None,
                       telemetry_warmup_pool: ThreadPoolExecutor | None = None,
-                     page_prefetch: Any = None,
-                     managed_store: Any = None,
+                      managed_store: Any = None,
                       arm_cancel: Event | None = None,
                       session_binding: SessionBinding | None = None,
                       session_placement: SessionPlacement | None = None,
@@ -3698,37 +2050,6 @@ class ExperimentWorker:
         if arm_started_monotonic is not None:
             time.sleep(max(0.0, arm_started_monotonic + offered_offset - time.monotonic()))
         session_id = f"{arm.arm_id}-{index:04d}"
-        page_profile_spec = arm.execution.snapshot_page_profile
-        page_profile_selected = (
-            page_profile_spec is not None
-            and arm.case.case_id in page_profile_spec.case_ids
-        )
-        checkpoint_gate_spec = arm.execution.snapshot_checkpoint_gate
-        checkpoint_gate_selected = (
-            checkpoint_gate_spec is not None
-            and arm.case.case_id in checkpoint_gate_spec.case_ids
-        )
-        page_profile_root = self.output_root / "page-access" / session_id
-
-        def page_profiler(role: str):
-            if not page_profile_selected or role not in page_profile_spec.roles:
-                return None
-            from .page_access import SnapshotPageProfiler
-            return SnapshotPageProfiler(
-                output=page_profile_root / role,
-                session_id=session_id,
-                case_id=arm.case.case_id,
-                role=role,
-                interval_s=page_profile_spec.interval_seconds,
-                max_windows=page_profile_spec.max_windows_per_generation,
-                warm_root=(Path(arm.resources.warm_snapshot_root)
-                           if arm.resources.warm_snapshot_root else None),
-                cold_root=(Path(arm.resources.cold_snapshot_root)
-                           if arm.resources.cold_snapshot_root else None),
-            )
-
-        runtime_page_profiler = page_profiler("runtime")
-        tool_page_profiler = page_profiler("tool")
         events.write({'event': 'session_preparation_started', 'session_id': session_id,
                       'qos_class': arm.case.qos_class, 'case_id': arm.case.case_id})
         priority_domain = getattr(self, '_priority_domain', None)
@@ -3811,6 +2132,8 @@ class ExperimentWorker:
             arm.inference.configuration, live=arm.inference.backend.value == "api",
         )
         runtime_env: dict[str, str] = arm.execution.clawtune_signals.environment()
+        admission_eta = (arm.resources.prediction_mode == 'host-live'
+                         and arm.execution.clawtune_signals.admission_eta)
         scheduler_launch = arm.inference.configuration.get('serving_sim_launch', {})
         gpu_scheduler_bridge = bool(
             arm.execution.clawtune_signals.gpu_scheduler_bridge
@@ -3877,16 +2200,13 @@ class ExperimentWorker:
             physical_observation=physical_observation,
             role="runtime",
             warm_snapshot_root=arm.resources.warm_snapshot_root,
-            snapshot_mechanism=arm.resources.snapshot_mechanism,
             snapshot_storage=arm.resources.snapshot_storage,
-            lazy_restore=arm.resources.lazy_restore,
             cold_snapshot_root=arm.resources.cold_snapshot_root,
             snapshot_pool=snapshot_pool,
             managed_snapshot_store=managed_store,
             snapshot_home_node=arm.resources.local_numa_node,
             snapshot_hot_prefetch_bytes=arm.resources.managed_snapshot.hot_prefetch_mib*1024**2,
             next_use_residency=arm.policy.snapshot_next_use_residency,
-            restore_promotion=arm.policy.snapshot_restore_promotion,
             default_snapshot_tier=arm.resources.default_snapshot_tier,
             snapshot_reservation_bytes=(arm.runtime.memory_mib + 256) * 1024 * 1024,
             numa_borrower=numa_borrower,
@@ -3900,8 +2220,6 @@ class ExperimentWorker:
                 arm.resources.snapshot_residency_costs.cold_restore_seconds_per_gib
                 if arm.resources.snapshot_residency_costs else None
             ),
-            snapshot_page_profiler=runtime_page_profiler,
-            snapshot_page_event=events.write,
             **priority_options('runtime'),
             **({'storage_domain': session_binding.current,
                 'storage_domain_root': arm.resources.snapshot_scheduling_storage.local_roots[session_binding.current],
@@ -3941,16 +2259,13 @@ class ExperimentWorker:
             physical_observation=physical_observation,
             role="tool",
             warm_snapshot_root=arm.resources.warm_snapshot_root,
-            snapshot_mechanism=arm.resources.snapshot_mechanism,
             snapshot_storage=arm.resources.snapshot_storage,
-            lazy_restore=arm.resources.lazy_restore,
             cold_snapshot_root=arm.resources.cold_snapshot_root,
             snapshot_pool=snapshot_pool,
             managed_snapshot_store=managed_store,
             snapshot_home_node=arm.resources.local_numa_node,
             snapshot_hot_prefetch_bytes=arm.resources.managed_snapshot.hot_prefetch_mib*1024**2,
             next_use_residency=arm.policy.snapshot_next_use_residency,
-            restore_promotion=arm.policy.snapshot_restore_promotion,
             default_snapshot_tier=arm.resources.default_snapshot_tier,
             snapshot_reservation_bytes=(arm.sandbox.memory_mib + 256) * 1024 * 1024,
             numa_borrower=numa_borrower,
@@ -3964,8 +2279,6 @@ class ExperimentWorker:
                 arm.resources.snapshot_residency_costs.cold_restore_seconds_per_gib
                 if arm.resources.snapshot_residency_costs else None
             ),
-            snapshot_page_profiler=tool_page_profiler,
-            snapshot_page_event=events.write,
             **priority_options('tool'),
             **({'storage_domain': session_binding.current,
                 'storage_domain_root': arm.resources.snapshot_scheduling_storage.local_roots[session_binding.current],
@@ -3976,17 +2289,13 @@ class ExperimentWorker:
             watermark_controller.register(session_id, lifecycle, runtime_lifecycle)
         lifetime = 0
         gateway_session: SessionGatewayState | None = None
+        signals = None
         policy_session = None
         policy_drained = True
         lifetime_acquired = False
         wait_lock = Lock()
         tool_prewarm_gate = Lock()
         prewarm_stopping = Event()
-        wait_states: dict[str, dict[str, Any]] = {}
-        pair_wait_state: dict[str, Any] = {}
-        completed_model_requests: set[str] = set()
-        generated_model_requests: set[str] = set()
-        generated_model_requests_lock = Lock()
         finalization_active = False
         memory_leaves: dict[str, Path] = {}
 
@@ -4010,200 +2319,34 @@ class ExperimentWorker:
             return {'tool_admission': MemoryChargeSample(lambda: (role_charge_plan('tool'),)),
                     'create': pair_charge, 'restore': pair_charge}
 
-        def resume_peer_pair(role, *, speculative, admission_info):
-            """Called under wait_lock before the ordinary restore reservation."""
-            nonlocal arm, coordinator, watermark_controller, numa_borrower
-            if session_binding is None:
-                return None
-            binding = session_binding
-            if binding.transition != 'stable':
-                raise RuntimeError(f'cannot resume session in {binding.transition} state')
-            # Tool remains paired with the destination already committed by
-            # Runtime. A partially swapped pair never chooses another node.
-            both_swapped = all(getattr(vm._state, 'value', vm._state) == 'swapped'
-                               for vm in binding.lifecycles.values())
-            if not both_swapped or role != 'runtime':
-                session_placement.resume_cpu(session_id, binding.current,
-                    timeout=arm.execution.arm_timeout_seconds)
-                return None
-            session_placement.suspend_pair(session_id, tool=lifecycle, runtime=runtime_lifecycle)
-            policy = arm.execution.resume_policy
-            candidates = session_placement.resume_candidates(session_id, speculative=speculative,
-                memory_mib=arm.resources.lifecycle_reservation_mib(arm.runtime.memory_mib, restoring=runtime_lifecycle))
-            if policy == 'home':
-                selected, decision = choose_resume(binding.current, candidates,
-                    policy=policy, threshold_seconds=arm.execution.migration_threshold_seconds)
-                events.write(binding.event('resume_placement_decision', **decision))
-                session_placement.resume_cpu(session_id, binding.current,
-                    timeout=arm.execution.arm_timeout_seconds)
-                return None
-            # Pending callback queues are separate from the coordinator's
-            # admitted claims. A request that arrives later waits on wait_lock
-            # and resolves the updated binding after this transaction.
-            with reservation_lock:
-                if pending_admissions or active_reservations:
-                    events.write(binding.event('resume_migration_rejected', reason='pending_tool_admission'))
-                    session_placement.resume_cpu(session_id, binding.current,
-                        timeout=arm.execution.arm_timeout_seconds)
-                    return None
-            if numa_borrower is not None and any(
-                    vm.sandbox_id in numa_borrower.borrowed() for vm in binding.lifecycles.values()):
-                events.write(binding.event('resume_migration_rejected', reason='shared_residency_retained'))
-                session_placement.resume_cpu(session_id, binding.current,
-                    timeout=arm.execution.arm_timeout_seconds)
-                return None
-            # Claim before any export/transfer, but keep the source authoritative.
-            epoch, transaction = binding.begin(binding.current)
-            source_domain = binding.domain
-            cpu_reserved = False
-            native_attempted = False
-            bound_target = False
-            try:
-                with ExitStack() as pins:
-                    for vm in binding.lifecycles.values():
-                        if vm.snapshot_pool is not None and vm._snapshot_key is not None:
-                            pins.enter_context(vm.snapshot_pool.consume_guard(vm._snapshot_key))
-                    manifests = {}
-                    for name, vm in binding.lifecycles.items():
-                        exported_at = time.monotonic()
-                        manifest = vm.export_paused_generation()
-                        manifests[name] = manifest
-                        events.write(binding.event('peer_replica_exported', role=name,
-                            snapshot_id=manifest.get('snapshot_id'), generation=vm._generation,
-                            export_seconds=time.monotonic()-exported_at))
-                    costs = arm.resources.snapshot_scheduling_storage.restore_costs
-                    pair_objects = {obj['object_id']: obj for manifest in manifests.values()
-                                    for obj in manifest['objects']}
-                    for node, evidence in candidates.items():
-                        inventories = [peer_store.estimate_missing(manifest, node)
-                                       for manifest in manifests.values()]
-                        unique_inventory = peer_store.estimate_missing(
-                            {'objects': list(pair_objects.values())}, node)
-                        missing_bytes = unique_inventory['payload_bytes']
-                        evidence.update(missing_payload_bytes=missing_bytes,
-                                        dependency_inventory=inventories,
-                                        unique_dependency_inventory=unique_inventory)
-                        if node != binding.current:
-                            disk = shutil.disk_usage(arm.resources.snapshot_scheduling_storage.local_roots[node])
-                            evidence.update(ssd_used_bytes=disk.used, ssd_capacity_bytes=disk.total,
-                                            ssd_missing_payload_bytes=missing_bytes)
-                            if disk.used + missing_bytes >= .85 * disk.total:
-                                evidence['eligible'] = False
-                                evidence['storage_rejection'] = 'projected_ssd_above_85_percent'
-                        if node == binding.current:
-                            evidence['artifact_seconds'] = 0.
-                        elif costs is not None:
-                            active = peer_store.active_transfers(binding.current, node)
-                            evidence.update(active_peer_transfers=active,
-                                artifact_seconds=(missing_bytes * (active + 1)
-                                    / (costs.effective_transfer_mib_per_second * 1024**2)
-                                    + len(manifests) * costs.import_seconds))
-                        else:
-                            evidence['artifact_seconds'] = None
-                        evidence['native_restore_seconds'] = costs.native_restore_seconds if costs else None
-                        if evidence['blocked'] and evidence['resource_wait_seconds'] is None and costs:
-                            evidence['resource_wait_seconds'] = costs.resource_wait_seconds
-                            evidence['resource_wait_source'] = 'frozen_calibration:' + costs.provenance
-                        evidence['cost_provenance'] = costs.provenance if costs else None
-                    selected, decision = choose_resume(binding.current, candidates,
-                        policy=policy, threshold_seconds=arm.execution.migration_threshold_seconds)
-                    events.write(binding.event('resume_placement_decision', **decision))
-                    if selected == binding.current:
-                        binding.fail(epoch, transaction, known_paused=True)
-                        session_placement.resume_cpu(session_id, binding.current,
-                            timeout=arm.execution.arm_timeout_seconds)
-                        return None
-                    binding.pending = selected
-                    events.write(binding.event('session_migration_staging'))
-                    replicas = {}
-                    for name, manifest in manifests.items():
-                        ready = peer_store.stage_replica(manifest, selected)
-                        replicas[name] = ready
-                        events.write(binding.event('peer_replica_ready', role=name,
-                            snapshot_id=manifest.get('snapshot_id'),
-                            local_replica_hit=bool(ready.get('cache_hit')),
-                            shared_warm_hits=ready.get('transfer', {}).get('shared_warm_hits')))
-                    # Each bind imports into the destination native catalog;
-                    # neither VM can execute before both imports have succeeded.
-                    for name, vm in binding.lifecycles.items():
-                        imported_at = time.monotonic()
-                        events.write(binding.event('peer_native_import_started', role=name,
-                            snapshot_id=manifests[name].get('snapshot_id')))
-                        imported = vm.bind_replica(replicas[name])
-                        bound_target = True
-                        events.write(binding.event('peer_native_import_completed', role=name,
-                            snapshot_id=manifests[name].get('snapshot_id'),
-                            import_seconds=time.monotonic()-imported_at,
-                            import_elapsed_seconds=imported.get('import_elapsed_seconds'),
-                            import_phase_seconds=imported.get('import_phase_seconds')))
-                destination = binding.restore_domain
-                session_placement.resume_cpu(session_id, selected,
-                    timeout=arm.execution.arm_timeout_seconds)
-                cpu_reserved = True
-                if priority_domain is not None:
-                    priority_domain.handoff_swapped_placement(index, destination.cpus,
-                        destination.arm.resources.local_numa_node,
-                        tool=lifecycle, runtime=runtime_lifecycle)
-                if watermark_controller is not None:
-                    watermark_controller.unregister(session_id)
-                for vm in binding.lifecycles.values():
-                    vm.cold_snapshot_root = destination.arm.resources.cold_snapshot_root
-                    vm.numa_borrower = destination.borrower
-                binding.mark_restoring(epoch, transaction)
-                if peer_cpu is not None:
-                    peer_cpu.handoff(session_id, selected)
-                events.write(binding.event('session_migration_restore_started'))
-                reservation = arm.resources.lifecycle_reservation_mib(arm.runtime.memory_mib, restoring=runtime_lifecycle)
-                native_attempted = True
-                elapsed, waited = destination.coordinator.restore(session_id, reservation,
-                    runtime_lifecycle.restore, arm.execution.arm_timeout_seconds,
-                    speculative=speculative, admission_info=admission_info)
-                binding.commit(epoch, transaction, memory_samples=current_memory_samples())
+        reservations = ToolReservations()
+        resources = SessionResources(arm, coordinator, watermark_controller)
+        if session_binding is not None:
+            def activate_destination(destination):
+                nonlocal arm, coordinator, watermark_controller, numa_borrower
                 coordinator = destination.coordinator
                 # Retain the case-specific Runtime/Tool fields; only domain
                 # resource settings change at the authority transition.
                 arm = arm.model_copy(update={'resources': destination.arm.resources})
                 numa_borrower = destination.borrower
                 watermark_controller = destination.controller
+                resources.arm = arm
+                resources.coordinator = coordinator
+                resources.controller = watermark_controller
                 if watermark_controller is not None:
                     watermark_controller.register(session_id, lifecycle, runtime_lifecycle)
-                events.write(binding.event('session_migration_committed',
-                    previous_domain=source_domain.coordinator.demand_scope,
-                    source_domain=source_domain.coordinator.demand_scope,
-                    target_domain=selected, transaction_id=transaction,
-                    runtime_sandbox_id=runtime_lifecycle.sandbox_id,
-                    tool_sandbox_id=lifecycle.sandbox_id))
-                return {'elapsed': elapsed, 'reservation_wait': waited, 'reservation_mib': reservation}
-            except BaseException as exc:
-                # Source fallback is legal only before binding changed native
-                # state. An attempted restore is conservatively fenced, even
-                # when the transport returned an exception after remote work.
-                known_paused = not native_attempted and not bound_target
-                events.write(binding.event('session_migration_failed', error=str(exc),
-                    error_type=type(exc).__name__, native_attempted=native_attempted,
-                    source_authoritative=known_paused))
-                if binding.transaction_id == transaction:
-                    binding.fail(epoch, transaction, known_paused=known_paused)
-                if cpu_reserved and known_paused:
-                    session_placement.suspend_pair(session_id, tool=lifecycle, runtime=runtime_lifecycle)
-                raise
 
-        if session_binding is not None:
             session_binding.lifecycles = {'runtime': runtime_lifecycle, 'tool': lifecycle}
+            resume_peer_pair = bind_peer_resume(
+                binding=session_binding, session_placement=session_placement,
+                peer_store=peer_store, peer_cpu=peer_cpu, priority_domain=priority_domain,
+                reservations=reservations, events=events, current_memory_samples=current_memory_samples,
+                activate_destination=activate_destination,
+            )
             runtime_lifecycle._session_resume_handler = resume_peer_pair
             lifecycle._session_resume_handler = resume_peer_pair
             runtime_lifecycle._session_binding = session_binding
             lifecycle._session_binding = session_binding
-
-        snapshot_preparation = None
-        if page_prefetch is not None:
-            runtime_lifecycle.snapshot_page_controller = page_prefetch
-            lifecycle.snapshot_page_controller = page_prefetch
-            from .page_prefetch import SnapshotPreparationSession
-            snapshot_preparation = SnapshotPreparationSession(
-                page_prefetch, session_id=session_id, case_id=arm.case.case_id,
-                runtime=runtime_lifecycle, tool=lifecycle,
-            )
 
         if arm.agent.driver is AgentDriver.OPENCLAW:
             if self.model_gateway is None:
@@ -4217,98 +2360,10 @@ class ExperimentWorker:
                 arm.policy.reclamation is ReclamationPolicy.SNAPSHOT_PAUSE
                 and arm.policy.runtime_snapshot
             )
-            def pause_for_model_wait(event: dict[str, Any]) -> None:
-                if arm_cancel is not None and arm_cancel.is_set():
-                    return
-                try:
-                    if checkpoint_gate_selected:
-                        generations = {
-                            lifecycle._generation, runtime_lifecycle._generation,
-                        }
-                        if len(generations) != 1:
-                            events.write({
-                                "event": "snapshot_checkpoint_gate",
-                                "session_id": session_id,
-                                "case_id": arm.case.case_id,
-                                "request_id": event.get("request_id"),
-                                "generations": sorted(generations),
-                                "performed": False,
-                                "reason": "pair_checkpoint_in_progress",
-                            })
-                            return
-                        generation = generations.pop()
-                        if generation < len(checkpoint_gate_spec.checkpoint_tiers):
-                            tier = SnapshotTier(
-                                checkpoint_gate_spec.checkpoint_tiers[generation]
-                            )
-                            performed = coordinator.evict_one_for_watermark(
-                                tier=tier,
-                                reason="snapshot_checkpoint_gate",
-                                profile_session_id=session_id,
-                            )
-                            events.write({
-                                "event": "snapshot_checkpoint_gate",
-                                "session_id": session_id,
-                                "case_id": arm.case.case_id,
-                                "request_id": event.get("request_id"),
-                                "generation": generation + 1,
-                                "tier": tier.value,
-                                "performed": performed,
-                            })
-                            return
-                    if (page_profile_selected
-                            and page_profile_spec.force_model_wait_checkpoints):
-                        generations = {
-                            lifecycle._generation, runtime_lifecycle._generation,
-                        }
-                        if len(generations) != 1:
-                            # Tool is checkpointed before Runtime inside the
-                            # ordinary pair fence. A second queued/prefill
-                            # callback can observe that short-lived gN/gN-1
-                            # state; it must not duplicate or fail the pair.
-                            events.write({
-                                "event": "snapshot_page_profile_checkpoint",
-                                "session_id": session_id,
-                                "case_id": arm.case.case_id,
-                                "request_id": event.get("request_id"),
-                                "generations": sorted(generations),
-                                "performed": False,
-                                "reason": "pair_checkpoint_in_progress",
-                            })
-                            return
-                        generation = generations.pop()
-                        if generation < len(page_profile_spec.checkpoint_tiers):
-                            tier = SnapshotTier(
-                                page_profile_spec.checkpoint_tiers[generation]
-                            )
-                            performed = coordinator.evict_one_for_watermark(
-                                tier=tier,
-                                reason="snapshot_page_profile",
-                                profile_session_id=session_id,
-                            )
-                            events.write({
-                                "event": "snapshot_page_profile_checkpoint",
-                                "session_id": session_id,
-                                "case_id": arm.case.case_id,
-                                "request_id": event.get("request_id"),
-                                "generation": generation + 1,
-                                "tier": tier.value,
-                                "performed": performed,
-                            })
-                            return
-                    # Recheck live pressure; the queued event may be stale.
-                    # Candidate selection/claim shares the Tool admission lock.
-                    if coordinator.blocked_demand_pressure():
-                        coordinator.relieve_pressure(context='idle_reclaim')
-                except Exception as exc:
-                    events.write({"event": "policy_event_failed", "session_id": session_id,
-                                  "operation": "pause", "error": str(exc),
-                                  "error_type": type(exc).__name__})
-                    raise
 
             def before_pair_idle_pause() -> None:
                 try:
-                    pair_wait_state["runtime_agent_pid_before_pause"] = observe_openclaw_agent_pid(
+                    model_wait.agent_pid_before_pause = observe_openclaw_agent_pid(
                         "before_runtime_pause")
                 except OpenClawAgentUnavailable as exc:
                     raise PressureReclaimRejected(
@@ -4318,526 +2373,6 @@ class ExperimentWorker:
             def before_runtime_idle_pause() -> None:
                 gateway_session.invalidate_pending_delivery()
 
-            def restore_runtime_for_model_wait_locked(
-                event: dict[str, Any], *, phase: str, speculative: bool = False,
-            ) -> None:
-                """Restore Runtime while the caller holds ``wait_lock``."""
-                if not runtime_snapshot_enabled:
-                    return
-                if runtime_lifecycle.resident:
-                    return
-                started = time.time()
-                resume_started_monotonic = time.monotonic()
-                try:
-                    scheduler_publisher = publish_scheduler_signal
-                except NameError:  # standalone callback qualification fixture
-                    scheduler_publisher = None
-                runtime_forecast = coordinator.runtime_restore_forecast(session_id)
-                if runtime_forecast is not None and scheduler_publisher is not None:
-                    eta = runtime_forecast['remaining_s']
-                    events.write({'event': 'runtime_restore_forecast', 'session_id': session_id,
-                                  'request_id': event.get('request_id'),
-                                  'turn_id': max(1, scheduler_turn), **runtime_forecast})
-                    scheduler_publisher(
-                        'runtime.restore_eta', turn_id=max(1, scheduler_turn),
-                        remaining_s=eta, valid_for_s=max(1., eta),
-                    )
-                agent_pid_before = pair_wait_state.get(
-                    "runtime_agent_pid_before_pause"
-                )
-                self._restore_with_one_victim(
-                    arm, session_id, runtime_lifecycle, coordinator, events,
-                    role="runtime", speculative=speculative,
-                )
-                ready_started_monotonic = time.monotonic()
-                relay_started = time.time()
-                relay_result = _execute_idempotent(
-                    runtime_executor,
-                    f"curl -fsS -X POST {shlex.quote(RELAY_CHECKPOINT_URL)}",
-                    10,
-                )
-                if relay_result.exit_code:
-                    raise RuntimeError(
-                        "Runtime model relay checkpoint notification failed: "
-                        f"{relay_result.stderr[-1000:]}"
-                    )
-                relay_finished = time.time()
-                _record_time_span(
-                    timeline, "model.relay_reconnect",
-                    relay_started, relay_finished,
-                    role="runtime", operation="model_relay_reconnect",
-                    execution_id=str(event.get("request_id") or ""),
-                )
-                events.write({
-                    "event": "model_relay_reconnected",
-                    "session_id": session_id,
-                    "request_id": event.get("request_id"),
-                    "service_seconds": max(0.0, relay_finished - relay_started),
-                })
-                agent_pid_after = observe_openclaw_agent_pid(
-                    f"after_runtime_restore_{phase}"
-                )
-                if agent_pid_before is not None and agent_pid_before != agent_pid_after:
-                    raise RuntimeError(
-                        "OpenClaw agent PID changed across Runtime pause/restore: "
-                        f"{agent_pid_before} -> {agent_pid_after}"
-                    )
-                finished = time.time()
-                coordinator.observe_restore_ready(session_id, 'runtime', time.monotonic() - ready_started_monotonic)
-                if scheduler_publisher is not None:
-                    scheduler_publisher('runtime.ready', turn_id=max(1, scheduler_turn))
-                if session_binding is not None:
-                    events.write(session_binding.event('session_runtime_resume_ready',
-                        role='runtime', request_id=event.get('request_id'),
-                        service_seconds=time.monotonic()-resume_started_monotonic,
-                        agent_pid=agent_pid_after))
-                wait_states.setdefault(str(event["request_id"]), {}).update({
-                    "runtime_restore_started_at": started,
-                    "runtime_restore_completed_at": finished,
-                    "runtime_restore_request_id": event.get("request_id"),
-                    "runtime_agent_pid_after_restore": agent_pid_after,
-                    "runtime_agent_pid_before_pause": agent_pid_before,
-                })
-
-            scheduler_signal_lock = Lock()
-            scheduler_turn = 0
-            scheduler_tool_sequence = 0
-            scheduler_tools: dict[str, tuple[int, int, str]] = {}
-            scheduler_tool_forecasts: dict[str, float] = {}
-            scheduler_tool_events: set[tuple[str, str]] = set()
-            scheduler_progress_updates: dict[str, tuple[float, float]] = {}
-            scheduler_handoff_update: tuple[float, float] | None = None
-            scheduler_terminal = False
-
-            def publish_scheduler_signal(
-                event: str, *, wait: bool = False, **fields: Any,
-            ) -> dict[str, Any] | concurrent.futures.Future | None:
-                if arm.inference.backend.value != 'serving_sim':
-                    return None
-                collaboration_policy = scheduler_launch.get(
-                    'collaboration_policy', 'off'
-                )
-                if not _scheduler_signal_required(collaboration_policy, event):
-                    return None
-                method = (self.serving_sim.scheduler_signal if wait
-                          else self.serving_sim.submit_scheduler_signal)
-                queued_at = time.monotonic()
-                result = method(
-                    trace_id=simulator_binding['trace_id'], program_id=session_id,
-                    event=event, **fields,
-                )
-                def record(delivery: dict[str, Any]) -> None:
-                    accepted = delivery.get('accepted') is True
-                    events.write({
-                        'event': ('gpu_scheduler_signal' if accepted
-                                  else 'gpu_scheduler_signal_dropped'),
-                        'session_id': session_id, 'signal': event,
-                        'revision': delivery.get('revision'),
-                        'delivery_seconds': time.monotonic() - queued_at,
-                        **({'client_timing': delivery['client_timing']}
-                           if isinstance(delivery.get('client_timing'), dict) else {}),
-                        **({'reason': delivery.get('reason')} if not accepted else {}),
-                        **{name: value for name, value in fields.items()
-                           if name in {'turn_id', 'tool_call_id', 'tool_names',
-                                       'remaining_s', 'valid_for_s', 'completed'}},
-                    })
-                if wait:
-                    record(result)
-                else:
-                    def completed(future: concurrent.futures.Future) -> None:
-                        try:
-                            record(future.result())
-                        except Exception as exc:
-                            events.write({
-                                'event': 'gpu_scheduler_signal_failed',
-                                'session_id': session_id, 'signal': event,
-                                'delivery_seconds': time.monotonic() - queued_at,
-                                'error_type': type(exc).__name__, 'error': str(exc),
-                            })
-                    result.add_done_callback(completed)
-                return result
-
-            def scheduler_tool_identity(execution_id: str, tool_name: str) -> tuple[int, int, str]:
-                nonlocal scheduler_tool_sequence
-                with scheduler_signal_lock:
-                    identity = scheduler_tools.get(execution_id)
-                    if identity is None:
-                        scheduler_tool_sequence += 1
-                        identity = (max(1, scheduler_turn), scheduler_tool_sequence, tool_name)
-                        scheduler_tools[execution_id] = identity
-                    return identity
-
-            def publish_scheduler_tool_event(
-                execution_id: str, event: str, *, remaining_s: float | None = None,
-                valid_for_s: float | None = None,
-            ) -> None:
-                nonlocal scheduler_tool_sequence
-                with scheduler_signal_lock:
-                    marker = (execution_id, event)
-                    repeatable = event == 'tool.progress'
-                    if not repeatable and marker in scheduler_tool_events:
-                        return
-                    identity = scheduler_tools.get(execution_id)
-                    if identity is None:
-                        scheduler_tool_sequence += 1
-                        identity = (max(1, scheduler_turn), scheduler_tool_sequence, 'exec')
-                        scheduler_tools[execution_id] = identity
-                    turn_id, tool_call_id, tool_name = identity
-                    fields: dict[str, Any] = dict(
-                        turn_id=turn_id, tool_call_id=tool_call_id,
-                        tool_names=[tool_name],
-                    )
-                    if remaining_s is not None:
-                        fields.update(remaining_s=max(0., float(remaining_s)),
-                                      valid_for_s=max(.05, float(
-                                          remaining_s if valid_for_s is None else valid_for_s
-                                      )))
-                    publish_scheduler_signal(event, **fields)
-                    if not repeatable:
-                        scheduler_tool_events.add(marker)
-
-            def record_clawtune_scheduler_signal(message: dict[str, Any]) -> None:
-                """Translate fresh ClawTune evidence into scheduler protocol 1."""
-                nonlocal scheduler_handoff_update
-                kind = message.get('type')
-                payload = message.get('payload') or {}
-                observed_at = float(message.get('observed_at', time.time()))
-                received_at = time.time()
-                source_age = max(0., received_at - observed_at)
-                expires_at = message.get('expires_at')
-                valid_for = (max(.05, float(expires_at) - received_at)
-                             if isinstance(expires_at, (int, float)) else 2.)
-                if kind == 'session.handoff_forecast':
-                    remaining_ms = payload.get('remaining_ms')
-                    if (isinstance(remaining_ms, (int, float))
-                            and not isinstance(remaining_ms, bool)
-                            and math.isfinite(float(remaining_ms)) and remaining_ms > 0):
-                        remaining = max(.001, float(remaining_ms) / 1000. - source_age)
-                        due = received_at + remaining
-                        with scheduler_signal_lock:
-                            previous = scheduler_handoff_update
-                            publish = (
-                                previous is None
-                                or abs(due - previous[1]) >= arm.execution.clawtune_signals.progress_min_delta_seconds
-                                or observed_at - previous[0] >= arm.execution.clawtune_signals.progress_min_interval_seconds
-                            )
-                            if publish:
-                                scheduler_handoff_update = (observed_at, due)
-                        if publish:
-                            publish_scheduler_signal(
-                                'handoff.forecast', turn_id=max(1, scheduler_turn),
-                                remaining_s=remaining, valid_for_s=valid_for,
-                            )
-                elif kind == 'execution.progress':
-                    update = _clawtune_tool_progress_update(
-                        message, received_at=received_at,
-                        finishing_lead_s=arm.execution.clawtune_signals.finishing_lead_seconds,
-                    )
-                    if update is None:
-                        return
-                    execution_id = update['execution_id']
-                    remaining = update['remaining_s']
-                    # remaining has already been aged to receipt time.
-                    due = received_at + remaining
-                    with scheduler_signal_lock:
-                        previous = scheduler_progress_updates.get(execution_id)
-                        publish = (previous is None
-                                   or abs(due - previous[1]) >= arm.execution.clawtune_signals.progress_min_delta_seconds
-                                   or observed_at - previous[0] >= arm.execution.clawtune_signals.progress_min_interval_seconds)
-                        if publish:
-                            scheduler_progress_updates[execution_id] = (observed_at, due)
-                    if publish:
-                        publish_scheduler_tool_event(
-                            execution_id, 'tool.progress', remaining_s=remaining,
-                            valid_for_s=update['valid_for_s'],
-                        )
-                    if update['finishing']:
-                        publish_scheduler_tool_event(
-                            execution_id, 'tool.finishing', remaining_s=remaining,
-                            valid_for_s=update['valid_for_s'],
-                        )
-                events.write({
-                    'event': 'clawtune_scheduler_signal', 'session_id': session_id,
-                    'signal_type': kind, 'observed_at': observed_at,
-                    **({'execution_id': (message.get('identity') or {}).get('execution_id')}
-                       if kind and kind.startswith('execution.') else {}),
-                })
-
-            def publish_scheduler_terminal(cancelled: bool, *, completed: bool) -> None:
-                nonlocal scheduler_terminal
-                with scheduler_signal_lock:
-                    if scheduler_terminal or arm.inference.backend.value != 'serving_sim':
-                        return
-                    fields: dict[str, Any] = {'completed': completed}
-                    if scheduler_turn > 0:
-                        fields['turn_id'] = scheduler_turn
-                    publish_scheduler_signal(
-                        'program.cancelled' if cancelled else 'program.finished',
-                        wait=True, **fields,
-                    )
-                    scheduler_terminal = True
-
-            def on_model_request_started(event: dict[str, Any]) -> None:
-                """Register actual waiting synchronously; enqueue only blocking policy work."""
-                nonlocal scheduler_turn
-                request_id = str(event.get("request_id"))
-                turn_id = int(event.get('replay_index', 0)) + 1
-                with scheduler_signal_lock:
-                    scheduler_turn = max(scheduler_turn, turn_id)
-                    publish_scheduler_signal('turn.started', turn_id=turn_id)
-                progress_event('model_start', request_id)
-                with tool_lifecycle_lock(tool_prewarm_gate, wait_lock), generated_model_requests_lock:
-                    if (request_id in generated_model_requests
-                            or request_id in completed_model_requests):
-                        return
-                    wait_states.setdefault(request_id, {}).update(request_id=request_id,
-                                      request_started_at=event.get("request_started_at"))
-                    if snapshot_preparation is not None:
-                        snapshot_preparation.begin(request_id)
-                    if arm.policy.eviction in {EvictionPolicy.WAIT_AWARE_PRESSURE, EvictionPolicy.GPU_AWARE_PRESSURE}:
-                        coordinator.begin_model_wait(session_id, request_id)
-                events.write({
-                    "event": "model_wait_started",
-                    "session_id": session_id,
-                    "request_id": request_id,
-                    "request_started_at": event.get("request_started_at"),
-                    "oracle_model_wait_seconds": event.get("oracle_model_wait_seconds"),
-                    "oracle_model_wait_source": event.get("oracle_model_wait_source"),
-                })
-                if arm.policy.reclamation is not ReclamationPolicy.RESIDENT:
-                    policy_events.submit_coalesced(
-                        (coordinator, "memory-pressure"),
-                        pause_for_model_wait, event,
-                    )
-
-            def prewarm_pair_from_gpu(event: dict[str, Any]) -> None:
-                from clawbox.experiments.admission import cancellable_admission
-                if prewarm_stopping.is_set() or (arm_cancel is not None and arm_cancel.is_set()):
-                    return
-                request_id = str(event["request_id"])
-                trigger = str(event["event"])
-                operation = f"gpu_{trigger}"
-                queued_admission = (arm.policy.snapshot_timing is not None
-                                    and arm.policy.snapshot_timing.admission_mode == 'queued')
-                if arm.policy.snapshot_timing is not None and not queued_admission:
-                    for vm, memory_mib in ((runtime_lifecycle, arm.runtime.memory_mib),
-                                           (lifecycle, arm.sandbox.memory_mib)):
-                        if not vm.resident and coordinator.restore_queue_observation(
-                                session_id, arm.resources.lifecycle_reservation_mib(memory_mib, restoring=vm))['blocked']:
-                            return
-                # Do not hold wait_lock while an already-claimed checkpoint finishes.
-                if not coordinator.wait_for_gpu_prewarm(session_id, request_id):
-                    return
-                if arm_cancel is not None and arm_cancel.is_set():
-                    return
-                with tool_prewarm_gate, ExitStack() as runtime_phase, cancellable_admission(
-                        (lambda: prewarm_stopping.is_set()
-                         or (arm_cancel is not None and arm_cancel.is_set()))
-                        if queued_admission else None):
-                    runtime_phase.enter_context(wait_lock)
-                    if prewarm_stopping.is_set():
-                        return
-                    with generated_model_requests_lock:
-                        if (request_id not in wait_states
-                                or request_id in generated_model_requests
-                                or request_id in completed_model_requests):
-                            return
-                    if not coordinator.wait_for_gpu_prewarm(session_id, request_id, claim=True):
-                        return
-                    if snapshot_preparation is not None:
-                        # Cancel reads only after a fresh ETA commits restoration.
-                        snapshot_preparation.cancel(request_id)
-                    events.write({"event": "gpu_pair_prewarm_started", "session_id": session_id,
-                                  "request_id": request_id, "source": event.get("source"),
-                                  "trigger": trigger, "gpu_virtual_time": event.get("t"),
-                                  "admission_mode": "queued" if queued_admission else "idle_only"})
-                    # Runtime chooses the pair's resume placement first when
-                    # peer placement is enabled. Tool then uses that domain.
-                    restore_runtime_for_model_wait_locked(event, phase=operation, speculative=True)
-                    if not lifecycle.resident:
-                        # Keep the Tool gate through bridge readiness. Once the
-                        # Runtime relay is reconnected the HTTP producer can
-                        # deliver the response independently. Peer moves still
-                        # need pair-wide serialization for placement changes.
-                        if session_binding is None:
-                            runtime_phase.close()
-                            events.write({"event": "prewarm_runtime_released",
-                                          "session_id": session_id, "request_id": request_id})
-                        reservation_mib = arm.resources.lifecycle_reservation_mib(
-                            arm.sandbox.memory_mib, restoring=lifecycle,
-                        )
-                        admission = (None if queued_admission else coordinator.restore_queue_observation(
-                            session_id, reservation_mib,
-                        ))
-                        if admission is not None and admission["blocked"]:
-                            events.write({
-                                "event": "gpu_tool_prewarm_deferred",
-                                "session_id": session_id,
-                                "request_id": request_id,
-                                "source": event.get("source"),
-                                "trigger": trigger,
-                                "reason": "restore_admission_blocked",
-                                "runtime_ready": runtime_lifecycle.resident,
-                                "tool_ready": False,
-                                "admission": admission,
-                            })
-                            return
-                        started = time.time()
-                        self._restore_with_one_victim(
-                            arm, session_id, lifecycle, coordinator, events, role="tool", speculative=True,
-                        )
-                        prepare_restored_tool(request_id=request_id)
-                        finished = time.time()
-                        if session_binding is None:
-                            runtime_phase.enter_context(wait_lock)
-                        wait_states.setdefault(request_id, {}).update(restore_request_id=request_id,
-                                          restore_started_at=started, restore_completed_at=finished)
-                        _record_time_span(timeline, "model.tool_prewarm", started, finished,
-                                          role="tool", operation=operation,
-                                          execution_id=request_id)
-                    coordinator.complete_gpu_prewarm(session_id, request_id)
-                    events.write({"event": "gpu_pair_prewarm_ready", "session_id": session_id,
-                                  "request_id": request_id, "source": event.get("source"),
-                                  "trigger": trigger, "gpu_virtual_time": event.get("t")})
-
-            def on_model_signal(event: dict[str, Any]) -> None:
-                if arm_cancel is not None and arm_cancel.is_set():
-                    return
-                if not arm.policy.consumes_gpu_signals:
-                    return
-                decision = coordinator.observe_gpu_signal(session_id, str(event["request_id"]), event)
-                # The client owns the buffered transport timestamp log. Keep
-                # the same phase/edge/summary observations there instead of
-                # duplicating every queue-rank refresh on disk.
-                event["_clawbox_log_signal"] = decision.get("should_log", True)
-                event["_clawbox_queued_observations_suppressed"] = decision.get(
-                    "queued_observations_suppressed", 0,
-                )
-                if decision.get("should_log", True):
-                    events.write({"event": "gpu_policy_observation", "session_id": session_id,
-                                  "request_id": event["request_id"], "signal": event["event"],
-                                  "signal_sequence": event.get("signal_sequence"), "decision": decision})
-                if snapshot_preparation is not None and decision.get("accepted"):
-                    snapshot_preparation.observe(str(event["request_id"]), event)
-                if policy_events.preparation is not None and decision.get('accepted'):
-                    request_id = str(event['request_id'])
-                    policy_events.preparation.submit(
-                        (session_id, request_id),
-                        lambda rid=request_id: coordinator.prewarm_plan(session_id, rid),
-                        lambda ev=dict(event): prewarm_pair_from_gpu(ev),
-                    )
-                elif decision.get("should_prewarm"):
-                    policy_events.submit_coalesced((session_id, "gpu_prewarm", str(event["request_id"])), prewarm_pair_from_gpu, event)
-                if not decision.get('should_prewarm') and decision.get("should_recheck_pressure"):
-                    policy_events.submit_coalesced((session_id, "gpu_pressure"), pause_for_model_wait, event)
-
-            def before_model_response_ready(step: int | None, message: dict[str, Any],
-                                            event: dict[str, Any]) -> dict[str, Any]:
-                # Restore admission runs outside the Tool HTTP callbacks. Give
-                # it its own timing scope so real resource waits do not vanish
-                # into the model-return residual when detailed tracing is off.
-                with trace_scope('model_response_timing', events.write, session_id,
-                                 request_id=event.get('request_id'), model_step=step):
-                    return prepare_model_response(step, message, event)
-
-            def prepare_model_response(step: int | None, message: dict[str, Any],
-                                       event: dict[str, Any]) -> dict[str, Any]:
-                request_id = str(event.get("request_id"))
-                progress_event('model_end', request_id)
-                response_ready_monotonic = time.monotonic()
-                snapshot_outcome = (coordinator.snapshot_wait_outcome(session_id, request_id)
-                                    if arm.policy.snapshot_timing is not None else {})
-                if policy_events.preparation is not None:
-                    policy_events.preparation.cancel((session_id, request_id))
-                if snapshot_preparation is not None:
-                    snapshot_preparation.finish(request_id)
-                # Publish generation before waiting for lifecycle serialization.
-                # A queued eager-pause callback must not start checkpointing a
-                # Runtime after its model response already exists.
-                with generated_model_requests_lock:
-                    generated_model_requests.add(request_id)
-                coordinator.complete_model_wait(session_id, request_id)
-                events.write({
-                    "event": "model_response_ready",
-                    "session_id": session_id,
-                    "request_id": request_id,
-                    "model_step": step,
-                })
-                # A paused Runtime cannot receive the pending HTTP response.
-                # Restore it synchronously in the gateway producer before the
-                # response becomes visible to OpenClaw. A Tool not already
-                # prewarmed by response ETA resumes on the next SSH invocation.
-                with timed_lock(wait_lock, 'model_response.lifecycle'):
-                    if page_prefetch is not None:
-                        page_prefetch.cancel(runtime_lifecycle, request_id)
-                    # Claim completion before checking residency. Otherwise a
-                    # queued eager pause can run between a resident check and
-                    # this marker, snapshotting Runtime after the response is
-                    # ready and leaving no callback able to restore it.
-                    completed_model_requests.add(request_id)
-                    for vm, prefix in ((lifecycle, ""), (runtime_lifecycle, "runtime_")):
-                        timing = next((t for t in reversed(vm.timings)
-                                       if t.get("operation") == "checkpoint"
-                                       and t.get("status", "ok") != "error"
-                                       and t.get("started_unix_s", 0) >= float(event["request_started_at"])), None)
-                        if timing is not None:
-                            wait_states.setdefault(str(event["request_id"]), {}).update({
-                                prefix + "pause_request_id": request_id,
-                                prefix + "pause_started_at": timing["started_unix_s"],
-                                prefix + "pause_completed_at": timing["completed_unix_s"],
-                            })
-                    restore_runtime_for_model_wait_locked(
-                        event, phase="response",
-                    )
-                    if arm.policy.snapshot_timing is not None:
-                        events.write({'event': 'snapshot_response_timing', 'session_id': session_id,
-                                      'request_id': request_id, **snapshot_outcome,
-                                      'response_to_runtime_ready_seconds': time.monotonic() - response_ready_monotonic})
-                    started = float(event["request_started_at"])
-                    generated = float(event["model_generated_at"])
-                    actual_wait = max(0.0, generated - started)
-                    request_state = (
-                        dict(wait_states.get(request_id, {}))
-                    )
-                    if request_state:
-                        wait_states[request_id]["model_generated_at"] = generated
-                    admission = {
-                        "request_id": event.get("request_id"),
-                        "model_step": step,
-                        "runtime_snapshot_enabled": runtime_snapshot_enabled,
-                        "tool_snapshot_performed": (
-                            str(request_state.get("pause_request_id")) == request_id
-                        ),
-                        "runtime_snapshot_performed": (
-                            str(request_state.get("runtime_pause_request_id")) == request_id
-                        ),
-                        "actual_wait_seconds": actual_wait,
-                        "tool_pause_started_at": request_state.get("pause_started_at"),
-                        "tool_pause_completed_at": request_state.get("pause_completed_at"),
-                        "restore_started_at": request_state.get("restore_started_at"),
-                        "restore_completed_at": request_state.get("restore_completed_at"),
-                        "runtime_pause_started_at": request_state.get(
-                            "runtime_pause_started_at"
-                        ),
-                        "runtime_pause_completed_at": request_state.get(
-                            "runtime_pause_completed_at"
-                        ),
-                        "runtime_restore_started_at": request_state.get(
-                            "runtime_restore_started_at"
-                        ),
-                        "runtime_restore_completed_at": request_state.get(
-                            "runtime_restore_completed_at"
-                        ),
-                        "runtime_agent_pid_before_pause": request_state.get(
-                            "runtime_agent_pid_before_pause"
-                        ),
-                        "runtime_agent_pid_after_restore": request_state.get(
-                            "runtime_agent_pid_after_restore"
-                        ),
-                        "tool_call_count": len(message.get("tool_calls") or []),
-                    }
-                    return admission
-
             trace_path = (
                 Path(arm.case.replay_trace_reference)
                 if arm.inference.backend.value == "replay"
@@ -4845,6 +2380,61 @@ class ExperimentWorker:
             )
             simulator_binding = (self.serving_sim.case_bindings[arm.case.case_id]
                                  if arm.inference.backend.value == "serving_sim" else {})
+            signals = SchedulerSignals(
+                client=self.serving_sim if arm.inference.backend.value == 'serving_sim' else None,
+                binding=simulator_binding, session_id=session_id, events=events,
+                collaboration=scheduler_launch.get('collaboration_policy', 'off'),
+                settings=arm.execution.clawtune_signals, live_bridge=gpu_scheduler_bridge,
+                progress_event=progress_event,
+            )
+            runtime_executor = CubeCommandExecutor(
+                self.client, lambda: runtime_lifecycle.sandbox, cwd=arm.runtime.workspace,
+            )
+            agent_pid_file = f"/state/openclaw/{session_id}/agent.pid"
+            agent_pid_observations: list[dict[str, Any]] = []
+
+            def observe_openclaw_agent_pid(phase: str) -> int | None:
+                """Prove the long-lived Runtime agent remains alive across Tool lifecycle work."""
+                if arm.agent.driver is not AgentDriver.OPENCLAW:
+                    return None
+                result = _execute_idempotent(runtime_executor,
+                    "pid=$(cat " + shlex.quote(agent_pid_file) + ") && "
+                    "case $pid in ''|*[!0-9]*) exit 1;; esac && "
+                    "kill -0 $pid && printf '%s' $pid",
+                    15,
+                )
+                if result.exit_code:
+                    raise OpenClawAgentUnavailable(
+                        f"OpenClaw agent PID is not alive during {phase}: {result.stderr[-500:]}"
+                    )
+                try:
+                    pid = int(result.stdout.strip())
+                except ValueError as exc:
+                    raise OpenClawAgentUnavailable(
+                        f"OpenClaw agent PID was invalid during {phase}: {result.stdout!r}"
+                    ) from exc
+                agent_pid_observations.append({"phase": phase, "pid": pid})
+                events.write({
+                    "event": "openclaw_agent_pid_observed", "session_id": session_id,
+                    "phase": phase, "pid": pid, "alive": True,
+                })
+                return pid
+
+            model_wait = ModelWait(
+                session_id=session_id, session=resources, runtime_lifecycle=runtime_lifecycle,
+                lifecycle=lifecycle, runtime_snapshot_enabled=runtime_snapshot_enabled,
+                session_binding=session_binding, events=events, policy_events=policy_events,
+                signals=signals, timeline=timeline, wait_lock=wait_lock,
+                tool_prewarm_gate=tool_prewarm_gate, prewarm_stopping=prewarm_stopping,
+                arm_cancel=arm_cancel, progress_event=progress_event,
+                restore=self._restore_with_one_victim,
+                reconnect_relay=lambda: _execute_idempotent(
+                    runtime_executor, f"curl -fsS -X POST {shlex.quote(RELAY_CHECKPOINT_URL)}", 10,
+                ),
+                observe_openclaw_agent_pid=observe_openclaw_agent_pid,
+                # The Tool bridge requires the route and KB environment created during setup.
+                prepare_restored_tool=lambda **kw: prepare_restored_tool(**kw),
+            )
             gateway_session = self.model_gateway.register(
                 session_id=session_id,
                 store_path=self.output_root / "model-gateway" / f"{session_id}.json",
@@ -4874,9 +2464,9 @@ class ExperimentWorker:
                 serving_sim_trace_id=simulator_binding.get("trace_id"),
                 serving_sim_model_calls=simulator_binding.get("model_calls"),
                 serving_sim_allow_background=simulator_binding.get("allow_background_execution", False),
-                on_model_signal=on_model_signal,
-                on_request_started=on_model_request_started,
-                before_response_ready=before_model_response_ready,
+                on_model_signal=model_wait.on_model_signal,
+                on_request_started=model_wait.on_model_request_started,
+                before_response_ready=model_wait.before_model_response_ready,
             )
             runtime_env["CLAWBOX_MODEL_GATEWAY_TOKEN"] = gateway_session.token
             # CubeSandboxLifecycle snapshots env_vars at construction time.
@@ -4902,8 +2492,6 @@ class ExperimentWorker:
                 before_runtime_idle_pause
                 if gateway_session is not None else None
             ),
-            snapshot_ready=(snapshot_preparation.checkpoint_ready
-                            if snapshot_preparation is not None else None),
         )
         kb_env = {
             'CLAWBOX_RETAIN_CLAUSE_TELEMETRY': (
@@ -5048,9 +2636,6 @@ class ExperimentWorker:
             create_s = max(
                 0.0, timeline["sandbox_ready"] - timeline["sandbox_create_start"],
             )
-            runtime_executor = CubeCommandExecutor(
-                self.client, lambda: runtime_lifecycle.sandbox, cwd=arm.runtime.workspace,
-            )
             executor = CubeCommandExecutor(self.client, lambda: lifecycle.sandbox, cwd=arm.sandbox.workspace)
             if arm.execution.tool_runtime_overlay is not None:
                 _install_tool_runtime_overlay(
@@ -5071,36 +2656,6 @@ class ExperimentWorker:
                 if preflight.exit_code != 0:
                     raise RuntimeError(f"{role} environment preflight failed: " +
                                        (preflight.stderr or preflight.stdout)[-2000:])
-            agent_pid_file = f"/state/openclaw/{session_id}/agent.pid"
-            agent_pid_observations: list[dict[str, Any]] = []
-
-            def observe_openclaw_agent_pid(phase: str) -> int | None:
-                """Prove the long-lived Runtime agent remains alive across Tool lifecycle work."""
-                if arm.agent.driver is not AgentDriver.OPENCLAW:
-                    return None
-                result = _execute_idempotent(runtime_executor,
-                    "pid=$(cat " + shlex.quote(agent_pid_file) + ") && "
-                    "case $pid in ''|*[!0-9]*) exit 1;; esac && "
-                    "kill -0 $pid && printf '%s' $pid",
-                    15,
-                )
-                if result.exit_code:
-                    raise OpenClawAgentUnavailable(
-                        f"OpenClaw agent PID is not alive during {phase}: {result.stderr[-500:]}"
-                    )
-                try:
-                    pid = int(result.stdout.strip())
-                except ValueError as exc:
-                    raise OpenClawAgentUnavailable(
-                        f"OpenClaw agent PID was invalid during {phase}: {result.stdout!r}"
-                    ) from exc
-                agent_pid_observations.append({"phase": phase, "pid": pid})
-                events.write({
-                    "event": "openclaw_agent_pid_observed", "session_id": session_id,
-                    "phase": phase, "pid": pid, "alive": True,
-                })
-                return pid
-
             def resolve_native_ssh_route(phase: str) -> NativeSSHRoute:
                 """Resolve CubeSandbox's current route at an operation boundary."""
                 nonlocal route_epoch, ssh_config
@@ -5142,15 +2697,12 @@ class ExperimentWorker:
             # Runtime startup below. A restored Tool can publish a new route,
             # so only post-restore generations need the synchronous identity
             # and readiness preflight before admission.
-            admitted_route = setup_route
-            admitted_route_requires_preflight = True
+            route_cache = ToolRoute(setup_route)
 
             def prepare_restored_tool(*, execution_id: str | None = None,
                                       request_id: str | None = None) -> None:
                 """Ready a restored Tool for either GPU prewarm or command admission."""
-                nonlocal admitted_route, admitted_route_requires_preflight
-                admitted_route = None
-                admitted_route_requires_preflight = True
+                route_cache.invalidate()
                 bridge_ready_started = time.monotonic()
                 bridge_error: Exception | None = None
                 bridge_result = None
@@ -5161,7 +2713,7 @@ class ExperimentWorker:
                         candidate = executor.execute(
                             native_tool_bridge_setup_command(
                                 knowledge_environment=kb_env,
-                                require_progress_events=(arm.policy.runtime_control.adaptive or (arm.resources.prediction_mode == 'host-live' and arm.execution.clawtune_signals.admission_eta)),
+                                require_progress_events=arm.policy.runtime_control.adaptive or admission_eta,
                                 require_tool_progress_signals=gpu_scheduler_bridge,
                                 restart=bridge_attempt in (2, 10, 20),
                                 command_timeout_seconds=arm.execution.command_timeout_seconds,
@@ -5269,551 +2821,31 @@ class ExperimentWorker:
             native_artifacts = None
             policy_control_path: Path | None = None
             if arm.agent.driver is AgentDriver.OPENCLAW:
-                # execution_id -> (LOCAL reservation MiB, global reservation MiB)
-                active_reservations: dict[str, tuple[int, int]] = {}
-                admitted_routes: dict[str, NativeSSHRoute] = {}
-                host_rss_samplers: dict[str, SandboxRSSSampler] = {}
-                active_cpu_placements: set[str] = set()
-                pending_admissions: set[str] = set()
-                reservation_lock = Lock()
-                boundary_study = None
-                if self._tool_placement_catalog is not None:
-                    from .tool_placement_study import BoundaryStudy
-                    boundary_study = BoundaryStudy(
-                        catalog=self._tool_placement_catalog, arm=arm, client=self.client,
-                        domain=priority_domain, ownership=tool_ownership, credentials=ssh_credentials,
-                        parent_cpus=priority_domain.placements[index][0],
-                        create_gate=sandbox_create_gate,
-                        runtime_vm=lambda: runtime_lifecycle.sandbox, tool_vm=lambda: lifecycle.sandbox,
-                        network_allow_out=tool_allow_out,
-                        network_deny_out=_runtime_network_deny_out(arm.sandbox.allow_internet_access, tool_allow_out),
-                        emit=events.write)
-
-                @trace_callback('tool_admission_timing', events.write, session_id)
-                def admit_openclaw_tool(request: dict[str, Any]) -> dict[str, Any]:
-                    nonlocal admitted_route, admitted_route_requires_preflight
-                    control_marks = {"started": time.monotonic()}
-                    execution_id = str(request["execution_id"])
-                    tool_name = str(request.get('operation') or 'exec')
-                    turn_id, tool_call_id, _ = scheduler_tool_identity(execution_id, tool_name)
-                    logical_identity = {name: request.get(name) for name in (
-                        'logical_session_id', 'session_key', 'agent_id', 'tool_call_id', 'run_id')
-                        if request.get(name) is not None}
-                    if progress_control:
-                        progress_control.execution_ready(session_id, execution_id,
-                            (arm.sandbox.template_id, request['command_sha256']))
-                    execution_scope = str(
-                        request.get("execution_scope") or "agent-tool"
-                    )
-                    command = request.get("command")
-                    managed_command = (execution_scope == "agent-tool"
-                                       and request.get("operation") != "filesystem")
-                    live_progress_adapter = None
-                    if gpu_scheduler_bridge and managed_command and isinstance(command, str):
-                        from clawbox.clawtune_integration import use_clawtune
-                        use_clawtune()
-                        from clawtune_sidecar.tool_progress import ToolProgress, adapter_for
-                        adapter = adapter_for(command)
-                        if (type(adapter).observe is not ToolProgress.observe
-                                or type(adapter).exact_remaining is not ToolProgress.exact_remaining):
-                            live_progress_adapter = type(adapter).__name__
-                    tool_access_profile_key = None
-                    if managed_store is not None:
-                        from .tool_access import tool_profile_key
-                        tool_access_profile_key = tool_profile_key(
-                            request.get('operation'), command)
-                    prediction = None
-                    if managed_command:
-                        from .prediction import resolve_command_prediction
-                        prediction = resolve_command_prediction(arm, request, prediction_provider)
-                    elif arm.policy.admission in {AdmissionPolicy.PREDICTED, AdmissionPolicy.FIXED}:
-                        fixed_budget = (arm.resources.non_command_tool_memory_mib
-                                        or arm.resources.static_tool_memory_mib)
-                        if fixed_budget is None:
-                            raise PredictionUnavailable('non-command operations require an explicit fixed host budget')
-                        prediction = {
-                            'prediction_source': 'non_command_fixed_host_budget',
-                            'admission_prediction_target': 'host_cgroup_memory_current_increment',
-                            'predicted_incremental_memory_mib': fixed_budget}
-                    runtime_memory = getattr(self, '_runtime_memory', None)
-                    if runtime_memory is not None:
-                        runtime_memory.check()
-                    amount = self._tool_reservation_mib(arm, prediction=prediction)
-                    local_amount = amount
-                    accounted_amount = amount
-                    admission_memory_tier = "local"
-                    reservation_acquired = False
-                    cpu_placement_acquired = False
-                    if arm.resources.prediction_mode == 'host-live' and arm.execution.clawtune_signals.admission_eta:
-                        from .priority import tool_duration_prediction
-                        try:
-                            duration = tool_duration_prediction(prediction, source='lattice')['predicted_duration_seconds']
-                        except ValueError:
-                            duration = None
-                        self.policy_control.forecaster.predicted(
-                            session_id, execution_id, duration=duration, memory=amount,
-                        )
-                    else:
-                        from .priority import tool_duration_prediction
-                        try:
-                            duration = tool_duration_prediction(
-                                prediction, source='lattice',
-                            )['predicted_duration_seconds']
-                        except ValueError:
-                            duration = None
-                    scheduler_forecast, publish_forecast_now = (
-                        _scheduler_forecast_at_admission(
-                            duration, live_bridge=gpu_scheduler_bridge,
-                        )
-                    )
-                    if scheduler_forecast is not None:
-                        # Keep the historical duration even when the live
-                        # ClawTune bridge is enabled.  Live progress is a
-                        # refinement. Most commands have no native progress adapter.
-                        scheduler_tool_forecasts[execution_id] = scheduler_forecast
-                    if publish_forecast_now:
-                        publish_scheduler_signal(
-                            'handoff.forecast', turn_id=turn_id,
-                            tool_call_id=tool_call_id, tool_names=[tool_name],
-                            remaining_s=scheduler_forecast,
-                            valid_for_s=max(1., scheduler_forecast),
-                        )
-                    with reservation_lock:
-                        pending_admissions.add(execution_id)
-                    events.write({'event': 'tool_admission_queued',
-                                  'session_id': session_id,
-                                  'execution_id': execution_id,
-                                  'execution_scope': execution_scope,
-                                  'operation': request.get('operation'),
-                                  **logical_identity})
-                    control_marks["prediction_and_queue"] = time.monotonic()
-                    if snapshot_preparation is not None:
-                        snapshot_preparation.tool_demand()
-                    with tool_lifecycle_lock(tool_prewarm_gate, wait_lock):
-                        control_marks["lifecycle_lock"] = time.monotonic()
-                        try:
-                            # Claim the session before routing memory. Otherwise
-                            # checkpoint/restore can reset a just-borrowed VM to
-                            # LOCAL while this request carries a zero LOCAL claim.
-                            (
-                                local_amount,
-                                accounted_amount,
-                                admission_memory_tier,
-                                admission_wait,
-                                restored_tool,
-                            ) = self._prepare_tool_admission(
-                                arm, session_id, lifecycle, coordinator, events,
-                                watermark_controller, amount,
-                                wait_for_admission=lambda operation: (
-                                    wait_for_admission_without_lifecycle_lock(
-                                        wait_lock, operation,
-                                    )
-                                ),
-                                tool_profile_key=tool_access_profile_key,
-                                on_restored=lambda: prepare_restored_tool(execution_id=execution_id),
-                            )
-                            reservation_acquired = True
-                            control_marks["memory_prepare"] = time.monotonic()
-                            # Resolve only after the active mark and memory
-                            # reservation. Restore may replace the mapping.
-                            current_sandbox = lifecycle.sandbox
-                            if current_sandbox is None:
-                                raise LifecycleError("Tool VM closed during admission")
-                            current_sandbox_id = self.client.sandbox_id(current_sandbox)
-                            if (admitted_route is None
-                                    or admitted_route.sandbox_id != current_sandbox_id):
-                                admitted_route = resolve_native_ssh_route("admit")
-                                admitted_route_requires_preflight = True
-                            route = admitted_route
-                            # Cube may publish a restored mapping slightly
-                            # before CubeProxy accepts its fresh route. Prove
-                            # reachability and the stable Tool identity from
-                            # the Runtime before returning ADMIT; the Agent's
-                            # actual SSH subprocess has not started yet.
-                            # The Runtime image's /usr/bin/ssh is the policy
-                            # shim while the Agent is active.  An admission
-                            # callback must use the per-session preserved
-                            # OpenSSH client or it recursively calls /admit
-                            # while holding this session's admission lock.
-                            identity_command = native_ssh_identity_command(
-                                route, session_id,
-                            )
-                            if admitted_route_requires_preflight:
-                                identity_started = time.monotonic()
-                                identity_result = None
-                                identity_error: Exception | None = None
-                                # Under hundreds of simultaneous VM lifecycle operations,
-                                # CubeProxy can keep the previous port mapping reachable
-                                # beyond the former 15-second window.  The identity check
-                                # remains authoritative; allow the already-configured
-                                # command timeout (at least 60 seconds here) to absorb
-                                # publication lag instead of accepting the wrong Tool.
-                                identity_attempt_limit = max(
-                                    30,
-                                    min(120, int(arm.execution.command_timeout_seconds * 2)),
-                                )
-                                for identity_attempt in range(1, identity_attempt_limit + 1):
-                                    try:
-                                        candidate = runtime_executor.execute(identity_command, 30)
-                                    except Exception as exc:
-                                        identity_error = exc
-                                        if identity_attempt < identity_attempt_limit:
-                                            time.sleep(0.5)
-                                        continue
-                                    if (candidate.exit_code == 0
-                                            and candidate.stdout.strip() == session_id):
-                                        identity_result = candidate
-                                        break
-                                    if identity_attempt < identity_attempt_limit:
-                                        time.sleep(0.5)
-                                if identity_result is None:
-                                    raise RuntimeError(
-                                        "native SSH endpoint did not present the intended Tool "
-                                        f"identity for {session_id} after {identity_attempt} attempts"
-                                    ) from identity_error
-                                admitted_route_requires_preflight = False
-                                events.write({
-                                    "event": "native_ssh_identity_ready",
-                                    "session_id": session_id,
-                                    "execution_id": execution_id,
-                                    "sandbox_id": route.sandbox_id,
-                                    "endpoint_epoch": route.epoch,
-                                    "attempts": identity_attempt,
-                                    "service_seconds": time.monotonic() - identity_started,
-                                })
-                            control_marks["restore_and_route"] = time.monotonic()
-                            if boundary_study is not None:
-                                boundary_study.before(request)
-                            memory_baseline_timing = coordinator.bind_tool_memory(session_id)
-                            control_marks["memory_baseline"] = time.monotonic()
-                            if (arm.execution.tool_call_cpu_policy != 'c0'
-                                    and tool_call_cpu_applies(execution_scope, request.get('operation'),
-                                        class_duration=arm.execution.mpam_class_policy is not None)):
-                                placement_event = priority_domain.acquire_tool_call(
-                                    index, execution_id, vcpus=tool_sandbox.vcpu,
-                                    prediction=prediction,
-                                    repository=arm.case.repository,
-                                    command=command if request.get('operation') == 'exec' else None,
-                                )
-                                cpu_placement_acquired = bool(
-                                    placement_event
-                                    and placement_event.get('release_required', True)
-                                )
-                            control_marks["cpu_placement"] = time.monotonic()
-                            host_sampler = SandboxRSSSampler(route.sandbox_id,
-                                scheduler_vcpus=(tool_sandbox.vcpu
-                                    if arm.execution.tool_host_scheduler_observation else None),
-                                cgroup=(priority_domain.leaves[index, 'tool'] if priority_domain is not None
-                                        else locate_cgroup(route.sandbox_id, Path(arm.resources.local_memory_cgroup))))
-                            host_sampler.start()
-                            control_marks["sampler_start"] = time.monotonic()
-                            if managed_store is not None:
-                                managed_store.tracker.begin(lifecycle, execution_id,
-                                    priority_domain.leaves[index, 'tool'] if priority_domain is not None
-                                    else locate_cgroup(route.sandbox_id, Path(arm.resources.local_memory_cgroup)),
-                                    tool_access_profile_key)
-                            if page_prefetch is not None:
-                                page_prefetch.tool_begin(lifecycle, execution_id,
-                                    priority_domain.leaves[index, 'tool'] if priority_domain is not None
-                                    else locate_cgroup(route.sandbox_id, Path(arm.resources.local_memory_cgroup)))
-                            if progress_control:
-                                progress_control.execution_admitted(session_id, execution_id,
-                                                                    host_sampler.charge_baseline)
-                            with reservation_lock:
-                                pending_admissions.discard(execution_id)
-                                active_reservations[execution_id] = (
-                                    local_amount, accounted_amount,
-                                )
-                                admitted_routes[execution_id] = route
-                                host_rss_samplers[execution_id] = host_sampler
-                                if cpu_placement_acquired:
-                                    active_cpu_placements.add(execution_id)
-                                if execution_scope == "agent-tool":
-                                    lifecycle.claim_first_tool_after_restore(execution_id)
-                        except Exception as exc:
-                            if managed_store is not None:
-                                managed_store.tracker.finish(lifecycle, execution_id, cancelled=True)
-                            if page_prefetch is not None:
-                                page_prefetch.tool_end(lifecycle, execution_id, cancelled=True)
-                            progress_event('complete', execution_id)
-                            with reservation_lock:
-                                pending_admissions.discard(execution_id)
-                            events.write({
-                                "event": "tool_admission_failed",
-                                "session_id": session_id,
-                                "execution_id": execution_id,
-                                "error_type": type(exc).__name__,
-                                "error": str(exc),
-                                "reservation_acquired": reservation_acquired,
-                                "cpu_placement_acquired": cpu_placement_acquired,
-                            })
-                            if cpu_placement_acquired:
-                                priority_domain.release_tool_call(execution_id)
-                            if reservation_acquired:
-                                coordinator.release(
-                                    session_id, local_amount,
-                                    total_mib=accounted_amount,
-                                )
-                            with reservation_lock:
-                                coordinator.set_tool_active(
-                                    session_id,
-                                    bool(active_reservations or pending_admissions),
-                                )
-                            raise
-                    prediction_record = dict(prediction or {})
-                    prediction_record.setdefault(
-                        "canonical_prediction_key",
-                        f"sha256:{request['command_sha256']}",
-                    )
-                    prediction_record.setdefault(
-                        "prediction_source", f"policy_{arm.policy.admission.value}"
-                    )
-                    prediction_record.setdefault("fallback_level", "not_applicable")
-                    prediction_record.setdefault(
-                        "predicted_incremental_memory_mib",
-                        None if arm.policy.admission is AdmissionPolicy.OFF else float(amount)
-                    )
-                    prediction_record.update({
-                                 "session_id": session_id,
-                                 "execution_id": execution_id,
-                                 "command_sha256": request["command_sha256"],
-                                 "operation": request.get("operation"),
-                                 "execution_scope": execution_scope,
-                                 **logical_identity,
-                                 "actual_measured_memory_mib": None,
-                                 "admitted_reservation_mib": accounted_amount,
-                                 "prediction_reservation_scale": arm.resources.prediction_reservation_scale,
-                                 "local_admitted_reservation_mib": local_amount,
-                                 "admission_memory_tier": admission_memory_tier,
-                                 "admission_blocked_seconds": admission_wait,
-                    })
-                    prediction_buffer.append(prediction_record)
-                    control_marks["bookkeeping"] = time.monotonic()
-                    control_stages = {
-                        name: end - start
-                        for (_, start), (name, end) in zip(
-                            control_marks.items(), list(control_marks.items())[1:]
-                        )
-                    }
-                    events.write({
-                        "event": "tool_admitted", "session_id": session_id,
-                        "control_stage_seconds": control_stages,
-                        "memory_baseline_timing": memory_baseline_timing,
-                        "sampler_startup_timing": host_sampler.startup_timing,
-                        "control_total_seconds": control_marks['bookkeeping']-control_marks['started'],
-                        "execution_id": execution_id,
-                        "execution_scope": execution_scope,
-                        **logical_identity,
-                        "operation": request.get("operation"),
-                        "command_sha256": request["command_sha256"],
-                        "prediction_key": prediction_record.get("canonical_prediction_key"),
-                        "prediction_source": prediction_record.get("prediction_source"),
-                        "fallback_level": prediction_record.get("fallback_level"),
-                        "predicted_memory_mib": prediction_record.get(
-                            "predicted_incremental_memory_mib"
-                        ),
-                        "admitted_memory_mib": accounted_amount,
-                        "local_admitted_memory_mib": local_amount,
-                        "admission_memory_tier": admission_memory_tier,
-                        "admission_blocked_seconds": admission_wait,
-                        "progress_adapter": live_progress_adapter,
-                        "endpoint_sandbox_id": route.sandbox_id,
-                        "endpoint_epoch": route.epoch,
-                        "endpoint_host": route.host,
-                        "endpoint_port": route.port,
-                    })
-                    return {
-                        "decision": "ADMIT", "admitted_memory_mib": accounted_amount,
-                        "notify_execution_start": bool((managed_command and arm.resources.prediction_mode == 'host-live' and arm.execution.clawtune_signals.admission_eta)
-                                                       or (progress_control and arm.policy.runtime_control.adaptive)
-                                                       or arm.inference.backend.value == 'serving_sim'),
-                        "signal_progress": live_progress_adapter is not None,
-                        "progress_adapter": live_progress_adapter,
-                        "progress_timeout_seconds": arm.execution.policy_progress_timeout_seconds,
-                        "local_admitted_memory_mib": local_amount,
-                        "admission_memory_tier": admission_memory_tier,
-                        "admission_blocked_seconds": admission_wait,
-                        "sandbox_id": route.sandbox_id, "epoch": route.epoch,
-                        "container_port": route.container_port,
-                        "host": route.host, "port": route.port,
-                    }
-
-                @trace_callback('tool_completion_timing', events.write, session_id)
-                def complete_openclaw_tool(request: dict[str, Any]) -> dict[str, Any]:
-                    execution_id = str(request["execution_id"])
-                    logical_identity = {name: request.get(name) for name in (
-                        'logical_session_id', 'session_key', 'agent_id', 'tool_call_id', 'run_id')
-                        if request.get(name) is not None}
-                    timestamp_names = (
-                        "execution_started_at", "ssh_reaped_at", "execution_completed_at",
-                    )
-                    timestamps: dict[str, float] = {}
-                    for name in timestamp_names:
-                        value = request.get(name)
-                        if isinstance(value, bool) or not isinstance(value, (int, float)):
-                            raise RuntimeError(f"completion is missing numeric {name}")
-                        rendered = float(value)
-                        if not math.isfinite(rendered):
-                            raise RuntimeError(f"completion has non-finite {name}")
-                        timestamps[name] = rendered
-                    if not (
-                        timestamps["execution_started_at"]
-                        <= timestamps["ssh_reaped_at"]
-                        <= timestamps["execution_completed_at"]
-                    ):
-                        raise RuntimeError(
-                            "completion timestamps do not prove SSH reaped before complete"
-                        )
-                    # Release the finished command before acquiring wait_lock:
-                    # concurrent routing/restoration can need this capacity.
-                    with timed_lock(reservation_lock, 'reservation'):
-                        reservation = active_reservations.get(execution_id)
-                        admitted_route = admitted_routes.get(execution_id)
-                        host_sampler = host_rss_samplers.get(execution_id)
-                        if reservation is None or admitted_route is None or host_sampler is None:
-                            raise RuntimeError(f"completion has no active admission for {execution_id}")
-                        local_amount, total_amount = reservation
-                        completion_route = (
-                            request.get("endpoint_sandbox_id"),
-                            request.get("endpoint_epoch"),
-                            request.get("endpoint_host"),
-                            request.get("endpoint_port"),
-                        )
-                        expected_route = (
-                            admitted_route.sandbox_id, admitted_route.epoch,
-                            admitted_route.host, admitted_route.port,
-                        )
-                        if completion_route != expected_route:
-                            raise RuntimeError(
-                                "completion endpoint does not match its admission: "
-                                f"expected={expected_route!r} got={completion_route!r}"
-                            )
-                        if managed_store is not None:
-                            managed_store.tracker.finish(lifecycle, execution_id)
-                        if page_prefetch is not None:
-                            page_prefetch.tool_end(lifecycle, execution_id)
-                        active_reservations.pop(execution_id)
-                        admitted_routes.pop(execution_id)
-                        host_rss_samplers.pop(execution_id)
-                        with span('sampler.stop'):
-                            host_observation = host_sampler.stop()
-                        with span('lifecycle.complete'):
-                            report = lifecycle.complete_first_tool_after_restore(
-                                execution_id,
-                                tool_seconds=timestamps["execution_completed_at"] - timestamps["execution_started_at"],
-                                status="ok" if int(request.get("exit_code", 1)) == 0 else "error")
-                        with span('prediction.update'):
-                            prediction_buffer.complete(execution_id, host_observation)
-                        with span('admission.release'):
-                            coordinator.release(
-                                session_id, local_amount, total_mib=total_amount,
-                            )
-                        with span('cpu.release'):
-                            if execution_id in active_cpu_placements:
-                                priority_domain.release_tool_call(execution_id)
-                                active_cpu_placements.remove(execution_id)
-                        with span('pressure.complete'):
-                            if progress_control:
-                                progress_control.execution_complete(session_id, execution_id, host_observation,
-                                    timestamps['execution_completed_at'] - timestamps['execution_started_at'],
-                                    int(request.get('exit_code', 1)) == 0)
-                        _record_time_span(
-                            timeline, "tool.operation",
-                            timestamps["execution_started_at"],
-                            timestamps["execution_completed_at"],
-                            role="tool", operation=str(request.get("operation") or "exec"),
-                            execution_id=execution_id,
-                            execution_scope=str(request.get('execution_scope') or 'agent-tool'),
-                            service_seconds=(
-                                timestamps["execution_completed_at"]
-                                - timestamps["execution_started_at"]
-                            ),
-                            status=(
-                                "ok" if int(request.get("exit_code", 1)) == 0
-                                else "error"
-                            ),
-                        )
-
-                    # Another active/pending request retains the existing active
-                    # mark and owns the eventual idle transition. Do not wait for
-                    # its routing/restore merely to publish True again.
-                    with timed_lock(reservation_lock, 'reservation_idle_check'):
-                        needs_idle_update = not (active_reservations or pending_admissions)
-                    if needs_idle_update:
-                        # Recheck after acquiring the lifecycle lock: an admission
-                        # can arrive since the first check. Never invert these locks.
-                        with timed_lock(wait_lock, 'lifecycle_idle'), timed_lock(reservation_lock, 'reservation_idle'):
-                            coordinator.set_tool_active(
-                                session_id,
-                                bool(active_reservations or pending_admissions),
-                            )
-                    if report is not None:
-                        events.write({"event": "first_tool_after_restore", "session_id": session_id, **report})
-                    publish_scheduler_tool_event(execution_id, 'tool.finished')
-                    events.write({"event": "tool_completed", "session_id": session_id,
-                                  "execution_id": execution_id,
-                                  "execution_scope": str(request.get('execution_scope') or 'agent-tool'),
-                                  **logical_identity,
-                                  "exit_code": request.get("exit_code"),
-                                  "execution_started_at": timestamps["execution_started_at"],
-                                  "execution_completed_at": timestamps["execution_completed_at"],
-                                  "ssh_reaped_at": timestamps["ssh_reaped_at"],
-                                  "endpoint_epoch": expected_route[1]})
-                    if boundary_study is not None:
-                        boundary_study.after(request)
-                    return {"status": "COMPLETED"}
-
-                def abandon_openclaw_tool(
-                    request: dict[str, Any], _admission: dict[str, Any],
-                ) -> None:
-                    """Release an admission whose HTTP response was not delivered."""
-                    progress_event('complete', str(request['execution_id']))
-                    execution_id = str(request["execution_id"])
-                    with reservation_lock:
-                        reservation = active_reservations.pop(execution_id, None)
-                        admitted_routes.pop(execution_id, None)
-                        host_sampler = host_rss_samplers.pop(execution_id, None)
-                        if reservation is None or host_sampler is None:
-                            raise RuntimeError(
-                                f"abandoned admission has no active reservation for {execution_id}"
-                            )
-                        local_amount, total_amount = reservation
-                        host_sampler.stop()
-                        if managed_store is not None:
-                            managed_store.tracker.finish(lifecycle, execution_id, cancelled=True)
-                        if page_prefetch is not None:
-                            page_prefetch.tool_end(lifecycle, execution_id, cancelled=True)
-                        report = lifecycle.complete_first_tool_after_restore(
-                            execution_id, tool_seconds=0.0,
-                            status="admission_response_lost",
-                        )
-                        coordinator.release(
-                            session_id, local_amount, total_mib=total_amount,
-                        )
-                        if execution_id in active_cpu_placements:
-                            priority_domain.release_tool_call(execution_id)
-                            active_cpu_placements.remove(execution_id)
-                    with wait_lock, reservation_lock:
-                        coordinator.set_tool_active_if_registered(
-                            session_id,
-                            bool(active_reservations or pending_admissions),
-                        )
-                    if report is not None:
-                        events.write({
-                            "event": "first_tool_after_restore",
-                            "session_id": session_id, **report,
-                        })
-                    events.write({
-                        "event": "tool_admission_abandoned",
-                        "session_id": session_id,
-                        "execution_id": execution_id,
-                        "reason": "response_connection_lost",
-                        "released_memory_mib": total_amount,
-                    })
+                admit_openclaw_tool = bind_tool_admission(
+                    session_id=session_id, index=index, resources=resources, reservations=reservations,
+                    lifecycle=lifecycle, tool_sandbox=tool_sandbox, client=self.client,
+                    runtime_executor=runtime_executor, runtime_memory=getattr(self, '_runtime_memory', None),
+                    route_cache=route_cache, resolve_native_ssh_route=resolve_native_ssh_route,
+                    prepare_restored_tool=prepare_restored_tool, restore=self._restore_with_one_victim,
+                    wait_lock=wait_lock, tool_prewarm_gate=tool_prewarm_gate, events=events,
+                    priority_domain=priority_domain, managed_store=managed_store,
+                    prediction_provider=prediction_provider, prediction_buffer=prediction_buffer,
+                    progress_control=progress_control, progress_event=progress_event,
+                    signals=signals, policy_control=self.policy_control, admission_eta=admission_eta,
+                    gpu_scheduler_bridge=gpu_scheduler_bridge,
+                )
+                complete_openclaw_tool, abandon_openclaw_tool = bind_tool_completion(
+                    reservations=reservations, session_id=session_id, coordinator=coordinator,
+                    session_binding=session_binding, wait_lock=wait_lock, events=events,
+                    lifecycle=lifecycle, managed_store=managed_store, priority_domain=priority_domain,
+                    prediction_buffer=prediction_buffer, progress_control=progress_control,
+                    timeline=timeline, progress_event=progress_event,
+                    publish_scheduler_tool_event=signals.tool_event,
+                )
 
                 if self.policy_control is None:
                     raise RuntimeError("PolicyControlServer is not active")
-                if arm.resources.prediction_mode == 'host-live' and arm.execution.clawtune_signals.admission_eta:
+                if admission_eta:
                     def forecast_load():
                         queue = coordinator.queue_snapshot(blocking=False)
                         if queue is None:
@@ -5836,40 +2868,14 @@ class ExperimentWorker:
                     self.policy_control.forecaster.bind(session_id,
                         domain=lambda: id(coordinator), load=forecast_load,
                         resident=lambda: lifecycle.resident, stable=forecast_conditions)
-                @trace_callback(
-                    'tool_progress_timing', events.write, session_id,
-                    request_fields=('phase',),
-                )
-                def record_tool_progress(request):
-                    phase = request.get('phase')
-                    execution_id = str(request['execution_id'])
-                    if phase == 'end':
-                        publish_scheduler_tool_event(execution_id, 'tool.finished')
-                        scheduler_tool_forecasts.pop(execution_id, None)
-                        scheduler_progress_updates.pop(execution_id, None)
-                    else:
-                        publish_scheduler_tool_event(execution_id, 'tool.started')
-                        remaining = scheduler_tool_forecasts.get(execution_id)
-                        if remaining is not None and gpu_scheduler_bridge:
-                            # Admission can precede execution by seconds under
-                            # Full1280 load.  Re-anchor the historical forecast
-                            # at the authoritative execution-start boundary;
-                            # fresh launcher progress will revise it later.
-                            turn_id, tool_call_id, tool_name = scheduler_tool_identity(
-                                execution_id, 'exec',
-                            )
-                            publish_scheduler_signal(
-                                'handoff.forecast', turn_id=turn_id,
-                                tool_call_id=tool_call_id, tool_names=[tool_name],
-                                remaining_s=remaining,
-                                valid_for_s=max(1., remaining),
-                            )
-                    progress_event('complete' if phase == 'end' else 'start',
-                                   execution_id)
+                record_tool_progress = trace_callback(
+                    'tool_progress_timing', events.write, session_id, request_fields=('phase',),
+                )(signals.tool_progress)
+
                 def protect_shared_runtime():
                     changed = coordinator.protect_shared_runtime(session_id)
                     with wait_lock:
-                        restore_runtime_for_model_wait_locked(
+                        model_wait.restore_runtime_locked(
                             {'request_id': 'shared-runtime'}, phase='shared_session')
                     if changed:
                         events.write({'event': 'shared_runtime_protected', 'session_id': session_id,
@@ -5881,7 +2887,7 @@ class ExperimentWorker:
                     complete=complete_openclaw_tool,
                     abandon=abandon_openclaw_tool,
                     start=record_tool_progress, shared_runtime=protect_shared_runtime,
-                    request_timing=events.write, signal=record_clawtune_scheduler_signal,
+                    request_timing=events.write, signal=signals.clawtune_signal,
                 )
                 # The Tool VM is authoritative for mutable state. Mark the
                 # installed shared SSH runtime as initialized so OpenClaw does
@@ -5897,7 +2903,7 @@ class ExperimentWorker:
                 tool_bridge_result = executor.execute(native_tool_bridge_setup_command(
                                                 knowledge_environment=kb_env,
                     restart=arm.execution.tool_runtime_overlay is not None,
-                    require_progress_events=(arm.policy.runtime_control.adaptive or (arm.resources.prediction_mode == 'host-live' and arm.execution.clawtune_signals.admission_eta)),
+                    require_progress_events=arm.policy.runtime_control.adaptive or admission_eta,
                     require_tool_progress_signals=gpu_scheduler_bridge,
                     command_timeout_seconds=arm.execution.command_timeout_seconds,
                     guest_collector_drain_ms=arm.execution.guest_collector_drain_ms,
@@ -5978,14 +2984,14 @@ class ExperimentWorker:
 
                 def await_tool_telemetry_warmup() -> None:
                     nonlocal route_warmup_reported
-                    nonlocal admitted_route_requires_preflight
                     if route_warmup_future is None:
                         return
                     wait_started = time.monotonic()
                     attempts = route_warmup_future.result()
                     completed = time.monotonic()
                     assert route_warmup_started is not None
-                    admitted_route_requires_preflight = False
+                    if route_cache.route is setup_route:
+                        route_cache.needs_preflight = False
                     if not route_warmup_reported:
                         route_warmup_reported = True
                         events.write({
@@ -6023,9 +3029,6 @@ class ExperimentWorker:
                             configuration={
                                 **inference_configuration,
                                 "command_timeout_seconds": arm.execution.command_timeout_seconds,
-                                "tool_placement_control_timeout_seconds": (
-                                    arm.execution.tool_placement.control_timeout_seconds
-                                    if arm.execution.tool_placement else None),
                                 "host_live": arm.resources.prediction_mode == 'host-live',
                                 "subagents": arm.agent.subagents,
                                 "subagent_max_concurrent": arm.agent.subagent_max_concurrent,
@@ -6076,8 +3079,6 @@ class ExperimentWorker:
                         raise
                     if outcome.get("agent_pid_file") != agent_pid_file:
                         raise RuntimeError("OpenClaw agent PID witness path was not initialized")
-                    if boundary_study is not None:
-                        boundary_study.finish()
                     timeline["final_response_observed"] = outcome["final_response_observed_unix_s"]
                     with span('finalize.mark_active'):
                         coordinator.set_tool_active(session_id, True)
@@ -6285,7 +3286,7 @@ class ExperimentWorker:
                 timeline["validation_end"] = time.time()
             coordinator.set_tool_active(session_id, False)
             finalization_active = False
-            publish_scheduler_terminal(False, completed=valid)
+            signals.finish(False, completed=valid)
             events.write({"event": "session_complete", "session_id": session_id, "valid": valid})
             if not valid:
                 raise RuntimeError(f"validation failed for {session_id}")
@@ -6363,15 +3364,10 @@ class ExperimentWorker:
                          if arm.agent.driver is AgentDriver.OPENCLAW and native_artifacts
                          else None
                      ),
-                     "snapshot_page_profile_root": (
-                         str(page_profile_root) if page_profile_selected else None
-                     ),
                      "timeline": timeline}
         finally:
             session_error = sys.exception()
             prewarm_stopping.set()
-            if snapshot_preparation is not None:
-                snapshot_preparation.close()
             cleanup_errors: list[str] = []
             discard_failed_gateway_session = False
             discard_failed_policy_session = False
@@ -6384,9 +3380,8 @@ class ExperimentWorker:
                     return None
 
             def cancel_scheduler_after_failure() -> None:
-                nonlocal scheduler_terminal
                 try:
-                    publish_scheduler_terminal(True, completed=False)
+                    signals.finish(True, completed=False)
                 except Exception as exc:
                     if not _ignore_scheduler_cleanup_conflict(
                             exc,
@@ -6404,9 +3399,9 @@ class ExperimentWorker:
                         'error_type': type(exc).__name__,
                         'error': str(exc),
                     })
-                    scheduler_terminal = True
+                    signals.terminal = True
 
-            if locals().get('scheduler_terminal') is False:
+            if signals is not None and not signals.terminal:
                 cleanup_step(
                     'GPU scheduler cancellation signal',
                     cancel_scheduler_after_failure,
@@ -6486,9 +3481,6 @@ class ExperimentWorker:
                     "role": "runtime", "service_seconds": runtime_destroy_s,
                     "lifecycle_timing": runtime_lifecycle.timings[-1],
                 }))
-            study = locals().get('boundary_study')
-            if study is not None and not discard_failed_policy_session:
-                cleanup_step('tool placement snapshots', study.release_snapshots)
             if discard_failed_gateway_session:
                 cleanup_step("failed model gateway event", lambda: events.write({
                     "event": "model_gateway_session_discarded",
@@ -6581,126 +3573,6 @@ class ExperimentWorker:
                           'resume_to_ready_seconds': time.monotonic() - resume_started}
                          if binding is not None else {})})
         return elapsed
-
-    @operation('prepare.total')
-    def _prepare_tool_admission(
-        self,
-        arm: ExperimentArm,
-        session_id: str,
-        lifecycle: CubeSandboxLifecycle,
-        coordinator: PolicyCoordinator,
-        events: EventWriter,
-        watermark_controller: WatermarkController | None,
-        amount_mib: int,
-        *,
-        wait_for_admission: Callable[[Callable[[], float]], float],
-        tool_profile_key=None,
-        on_restored: Callable[[], None] | None = None,
-    ) -> tuple[int, int, str, float, bool]:
-        """Restore first, then reserve growth in its actual allocation tier."""
-        restored_tool = not lifecycle.resident
-        bypass_limit_mib = getattr(
-            getattr(arm, "resources", None),
-            "small_tool_admission_bypass_mib", 0,
-        )
-        small_bypass = (
-            bypass_limit_mib > 0 and amount_mib <= bypass_limit_mib
-        )
-        fast_local = bool(
-            small_bypass
-            or (
-                not restored_tool
-                and watermark_controller is not None
-                and watermark_controller.progress_fits_below_low(amount_mib)
-            )
-        )
-        early_active = restored_tool or (
-            watermark_controller is not None and not fast_local
-        )
-        if early_active:
-            with span('prepare.mark_active'):
-                coordinator.set_tool_active(session_id, True)
-        if restored_tool:
-            restore_options = ({'tool_profile_key': tool_profile_key}
-                               if tool_profile_key is not None else {})
-            self._restore_with_one_victim(
-                arm, session_id, lifecycle, coordinator, events, **restore_options)
-            # The reservation wait releases the caller's lifecycle lock. Make
-            # the restored bridge ready and invalidate the old SSH route first;
-            # otherwise another admission can observe resident=True and reuse
-            # the pre-checkpoint endpoint while this request waits for memory.
-            if on_restored is not None:
-                on_restored()
-
-        local_amount = amount_mib
-        accounted_amount = amount_mib
-        admission_memory_tier = "local"
-        if (
-            not fast_local and
-            watermark_controller is not None
-            and watermark_controller.route_progress_to_shared(
-                lifecycle, amount_mib, session_id=session_id,
-            )
-        ):
-            local_amount = 0
-            admission_memory_tier = "shared"
-        if small_bypass:
-            local_amount = 0
-            accounted_amount = 0
-            admission_memory_tier = "unaccounted-small"
-
-        # The caller drops its lifecycle lock during this wait so completion can
-        # publish the result and release the preceding Tool claim.
-        with span(
-            'prepare.reserve', fast_local=fast_local,
-            restored_tool=restored_tool, tier=admission_memory_tier,
-            small_bypass=small_bypass,
-        ):
-            admission_wait = wait_for_admission(
-                lambda: (
-                    coordinator.begin_unaccounted_tool(
-                        session_id, already_active=early_active,
-                    )
-                    if small_bypass else
-                    coordinator.begin_tool_admission(
-                        session_id,
-                        local_amount,
-                        arm.execution.arm_timeout_seconds,
-                        total_mib=accounted_amount,
-                        already_active=early_active,
-                    )
-                )
-            )
-        # Failed-session cleanup can close the VM while this callback releases
-        # the lifecycle lock to wait. Do not return an admission for that VM,
-        # and release the newly acquired claim before propagating the failure.
-        if not lifecycle.resident:
-            coordinator.release(
-                session_id, local_amount, total_mib=accounted_amount,
-            )
-            raise LifecycleError("Tool VM became unavailable while waiting for admission")
-        return (
-            local_amount, accounted_amount, admission_memory_tier,
-            admission_wait, restored_tool,
-        )
-
-    def _tool_reservation_mib(self, arm: ExperimentArm, *,
-                              prediction: dict[str, Any] | None = None) -> int:
-        if arm.policy.admission is AdmissionPolicy.OFF:
-            return 0
-        if prediction and prediction.get('prediction_source') == 'non_command_fixed_host_budget':
-            # This is an explicit common budget, not a model estimate. Scaling
-            # it only in the predicted arm confounds admission comparisons.
-            return int(arm.resources.non_command_tool_memory_mib
-                       or arm.resources.static_tool_memory_mib)
-        if arm.policy.admission is AdmissionPolicy.FIXED:
-            return int(arm.resources.static_tool_memory_mib)
-        if not prediction or prediction.get('admission_prediction_target') != 'host_cgroup_memory_current_increment':
-            raise PredictionUnavailable('predicted admission requires calibrated host cgroup growth')
-        value = prediction.get('predicted_incremental_memory_mib')
-        if isinstance(value, bool) or not isinstance(value, (int,float)) or not math.isfinite(value) or value < 0:
-            raise PredictionUnavailable('invalid predicted host memory increment')
-        return max(0, math.ceil(value * arm.resources.prediction_reservation_scale))
 
     def _provenance(self) -> dict[str, Any]:
         def command(*args: str) -> str:

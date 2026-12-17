@@ -1,14 +1,14 @@
 """Exercise the worker's actual completion callback with a blocked admission."""
-import ast
 import pytest
-from pathlib import Path
 from threading import Event, Lock, Thread
 from types import SimpleNamespace
 
-from clawbox.experiments.worker import (
-    ExperimentWorker, RuntimeStatusPoller, wait_for_admission_without_lifecycle_lock,
+from clawbox.experiments.worker import RuntimeStatusPoller
+from clawbox.experiments.tool_admission import (
+    prepare_tool_admission, wait_for_admission_without_lifecycle_lock,
 )
-from clawbox.replay.lifecycle import CommandResult
+from clawbox.common.execution import CommandResult
+from clawbox.experiments.tool_completion import ToolReservations, bind_tool_completion
 from clawbox.experiments.prediction_records import PredictionRecordBuffer
 
 
@@ -23,8 +23,10 @@ def test_concurrent_admission_cannot_use_pre_restore_route_during_memory_wait():
         begin_tool_admission=lambda *args, **kwargs: 0.0,
     )
     arm = SimpleNamespace(execution=SimpleNamespace(arm_timeout_seconds=30))
-    worker = object.__new__(ExperimentWorker)
-    worker._restore_with_one_victim = lambda *args: setattr(lifecycle, 'resident', True)
+
+    def restore(*args):
+        lifecycle.resident = True
+
     errors = []
 
     def restored():
@@ -42,8 +44,8 @@ def test_concurrent_admission_cannot_use_pre_restore_route_during_memory_wait():
     def first_admission():
         try:
             with lifecycle_lock:
-                worker._prepare_tool_admission(
-                    arm, 'session', lifecycle, coordinator, SimpleNamespace(), None, 3,
+                prepare_tool_admission(
+                    restore, arm, 'session', lifecycle, coordinator, SimpleNamespace(), None, 3,
                     on_restored=restored,
                     wait_for_admission=reserve_after_concurrent_admission,
                 )
@@ -57,8 +59,8 @@ def test_concurrent_admission_cannot_use_pre_restore_route_during_memory_wait():
         with lifecycle_lock:
             # A second callback sees the same sandbox ID, now resident. It must
             # find no cached old route even while the restoring callback waits.
-            worker._prepare_tool_admission(
-                arm, 'session', lifecycle, coordinator, SimpleNamespace(), None, 3,
+            prepare_tool_admission(
+                restore, arm, 'session', lifecycle, coordinator, SimpleNamespace(), None, 3,
                 on_restored=lambda: pytest.fail('resident VM restored twice'),
                 wait_for_admission=lambda operation: operation(),
             )
@@ -234,48 +236,35 @@ def test_blocked_admission_does_not_block_tool_completion():
 @pytest.mark.parametrize('runtime_enabled', [False, True])
 @pytest.mark.parametrize('another_pending', [False, True])
 def test_completion_releases_memory_before_waiting_for_lifecycle_lock(runtime_enabled, another_pending):
-    from clawbox.experiments.control_timing import span, timed_lock, trace_callback
-    source = Path(__file__).resolve().parents[1] / 'clawbox/experiments/worker.py'
-    tree = ast.parse(source.read_text(encoding='utf-8'))
-    callback = next(node for node in ast.walk(tree)
-                    if isinstance(node, ast.FunctionDef) and node.name == 'complete_openclaw_tool')
-    callback.returns = None
-    for arg in callback.args.args:
-        arg.annotation = None
-    module = ast.fix_missing_locations(ast.Module(body=[callback], type_ignores=[]))
     released = Event()
     wait_lock = Lock()
     idle_updates = []
-    runtime_released = Event()
+    progress_recorded = Event()
     route = SimpleNamespace(sandbox_id='tool', epoch=1, host='host', port=2222)
-    environment = dict(
-        span=span, timed_lock=timed_lock, trace_callback=trace_callback,
-        math=__import__('math'), wait_lock=wait_lock, reservation_lock=Lock(),
-        active_reservations={'exec': (512, 512)}, admitted_routes={'exec': route},
-            active_cpu_placements=set(), priority_domain=None,
-            boundary_study=None,
-        pending_admissions={'next'} if another_pending else set(),
-        progress_control=None,
-        managed_store=None, page_prefetch=None,
-        host_rss_samplers={'exec': SimpleNamespace(stop=lambda: {})},
-        prediction_buffer=PredictionRecordBuffer(),
+    reservations = ToolReservations()
+    reservations.active['exec'] = (512, 512)
+    reservations.routes['exec'] = route
+    reservations.samplers['exec'] = SimpleNamespace(stop=lambda: {})
+    if another_pending:
+        reservations.pending.add('next')
+    progress = SimpleNamespace(execution_complete=lambda *a: progress_recorded.set())
+    on_complete, _ = bind_tool_completion(
+        reservations=reservations, session_binding=None, wait_lock=wait_lock,
+        priority_domain=None, progress_control=progress if runtime_enabled else None,
+        managed_store=None, prediction_buffer=PredictionRecordBuffer(),
         lifecycle=SimpleNamespace(complete_first_tool_after_restore=lambda *args, **kwargs: None),
         coordinator=SimpleNamespace(release=lambda *args, **kwargs: released.set(),
                                     set_tool_active=lambda *args: idle_updates.append(args)),
-        session_id='session', timeline={}, _record_time_span=lambda *args, **kwargs: None,
-        self=SimpleNamespace(_runtime_memory=(SimpleNamespace(
-            complete=lambda key: runtime_released.set()) if runtime_enabled else None)),
-        events=SimpleNamespace(write=lambda value: None),
-        publish_scheduler_tool_event=lambda *args, **kwargs: None,
+        session_id='session', timeline={}, events=SimpleNamespace(write=lambda value: None),
+        progress_event=lambda *a: None, publish_scheduler_tool_event=lambda *a, **kw: None,
     )
-    exec(compile(module, str(source), 'exec'), environment)
     request = dict(execution_id='exec', execution_started_at=1, ssh_reaped_at=2,
                    execution_completed_at=3, endpoint_sandbox_id='tool', endpoint_epoch=1,
                    endpoint_host='host', endpoint_port=2222, exit_code=0)
     errors = []
     def complete():
         try:
-            environment['complete_openclaw_tool'](request)
+            on_complete(request)
         except Exception as exc:
             errors.append(exc)
     wait_lock.acquire()
@@ -292,5 +281,5 @@ def test_completion_releases_memory_before_waiting_for_lifecycle_lock(runtime_en
         thread.join(2)
     assert not thread.is_alive()
     assert not errors
-    assert not runtime_released.is_set()  # Runtime control owns no execution tickets.
+    assert progress_recorded.is_set() is runtime_enabled
     assert idle_updates == ([] if another_pending else [('session', False)])

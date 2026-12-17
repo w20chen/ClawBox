@@ -1,39 +1,42 @@
-# Provisional MPAM selection — 2026-12-17
+# MPAM selection for Kunpeng
 
-Retain **feedback-v1** as the single current opt-in MPAM research candidate:
-[configuration](kunpeng/baseline-mpam.yaml),
-[implementation and usage](candidates/feedback-v1/README.md).
-Research is paused at the user's request. No further experiments are queued.
-Stable throughput improvement remains unachieved; this is not a default promotion.
-C0 is the default; C2 and B remain explicit retained options. All other LLC/MPAM
-variants are [deprecated](DEPRECATED.md). Frozen evidence remains unchanged.
+The [MPAM preset](kunpeng/baseline.yaml) with `--llc-policy mpam` selects **clawtune-predictive-v1**.
+C0 remains the control and default. C2 and B are unchanged. The new policy
+requires real-VM qualification and has no measured throughput result.
 
-The policy keeps C0 CPU placement and unrestricted dependency-install concurrency.
-All tools start with permission to allocate across the full 28-way LLC. In each
-LLC, four single-call VMs whose admission age is at least five seconds form a
-measurement cohort. The two highest-miss-rate members are trial donors sharing
-eight ways; peers retain all 28. Four/two-way trials are allowed only after the
-preceding trial passes the donor-loss guard. High miss rate proposes a trial;
-it does not establish low marginal cache utility. Masks overlap and do not
-reserve exclusive capacity or limit memory bandwidth.
+## Decision
 
-Full/restricted/full PMU windows test normalized instruction-rate gain, peer
-CPI and misses per instruction, with phase/drift checks. Aggregate and peer
-rate gain must reach 2%, peer misses must fall at least 1%, peer CPI must improve,
-and no sampled VM may lose more than 5% instruction rate. Two accepted trials
-permit a 30-second provisional hold before retesting. Invalid evidence,
-completion or conflicting calls restores full width. These are sampled proxy
-gates, not guarantees about whole-system throughput or unobserved tools.
+Reuse the host-live ClawTune receipt for the whole invocation. ToolKB supplies
+LLC read intensity and miss fractions. LatticeKB supplies P50 duration with
+ToolKB fallback. MPAM does no command parsing, extra KB query or online A-B-A trial.
+Only repository-local exact matches and depth 3 or 4 prefix matches with
+consistent contexts and at least two samples per PMU target qualify.
 
-Duration-only allocation does not measure cache sensitivity. Fixed tool roles
-and exact-command calibration do not establish a general allocation rule.
-Feedback-v1 is retained because it measures the effect before holding a limit,
-not because its current donor heuristic or short windows have proved effective.
-Its limitation is substantive: the completed screen accepted no holds.
+All calls start at full width. High predicted read miss traffic suggests that
+new lines might displace useful data. A peer with higher predicted hit traffic
+and a lower miss fraction may benefit from less interference. Neither signal
+measures marginal cache utility. Calls can change phase and prefix matches
+can mix different workloads. For this reason the preset limits only one VM
+per LLC and checks continued support at each placement poll.
+
+The first poll after one second makes a single decision. Require four active
+Tool VMs, at least 4 million predicted read misses per CPU second, and a
+full-width peer in that LLC active for at least one second. The peer must have
+more predicted hits per CPU second and a P90 miss fraction at least 0.10 below
+the candidate's P50. Choose the eligible peer with the longest remaining P50.
+Both must have at least five predicted seconds left. Limit the candidate to
+16 of 28 ways while that peer remains eligible. Permissions overlap. There is
+no private reservation, CPU placement change, bandwidth limit or admission wait.
+
+Use the [walkthrough](kunpeng/README.md) and [option reference](../../../docs/reference.md#tool-call-cpu-placement).
+Measure completed work, matched latency and switching cost against C0. Verify
+peer CPI and misses, cost to restricted calls, and CPU runqueue wait separately.
+
+## Historical evidence
 
 | Existing evidence | Result | Disposition |
 | --- | --- | --- |
-| Feedback, 32 sessions | Batch tools/s +1.435%; matched successful exec mean +0.02485% slower; 18 decisions, zero holds | Selected research candidate; no attributable or repeatable speedup |
+| Feedback, 32 sessions | Batch tools/s +1.435%; matched successful exec mean +0.02485% slower; 18 decisions, zero holds | Superseded feedback-v1, no attributable or repeatable speedup |
 | Static SQLGlot 12-way restriction, 64 sessions | Tools/s -0.666%; matched successful exec mean +1.187% slower; donor and peer CPI worsened | Failed mechanism test; historical calibration only |
 | Interference-v1, 16 sessions | Zero containment entries; harmful replay divergence; no valid gain comparison | Superseded candidate |
 | Duration/class, equal-width and exact-command variants | No established stable joint throughput and latency improvement | Historical references, not current selections |
@@ -43,5 +46,4 @@ Detailed evidence remains in `.artifacts/mpam-feedback-20261216/RESULTS.md`,
 `.artifacts/mpam-pressure-scope-20261216/RESULTS.md`, and
 `.artifacts/mpam-reverse-utility-20261217/PROGRESS.md`.
 The diagnostic pairs use resident replay with zero LLM wait; they are not
-Full1280 native GPU16 performance evidence. No new benchmark or policy change
-was made to finalize this selection.
+Full1280 native GPU16 performance evidence.

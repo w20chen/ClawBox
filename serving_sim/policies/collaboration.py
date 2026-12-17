@@ -18,6 +18,7 @@ def configure_collaboration(
     forecast_horizon_s: float = 120.0,
     event_grace_s: float = 5.0,
     late_grace_s: float = 2.0,
+    return_cache: dict | None = None,
 ) -> None:
     if mode not in MODES:
         raise ValueError(f"collaboration_policy must be one of {MODES}")
@@ -28,6 +29,19 @@ def configure_collaboration(
         raise ValueError("joint-kv requires thunderagent or continuum")
     if mode == "retention-only" and cfg.get("scheduling_policy") != "thunderagent":
         raise ValueError("retention-only requires thunderagent")
+    if return_cache is not None:
+        if mode != "joint-kv":
+            raise ValueError("return_cache requires joint-kv")
+        from clawbox.integrations.return_cache import ReturnCacheSpec
+        return_cache = ReturnCacheSpec.model_validate(return_cache).model_dump()
+        reserve = return_cache['budget_mib'] << 20
+        if not cfg['layout'] or any(
+                card.get('role') != 'A' or card.get('cache_layout') != 'hybrid'
+                or card.get('kv_pool') != 'mooncake' or card.get('cpu_tier_bytes', 0) <= reserve
+                or card.get('pool_write_policy', 'write_through') != 'write_through'
+                for card in cfg['layout']):
+            raise ValueError("return_cache requires hybrid A cards with write-through Mooncake "
+                             "and budget_mib below the per-card CPU tier")
     cfg["collaboration"] = dict(
         mode=mode,
         forecast_horizon_s=float(forecast_horizon_s),
@@ -35,6 +49,8 @@ def configure_collaboration(
         late_grace_s=float(late_grace_s),
     )
     cfg["collaboration_policy"] = mode
+    if return_cache is not None:
+        cfg['collaboration']['return_cache'] = return_cache
     cfg["validity"]["collaboration_policy"] = mode
     if mode != "off" and cfg["scheduling_policy"] == "thunderagent":
         from serving_sim.policies.config import install_continuum_overlay
@@ -85,5 +101,9 @@ class CollaborationPolicy:
         return True
 
     def stats(self) -> dict:
-        return dict(mode=self.mode, config=dict(self.config), counts=dict(self.counts),
-                    live_programs=len(getattr(self.sim.front, "program_worker", {})))
+        result = dict(mode=self.mode, config=dict(self.config), counts=dict(self.counts),
+                      live_programs=len(getattr(self.sim.front, "program_worker", {})))
+        if self.config.get('return_cache'):
+            result['return_cache'] = {e.engine_id: e.v.sched._continuum.return_cache.stats()
+                                      for e in self.sim.engines}
+        return result

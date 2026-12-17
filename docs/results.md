@@ -143,7 +143,7 @@ or eviction waiting alone does not establish a memory shortage. Even a sleep
 with a capacity blocker may include wakeup scheduling delay.
 
 `tool_admitted.control_total_seconds` spans the worker callback, including
-dependency-install waiting, locks, restore, memory admission, routing, and
+locks, restore, memory admission, routing, and
 bookkeeping. `admission_blocked_seconds` covers the memory-admission wait only.
 Neither includes HTTP transport before the callback; use the guest/control
 journal for that interval. The retained `memory_baseline_timing` separates claim

@@ -15,6 +15,8 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_core import PydanticUndefined
 
+from clawbox.integrations.return_cache import ReturnCacheSpec
+
 from .spec_types import (
     AdmissionPolicy, AgentDriver, ArrivalSchedule, EvictionPolicy, InferenceBackend,
     ReclamationPolicy, RestorePolicy, RuntimeControl, SessionAssignment, SnapshotTier, WorkloadSource,
@@ -26,238 +28,21 @@ class StrictFrozenModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
-class MpamToolClass(StrictFrozenModel):
-    name: str = Field(pattern=r'^[a-z][a-z0-9_]*$')
-    protect_long: bool = True
-    prefixes: tuple[tuple[str, ...], ...] = Field(min_length=1)
-    ways: tuple[Annotated[int, Field(strict=True, ge=1)],
-                Annotated[int, Field(strict=True, ge=1)],
-                Annotated[int, Field(strict=True, ge=1)]]
-
-    @model_validator(mode='after')
-    def valid_rule(self):
-        if any(not p or any(not t or any(c.isspace() for c in t) or
-                            any(c in t for c in '*?/$`;|&<>') for t in p)
-               for p in self.prefixes):
-            raise ValueError('MPAM prefixes require literal executable/module and argument tokens, not hashes or globs')
-        if any(t.startswith('sha256:') for p in self.prefixes for t in p):
-            raise ValueError('MPAM class rules do not accept command hashes')
-        if list(self.ways) != sorted(self.ways):
-            raise ValueError('MPAM class ways must not decrease with duration')
-        return self
-
-
-class MpamPressurePolicy(StrictFrozenModel):
-    cpu_enter: float = Field(default=0.70, gt=0, le=1, allow_inf_nan=False)
-    cpu_exit: float = Field(default=0.50, ge=0, lt=1, allow_inf_nan=False)
-    min_active_vms: int = Field(default=8, ge=2)
-    min_protected_vms: int = Field(default=2, ge=1)
-    enter_samples: int = Field(default=2, ge=1)
-    sample_max_age_seconds: float = Field(default=1.0, gt=0, allow_inf_nan=False)
-    idle_grace_seconds: float = Field(default=0.5, ge=0, allow_inf_nan=False)
-
-    @model_validator(mode='after')
-    def valid_pressure(self):
-        if self.cpu_exit >= self.cpu_enter:
-            raise ValueError('MPAM pressure requires cpu_exit < cpu_enter')
-        if self.min_protected_vms >= self.min_active_vms:
-            raise ValueError('MPAM pressure requires min_protected_vms < min_active_vms')
-        return self
-
-
-class MpamInterferenceRule(StrictFrozenModel):
-    name: str = Field(pattern=r'^[a-z][a-z0-9_]*$')
-    restricted_classes: tuple[str, ...] = Field(min_length=1)
-    protected_classes: tuple[str, ...] = Field(min_length=1)
-    required_classes: tuple[str, ...] = ()
-    restricted_repositories: tuple[str, ...] = Field(min_length=1)
-    protected_repositories: tuple[str, ...] = Field(min_length=1)
-    ways: int = Field(default=8, ge=1)
-    evidence: Literal['candidate', 'paired'] = 'candidate'
-    evidence_reference: str = Field(min_length=1)
-    net_gain_lower_bound: float | None = Field(default=None, gt=0, lt=1, allow_inf_nan=False)
-
-    @model_validator(mode='after')
-    def valid_evidence(self):
-        if not set(self.required_classes) <= (set(self.restricted_classes) & set(self.protected_classes)):
-            raise ValueError('MPAM required classes must be permitted on both sides')
-        if (self.evidence == 'paired') != (self.net_gain_lower_bound is not None):
-            raise ValueError('paired MPAM evidence requires a positive net_gain_lower_bound; candidates cannot claim it')
-        if any('/' not in r or any(c in r for c in '*?') for r in
-               (*self.restricted_repositories, *self.protected_repositories)):
-            raise ValueError('MPAM interference requires explicit owner/repository identities')
-        return self
-
-
-class MpamInterferencePolicy(StrictFrozenModel):
-    rules: tuple[MpamInterferenceRule, ...] = Field(min_length=1)
-    allow_unvalidated: bool = False
-    min_active_vms: int = Field(default=8, ge=2)
-    min_protected_vms: int = Field(default=2, ge=1)
-    max_restricted_vms: int = Field(default=1, ge=1)
-    min_overlap_seconds: float = Field(default=20, gt=0, allow_inf_nan=False)
-    switch_p95_seconds: float = Field(default=0.05037, gt=0, allow_inf_nan=False)
-    switch_budget_fraction: float = Field(default=0.005, gt=0, lt=1, allow_inf_nan=False)
-
-    @model_validator(mode='after')
-    def valid_interference(self):
-        if self.min_protected_vms >= self.min_active_vms:
-            raise ValueError('MPAM interference requires protected VMs < active VMs')
-        if len({r.name for r in self.rules}) != len(self.rules):
-            raise ValueError('MPAM interference rule names must be unique')
-        return self
-
-
-class MpamFeedbackPolicy(StrictFrozenModel):
-    enabled: bool = True
-    random_seed: int = 20261216
-    candidate_ways: tuple[Annotated[int, Field(strict=True, ge=1)], ...] = (24, 16, 8)
+class MpamPredictivePolicy(StrictFrozenModel):
+    ways: int = Field(default=16, strict=True, ge=1, le=63)
+    min_samples: int = Field(default=2, ge=1)
     min_active_vms: int = Field(default=4, ge=2)
-    cohort_vms: int = Field(default=8, ge=2, le=16)
-    donor_vms: int = Field(default=1, ge=1, le=4)
-    min_age_seconds: float = Field(default=5, gt=0, allow_inf_nan=False)
-    sample_seconds: float = Field(default=1, ge=0.25, allow_inf_nan=False)
-    window_seconds: float = Field(default=4, ge=1, allow_inf_nan=False)
-    min_window_seconds: float = Field(default=1, ge=0.25, allow_inf_nan=False)
-    settle_seconds: float = Field(default=1, ge=0, allow_inf_nan=False)
-    hold_seconds: float = Field(default=30, ge=1, allow_inf_nan=False)
-    cooldown_seconds: float = Field(default=15, ge=0, allow_inf_nan=False)
-    min_gain: float = Field(default=0.02, gt=0, lt=1, allow_inf_nan=False)
-    min_peer_miss_reduction: float = Field(default=0.01, ge=0, lt=1, allow_inf_nan=False)
-    max_donor_loss: float = Field(default=0.05, gt=0, lt=1, allow_inf_nan=False)
-    max_baseline_drift: float = Field(default=0.20, gt=0, lt=1, allow_inf_nan=False)
-    min_counter_running: float = Field(default=0.95, gt=0, le=1, allow_inf_nan=False)
-    confirmations: int = Field(default=2, ge=2)
-
-    @model_validator(mode='after')
-    def valid_feedback(self):
-        if not self.candidate_ways or list(self.candidate_ways) != sorted(set(self.candidate_ways), reverse=True):
-            raise ValueError('MPAM feedback candidate_ways must be unique and descending')
-        if self.window_seconds < self.sample_seconds:
-            raise ValueError('MPAM feedback window must be at least one sample')
-        if not self.sample_seconds <= self.min_window_seconds <= self.window_seconds:
-            raise ValueError('MPAM feedback min window must be between sample and initial window')
-        if self.donor_vms >= min(self.cohort_vms, self.min_active_vms):
-            raise ValueError('MPAM feedback requires observed peers outside the donor pool')
-        return self
+    max_restricted_vms: int = Field(default=1, ge=1)
+    confirm_seconds: float = Field(default=1, gt=0, allow_inf_nan=False)
+    min_overlap_seconds: float = Field(default=5, gt=0, allow_inf_nan=False)
+    min_misses_per_cpu_second: float = Field(default=4_000_000, gt=0, allow_inf_nan=False)
+    min_miss_ratio_gap: float = Field(default=.1, gt=0, lt=1, allow_inf_nan=False)
 
 
 class MpamClassPolicy(StrictFrozenModel):
-    layout: Literal['nested', 'short_isolated', 'pressure_shared', 'interference_shared', 'feedback_shared'] = 'nested'
-    pressure: MpamPressurePolicy | None = None
-    interference: MpamInterferencePolicy | None = None
-    feedback: MpamFeedbackPolicy | None = None
+    layout: Literal['predictive_shared']
     duration_source: Literal['tool', 'lattice'] = 'tool'
-    short_seconds: float = Field(default=1.0, gt=0, allow_inf_nan=False)
-    long_seconds: float = Field(default=5.0, gt=0, allow_inf_nan=False)
-    classes: tuple[MpamToolClass, ...] = ()
-
-    @model_validator(mode='after')
-    def valid_policy(self):
-        if (self.layout == 'feedback_shared') != (self.feedback is not None):
-            raise ValueError('MPAM feedback settings require feedback_shared layout and vice versa')
-        if self.layout == 'feedback_shared' and self.classes:
-            raise ValueError('MPAM feedback uses live counters, not tool class rules')
-        if self.layout != 'feedback_shared' and not self.classes:
-            raise ValueError('MPAM class layouts require at least one class')
-        if (self.layout == 'interference_shared') != (self.interference is not None):
-            raise ValueError('MPAM interference settings require interference_shared layout and vice versa')
-        if (self.layout == 'pressure_shared') != (self.pressure is not None):
-            raise ValueError('MPAM pressure settings require pressure_shared layout and vice versa')
-        if self.short_seconds >= self.long_seconds:
-            raise ValueError('MPAM requires short_seconds < long_seconds')
-        names = [c.name for c in self.classes]
-        prefixes = [p for c in self.classes for p in c.prefixes]
-        if len(set(names)) != len(names) or len(set(prefixes)) != len(prefixes):
-            raise ValueError('MPAM class names and prefixes must be unique')
-        if self.interference is not None:
-            widths = {w for c in self.classes for w in c.ways}
-            for rule in self.interference.rules:
-                if not set((*rule.restricted_classes, *rule.protected_classes)) <= set(names):
-                    raise ValueError('MPAM interference rules reference unknown classes')
-                if rule.ways not in widths:
-                    raise ValueError('MPAM interference rule ways must occur in class ways')
-        if self.layout == 'short_isolated':
-            widths = {c.ways for c in self.classes}
-            if len(widths) != 1 or self.classes[0].ways[1] != self.classes[0].ways[2]:
-                raise ValueError('short_isolated requires identical short/long widths in every class and medium == long')
-        return self
-
-
-class ToolPlacementGroup(StrictFrozenModel):
-    parent_node_id: str = Field(min_length=1)
-    packed: tuple[int, int, int, int]
-    spread: tuple[int, int, int, int]
-    within_numa: tuple[int, int, int, int] | None = None
-
-    @field_validator('packed', 'spread', 'within_numa')
-    @classmethod
-    def distinct_cpus(cls, value):
-        if value is not None and (len(set(value)) != 4 or min(value) < 0):
-            raise ValueError('each layout requires four distinct nonnegative CPU IDs')
-        return value
-
-
-class ToolPlacementMpamTreatment(StrictFrozenModel):
-    name: str = Field(pattern=r'^[a-z][a-z0-9_-]*$')
-    layout: Literal['packed', 'spread', 'within_numa'] = 'spread'
-    masks: tuple[Annotated[int, Field(strict=True, ge=1)],
-                 Annotated[int, Field(strict=True, ge=1)],
-                 Annotated[int, Field(strict=True, ge=1)],
-                 Annotated[int, Field(strict=True, ge=1)]]
-
-
-class ToolPlacementStudySpec(StrictFrozenModel):
-    targets_file: str = Field(min_length=1)
-    prefix_sequences_file: str = Field(min_length=1)
-    groups: tuple[ToolPlacementGroup, ...] = Field(min_length=1)
-    strata: tuple[Literal['long', 'short'], ...] = ('long', 'short')
-    repetitions: int = Field(default=1, ge=1)
-    isolation_domain: Literal['llc', 'cluster'] = 'llc'
-    random_seed: int = 0
-    control_timeout_seconds: int = Field(default=86400, ge=3600)
-    max_targets_per_case: int | None = Field(default=None, ge=1)
-    mpam_treatments: tuple[ToolPlacementMpamTreatment, ...] = ()
-
-    @model_validator(mode='after')
-    def valid_mpam_treatments(self):
-        names = [t.name for t in self.mpam_treatments]
-        if len(names) != len(set(names)):
-            raise ValueError('MPAM study treatment names must be unique')
-        if any(t.layout == 'within_numa' for t in self.mpam_treatments) and any(
-                g.within_numa is None for g in self.groups):
-            raise ValueError('MPAM treatment requires within_numa in every group')
-        return self
-
-
-class MemoryActionCostSpec(StrictFrozenModel):
-    """Empirical costs used to compare live borrowing with WARM eviction.
-
-    The rates are workload- and host-specific measurements over configured VM
-    GiB.  They intentionally do not derive an application slowdown from a raw
-    NUMA latency or bandwidth number.
-    """
-
-    provenance: str = Field(min_length=1)
-    live_borrow_service_seconds_per_gib: float = Field(gt=0, allow_inf_nan=False)
-    live_borrow_runtime_penalty_seconds_per_gib: float = Field(
-        ge=0, allow_inf_nan=False,
-    )
-    warm_checkpoint_seconds_per_gib: float = Field(gt=0, allow_inf_nan=False)
-    warm_restore_seconds_per_gib: float = Field(gt=0, allow_inf_nan=False)
-    cold_checkpoint_seconds_per_gib: float | None = Field(
-        default=None, gt=0, allow_inf_nan=False,
-    )
-    cold_restore_seconds_per_gib: float | None = Field(
-        default=None, gt=0, allow_inf_nan=False,
-    )
-    expected_restore_probability: float = Field(ge=0, le=1, allow_inf_nan=False)
-    remote_access_latency_ns: float | None = Field(
-        default=None, gt=0, allow_inf_nan=False,
-    )
-    remote_stream_bandwidth_mib_per_second: float | None = Field(
-        default=None, gt=0, allow_inf_nan=False,
-    )
+    predictive: MpamPredictivePolicy
 
 
 class SnapshotResidencyCostSpec(StrictFrozenModel):
@@ -335,6 +120,7 @@ class ServingSimLaunchSpec(StrictFrozenModel):
     cluster_count: int = Field(default=1, ge=1, strict=True)
     scheduling_policy: Literal['native', 'continuum', 'thunderagent'] = 'native'
     collaboration_policy: Literal['off', 'retention-only', 'joint-kv'] = 'off'
+    return_cache: ReturnCacheSpec | None = None
     collaboration_forecast_horizon_seconds: float = Field(default=120., gt=0, allow_inf_nan=False, strict=True)
     collaboration_event_grace_seconds: float = Field(default=5., gt=0, allow_inf_nan=False, strict=True)
     collaboration_late_grace_seconds: float = Field(default=2., gt=0, allow_inf_nan=False, strict=True)
@@ -348,6 +134,8 @@ class ServingSimLaunchSpec(StrictFrozenModel):
     hf_hub_cache: str | None = None
     @model_validator(mode='after')
     def launch_contract(self):
+        if self.return_cache is not None and self.collaboration_policy != 'joint-kv':
+            raise ValueError('return_cache requires collaboration_policy=joint-kv')
         if self.collaboration_policy == 'retention-only' and self.scheduling_policy != 'thunderagent':
             raise ValueError('retention-only requires scheduling_policy=thunderagent')
         if self.collaboration_policy == 'joint-kv' and self.scheduling_policy == 'native':
@@ -468,7 +256,6 @@ class InferenceSpec(StrictFrozenModel):
             raise ValueError('model credentials must be injected from an environment variable; use api_key_env')
         owners = {
             'command_timeout_seconds': 'execution.command_timeout_seconds',
-            'tool_placement_control_timeout_seconds': 'execution.tool_placement.control_timeout_seconds',
             'host_live': 'conditions.prediction_source',
             'subagents': 'agent.subagents',
             'subagent_max_concurrent': 'agent.subagent_max_concurrent',
@@ -571,59 +358,6 @@ class RuntimeSandboxSpec(SandboxSpec):
         return value.model_dump() if isinstance(value, SandboxSpec) else value
 
 
-class SnapshotBranchingSpec(StrictFrozenModel):
-    """One BPO-style parent/branch scheduling arm.
-
-    ``concurrency_levels`` remains the public bound on simultaneous rollout
-    VMs.  This object describes the fixed workload shared by all comparison
-    arms; placement policy is still selected by ``mechanisms.placement``.
-    """
-
-    pressure: Literal["compute-memory", "local-disk"]
-    transfer_mode: Literal["shared-relay", "peer-direct"] = "shared-relay"
-    parent_nodes: tuple[str, ...] = (
-        *("node0" for _ in range(12)), *("node1" for _ in range(4)),
-    )
-    branches_per_parent: int = Field(default=8, ge=1)
-    arrival_batches: tuple[int, ...] = (32, 32, 32, 32)
-    arrival_batch_interval_seconds: float = Field(
-        default=1.0, ge=0, allow_inf_nan=False,
-    )
-    per_node_concurrency: int = Field(default=32, ge=1)
-    per_node_memory_mib: int = Field(default=32768, ge=128)
-    migration_threshold_seconds: float = Field(
-        default=0.25, ge=0, allow_inf_nan=False,
-    )
-    initial_restore_seconds: float = Field(
-        default=0.5, gt=0, allow_inf_nan=False,
-    )
-    initial_transfer_mib_per_second: float = Field(
-        default=256.0, gt=0, allow_inf_nan=False,
-    )
-    parent_memory_state_mib: int = Field(default=64, ge=1)
-    parent_rootfs_payload_mib: int = Field(default=16, ge=1)
-    branch_memory_work_mib: int = Field(default=128, ge=1)
-    branch_file_work_mib: int = Field(default=64, ge=1)
-    branch_disk_reservation_mib: int = Field(default=128, ge=1)
-    branch_cpu_rounds: int = Field(default=48, ge=1)
-    command_timeout_seconds: float = Field(
-        default=300.0, gt=0, allow_inf_nan=False,
-    )
-    snapshot_version: int = Field(default=1, ge=1)
-
-    @model_validator(mode="after")
-    def complete_arrival_plan(self) -> "SnapshotBranchingSpec":
-        rollouts = len(self.parent_nodes) * self.branches_per_parent
-        if sum(self.arrival_batches) != rollouts:
-            raise ValueError(
-                "snapshot branching arrival_batches must sum to "
-                f"parents x branches ({rollouts})"
-            )
-        if len(set(self.parent_nodes)) != 2:
-            raise ValueError("snapshot branching requires exactly two logical parent nodes")
-        return self
-
-
 class PeerTransferEndpoint(StrictFrozenModel):
     netns: str = Field(min_length=1, pattern=r"^[a-zA-Z0-9_.-]+$")
     address: str = Field(min_length=1)
@@ -640,19 +374,16 @@ class PeerRestoreCosts(StrictFrozenModel):
 
 
 class SnapshotSchedulingStorageSpec(StrictFrozenModel):
-    """Applied logical-node storage used by the snapshot scheduling study."""
+    """Two local SSD domains linked by the measured peer network."""
 
-    topology: Literal["simulated-shared", "peer-local-ssd"] = "simulated-shared"
-    transport: Literal["simulated", "peer-network"] = "simulated"
+    topology: Literal["peer-local-ssd"]
+    transport: Literal["peer-network"]
     local_roots: dict[str, str]
-    shared_mounts: dict[str, str] = Field(default_factory=dict)
     warm_root: str
-    local_capacity_mib: int | None = Field(default=None, ge=512)
-    shared_capacity_mib: int | None = Field(default=None, ge=512)
-    local_capacity_mib_by_node: dict[str, int] = Field(default_factory=dict)
-    transfer_endpoints: dict[str, PeerTransferEndpoint] = Field(default_factory=dict)
+    local_capacity_mib_by_node: dict[str, int]
+    transfer_endpoints: dict[str, PeerTransferEndpoint]
     restore_costs: PeerRestoreCosts | None = None
-    native_control_socket: str | None = None
+    native_control_socket: str
     transfer_timeout_seconds: float = Field(default=300, gt=0, allow_inf_nan=False)
     warm_capacity_mib: int = Field(default=32768, ge=1)
     host_receipt: str = Field(min_length=1)
@@ -662,24 +393,17 @@ class SnapshotSchedulingStorageSpec(StrictFrozenModel):
         nodes = set(self.local_roots)
         if len(nodes) != 2:
             raise ValueError("snapshot storage requires exactly two local node roots")
-        if self.topology == "peer-local-ssd":
-            socket = PurePosixPath(self.native_control_socket or '')
-            if not socket.is_absolute() or '..' in socket.parts:
-                raise ValueError("peer-local-ssd requires an absolute native_control_socket")
-            if self.transport != "peer-network" or self.shared_mounts or self.shared_capacity_mib is not None:
-                raise ValueError("peer-local-ssd requires peer-network and forbids shared SSD/NFS mounts")
-            if set(self.local_capacity_mib_by_node) != nodes or any(
-                value < 512 for value in self.local_capacity_mib_by_node.values()
-            ):
-                raise ValueError("peer-local-ssd requires a capacity of at least 512 MiB for each node")
-            if set(self.transfer_endpoints) != nodes:
-                raise ValueError("peer-local-ssd requires a transfer endpoint for each node")
-        elif set(self.shared_mounts) != nodes or self.local_capacity_mib is None or self.shared_capacity_mib is None:
-            raise ValueError(
-                "snapshot storage requires the same two node IDs in "
-                "local_roots and shared_mounts"
-            )
-        paths = [*self.local_roots.values(), *self.shared_mounts.values(), self.warm_root]
+        for field in ('native_control_socket', 'host_receipt'):
+            path = PurePosixPath(getattr(self, field))
+            if not path.is_absolute() or '..' in path.parts:
+                raise ValueError(f"peer-local-ssd requires an absolute {field} without '..'")
+        if set(self.local_capacity_mib_by_node) != nodes or any(
+            value < 512 for value in self.local_capacity_mib_by_node.values()
+        ):
+            raise ValueError("peer-local-ssd requires a capacity of at least 512 MiB for each node")
+        if set(self.transfer_endpoints) != nodes:
+            raise ValueError("peer-local-ssd requires a transfer endpoint for each node")
+        paths = [*self.local_roots.values(), self.warm_root]
         for value in paths:
             path = PurePosixPath(value)
             if not path.is_absolute() or ".." in path.parts:
@@ -709,134 +433,6 @@ WorkloadCase.model_rebuild()
 class SessionCpuSlot(StrictFrozenModel):
     node_id: str = Field(min_length=1)
     cpus: str = Field(min_length=1)
-
-
-class SnapshotPageProfileSpec(StrictFrozenModel):
-    """Sparse, profiling-only access-window telemetry for restored VM pages."""
-
-    roles: tuple[Literal["runtime", "tool"], ...] = ("runtime", "tool")
-    case_ids: tuple[str, ...] = Field(min_length=1)
-    interval_seconds: float = Field(default=2.0, ge=0.1, allow_inf_nan=False)
-    max_windows_per_generation: int = Field(default=3600, ge=1, le=65535)
-    force_model_wait_checkpoints: bool = False
-    checkpoint_tiers: tuple[Literal["warm", "cold"], ...] = ()
-
-    @model_validator(mode="after")
-    def unique_values(self):
-        if not self.roles:
-            raise ValueError("snapshot_page_profile.roles must not be empty")
-        if len(set(self.roles)) != len(self.roles):
-            raise ValueError("snapshot_page_profile.roles must be unique")
-        if len(set(self.case_ids)) != len(self.case_ids):
-            raise ValueError("snapshot_page_profile.case_ids must be unique")
-        if self.force_model_wait_checkpoints and not self.checkpoint_tiers:
-            raise ValueError(
-                "snapshot_page_profile.checkpoint_tiers is required when "
-                "force_model_wait_checkpoints is true"
-            )
-        if not self.force_model_wait_checkpoints and self.checkpoint_tiers:
-            raise ValueError(
-                "snapshot_page_profile.checkpoint_tiers requires "
-                "force_model_wait_checkpoints"
-            )
-        return self
-
-
-class SnapshotCheckpointGateSpec(StrictFrozenModel):
-    """Evaluation-only COLD checkpoints at real model-wait boundaries.
-
-    This keeps checkpoint/restore populations identical between a demand arm
-    and a speculative-preparation arm.  It is deliberately separate from page
-    profiling and from the production pressure policy.
-    """
-
-    case_ids: tuple[str, ...] = Field(min_length=1)
-    checkpoint_tiers: tuple[Literal["warm", "cold"], ...] = Field(min_length=1)
-
-    @model_validator(mode="after")
-    def unique_values(self):
-        if len(set(self.case_ids)) != len(self.case_ids):
-            raise ValueError("snapshot_checkpoint_gate.case_ids must be unique")
-        return self
-
-
-class IdlePageReclaimSpec(StrictFrozenModel):
-    max_mib: int = Field(default=256, ge=1, strict=True)
-    min_run_kib: int = Field(default=4, ge=4, strict=True)
-    min_reclaimed_mib: int = Field(default=32, ge=1, strict=True)
-
-    @model_validator(mode='after')
-    def valid_limits(self):
-        if self.min_run_kib % 4 or self.min_run_kib > self.max_mib * 1024:
-            raise ValueError('idle_page_reclaim.min_run_kib must be 4 KiB aligned and fit max_mib')
-        if self.min_reclaimed_mib > self.max_mib:
-            raise ValueError('idle_page_reclaim.min_reclaimed_mib must not exceed max_mib')
-        return self
-
-
-class SnapshotPageManagementSpec(StrictFrozenModel):
-    """Bounded snapshot preparation of authoritative shared-lineage ranges."""
-
-    mode: Literal["gpu_event", "state_driven"] = "gpu_event"
-    candidate_source: Literal["shared_lineage", "restore_resident", "tool_access"] = "shared_lineage"
-    backend: Literal["page_cache", "warm_blocks", "pinned_page_cache"] = "page_cache"
-    access_history_steps: int = Field(default=3, ge=1, le=16)
-    warm_cache_max_mappings: int = Field(default=4096, ge=1, le=16384)
-    shared_node_limit_mib: int | None = Field(default=None, ge=1)
-    warm_cache_mib: int = Field(default=1024, ge=1)
-    warm_cache_vmm_binary: str | None = None
-    observe_after_seconds: float = Field(default=1.0, gt=0, allow_inf_nan=False)
-    trigger_event: Literal["queued", "prefill_start"] = "prefill_start"
-    runtime_trigger_event: Literal["queued", "prefill_start", "first_token"] = "prefill_start"
-    tool_trigger_event: Literal["queued", "prefill_start", "first_token", "disabled"] = "first_token"
-    expansion_budget_mib: int = Field(default=1024, ge=1)
-    prefetch_budget_mib: int = Field(ge=1)
-    per_vm_prefetch_mib: int = Field(default=32, ge=1)
-    max_inflight_mib: int = Field(default=128, ge=1)
-    io_workers: int = Field(default=2, ge=1, le=32)
-    candidate_chunk_kib: int = Field(default=128, ge=4, le=4096)
-    prefetch_merge_kib: int | None = Field(default=None, ge=4, le=4096)
-    batch_window_milliseconds: float = Field(
-        default=25.0, ge=0, le=1000, allow_inf_nan=False,
-    )
-    prefetch_bandwidth_mib_s: float = Field(
-        default=256.0, gt=0, allow_inf_nan=False,
-    )
-    max_ranges_per_vm: int = Field(default=512, ge=1, le=65536)
-    signal_max_age_seconds: float = Field(
-        default=5.0, gt=0, allow_inf_nan=False,
-    )
-
-    @model_validator(mode="after")
-    def valid_budgets(self):
-        if self.candidate_source == 'tool_access' and self.candidate_chunk_kib != 4:
-            raise ValueError('tool_access requires candidate_chunk_kib: 4; do not label unobserved neighboring pages hot')
-        if self.backend == 'pinned_page_cache' and self.candidate_source != 'tool_access':
-            raise ValueError('pinned_page_cache requires tool_access candidates')
-        if self.prefetch_merge_kib is not None:
-            if self.backend not in {"page_cache", "pinned_page_cache"} or self.candidate_source not in {"restore_resident", "tool_access"}:
-                raise ValueError("prefetch_merge_kib requires page_cache/pinned_page_cache and a working set")
-            if (self.prefetch_merge_kib % 4
-                    or self.prefetch_merge_kib < self.candidate_chunk_kib
-                    or self.prefetch_merge_kib > self.max_inflight_mib * 1024):
-                raise ValueError("prefetch_merge_kib must be 4 KiB aligned, at least candidate_chunk_kib and within max_inflight_mib")
-        if self.backend == "warm_blocks" and not self.warm_cache_vmm_binary:
-            raise ValueError("warm_blocks requires warm_cache_vmm_binary pointing to the installed patched shim")
-        if self.candidate_chunk_kib % 4 or self.candidate_chunk_kib & (self.candidate_chunk_kib - 1):
-            raise ValueError(
-                "snapshot_page_management.candidate_chunk_kib must be a 4 KiB-aligned power of two"
-            )
-        if self.per_vm_prefetch_mib > self.max_inflight_mib:
-            raise ValueError(
-                "snapshot_page_management.per_vm_prefetch_mib exceeds max_inflight_mib"
-            )
-        if self.max_inflight_mib > self.prefetch_budget_mib:
-            raise ValueError(
-                "snapshot_page_management.max_inflight_mib exceeds prefetch_budget_mib"
-            )
-        if self.candidate_chunk_kib > self.max_inflight_mib * 1024:
-            raise ValueError("snapshot page candidate chunk exceeds max_inflight_mib")
-        return self
 
 
 class ClawTuneSignalsSpec(StrictFrozenModel):
@@ -911,20 +507,6 @@ class ToolRuntimeOverlaySpec(StrictFrozenModel):
         return value
 
 
-L3Mask = Annotated[int, Field(strict=True, ge=1)]
-
-
-class ToolCallCpuLocalitySpec(StrictFrozenModel):
-    idle_hold_seconds: float = Field(default=1.0, gt=0, le=5, allow_inf_nan=False)
-    cooldown_seconds: float = Field(default=2.0, gt=0, allow_inf_nan=False)
-
-
-class ToolCallCpuSpilloverSpec(StrictFrozenModel):
-    home_min_utilization: float = Field(default=.90, gt=0, le=1, allow_inf_nan=False)
-    peer_max_utilization: float = Field(default=.80, gt=0, le=1, allow_inf_nan=False)
-    group_max_utilization: float = Field(default=.65, gt=0, le=1, allow_inf_nan=False)
-
-
 class ExecutionSpec(StrictFrozenModel):
     clawtune_signals: ClawTuneSignalsSpec = Field(default_factory=ClawTuneSignalsSpec)
     tool_runtime_overlay: ToolRuntimeOverlaySpec | None = None
@@ -969,7 +551,6 @@ class ExecutionSpec(StrictFrozenModel):
     model_request_content_retention: Literal["failures", "all"] = "failures"
     placement_policy: Literal[
         "os_default", "round_robin", "load_aware", "explicit",
-        "affinity", "snapshot_aware",
     ] = "round_robin"
     placement_cpu_overcommit: float = Field(default=1024.0, ge=1, allow_inf_nan=False)
     template_balance_slack: float = Field(default=0.10, ge=0, le=1, allow_inf_nan=False)
@@ -983,14 +564,7 @@ class ExecutionSpec(StrictFrozenModel):
 
     tool_call_cpu_policy: Literal["c0", "c2", "b", "mpam"] = "c0"
     mpam_class_policy: MpamClassPolicy | None = None
-    mpam_background_ways: int = Field(default=14, ge=1)
     mpam_occupancy_interval_seconds: float = Field(default=0.0, ge=0, allow_inf_nan=False)
-    mpam_defer_seconds: float = Field(default=0.0, ge=0, allow_inf_nan=False)
-    mpam_min_recent_calls: int = Field(default=0, ge=0)
-    mpam_mask_priorities: dict[int, Annotated[int, Field(strict=True, ge=0, le=3)]] = Field(default_factory=dict)
-    mpam_protected_heads: tuple[str, ...] = ("pytest", "py.test", "python", "python3")
-    mpam_tool_masks: dict[Annotated[str, Field(pattern=r'^[^\s/]+$')],
-                          L3Mask | tuple[L3Mask, ...]] = Field(default_factory=dict)
     cpu_qos_policy: Literal["off", "idle", "idle_core"] = "off"
     cpu_qos_group_idle: bool = False
     tool_call_cpu_pressure_ratio: float = Field(default=0.10, gt=0, le=1, allow_inf_nan=False)
@@ -1004,8 +578,6 @@ class ExecutionSpec(StrictFrozenModel):
     tool_call_cpu_include_smt: bool = True
     tool_call_cpu_group_order: Literal["preferred", "utilization"] = "preferred"
     tool_call_cpu_observe_wait: bool = False
-    tool_call_cpu_spillover: ToolCallCpuSpilloverSpec | None = None
-    tool_call_cpu_locality: ToolCallCpuLocalitySpec | None = None
     session_compute_nodes: tuple[str, ...] = ()
     session_cpu_slots: tuple[SessionCpuSlot, ...] = ()
     concurrency_levels: tuple[int, ...] = (1,)
@@ -1034,12 +606,6 @@ class ExecutionSpec(StrictFrozenModel):
     worker_thread_switch_interval_seconds: float = Field(
         default=0.001, gt=0, le=0.1, allow_inf_nan=False)
     worker_cyclic_gc_enabled: bool = False
-    snapshot_page_profile: SnapshotPageProfileSpec | None = None
-    snapshot_checkpoint_gate: SnapshotCheckpointGateSpec | None = None
-    snapshot_page_management: SnapshotPageManagementSpec | None = None
-    idle_page_reclaim: IdlePageReclaimSpec | None = None
-    snapshot_branching: SnapshotBranchingSpec | None = None
-    tool_placement: ToolPlacementStudySpec | None = None
     randomized_order: bool = True
     random_seed: int = 0
     # Every supported run is supervised at the process boundary.  An
@@ -1081,20 +647,6 @@ class ExecutionSpec(StrictFrozenModel):
     poisson_arrival_window_seconds: float | None = Field(
         default=None, gt=0, allow_inf_nan=False,
     )
-
-    @field_validator("mpam_tool_masks")
-    @classmethod
-    def validate_tool_masks(cls, value):
-        for head, masks in value.items():
-            if head.startswith('sha256:') and (
-                len(head) != 71 or any(c not in '0123456789abcdef' for c in head[7:])
-            ):
-                raise ValueError('MPAM command keys require sha256: followed by 64 lowercase hex digits')
-            if isinstance(masks, tuple) and (
-                head == '*' or len(masks) < 2 or len(set(masks)) != len(masks)
-            ):
-                raise ValueError('MPAM profiling needs distinct masks for a named tool, or a single integer')
-        return value
 
     @field_validator("concurrency_levels")
     @classmethod
@@ -1278,10 +830,9 @@ class ResourcesSpec(StrictFrozenModel):
     pool_transfer_timeout_seconds: float = Field(default=120, gt=0, allow_inf_nan=False)
     borrow_cooldown_seconds: float = Field(default=5, ge=0, allow_inf_nan=False)
     return_cooldown_seconds: float = Field(default=5, ge=0, allow_inf_nan=False)
-    memory_action_costs: MemoryActionCostSpec | None = None
     snapshot_residency_costs: SnapshotResidencyCostSpec | None = None
     template_base_sharing: Literal["disabled", "required"] = "disabled"
-    template_base_sharing_artifact: str | None = None
+    template_base_sharing_artifact: str | None = Field(default=None, min_length=1)
     base_template_cache: Literal["disabled"] = "disabled"
 
     def compute_node_budget_mib(self, node: ComputeNode) -> int:
@@ -1404,8 +955,6 @@ class ResourcesSpec(StrictFrozenModel):
                 raise ValueError("local watermarks require LOW < HIGH < capacity")
         if self.local_memory_capacity_mib is not None and self.pool_memory_budget_mib > self.local_memory_capacity_mib:
             raise ValueError("pool memory budget cannot exceed physical LOCAL capacity")
-        if self.memory_action_costs is not None and self.memory_scheduling not in {"joint", "snapshot_only"}:
-            raise ValueError("memory_action_costs requires joint or snapshot_only memory scheduling")
         return self
 
 
@@ -1442,7 +991,7 @@ class PolicySpec(StrictFrozenModel):
     template_aware_placement: bool = False
     snapshot_aware_residency: bool = False
     snapshot_next_use_residency: bool = False
-    snapshot_restore_promotion: Literal["off", "if_fit"] = "off"
+    snapshot_restore_promotion: Literal["off"] = "off"
     memory_protection: bool = False
     cpu_release_boost: bool = False
     idle_release_ranking: bool = False
@@ -1545,8 +1094,6 @@ class PolicySpec(StrictFrozenModel):
             )
         if self.gpu_prewarm == 'eta' and self.reclamation is not ReclamationPolicy.SNAPSHOT_PAUSE:
             raise ValueError('GPU prewarm requires snapshot pause')
-        if self.snapshot_restore_promotion != "off" and self.reclamation is not ReclamationPolicy.SNAPSHOT_PAUSE:
-            raise ValueError("restore.promotion requires snapshot pause")
         return self
 
 
@@ -1610,34 +1157,26 @@ class ExperimentSpec(StrictFrozenModel):
             for policy in self.policies:
                 effective_spec(self, policy)
             return self
-        if (self.resources.memory_action_costs is not None
-                and self.resources.snapshot_storage == 'tiered'
-                and any(p.reclamation is ReclamationPolicy.SNAPSHOT_PAUSE for p in self.policies)
-                and (self.resources.memory_action_costs.cold_checkpoint_seconds_per_gib is None
-                     or self.resources.memory_action_costs.cold_restore_seconds_per_gib is None)):
-            raise ValueError('tiered reclaim requires measured COLD checkpoint and restore costs')
-        if (self.execution.snapshot_branching is None
-                and self.execution.placement_policy in {'affinity', 'snapshot_aware'}):
-            raise ValueError('affinity/snapshot_aware placement requires execution.snapshot_branching; '
-                             'ordinary sessions use round_robin, explicit, load_aware or os_default')
-        branching = self.execution.snapshot_branching
         storage = self.resources.snapshot_scheduling_storage
-        if branching is not None and storage is None:
-            raise ValueError(
-                "snapshot_branching requires snapshot_scheduling_storage"
-            )
-        peer_storage = storage is not None and storage.topology == "peer-local-ssd"
+        peer_storage = storage is not None
         if storage is not None:
             if set(storage.local_roots) != {node.node_id for node in self.resources.compute_nodes}:
                 raise ValueError("snapshot storage node IDs must match compute_nodes")
             if storage.warm_capacity_mib != self.resources.warm_memory_capacity_mib:
                 raise ValueError("snapshot storage WARM capacity must equal resources.warm_memory_capacity_mib")
-            if branching is None and not peer_storage:
-                raise ValueError("ordinary trace storage requires topology=peer-local-ssd")
+            if storage.warm_root != self.resources.warm_snapshot_root:
+                raise ValueError("peer warm_root must match resources.warm_snapshot_root")
+            if self.resources.cold_snapshot_root:
+                raise ValueError("peer-local-ssd uses each node's cold directory; set cold_snapshot_root: null")
+            if self.resources.managed_snapshot.private_storage != "raw":
+                raise ValueError("peer-local-ssd requires managed_snapshot.private_storage=raw; "
+                                 "encoded private objects cannot be transferred")
+            if not self.resources.local_memory_cgroup or self.execution.placement_policy == "os_default":
+                raise ValueError("peer-local-ssd requires managed placement and local_memory_cgroup")
         if self.execution.resume_policy != "home":
             if any(p.runtime_checkpoint != 'always' for p in self.policies):
                 raise ValueError('adaptive runtime checkpoint requires resume_policy=home')
-            if not peer_storage or branching is not None:
+            if not peer_storage:
                 raise ValueError("non-home resume requires peer-local-ssd in the ordinary trace worker")
             if self.execution.placement_policy == "os_default" or self.execution.session_cpu_slots:
                 raise ValueError("non-home resume requires managed compute nodes without fixed session CPU slots")
@@ -1645,53 +1184,6 @@ class ExperimentSpec(StrictFrozenModel):
                 raise ValueError("non-home resume requires snapshot_pause reclamation of Runtime and Tool")
             if self.execution.resume_policy == "cost-aware" and storage.restore_costs is None:
                 raise ValueError("cost-aware resume requires snapshot storage restore_costs with calibration provenance")
-        if branching is not None:
-            node_ids = {node.node_id for node in self.resources.compute_nodes}
-            if len(node_ids) != 2:
-                raise ValueError("snapshot branching requires exactly two compute_nodes")
-            if set(branching.parent_nodes) != node_ids:
-                raise ValueError("snapshot branching parent_nodes must name both compute_nodes")
-            if set(storage.local_roots) != node_ids:
-                raise ValueError("snapshot storage node IDs must match compute_nodes")
-            if self.execution.placement_policy not in {
-                "affinity", "load_aware", "snapshot_aware",
-            }:
-                raise ValueError(
-                    "snapshot branching placement must be affinity, load_aware, or snapshot_aware"
-                )
-            if max(self.execution.concurrency_levels) > (
-                len(self.resources.compute_nodes) * branching.per_node_concurrency
-            ):
-                raise ValueError(
-                    "snapshot branching concurrency exceeds the two per-node limits"
-                )
-            if storage.warm_capacity_mib != self.resources.warm_memory_capacity_mib:
-                raise ValueError(
-                    "snapshot storage WARM capacity must equal resources.warm_memory_capacity_mib"
-                )
-            if self.sandbox.memory_mib > branching.per_node_memory_mib:
-                raise ValueError("one rollout VM exceeds the per-node memory budget")
-            if not self.resources.local_memory_cgroup:
-                raise ValueError(
-                    "snapshot branching requires resources.local_memory_cgroup for NUMA verification"
-                )
-            cold_root = (self.resources.cold_snapshot_root or "").strip()
-            if not cold_root:
-                raise ValueError(
-                    "snapshot branching requires resources.cold_snapshot_root "
-                    "for direct native memory snapshots"
-                )
-            cold_path = PurePosixPath(cold_root)
-            if not cold_path.is_absolute() or ".." in cold_path.parts:
-                raise ValueError(
-                    "snapshot branching cold_snapshot_root must be an absolute "
-                    "path without '..'"
-                )
-            if any(policy.admission is not AdmissionPolicy.OFF for policy in self.policies):
-                raise ValueError("snapshot branching uses node admission; tool admission must be off")
-            if any(policy.reclamation is not ReclamationPolicy.RESIDENT for policy in self.policies):
-                raise ValueError("snapshot branching requires resident rollout VMs")
-            return self
         if self.resources.resident_capacity_accounting and any(
             p.reclamation is not ReclamationPolicy.RESIDENT for p in self.policies
         ):
@@ -1704,41 +1196,13 @@ class ExperimentSpec(StrictFrozenModel):
         if (any(p.runtime_control.adaptive for p in self.policies)
                 and not self.resources.local_memory_cgroup):
             raise ValueError('pressure control requires resources.local_memory_cgroup and verified preallocation VM routing')
-        if self.execution.mpam_class_policy is not None:
-            if (self.execution.tool_call_cpu_policy != 'mpam' or self.execution.mpam_tool_masks
-                    or self.execution.mpam_defer_seconds or self.execution.mpam_min_recent_calls
-                    or self.execution.mpam_mask_priorities):
-                raise ValueError('mpam_class_policy requires mpam and cannot mix with legacy masks, priorities or deferral')
-        if self.execution.mpam_occupancy_interval_seconds and not (
-            self.execution.tool_call_cpu_policy == 'mpam' or
-            (self.execution.tool_call_cpu_policy == 'b' and self.execution.mpam_tool_masks)
-        ):
-            raise ValueError("mpam_occupancy_interval_seconds requires MPAM allocation")
-        if self.execution.mpam_tool_masks and self.execution.tool_call_cpu_policy not in ('mpam', 'b'):
-            raise ValueError("mpam_tool_masks requires tool_call_cpu_policy: mpam or b")
-        if self.execution.mpam_defer_seconds and not self.execution.mpam_tool_masks:
-            raise ValueError("mpam_defer_seconds requires mpam_tool_masks")
-        if self.execution.mpam_min_recent_calls and not self.execution.mpam_defer_seconds:
-            raise ValueError("mpam_min_recent_calls requires positive mpam_defer_seconds")
-        if self.execution.mpam_mask_priorities:
-            masks = {m for rule in self.execution.mpam_tool_masks.values()
-                     for m in ((rule,) if isinstance(rule, int) else rule)}
-            if not self.execution.mpam_mask_priorities.keys() <= masks:
-                raise ValueError("mpam_mask_priorities requires corresponding mpam_tool_masks")
-        if self.execution.tool_call_cpu_locality is not None:
-            if (self.execution.tool_call_cpu_policy != 'b'
-                    or self.execution.tool_call_cpu_spillover is not None
-                    or self.execution.mpam_tool_masks
-                    or not self.execution.tool_call_cpu_include_smt):
-                raise ValueError('tool_call_cpu_locality requires B with SMT siblings, no spillover and no MPAM masks')
-        if self.execution.tool_call_cpu_spillover is not None:
-            if (self.execution.tool_call_cpu_policy != 'b'
-                    or self.execution.mpam_tool_masks
-                    or len(self.resources.compute_nodes) < 2):
-                raise ValueError('tool_call_cpu_spillover requires B, at least two compute nodes and no MPAM masks')
-            spill = self.execution.tool_call_cpu_spillover
-            if not spill.group_max_utilization <= spill.peer_max_utilization < spill.home_min_utilization:
-                raise ValueError('tool_call_cpu_spillover requires group_max <= peer_max < home_min utilization')
+        is_mpam = self.execution.tool_call_cpu_policy == 'mpam'
+        if is_mpam != (self.execution.mpam_class_policy is not None):
+            raise ValueError('mpam requires a predictive mpam_class_policy and vice versa')
+        if is_mpam and self.resources.prediction_mode != 'host-live':
+            raise ValueError('MPAM predictive_shared requires conditions.prediction_source: host-live')
+        if self.execution.mpam_occupancy_interval_seconds and not is_mpam:
+            raise ValueError('mpam_occupancy_interval_seconds requires MPAM allocation')
         if self.execution.tool_call_cpu_policy != 'c0':
             if not self.resources.compute_nodes or not self.resources.local_memory_cgroup:
                 raise ValueError(
@@ -1755,71 +1219,6 @@ class ExperimentSpec(StrictFrozenModel):
         cases = self.workload.cases or load_workload_cases(self.workload)
         if len({case.case_id for case in cases}) != len(cases):
             raise ValueError("workload.cases case_id values must be unique")
-        page_profile = self.execution.snapshot_page_profile
-        if page_profile is not None:
-            case_ids = {case.case_id for case in cases}
-            missing = set(page_profile.case_ids) - case_ids
-            if missing:
-                raise ValueError(
-                    "snapshot_page_profile.case_ids are absent from the workload: "
-                    + ", ".join(sorted(missing))
-                )
-            if self.agent.driver is not AgentDriver.OPENCLAW:
-                raise ValueError("snapshot_page_profile requires agent.driver=openclaw")
-            if self.resources.snapshot_mechanism != "incremental-cow":
-                raise ValueError("snapshot_page_profile requires incremental-cow snapshots")
-            if page_profile.force_model_wait_checkpoints and any(
-                policy.reclamation is not ReclamationPolicy.SNAPSHOT_PAUSE
-                or not policy.runtime_snapshot
-                for policy in self.policies
-            ):
-                raise ValueError(
-                    "forced snapshot page profiling requires agent_and_tool snapshot pause"
-                )
-        checkpoint_gate = self.execution.snapshot_checkpoint_gate
-        if checkpoint_gate is not None:
-            case_ids = {case.case_id for case in cases}
-            missing = set(checkpoint_gate.case_ids) - case_ids
-            if missing:
-                raise ValueError(
-                    "snapshot_checkpoint_gate.case_ids are absent from the workload: "
-                    + ", ".join(sorted(missing))
-                )
-            if self.agent.driver is not AgentDriver.OPENCLAW:
-                raise ValueError("snapshot_checkpoint_gate requires agent.driver=openclaw")
-            if self.inference.backend is not InferenceBackend.SERVING_SIM:
-                raise ValueError("snapshot_checkpoint_gate requires inference.backend=serving_sim")
-            if self.resources.snapshot_mechanism != "incremental-cow":
-                raise ValueError("snapshot_checkpoint_gate requires incremental-cow snapshots")
-            if any(
-                policy.reclamation is not ReclamationPolicy.SNAPSHOT_PAUSE
-                or not policy.runtime_snapshot
-                for policy in self.policies
-            ):
-                raise ValueError(
-                    "snapshot_checkpoint_gate requires agent_and_tool snapshot pause"
-                )
-        if self.execution.idle_page_reclaim is not None:
-            if self.execution.idle_page_reclaim.max_mib > self.resources.checkpoint_restore_headroom_mib:
-                raise ValueError('idle_page_reclaim.max_mib must fit checkpoint_restore_headroom_mib')
-            if (self.resources.snapshot_mechanism != 'incremental-cow'
-                    or not self.resources.cold_snapshot_root
-                    or self.resources.snapshot_scheduling_storage is not None
-                    or self.resources.resident_capacity_accounting
-                    or self.execution.snapshot_page_profile is not None
-                    or self.execution.snapshot_checkpoint_gate is not None
-                    or any(not p.runtime_snapshot or p.reclamation is not ReclamationPolicy.SNAPSHOT_PAUSE
-                           or p.eviction is EvictionPolicy.NONE for p in self.policies)):
-                raise ValueError('idle_page_reclaim requires idle snapshot reclaim, incremental-cow, local COLD storage and physical memory accounting; profiling, checkpoint gates and peer storage are unsupported')
-        page_management = self.execution.snapshot_page_management
-        if page_management is not None:
-            raise ValueError('snapshot_page_management has been replaced by resources.managed_snapshot; remove the old setting')
-        if any(policy.snapshot_restore_promotion == "if_fit" for policy in self.policies):
-            if (self.resources.snapshot_storage != "tiered"
-                    or not self.resources.warm_memory_capacity_mib
-                    or not self.resources.warm_snapshot_root
-                    or not self.resources.cold_snapshot_root):
-                raise ValueError("restore.promotion=if_fit requires tiered storage, WARM capacity and both snapshot roots")
         if self.workload.session_assignment is SessionAssignment.UNIQUE:
             required = max(self.execution.concurrency_levels)
             if len(cases) < required:
@@ -1875,7 +1274,7 @@ class ExperimentSpec(StrictFrozenModel):
             if (
                 not self.resources.warm_memory_capacity_mib
                 or not self.resources.warm_snapshot_root
-                or not self.resources.cold_snapshot_root
+                or (not self.resources.cold_snapshot_root and not peer_storage)
             ):
                 raise ValueError(
                     "snapshot_next_use_residency requires WARM capacity and both WARM/COLD roots"
@@ -1901,29 +1300,10 @@ class ExperimentSpec(StrictFrozenModel):
         assignment = self.execution.session_compute_nodes
         nodes = self.resources.compute_nodes
         slots = self.execution.session_cpu_slots
-        study = self.execution.tool_placement
-        if study is not None:
-            if (not slots or self.agent.driver is not AgentDriver.OPENCLAW
-                    or self.inference.backend is not InferenceBackend.REPLAY
-                    or any(p.admission is not AdmissionPolicy.OFF or p.runtime_control.adaptive
-                           or p.reclamation is not ReclamationPolicy.RESIDENT for p in self.policies)):
-                raise ValueError('tool_placement requires OpenClaw replay, exclusive session slots, resident VMs and admission/runtime control off')
-            parents = [g.parent_node_id for g in study.groups]
-            if parents != [s.node_id for s in slots]:
-                raise ValueError('tool_placement groups must correspond to parent session slots in order')
-            allowed = set().union(*(parse_cpu_list(node.cpus) for node in nodes))
-            for group, slot in zip(study.groups, slots):
-                trial_cpus = set(group.packed + group.spread + (group.within_numa or ()))
-                if not trial_cpus <= allowed:
-                    raise ValueError('tool_placement CPUs must belong to configured compute nodes')
-                parent_cpus = parse_cpu_list(slot.cpus)
-                if trial_cpus & parent_cpus:
-                    raise ValueError('tool_placement parent VMs must use separate cores from measured replicas')
         if slots:
             if (not nodes or not self.resources.local_memory_cgroup
                     or self.execution.placement_policy != 'round_robin'
                     or self.execution.tool_call_cpu_policy != 'c0'
-                    or self.execution.snapshot_branching is not None
                     or any(p.reclamation is not ReclamationPolicy.RESIDENT
                            or p.deployment == 'os-default' for p in self.policies)):
                 raise ValueError('session_cpu_slots requires managed resident C0 round_robin placement, compute_nodes and local_memory_cgroup')

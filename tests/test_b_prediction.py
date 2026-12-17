@@ -12,7 +12,7 @@ from clawbox.experiments.prediction import (
 )
 from clawbox.experiments.priority import tool_duration_prediction
 from clawbox.experiments.spec_types import AdmissionPolicy
-from clawbox.experiments.worker import ExperimentWorker
+from clawbox.experiments.tool_admission import tool_reservation_mib
 
 
 COMMAND = 'sleep 5'
@@ -87,7 +87,7 @@ def test_b_real_providers_accept_duration_without_memory(
     assert result['models'] == native
     assert result['predicted_incremental_memory_mib'] is None
     assert tool_duration_prediction(result)['predicted_duration_seconds'] == (5 if duration else None)
-    assert ExperimentWorker._tool_reservation_mib(None, arm, prediction=result) == (
+    assert tool_reservation_mib(arm, prediction=result) == (
         0 if admission == 'off' else 128)
     assert provider.provenance([result])['observed_fallback_rate'] is None
     if mode in {'cold-start', 'host-live'}:
@@ -95,7 +95,7 @@ def test_b_real_providers_accept_duration_without_memory(
     # The same inputs must never bypass predicted memory admission.
     predicted = arm_for(mode, 'predicted')
     with pytest.raises(PredictionUnavailable):
-        ExperimentWorker._tool_reservation_mib(None, predicted, prediction=result)
+        tool_reservation_mib(predicted, prediction=result)
     with pytest.raises(PredictionUnavailable):
         required = prediction_provider_type(mode)(
             seed if mode in {'cold-start', 'host-live'} else path,
@@ -142,9 +142,8 @@ def test_duration_only_frozen_provider_retains_identity_and_provenance_checks(ar
 
 
 @pytest.mark.parametrize('admission', ['off', 'fixed'])
-@pytest.mark.parametrize('placement', ['b', 'mpam'])
 def test_b_input_validation_and_gpu_preparation_use_the_same_consumers(
-        artifacts, tmp_path, monkeypatch, admission, placement):
+        artifacts, tmp_path, monkeypatch, admission):
     from test_serving_sim_inputs import prepared_source
     from clawbox.experiments.inputs import validate_inputs, validate_launch_inputs
     from clawbox.experiments.serving_sim_inputs import prepare_serving_sim, serving_sim_input_identity
@@ -159,12 +158,9 @@ def test_b_input_validation_and_gpu_preparation_use_the_same_consumers(
     payload.pop('host_calibration')
     path.write_text(json.dumps(payload))
     monkeypatch.setattr(RuntimePredictionProvider, '_prediction_models', lambda *args: models())
-    from clawbox.experiments.spec import MpamClassPolicy
-    class_policy = (MpamClassPolicy(classes=[dict(name='test', prefixes=[['pytest']], ways=[24, 28, 28])])
-                    if placement == 'mpam' else None)
     spec = spec.model_copy(update={
         'workload': spec.workload.model_copy(update={'cases': (case,)}),
-        'execution': spec.execution.model_copy(update={'tool_call_cpu_policy': placement, 'mpam_class_policy': class_policy}),
+        'execution': spec.execution.model_copy(update={'tool_call_cpu_policy': 'b'}),
         'resources': spec.resources.model_copy(update={
             'prediction_mode': 'runtime', 'prediction_artifact': str(path)}),
         'policies': (spec.policies[0].model_copy(update={'admission': AdmissionPolicy(admission)}),),

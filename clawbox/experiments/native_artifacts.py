@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from clawbox.replay.lifecycle import CommandResult
+from clawbox.common.execution import CommandResult
 from clawbox.tuning.schema import PmuProfile
 
 from .openclaw_driver import (

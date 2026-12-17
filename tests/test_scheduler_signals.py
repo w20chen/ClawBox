@@ -1,4 +1,5 @@
 import hashlib
+from concurrent.futures import Future
 from pathlib import Path
 import pytest
 from types import SimpleNamespace
@@ -22,7 +23,7 @@ def signal(revision=1, event='tool.progress', **fields):
 
 
 def test_live_tool_progress_is_aged_once_and_crosses_finishing_threshold():
-    from clawbox.experiments.worker import _clawtune_tool_progress_update
+    from clawbox.experiments.scheduler_signals import _clawtune_tool_progress_update
 
     message = {
         'type': 'execution.progress',
@@ -42,12 +43,60 @@ def test_live_tool_progress_is_aged_once_and_crosses_finishing_threshold():
     )['finishing'] is False
 
 
-def test_live_bridge_retains_lattice_forecast_for_execution_start():
-    from clawbox.experiments.worker import _scheduler_forecast_at_admission
+@pytest.mark.parametrize('policy,live', [('off', False), ('joint-kv', False), ('joint-kv', True)])
+def test_tool_forecast_timing_identity_and_teardown(policy, live, monkeypatch):
+    from clawbox.experiments.scheduler_signals import SchedulerSignals
 
-    assert _scheduler_forecast_at_admission(7.5, live_bridge=True) == (7.5, False)
-    assert _scheduler_forecast_at_admission(7.5, live_bridge=False) == (7.5, True)
-    assert _scheduler_forecast_at_admission(None, live_bridge=True) == (None, False)
+    sent, progress, audit = [], [], []
+
+    def send(**fields):
+        sent.append(fields)
+        return {'accepted': True, 'revision': len(sent)}
+
+    def submit(**fields):
+        future = Future()
+        future.set_result(send(**fields))
+        return future
+
+    signals = SchedulerSignals(
+        client=SimpleNamespace(scheduler_signal=send, submit_scheduler_signal=submit),
+        binding={'trace_id': 'trace'}, session_id='session', collaboration=policy,
+        settings=SimpleNamespace(finishing_lead_seconds=5, progress_min_delta_seconds=.5,
+                                 progress_min_interval_seconds=1),
+        live_bridge=live, events=SimpleNamespace(write=audit.append),
+        progress_event=lambda *args: progress.append(args),
+    )
+    signals.start_turn(2)
+    if signals.coordinated:
+        identity = signals.tool_identity('e', 'bash')
+        signals.forecast_tool('e', identity, 7.5)
+    assert len(sent) == int(policy == 'joint-kv' and not live)
+    signals.start_turn(3)
+    signals.tool_progress({'execution_id': 'e', 'phase': 'start'})
+    assert len(sent) == int(policy == 'joint-kv')
+    monkeypatch.setattr('time.time', lambda: 101.)
+    for _ in range(2):
+        signals.clawtune_signal({
+            'type': 'execution.progress', 'observed_at': 100., 'expires_at': 103.,
+            'identity': {'execution_id': 'e'}, 'payload': {'remaining_duration_ms': 6000},
+        })
+    signals.tool_progress({'execution_id': 'e', 'phase': 'end'})
+    signals.tool_event('e', 'tool.finished')
+    signals.finish(False, completed=True)
+    signals.finish(True, completed=False)
+    assert progress == [('start', 'e'), ('complete', 'e')]
+    assert not signals.forecasts and not signals.progress_updates
+    assert sum(e['event'] == 'clawtune_scheduler_signal' for e in audit) == 2
+    assert sent[-1]['event'] == 'program.finished' and sent[-1]['turn_id'] == 3
+    if policy == 'off':
+        assert len(sent) == 1 and not signals.tools and not signals.sent
+    else:
+        assert [e['event'] for e in sent[:-1]] == [
+            'handoff.forecast', 'tool.progress', 'tool.finishing', 'tool.finished',
+        ]
+        assert [e['remaining_s'] for e in sent[:3]] == [7.5, 5., 5.]
+        assert all((e['turn_id'], e['tool_call_id'], e['tool_names']) == (2, 1, ['bash'])
+                   for e in sent[:-1])
 
 
 def test_tool_runtime_overlay_is_authenticated_installed_and_timed(tmp_path):
@@ -269,7 +318,7 @@ def test_joint_kv_sends_retention_update_only_to_current_worker():
 
 
 def test_joint_kv_bridge_omits_lifecycle_notices_without_a_consumer():
-    from clawbox.experiments.worker import _scheduler_signal_required
+    from clawbox.experiments.scheduler_signals import _scheduler_signal_required
 
     for event in (
         'turn.started', 'tool.started', 'handoff.forecast', 'tool.progress',

@@ -19,8 +19,8 @@ change the endpoint without changing the command's identity.
 
 Preparation and actual VM creation have separate bounded queues. Tool admission
 callbacks run concurrently; they share brief atomic accounting operations.
-Memory admission, lifecycle transfer, dependency installation, and creation
-limits are distinct controls.
+Memory admission, lifecycle transfer and VM creation have separate controls.
+Dependency installation follows ordinary Tool admission without a separate cap.
 
 ## Prediction and measurement
 

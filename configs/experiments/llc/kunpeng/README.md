@@ -1,17 +1,17 @@
-# Kunpeng LLC policies: C0 (default), C2, B and MPAM feedback-v1
+# Kunpeng LLC policies: C0 (default), C2, B and MPAM clawtune-predictive-v1
 
 Only these four strategies are retained. All other LLC/MPAM variants are
 [deprecated](../DEPRECATED.md), with historical inputs/results preserved.
-The CLI requires an explicit baseline file; C0 is the documented default and
-also the CPU policy in the maintained Full1280 baseline. The schema default
-is already C0. There is no implicit baseline-file selection.
+Use [baseline.yaml](baseline.yaml) with the local workload. C0 is the default and
+also the CPU policy in the maintained Full1280 baseline. Keep the same
+`--llc-policy` for all commands in a run. Omitting it keeps C0.
 
-| Policy | Baseline | Fixed behavior |
+| Policy | `--llc-policy` | Fixed behavior |
 | --- | --- | --- |
-| C0 (default) | [baseline-c0.yaml](baseline-c0.yaml) | Linux schedules vCPUs in their full assigned NUMA CPU pool; shared full LLC. |
-| C2 | [baseline-c2.yaml](baseline-c2.yaml) | After one second of admission age, try four physical cores with one logical thread per core. No MPAM partition. |
-| B | [baseline-b.yaml](baseline-b.yaml) | ToolKB p50 strictly above one second requests four physical cores with both SMT threads (eight logical CPUs). No fixed utilization cutoff or spillover. |
-| MPAM feedback-v1 | [baseline-mpam.yaml](baseline-mpam.yaml) | C0 CPU pool, full 28-way LLC by default; online guest-PMU trials and bounded holds. |
+| C0 (default) | `c0` | Linux schedules vCPUs in their full assigned NUMA CPU pool; shared full LLC. |
+| C2 | `c2` | After one second of admission age, try four physical cores with one logical thread per core. No MPAM partition. |
+| B | `b` | ToolKB p50 strictly above one second requests four physical cores with both SMT threads (eight logical CPUs). No fixed utilization cutoff or spillover. |
+| MPAM clawtune-predictive-v1 | `mpam` | C0 CPU pool, full 28-way LLC by default; one prediction-based check per candidate. |
 
 Host SMT stays enabled for all four. C2/B change affinity, not VM vCPU count,
 core ownership or host SMT state. Each binding group admits at most two bound
@@ -21,17 +21,16 @@ C2/B poll every 0.25 seconds and expand to the full pool after CPU PSI reaches
 B uses least binding count, previous-group preference, then lower utilization.
 Dependency installation has no tool-specific concurrency cap.
 
-MPAM samples four single-call VMs per LLC after five seconds of admission age.
-The two highest-miss-rate VMs share an eight-way trial pool; peers retain all
-28 ways. Full/restricted/full windows check rate gain, peer CPI/misses and
-bounded losses. Two accepted trials permit a 30-second hold before rechecking.
-Four/two-way trials require the preceding donor-loss guard to pass. Invalid
-evidence, completion or conflicting calls restores full width. No tool-name,
-exact-command or predicted-duration gating is used. Masks overlap, so this
-does not reserve private cache capacity or limit memory bandwidth.
-See [feedback settings and requirements](../candidates/feedback-v1/README.md).
-Its completed diagnostic accepted zero holds; stable throughput gain is unproven.
+The MPAM preset consumes existing host-live ClawTune predictions. Long enough
+calls with high predicted LLC read miss traffic start at full width. After
+one second, one check can restrict a Tool VM to 16 ways if a full-width peer
+in the same LLC has higher predicted hit traffic, a lower miss fraction and
+at least five seconds of expected overlap. Each LLC can restrict one VM.
+Expired predictions, lost support or conflicting calls restore full width.
+See [selection and limits](../MPAM_SELECTION.md). No gain has been established.
 
+All four use load-aware initial placement with template affinity off.
+They still require the saved proof of physical Tool template sharing.
 All four inputs share workload, templates, resources, memory/snapshot policy,
 prediction artifacts, observation and GPU settings. The workload offers 1280
 sessions with a 1800-second measurement window; this does not mean all sessions
@@ -42,9 +41,9 @@ of these newly assembled inputs. Qualification must use the current source.
 From the project root on a configured Kunpeng host:
 
 ```bash
-policy=c0  # c0 (default), c2, b, mpam (feedback-v1)
+policy=c0  # c0 (default), c2, b, mpam (clawtune-predictive-v1)
 preset=configs/experiments/llc/kunpeng
-args=(--baseline "$preset/baseline-$policy.yaml" --workload "$preset/workload.yaml")
+args=(--baseline "$preset/baseline.yaml" --llc-policy "$policy" --workload "$preset/workload.yaml")
 bash scripts/clawbox experiment validate "${args[@]}" --inputs
 bash scripts/clawbox experiment describe "${args[@]}" --json
 ```
@@ -69,7 +68,8 @@ cli run "${args[@]}" --qualification "$receipt" --run-id "$run_id"
 
 Changing policy/settings requires a new run ID and qualification, not an image
 rebuild or retraining. MPAM requires boot-enabled arm64.mpam, mounted resctrl,
-28-way L3 and supported guest PMU counters; enabling boot support requires
+28-way L3 and host-live ClawTune PMU history. Missing evidence keeps full width.
+For a new host, enabling boot support requires
 coordinated host configuration/reboot. Existing enabled hosts need no host apply.
 Keep the official145 kernel, display-off boot configuration, creation standard,
 CubeAPI NOFILE >=65536 and at least 2560 actually Ready/unowned TAPs for Full1280.

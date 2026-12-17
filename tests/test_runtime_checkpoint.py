@@ -219,13 +219,6 @@ def test_restore_counts_pending_growth_before_crossing_normal_budget(other, expe
     assert details['effective_budget_bytes'] == 500*MIB
 
 
-def test_profiling_preserves_explicit_pair_checkpoint():
-    c = setup('amortized')
-    signal(c, remaining_s=1)
-    assert c.evict_one_for_watermark(profile_session_id='session')
-    assert c._sessions['session'].runtime_lifecycle.pauses == 1
-
-
 def test_public_field_compiles_and_invalid_mode_fails():
     from test_unified_configuration import documents, compile_pair
     from experiment_fixtures import simulator_configuration

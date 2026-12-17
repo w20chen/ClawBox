@@ -35,26 +35,23 @@ def test_host_init_never_overwrites(tmp_path):
     before = path.read_bytes()
     assert load_config(path).local_node == 0
     assert load_config(path).cubelet_numa_policy == "local"
-    assert load_config(path).snapshot_compression_binary == (
-        "/usr/local/bin/clawbox-zstd-page-snapshot"
-    )
+    assert load_config(path).snapshot_store_library == "/usr/local/lib/clawbox/libclawbox-snapshot.so"
     with pytest.raises(FileExistsError):
         init_config(path)
     assert path.read_bytes() == before
 
 
-def test_snapshot_compression_helper_contract(tmp_path, monkeypatch):
+def test_snapshot_store_library_contract(monkeypatch):
     from clawbox.experiments import host
-    helper = tmp_path / "clawbox-zstd-page-snapshot"
-    helper.write_bytes(b"native")
-    monkeypatch.setattr(host.os, "access", lambda *_: True)
-    monkeypatch.setattr(
-        host.subprocess, "run",
-        lambda *a, **k: SimpleNamespace(
-            returncode=1, stdout="", stderr="usage: helper MODE INPUT OUTPUT\n",
-        ),
-    )
-    assert host.snapshot_compression_helper(str(helper))["format"] == "zstd-page-v2"
+    checked = []
+    monkeypatch.setattr('clawbox.cube.managed_snapshot.NativeStore', lambda path: SimpleNamespace(path=path))
+    monkeypatch.setattr('clawbox.experiments.page_access.validate_page_idle_host', lambda: checked.append(True))
+    path = HostConfig().snapshot_store_library
+    assert host.snapshot_store_library(path) == {
+        "path": path, "format": "CBSNAP01", "block_bytes": 65536,
+        "ssd_io": "O_DIRECT", "fault_mode": "userfaultfd-missing-shmem",
+    }
+    assert checked == [True]
 
 
 def test_network_setting_is_explicit_verified_and_idempotent(monkeypatch):

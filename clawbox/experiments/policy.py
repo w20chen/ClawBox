@@ -22,7 +22,6 @@ from .snapshot_pool import WarmCapacityError
 from .snapshot_timing import PreparationQueue, SnapshotCostModel
 
 MIB = 1024 * 1024
-_PAGE_RECLAIM_SLOT = Lock()  # bound the temporary private-page writeback copy across domains
 
 
 class Pausable(Protocol):
@@ -66,10 +65,8 @@ class SessionState:
     migration_in_progress: bool = False
     shared_runtime: bool = False
     snapshot_next_use_revision: int = 0
-    snapshot_ready: Callable[[], None] | None = None
     runtime_checkpoint_decision: dict | None = None
     snapshot_victim_selection: dict | None = None
-    page_reclaimed_waits: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,8 +234,6 @@ class PolicyCoordinator:
                  startup_headroom_mib: int = 0,
                  os_managed_lifecycle: bool = False,
                  resident_capacity_accounting: bool = False,
-                 idle_page_reclaim=None,
-                 on_page_reclaim=None,
                  demand_ledger: DemandLedger | None = None,
                  demand_scope: str = "local",
                  reclaim_cache: Callable[[], None] | None = None,
@@ -248,8 +243,6 @@ class PolicyCoordinator:
                  ] | None = None,
                  ) -> None:
         self.policy = policy
-        self.idle_page_reclaim = idle_page_reclaim
-        self.on_page_reclaim = on_page_reclaim
         self.os_managed_lifecycle = os_managed_lifecycle
         self.resident_capacity_accounting = resident_capacity_accounting
         self._resident_capacity_claims: dict[str, int] = {}
@@ -308,8 +301,7 @@ class PolicyCoordinator:
         self._new_session_admission_blocked = False
         self._paused_for_creation: str | None = None
         self._target_creation = (policy.reuse_paused_capacity and not policy.runtime_snapshot
-                                 and policy.eviction is EvictionPolicy.GPU_AWARE_PRESSURE
-                                 and idle_page_reclaim is None)
+                                 and policy.eviction is EvictionPolicy.GPU_AWARE_PRESSURE)
         self._gpu_updates_lock = Lock()
         self._gpu_updates: list[tuple[Future, Callable]] = []
         self._gpu_last_queued_log_monotonic_s = float("-inf")
@@ -460,13 +452,11 @@ class PolicyCoordinator:
         self, session_id: str, lifecycle: Pausable, *,
         before_pair_pause: Callable[[], None] | None = None,
         before_pause: Callable[[], None] | None = None,
-        snapshot_ready: Callable[[], None] | None = None,
     ) -> None:
         with self._condition:
             self._sessions[session_id].runtime_lifecycle = lifecycle
             self._sessions[session_id].pair_before_pause = before_pair_pause
             self._sessions[session_id].runtime_before_pause = before_pause
-            self._sessions[session_id].snapshot_ready = snapshot_ready
 
     def begin_model_wait(self, session_id: str, wait_id: str) -> None:
         now = time.monotonic()
@@ -2192,34 +2182,14 @@ class PolicyCoordinator:
             return victim
 
     def evict_one_for_watermark(self, *, tier: SnapshotTier | None = None,
-                                exclude: str = "", reason: str = "local_high_watermark",
-                                profile_session_id: str | None = None) -> bool:
+                                exclude: str = "", reason: str = "local_high_watermark") -> bool:
         """Atomically claim one actual idle session, then checkpoint its configured scope."""
-        directed = (self._target_creation and profile_session_id is None
+        directed = (self._target_creation
                     and reason in {'local_high_watermark', 'memory_admission'})
         if directed:
             victim = self._claim_for_demand(exclude)
         with self._condition:
-            if profile_session_id is not None:
-                victim = self._sessions.get(profile_session_id)
-                if not (
-                    victim is not None
-                    and victim.session_id != exclude
-                    and bool(victim.model_waits)
-                    and not victim.response_ready
-                    and not victim.tool_active
-                    and not victim.eviction_in_progress
-                    and not victim.migration_in_progress
-                    and victim.lifecycle.resident
-                ):
-                    victim = None
-                else:
-                    # Explicit page profiling controls the checkpoint tier and
-                    # generation count. It still uses the ordinary pair fence,
-                    # reservations and lifecycle path; only victim ranking is bypassed.
-                    victim.eviction_in_progress = True
-                    victim.snapshot_victim_selection = None
-            elif not directed:
+            if not directed:
                 victim = self._claim_victim_locked(exclude=exclude)
             if victim is None:
                 return False
@@ -2235,33 +2205,7 @@ class PolicyCoordinator:
         paused = 0
         checkpoint_started = time.monotonic()
         victim.runtime_checkpoint_decision = None
-        page_reclaimed = False
         try:
-            waits = tuple(sorted(victim.model_waits))
-            if (self.idle_page_reclaim is not None and profile_session_id is None
-                    and waits and victim.page_reclaimed_waits != waits
-                    and _PAGE_RECLAIM_SLOT.acquire(blocking=False)):
-                try:
-                    victim.page_reclaimed_waits = waits
-                    if runtime is not None and victim.pair_before_pause is not None:
-                        victim.pair_before_pause()
-                    reports = []
-                    for vm in (victim.lifecycle, runtime):
-                        if vm is not None:
-                            reports.append(dict(role=vm.role, **vm.reclaim_idle_pages(self.idle_page_reclaim)))
-                    reclaimed = sum(r['observed_reclaimed_bytes'] for r in reports)
-                    written = sum(r['native']['rebased_bytes'] for r in reports)
-                    page_reclaimed = written > 0 and reclaimed >= self.idle_page_reclaim.min_reclaimed_mib * MIB
-                    if self.on_page_reclaim is not None:
-                        self.on_page_reclaim(dict(event='idle_page_reclaimed', session_id=victim.session_id,
-                            reports=reports, sufficient=page_reclaimed, reason=reason,
-                            victim_selection=victim.snapshot_victim_selection))
-                    if page_reclaimed:
-                        return True
-                    # Insufficient physical relief: perform the ordinary whole-VM
-                    # checkpoint below. No fallback is permitted on an API failure.
-                finally:
-                    _PAGE_RECLAIM_SLOT.release()
             with checkpoint_reservations((victim.lifecycle, runtime), tier) as tier:
                 reservations_ready = True
                 # Validate and fence Runtime before checkpointing either half
@@ -2274,7 +2218,7 @@ class PolicyCoordinator:
                 tool_checkpoint_cost = time.monotonic() - checkpoint_started
                 runtime_elapsed = None
                 runtime_checkpoint_started = time.monotonic()
-                if (runtime is not None and profile_session_id is None
+                if (runtime is not None
                         and self.policy.runtime_checkpoint != 'always'):
                     with self._condition:
                         decision = self._runtime_checkpoint_decision_locked(victim)
@@ -2318,12 +2262,8 @@ class PolicyCoordinator:
         finally:
             with self._condition:
                 self.release_victim(victim)
-                if capacity_skipped or page_reclaimed:
+                if capacity_skipped:
                     victim.eviction_eligible = not victim.tool_active and not victim.response_ready
-                    if page_reclaimed:
-                        victim.last_used = time.monotonic()
-            if paused and victim.snapshot_ready is not None:
-                victim.snapshot_ready()
 
     def _runtime_checkpoint_decision_locked(self, state: SessionState) -> dict:
         """Recheck the second VM after Tool checkpoint, without undoing Tool reclaim.
@@ -2421,10 +2361,6 @@ class PolicyCoordinator:
             # GPU-aware selection additionally requires a fresh response forecast.
             candidates = [state for state in candidates
                           if bool(state.model_waits) and not state.response_ready]
-        if self.idle_page_reclaim is not None:
-            untried = [s for s in candidates if s.page_reclaimed_waits != tuple(sorted(s.model_waits))]
-            if untried:
-                candidates = untried
         return candidates
 
     def _gpu_candidates_locked(self, candidates):

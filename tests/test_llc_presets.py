@@ -1,5 +1,4 @@
 """Scientific comparison contract for the four independently selectable policies."""
-from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
@@ -7,53 +6,83 @@ from pathlib import Path
 import yaml
 import pytest
 
-from clawbox.experiments.configuration import BaselineConfig, WorkloadConfig, compile_configuration
+from clawbox.experiments.configuration import BaselineConfig, load_configuration
 from clawbox.experiments.spec import expand_matrix
 
 
 PRESET = Path(__file__).resolve().parents[1] / 'configs/experiments/llc/kunpeng'
 
 
+def baseline():
+    return BaselineConfig.model_validate(yaml.safe_load((PRESET / 'baseline.yaml').read_text()))
+
+
 def test_four_policies_have_only_placement_differences():
     manifest = json.loads((PRESET / 'manifest.json').read_text())
     assert set(manifest['policies']) == {'c0', 'c2', 'b', 'mpam'}
     assert manifest['default_policy'] == 'c0'
-    assert manifest['default_baseline'] == 'baseline-c0.yaml'
+    assert manifest['default_baseline'] == 'baseline.yaml'
+    assert list(PRESET.glob('baseline*.yaml')) == [PRESET / 'baseline.yaml']
+    shared = baseline()
+    assert shared.select_llc(None) == shared.select_llc('c0')
     common = None
     for policy, record in manifest['policies'].items():
-        path = PRESET / record['baseline']
-        assert hashlib.sha256(path.read_bytes()).hexdigest() == record['baseline_sha256']
-        raw = yaml.safe_load(path.read_text())
-        parsed = BaselineConfig.model_validate(raw)
+        parsed = shared.select_llc(policy)
+        raw = parsed.model_dump(mode='json', exclude={'llc_presets'})
+        actual = raw['mechanisms']['placement']
+        for key, value in record['policy_parameters'].items():
+            assert actual[key] == value
         placement = parsed.mechanisms.placement
         assert placement.tool_call_cpu_policy == policy
+        assert placement.policy == 'load_aware'
+        assert not placement.template_affinity
+        assert parsed.evidence.template_base_sharing_artifact
         assert parsed.measurement.tool_host_scheduler_observation
-        assert placement.tool_call_cpu_spillover is None
+        assert 'tool_call_cpu_spillover' not in type(placement).model_fields
         assert 'dependency_install_concurrency' not in raw['execution']
-        if policy != 'mpam':
-            assert not placement.mpam_tool_masks
-        reduced = deepcopy(raw)
-        reduced.pop('name')
-        placement = reduced['mechanisms']['placement']
-        for key in list(placement):
-            if key.startswith(('tool_call_cpu_', 'mpam_')):
-                placement.pop(key)
+        assert 'mpam_tool_masks' not in type(placement).model_fields
+        raw.pop('name')
+        for key in ('tool_call_cpu_policy', 'tool_call_cpu_include_smt', 'mpam_class_policy'):
+            actual.pop(key)
         if common is None:
-            common = reduced
-        assert reduced == common, f'{policy} changed a non-LLC comparison condition'
+            common = raw
+        assert raw == common, f'{policy} changed a shared comparison condition'
+
+
+def test_llc_presets_are_scoped_and_cannot_override_shared_conditions():
+    raw = yaml.safe_load((PRESET / 'baseline.yaml').read_text())
+    options = raw.pop('llc_presets')
+    with pytest.raises(ValueError, match='--llc-policy'):
+        BaselineConfig.model_validate(raw).select_llc('b')
+    raw['llc_presets'] = options
+    options['b']['execution'] = {}
+    with pytest.raises(ValueError, match='extra_forbidden'):
+        BaselineConfig.model_validate(raw)
+    options['b'].pop('execution')
+    options['mpam'].pop('mpam_class_policy')
+    with pytest.raises(ValueError, match='requires mpam_class_policy'):
+        BaselineConfig.model_validate(raw)
+
+
+def test_frozen_snapshot_cannot_be_reselected():
+    from clawbox.cli import configured_spec, parser
+    args = parser().parse_args(['experiment', 'validate', 'frozen.yaml', '--llc-policy', 'b'])
+    with pytest.raises(ValueError, match='frozen snapshots'):
+        configured_spec(args)
 
 
 def test_four_policies_compile_on_prepared_host():
     if not Path('/data/clawbox-e2e-async-20261202/gpu-bundle/workload.json').is_file():
         pytest.skip('requires recorded Kunpeng workload; schema/contract checks run everywhere')
-    workload = WorkloadConfig.model_validate(yaml.safe_load((PRESET / 'workload.yaml').read_text()))
     for policy in ('c0', 'c2', 'b', 'mpam'):
-        raw = yaml.safe_load((PRESET / f'baseline-{policy}.yaml').read_text())
-        spec = compile_configuration(BaselineConfig.model_validate(raw), workload)
+        spec = load_configuration(PRESET / 'baseline.yaml', PRESET / 'workload.yaml', llc_policy=policy)
+        assert 'llc_presets' not in spec.design
         arm, = expand_matrix(spec)
         assert arm.execution.tool_call_cpu_policy == policy
+        assert arm.resources.template_base_sharing == 'required'
+        assert not arm.policy.template_aware_placement
         assert arm.execution.tool_host_scheduler_observation
-        assert not arm.execution.tool_call_cpu_spillover
+        assert 'tool_call_cpu_spillover' not in type(arm.execution).model_fields
 
 
 def test_selected_policies_retain_frozen_parameters_and_input_provenance():
@@ -61,30 +90,28 @@ def test_selected_policies_retain_frozen_parameters_and_input_provenance():
     for policy, record in manifest['policies'].items():
         if policy == 'mpam':
             assert record['role'] == 'retained_research_candidate'
-            assert record['strategy'] == 'feedback-v1'
+            assert record['strategy'] == 'clawtune-predictive-v1'
             continue
         source = PRESET / record['source_input']
         assert hashlib.sha256(source.read_bytes()).hexdigest() == record['source_input_sha256']
         original = yaml.safe_load(source.read_text())
-        current = yaml.safe_load((PRESET / record['baseline']).read_text())
-        assert current['mechanisms']['placement'] == original['mechanisms']['placement']
-        # Normalize integer mapping keys as JSON does.
-        assert record['policy_parameters'] == json.loads(json.dumps(original['mechanisms']['placement']))
+        assert original['mechanisms']['placement']['template_affinity'] is True
+        assert record['policy_parameters'] == {
+            **original['mechanisms']['placement'], 'template_affinity': False,
+        }
     for name, digest in manifest['shared_inputs_sha256'].items():
         assert hashlib.sha256((PRESET / name).read_bytes()).hexdigest() == digest
-    b = yaml.safe_load((PRESET / 'baseline-b.yaml').read_text())['mechanisms']['placement']
+    b = manifest['policies']['b']['policy_parameters']
     assert b['tool_call_cpu_include_smt'] is True
     assert b['tool_call_cpu_max_utilization'] is None
     assert b['tool_call_cpu_duration_source'] == 'tool'
-    m = yaml.safe_load((PRESET / 'baseline-mpam.yaml').read_text())['mechanisms']['placement']
+    m = manifest['policies']['mpam']['policy_parameters']
     assert 'mpam_tool_masks' not in m
-    assert m['mpam_class_policy']['layout'] == 'feedback_shared'
-    assert not m['mpam_class_policy'].get('classes')
-    feedback = m['mpam_class_policy']['feedback']
-    assert feedback['candidate_ways'] == [8, 4, 2]
-    assert feedback['donor_vms'] == 2 and feedback['cohort_vms'] == 4
-    assert feedback['confirmations'] == 2 and feedback['hold_seconds'] == 30
-    assert manifest['policies']['mpam']['policy_parameters'] == m
+    assert m['mpam_class_policy'] == {
+        'layout': 'predictive_shared', 'duration_source': 'lattice',
+        'predictive': dict(ways=16, min_samples=2, min_active_vms=4,
+                           max_restricted_vms=1, confirm_seconds=1, min_overlap_seconds=5,
+                           min_misses_per_cpu_second=4_000_000, min_miss_ratio_gap=.10)}
     assert 'sha256:' not in json.dumps(m)
 
 
@@ -95,7 +122,6 @@ def test_archived_p1_is_not_a_current_selection():
     assert old['policy'] == 'MPAM-P1'
     for name, digest in old['sha256'].items():
         assert hashlib.sha256((archived.parent / name).read_bytes()).hexdigest() == digest
-    assert not (PRESET / 'baseline.yaml').exists()
 
 
 def test_run_index_distinguishes_selection_from_performance_acceptance():
@@ -112,7 +138,7 @@ def test_run_index_distinguishes_selection_from_performance_acceptance():
             assert 'selected_policy_source_run' not in record
             archived = json.loads((PRESET / record['predecessor_archive']).read_text())
             old = archived['policies']['mpam']
-            assert old['strategy'] == 'class_duration_v1'
+            assert old['strategy'] == 'feedback-v1'
             assert hashlib.sha256((PRESET / record['predecessor_archive']).with_name('baseline-mpam.yaml').read_bytes()).hexdigest() == old['baseline_sha256']
             continue
         source = runs[record['selected_policy_source_run']]
@@ -130,6 +156,11 @@ def test_full1280_default_change_preserves_other_conditions_and_invalidates_rece
     current = yaml.safe_load((full / 'baseline.yaml').read_text())
     assert old['mechanisms']['placement']['tool_call_cpu_policy'] == 'c2'
     old['mechanisms']['placement']['tool_call_cpu_policy'] = 'c0'
+    assert old['mechanisms']['placement']['template_affinity'] is True
+    old['mechanisms']['placement']['template_affinity'] = False
+    for retired in ('snapshot_branching', 'snapshot_page_profile', 'snapshot_checkpoint_gate',
+                    'idle_page_reclaim', 'tool_placement', 'snapshot_page_management'):
+        assert old['execution'].pop(retired) is None
     assert current == old
     manifest = json.loads((full / 'manifest.json').read_text())
     assert manifest['qualification_receipt'] is None
@@ -139,8 +170,17 @@ def test_full1280_default_change_preserves_other_conditions_and_invalidates_rece
 
 def test_deprecated_catalog_has_no_additional_current_policy():
     manifest = json.loads((PRESET / 'manifest.json').read_text())
-    assert len(manifest['deprecated_variants']) == 7
+    assert len(manifest['deprecated_variants']) == 8
     for record in manifest['deprecated_variants']:
         assert record['status'] == 'deprecated'
         assert 'deprecated' in (PRESET / record['reference']).read_text(encoding='utf-8').lower()
     assert not (PRESET / '../candidates/feedback-v1/baseline.yaml').exists()
+
+
+def test_current_catalog_matches_retained_sources():
+    manifest = json.loads((PRESET / 'manifest.json').read_text())
+    sources = manifest['catalog_source']['sha256']
+    assert 'clawbox/experiments/mpam_predictive.py' in sources
+    for name, expected in sources.items():
+        source = (PRESET.parents[3] / name).read_bytes().replace(b'\r\n', b'\n')
+        assert hashlib.sha256(source).hexdigest() == expected, name

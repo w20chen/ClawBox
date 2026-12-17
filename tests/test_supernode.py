@@ -9,7 +9,7 @@ from clawbox.experiments.numa_borrow import SandboxNumaBorrower
 from clawbox.experiments.snapshot_pool import WarmCapacityError, WarmSnapshotPool
 from clawbox.experiments.spec import ResourcesSpec, ReclamationPolicy
 from clawbox.experiments.topology import ComputeNode, place_session
-from clawbox.experiments.worker import WatermarkController
+from clawbox.experiments.watermark import WatermarkController
 
 
 def nodes():

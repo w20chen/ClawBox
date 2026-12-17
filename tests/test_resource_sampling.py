@@ -14,9 +14,8 @@ from clawbox.experiments.memory import (
 )
 from clawbox.experiments.priority import PriorityDomain
 from clawbox.experiments.snapshot_pool import WarmSnapshotPool
-from clawbox.experiments.worker import (
-    aggregate_admission_queue_snapshots, collect_session_results,
-)
+from clawbox.experiments.measurements import aggregate_admission_queue_snapshots
+from clawbox.experiments.worker import collect_session_results
 
 
 def test_blocked_topology_does_not_stop_memory_and_records_capture_time(tmp_path):

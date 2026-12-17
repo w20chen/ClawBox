@@ -11,7 +11,7 @@ from threading import Lock, RLock
 from collections.abc import Callable
 from typing import Any, Mapping
 
-from clawbox.replay.lifecycle import LifecycleError
+from clawbox.common.execution import LifecycleError
 from clawbox.experiments.control_timing import capture_spans
 
 from .client import CubeSandboxClient, Ownership
@@ -86,9 +86,6 @@ class CubeSandboxLifecycle:
                  cold_snapshot_root: str | None = None,
                  snapshot_pool: WarmSnapshotPool | None = None,
                  snapshot_reservation_bytes: int | None = None,
-                 snapshot_mechanism: str = "incremental-cow", lazy_restore: bool = True,
-                 snapshot_compression: str = "none",
-                 snapshot_compression_binary: str = "clawbox-zstd-page-snapshot",
                  snapshot_storage: str = "tiered", numa_borrower: Any = None,
                  configured_memory_bytes: int | None = None,
                  charge_sample: Callable[[], int] | None = None,
@@ -100,32 +97,18 @@ class CubeSandboxLifecycle:
                  warm_restore_seconds_per_gib: float | None = None,
                  cold_restore_seconds_per_gib: float | None = None,
                  next_use_residency: bool = False,
-                 restore_promotion: str = "off",
-                 snapshot_page_profiler: Any = None,
                  managed_snapshot_store: Any = None,
                  snapshot_home_node: int | None = None,
-                 snapshot_hot_prefetch_bytes: int = 64 * 1024 * 1024,
-                 snapshot_page_event: Callable[[Mapping[str, Any]], None] | None = None) -> None:
+                 snapshot_hot_prefetch_bytes: int = 64 * 1024 * 1024) -> None:
         self.managed_snapshot_store = managed_snapshot_store
         self.snapshot_home_node = snapshot_home_node
         self.snapshot_hot_prefetch_bytes = snapshot_hot_prefetch_bytes
         if managed_snapshot_store is not None:
-            snapshot_mechanism, snapshot_compression = 'incremental-cow', 'none'
-            snapshot_storage, lazy_restore = 'tiered', True
-            restore_promotion, default_snapshot_tier = 'off', SnapshotTier.COLD
+            snapshot_storage = 'tiered'
+            default_snapshot_tier = SnapshotTier.COLD
         if snapshot_storage not in {"tiered", "warm-only"}:
             raise ValueError("invalid snapshot storage")
         self.snapshot_storage = snapshot_storage
-        if snapshot_mechanism not in {"full-copy", "incremental-cow"}:
-            raise ValueError("invalid snapshot mechanism")
-        if snapshot_mechanism == "incremental-cow" and not lazy_restore:
-            raise ValueError("incremental-cow requires lazy restore")
-        self.snapshot_mechanism = snapshot_mechanism
-        if snapshot_compression not in {"none", "zstd-page"}:
-            raise ValueError("invalid snapshot compression")
-        self.snapshot_compression = snapshot_compression
-        self.snapshot_compression_binary = snapshot_compression_binary
-        self.lazy_restore = lazy_restore
         self._snapshot_tier: SnapshotTier | None = None
         self.client = client
         self.template = template
@@ -134,7 +117,6 @@ class CubeSandboxLifecycle:
         self.storage_domain_root = storage_domain_root
         self.peer_control_socket = peer_control_socket
         self._replica_memory_path: str | None = None
-        self._compression_reuse_manifest: str | None = None
         self._peer_retired_warm_paths: set[str] = set()
         self.ownership = ownership
         self.allow_internet_access = allow_internet_access
@@ -156,9 +138,6 @@ class CubeSandboxLifecycle:
         self.warm_restore_seconds_per_gib = warm_restore_seconds_per_gib
         self.cold_restore_seconds_per_gib = cold_restore_seconds_per_gib
         self.next_use_residency = next_use_residency
-        if restore_promotion not in {"off", "if_fit"}:
-            raise ValueError("invalid snapshot restore promotion")
-        self.restore_promotion = restore_promotion
         self._snapshot_next_use_monotonic_s: float | None = None
         self._snapshot_next_use_revision = 0
         self._tool_paused_at = None
@@ -175,27 +154,14 @@ class CubeSandboxLifecycle:
         self._state = SandboxState.NEW
         self._lock = RLock()
         self._timings: list[LifecycleTiming] = []
-        self._page_reclaim_files: list[Path] = []
         self._tier = SnapshotTier.LOCAL
         self._generation = 0
         self._snapshot_key: SnapshotKey | None = None
-        self._snapshot_parent_key: SnapshotKey | None = None
         self._pending_snapshot_keys: set[SnapshotKey] = set()
         self._warm_paths: set[str] = set()
         self._first_tool_restore: dict[str, Any] | None = None
         self._restore_fault_sampler = None
-        self.snapshot_page_profiler = snapshot_page_profiler
-        self.snapshot_page_event = snapshot_page_event
-        self.snapshot_page_controller = None
-        self._cache_snapshot: Path | None = None
-        self._snapshot_cold_ready: Callable[[int], None] | None = None
 
-    def set_snapshot_cold_ready(
-        self, callback: Callable[[int], None] | None,
-    ) -> None:
-        """Publish COLD availability without doing speculative I/O inline."""
-        with self._lock:
-            self._snapshot_cold_ready = callback
 
     def _commit_managed_snapshot(self, manifest, path):
         store = self.managed_snapshot_store
@@ -250,16 +216,6 @@ class CubeSandboxLifecycle:
         ):
             self.snapshot_pool.update_next_use(key, deadline, revision, expires_at=expires_at)
 
-    def _emit_snapshot_page_event(self, event: Mapping[str, Any] | None) -> None:
-        if event is not None and self.snapshot_page_event is not None:
-            self.snapshot_page_event(event)
-
-    def _stop_snapshot_page_profile(self, reason: str) -> None:
-        if self.snapshot_page_profiler is not None:
-            self._emit_snapshot_page_event(
-                self.snapshot_page_profiler.stop(reason=reason)
-            )
-
     def claim_first_tool_after_restore(self, execution_id: str) -> None:
         """Claim at admission, so concurrent completion order cannot relabel it."""
         with self._lock:
@@ -301,21 +257,6 @@ class CubeSandboxLifecycle:
         # waiting for a slow cpuset rebind/RPC here stalls unrelated sessions.
         # Lifecycle operations still acquire _lock and recheck their state.
         return self._state is SandboxState.RUNNING
-
-    @property
-    def preparation_generation(self) -> int | None:
-        """Nonblocking hint; preparation rechecks under the snapshot lock."""
-        return self._generation if self._state is SandboxState.SWAPPED else None
-
-    @property
-    def preparation_cold_generation(self) -> int | None:
-        """Return the paused generation only after its COLD path is authoritative."""
-        return (
-            self._generation
-            if self._state is SandboxState.SWAPPED
-            and self._snapshot_tier is SnapshotTier.COLD
-            else None
-        )
 
     @property
     def tier(self) -> SnapshotTier:
@@ -663,18 +604,13 @@ class CubeSandboxLifecycle:
                 if tier is SnapshotTier.COLD:
                     raise ValueError("COLD snapshots are disabled by warm-only storage")
                 tier = SnapshotTier.WARM
-            if tier is None and self.snapshot_mechanism == "incremental-cow":
+            if tier is None:
                 tier = SnapshotTier.COLD
             if tier is SnapshotTier.COLD and not self.cold_snapshot_root:
                 raise ValueError("COLD checkpoint requires cold_snapshot_root")
             before = self._state
             started_wall, started_mono = time.time(), time.monotonic()
             stage_seconds: dict[str, float] = _StageSeconds()
-            if self.snapshot_page_profiler is not None:
-                with self._measure_stage(stage_seconds, "snapshot_page_profile_stop_s"):
-                    self._stop_snapshot_page_profile(
-                        f"checkpoint_g{self._generation + 1}"
-                    )
             # Read the verified VM leaf while it is still live. Include pages on
             # every NUMA node because a borrowed VM resumes on LOCAL memory.
             if self.charge_sample is not None:
@@ -700,175 +636,130 @@ class CubeSandboxLifecycle:
                     if self.snapshot_storage == "warm-only":
                         raise WarmCapacityError("WARM pool is too small; disk fallback is disabled")
                     tier = SnapshotTier.COLD
-                if tier is None:
-                    with self._transfer("checkpoint", stage_seconds), self._measure_stage(stage_seconds, "api_checkpoint_s"):
-                        priority = (
-                            self.managed_snapshot_store.foreground_checkpoint()
-                            if self.managed_snapshot_store is not None
-                            and hasattr(self.managed_snapshot_store, "foreground_checkpoint")
-                            else nullcontext()
+                if tier is SnapshotTier.LOCAL:
+                    raise ValueError("cannot checkpoint a sandbox to LOCAL")
+                self._generation += 1
+                key = SnapshotKey(self.ownership.session_id, self.role, self._generation)
+                if tier is SnapshotTier.WARM:
+                    if self.snapshot_pool is None or self.snapshot_reservation_bytes is None:
+                        raise RuntimeError("WARM snapshot accounting is not configured")
+                    try:
+                        retention_value = self._retention_value_seconds(
+                            self.configured_memory_bytes
+                            or self.snapshot_reservation_bytes
                         )
-                        with priority:
-                            pause_attempted = True
-                            self.client.pause_sandbox(
-                                self.sandbox, snapshot_mechanism=self.snapshot_mechanism,
+                        if self.uses_tool_warm:
+                            # No tier copies or peer evictions on the pause path.
+                            self.snapshot_pool.reserve_without_spill(key, self.snapshot_reservation_bytes)
+                        elif key not in self._pending_snapshot_keys:
+                            self.snapshot_pool.reserve_for_admission(
+                                key, self.snapshot_reservation_bytes,
+                                timeout_s=0 if predecessor is not None or self.default_snapshot_tier is not None else 120,
+                                retention_value_seconds=retention_value,
+                                next_use_monotonic_s=self._snapshot_next_use_monotonic_s,
+                                next_use_expires_at=self._snapshot_next_use_expires_at,
                             )
-                            pause_completed = True
-                else:
-                    if tier is SnapshotTier.LOCAL:
-                        raise ValueError("cannot checkpoint a sandbox to LOCAL")
-                    self._generation += 1
-                    key = SnapshotKey(self.ownership.session_id, self.role, self._generation)
-                    if tier is SnapshotTier.WARM:
-                        if self.snapshot_pool is None or self.snapshot_reservation_bytes is None:
-                            raise RuntimeError("WARM snapshot accounting is not configured")
+                        self._pending_snapshot_keys.add(key)
+                    except WarmCapacityError:
+                        if self.snapshot_storage == "warm-only":
+                            raise
+                        if self.uses_tool_warm:
+                            self._placement_basis = 'capacity'
+                        tier = SnapshotTier.COLD
+                root = (self.warm_snapshot_root if tier is SnapshotTier.WARM
+                        else self.cold_snapshot_root)
+                if not root or self.sandbox_id is None:
+                    raise RuntimeError(f"{tier.value.upper()} snapshot root is not configured")
+                path = (
+                    f"{root.rstrip('/')}/{self.sandbox_id}/"
+                    f"{self.role}-g{self._generation}.mem"
+                )
+                if tier is SnapshotTier.WARM:
+                    self._warm_paths.add(path)
+                with self._transfer("checkpoint", stage_seconds), self._measure_stage(stage_seconds, "api_checkpoint_s"):
+                    priority = (
+                        self.managed_snapshot_store.foreground_checkpoint()
+                        if self.managed_snapshot_store is not None
+                        and hasattr(self.managed_snapshot_store, "foreground_checkpoint")
+                        else nullcontext()
+                    )
+                    with priority:
+                        pause_attempted = True
                         try:
-                            retention_value = self._retention_value_seconds(
-                                self.configured_memory_bytes
-                                or self.snapshot_reservation_bytes
+                            manifest = self.client.pause_sandbox(
+                                self.sandbox, tier=tier.value,
+                                memory_snapshot_path=path, generation=self._generation,
                             )
-                            if self.uses_tool_warm:
-                                # No tier copies or peer evictions on the pause path.
-                                self.snapshot_pool.reserve_without_spill(key, self.snapshot_reservation_bytes)
-                            elif key not in self._pending_snapshot_keys:
-                                self.snapshot_pool.reserve_for_admission(
-                                    key, self.snapshot_reservation_bytes,
-                                    timeout_s=0 if predecessor is not None or self.default_snapshot_tier is not None else 120,
-                                    retention_value_seconds=retention_value,
-                                    next_use_monotonic_s=self._snapshot_next_use_monotonic_s,
-                                    next_use_expires_at=self._snapshot_next_use_expires_at,
-                                )
-                            self._pending_snapshot_keys.add(key)
-                        except WarmCapacityError:
-                            if self.snapshot_storage == "warm-only":
-                                raise
-                            if self.uses_tool_warm:
-                                self._placement_basis = 'capacity'
-                            tier = SnapshotTier.COLD
-                    root = (self.warm_snapshot_root if tier is SnapshotTier.WARM
-                            else self.cold_snapshot_root)
-                    if not root or self.sandbox_id is None:
-                        raise RuntimeError(f"{tier.value.upper()} snapshot root is not configured")
-                    path = (
-                        f"{root.rstrip('/')}/{self.sandbox_id}/"
-                        f"{self.role}-g{self._generation}.mem"
-                    )
-                    if tier is SnapshotTier.WARM:
-                        self._warm_paths.add(path)
-                    with self._transfer("checkpoint", stage_seconds), self._measure_stage(stage_seconds, "api_checkpoint_s"):
-                        priority = (
-                            self.managed_snapshot_store.foreground_checkpoint()
-                            if self.managed_snapshot_store is not None
-                            and hasattr(self.managed_snapshot_store, "foreground_checkpoint")
-                            else nullcontext()
-                        )
-                        with priority:
-                            pause_attempted = True
+                        except Exception as pause_error:
+                            # CubeMaster 130400 at BeginPause means no pause
+                            # was accepted.  Retry this idempotent begin once,
+                            # but only after the exact sandbox still reports
+                            # Running.  Reuse the generation and path so no
+                            # WARM reservation or lineage generation is lost.
                             try:
-                                manifest = self.client.pause_sandbox(
-                                    self.sandbox, tier=tier.value,
-                                    memory_snapshot_path=path, generation=self._generation,
-                                    snapshot_mechanism=self.snapshot_mechanism,
-                                )
-                            except Exception as pause_error:
-                                # CubeMaster 130400 at BeginPause means no pause
-                                # was accepted.  Retry this idempotent begin once,
-                                # but only after the exact sandbox still reports
-                                # Running.  Reuse the generation and path so no
-                                # WARM reservation or lineage generation is lost.
-                                try:
-                                    retry_state = self.client.get_sandbox_state(self.sandbox)
-                                except Exception:
-                                    retry_state = None
-                                if not (
-                                    self._is_pause_begin_connection_error(pause_error)
-                                    and retry_state == "running"
-                                ):
-                                    raise
-                                stage_seconds["pause_begin_retry_count"] = 1.0
-                                manifest = self.client.pause_sandbox(
-                                    self.sandbox, tier=tier.value,
-                                    memory_snapshot_path=path, generation=self._generation,
-                                    snapshot_mechanism=self.snapshot_mechanism,
-                                )
-                            pause_completed = True
-                    manifest = self._annotate_snapshot_lineage(
-                        manifest, key=key, parent=lineage_parent, tier=tier,
-                    )
-                    manifest = self._commit_managed_snapshot(manifest, path)
-                    if self.uses_tool_warm:
-                        manifest['placement_basis'] = self._placement_basis
-                    if self.snapshot_compression == "zstd-page":
-                        from .snapshot_compression import (
-                            apply_compression_accounting,
-                            compress_snapshot,
-                        )
-                        native_manifest = dict(manifest)
-                        with self._measure_stage(stage_seconds, "snapshot_compress_s"):
-                            compression_before = self._observe_physical()
-                            compression = compress_snapshot(
-                                path, binary=self.snapshot_compression_binary,
-                                native_snapshot_metrics=native_manifest,
-                                **({
-                                    "reusable_manifest": self._compression_reuse_manifest,
-                                } if self._compression_reuse_manifest else {}),
+                                retry_state = self.client.get_sandbox_state(self.sandbox)
+                            except Exception:
+                                retry_state = None
+                            if not (
+                                self._is_pause_begin_connection_error(pause_error)
+                                and retry_state == "running"
+                            ):
+                                raise
+                            stage_seconds["pause_begin_retry_count"] = 1.0
+                            manifest = self.client.pause_sandbox(
+                                self.sandbox, tier=tier.value,
+                                memory_snapshot_path=path, generation=self._generation,
                             )
-                            if compression.get("reuse_manifest_consumed"):
-                                self._compression_reuse_manifest = None
-                            compression_after = self._observe_physical()
-                        manifest = {
-                            **apply_compression_accounting(native_manifest, compression),
-                            "compression": compression,
-                            "compression_host_memory_before": compression_before,
-                            "compression_host_memory_after": compression_after,
-                        }
-                    if tier is SnapshotTier.WARM:
-                        self.snapshot_pool.commit(
-                            key, path=path,
-                            logical_bytes=int(manifest["logical_bytes"]),
-                            allocated_bytes=int(manifest["allocated_bytes"]),
-                            transferred_bytes=(
-                                int(manifest["transferred_bytes"])
-                                if manifest["transferred_bytes"] is not None else None
-                            ),
-                            spiller=(self._spill_to_cold if self.snapshot_storage != "warm-only" else None),
-                            replaces=predecessor,
-                            template_id=self.template,
-                            shared_base_identity=manifest.get("external_base_identity"),
-                            shared_base_allocated_bytes=int(
-                                manifest.get("external_base_allocated_bytes") or 0
-                            ),
-                            private_delta_bytes=int(
-                                manifest.get("private_delta_bytes") or manifest["allocated_bytes"]
-                            ),
-                            dependency_count=int(manifest.get("dependency_count") or 0),
-                            expected_reuse_probability=self.snapshot_reuse_probability,
-                            retention_value_seconds=self._retention_value_seconds(
-                                int(manifest["logical_bytes"])
-                            ),
-                            next_use_monotonic_s=self._snapshot_next_use_monotonic_s,
-                            next_use_expires_at=self._snapshot_next_use_expires_at,
-                            next_use_revision=self._snapshot_next_use_revision,
-                            **self._pool_allocation_fields(manifest),
-                            **self._pool_lineage_fields(manifest),
-                        )
-                        self._pending_snapshot_keys.discard(key)
-                    elif self.snapshot_pool is not None:
-                        if predecessor is not None:
-                            self._verify_warm_files_removed()
-                        self.snapshot_pool.commit_cold_dependencies(
-                            self._pool_lineage_fields(manifest)['managed_warm_layers'],
-                            replaces=predecessor,
-                        )
-                    self._snapshot_key = key
-                    self._snapshot_parent_key = lineage_parent
-                    self._replica_memory_path = path
-                    self._snapshot_tier = tier
-                    self._tier = tier
+                        pause_completed = True
+                manifest = self._annotate_snapshot_lineage(
+                    manifest, key=key, parent=lineage_parent, tier=tier,
+                )
+                manifest = self._commit_managed_snapshot(manifest, path)
+                if self.uses_tool_warm:
+                    manifest['placement_basis'] = self._placement_basis
+                if tier is SnapshotTier.WARM:
+                    self.snapshot_pool.commit(
+                        key, path=path,
+                        logical_bytes=int(manifest["logical_bytes"]),
+                        allocated_bytes=int(manifest["allocated_bytes"]),
+                        transferred_bytes=(
+                            int(manifest["transferred_bytes"])
+                            if manifest["transferred_bytes"] is not None else None
+                        ),
+                        spiller=(self._spill_to_cold if self.snapshot_storage != "warm-only" else None),
+                        replaces=predecessor,
+                        template_id=self.template,
+                        shared_base_identity=manifest.get("external_base_identity"),
+                        shared_base_allocated_bytes=int(
+                            manifest.get("external_base_allocated_bytes") or 0
+                        ),
+                        private_delta_bytes=int(
+                            manifest.get("private_delta_bytes") or manifest["allocated_bytes"]
+                        ),
+                        dependency_count=int(manifest.get("dependency_count") or 0),
+                        expected_reuse_probability=self.snapshot_reuse_probability,
+                        retention_value_seconds=self._retention_value_seconds(
+                            int(manifest["logical_bytes"])
+                        ),
+                        next_use_monotonic_s=self._snapshot_next_use_monotonic_s,
+                        next_use_expires_at=self._snapshot_next_use_expires_at,
+                        next_use_revision=self._snapshot_next_use_revision,
+                        **self._pool_allocation_fields(manifest),
+                        **self._pool_lineage_fields(manifest),
+                    )
+                    self._pending_snapshot_keys.discard(key)
+                elif self.snapshot_pool is not None:
+                    if predecessor is not None:
+                        self._verify_warm_files_removed()
+                    self.snapshot_pool.commit_cold_dependencies(
+                        self._pool_lineage_fields(manifest)['managed_warm_layers'],
+                        replaces=predecessor,
+                    )
+                self._snapshot_key = key
+                self._replica_memory_path = path
+                self._snapshot_tier = tier
+                self._tier = tier
                 self._state = SandboxState.SWAPPED
-                self._release_page_reclaim_files()
-                if self.snapshot_page_controller is not None:
-                    self.snapshot_page_controller.release_vm(self)
                 if tier is SnapshotTier.WARM and self.snapshot_pool is not None:
                     # Close the commit/state-publication race with a concurrent
                     # GPU deadline update that deliberately skipped the pool.
@@ -942,10 +833,7 @@ class CubeSandboxLifecycle:
                             "memory_snapshot_path": path,
                             "generation": key.generation,
                             "tier": tier.value,
-                            **read_snapshot_metadata(
-                                path,
-                                require_lineage=self.snapshot_mechanism == "incremental-cow",
-                            ),
+                            **read_snapshot_metadata(path),
                             "control_response_reconciled": True,
                         }
                         manifest.setdefault("transferred_bytes", None)
@@ -953,30 +841,6 @@ class CubeSandboxLifecycle:
                             manifest, key=key, parent=lineage_parent, tier=tier,
                         )
                         manifest = self._commit_managed_snapshot(manifest, path)
-                        if self.snapshot_compression == "zstd-page":
-                            from .snapshot_compression import (
-                                apply_compression_accounting,
-                                compress_snapshot,
-                            )
-                            native_manifest = dict(manifest)
-                            with self._measure_stage(stage_seconds, "snapshot_compress_s"):
-                                compression_before = self._observe_physical()
-                                compression = compress_snapshot(
-                                    path, binary=self.snapshot_compression_binary,
-                                    native_snapshot_metrics=native_manifest,
-                                    **({
-                                        "reusable_manifest": self._compression_reuse_manifest,
-                                    } if self._compression_reuse_manifest else {}),
-                                )
-                                if compression.get("reuse_manifest_consumed"):
-                                    self._compression_reuse_manifest = None
-                                compression_after = self._observe_physical()
-                            manifest = {
-                                **apply_compression_accounting(native_manifest, compression),
-                                "compression": compression,
-                                "compression_host_memory_before": compression_before,
-                                "compression_host_memory_after": compression_after,
-                            }
                         if tier is SnapshotTier.WARM:
                             if self.snapshot_pool is None:
                                 raise RuntimeError("WARM snapshot accounting is not configured")
@@ -1018,11 +882,9 @@ class CubeSandboxLifecycle:
                                 replaces=predecessor,
                             )
                         self._snapshot_key = key
-                        self._snapshot_parent_key = lineage_parent
                         self._snapshot_tier = tier
                         self._tier = tier
                         self._state = SandboxState.SWAPPED
-                        self._release_page_reclaim_files()
                         if tier is SnapshotTier.WARM and self.snapshot_pool is not None:
                             self.snapshot_pool.update_next_use(
                                 key, self._snapshot_next_use_monotonic_s,
@@ -1208,92 +1070,21 @@ class CubeSandboxLifecycle:
             - int(manifest.get("owned_allocated_bytes") or 0),
         )
 
-    def _finish_pool_expansion(
-        self, key: SnapshotKey, manifest: Mapping[str, Any],
-    ) -> SnapshotManifest:
-        """Commit one current, internally consistent physical observation."""
-        if self.snapshot_pool is None:
-            raise RuntimeError("snapshot pool is unavailable")
-        lineage = self._pool_lineage_fields(manifest)
-        owned_files = lineage["owned_layer_files"]
-        current_owned = sum(value[1] for value in owned_files.values())
-        recorded_owned = int(manifest.get("owned_allocated_bytes") or 0)
-        current_raw = max(
-            0,
-            int(manifest["allocated_bytes"]) + current_owned - recorded_owned,
-        )
-        return self.snapshot_pool.finish_expansion(
-            key, current_raw,
-            runtime_reserve_bytes=self._owned_materialization_headroom(
-                manifest, owned_files,
-            ),
-            owned_allocated_bytes=current_owned,
-            owned_layer_files=owned_files,
-        )
-
     @staticmethod
     def _pool_allocation_fields(manifest: Mapping[str, Any]) -> dict[str, Any]:
-        compression = manifest.get("compression")
-        if not isinstance(compression, Mapping):
-            return {
-                "compressed_allocated_bytes": 0,
-                "raw_allocated_bytes": int(manifest["allocated_bytes"]),
-                "expansion_allocated_bytes": 0,
-                "owned_materialization_headroom_bytes": (
-                    CubeSandboxLifecycle._owned_materialization_headroom(manifest)
-                ),
-                "owned_logical_bytes": int(manifest.get("owned_logical_bytes") or 0),
-                "owned_allocated_bytes": int(manifest.get("owned_allocated_bytes") or 0),
-                "expanded": True,
-            }
         return {
-            "compressed_allocated_bytes": int(manifest["allocated_bytes"]),
-            "raw_allocated_bytes": int(
-                manifest.get("raw_allocated_bytes") or manifest["allocated_bytes"]
-            ),
-            "expansion_allocated_bytes": int(
-                compression.get("decompression_allocated_bytes")
-                or compression.get("baseline_allocated_bytes") or 0
-            ),
+            "compressed_allocated_bytes": 0,
+            "raw_allocated_bytes": int(manifest["allocated_bytes"]),
+            "expansion_allocated_bytes": 0,
             "owned_materialization_headroom_bytes": (
                 CubeSandboxLifecycle._owned_materialization_headroom(manifest)
             ),
             "owned_logical_bytes": int(manifest.get("owned_logical_bytes") or 0),
             "owned_allocated_bytes": int(manifest.get("owned_allocated_bytes") or 0),
-            "expanded": False,
+            "expanded": True,
         }
 
-    @staticmethod
-    def _promotion_reservation_bytes(manifest: Mapping[str, Any]) -> int:
-        """Return the physical WARM allocation after decompression and relocation."""
-        reservation = int(
-            manifest.get("raw_allocated_bytes") or manifest["allocated_bytes"]
-        )
-        compression = manifest.get("compression")
-        if not isinstance(compression, Mapping):
-            return reservation
-        decompressed = int(
-            compression.get("decompression_allocated_bytes") or 0
-        )
-        compressed = int(compression.get("compressed_allocated_bytes") or 0)
-        if decompressed > 0 and compressed > 0:
-            # raw_allocated_bytes describes the allocation which existed when
-            # this generation was compressed. Reused parent containers can
-            # decode to a larger retained allocation, so derive the post-
-            # decompression representation from the current COLD accounting.
-            reservation = max(
-                reservation,
-                int(manifest["allocated_bytes"]) - compressed + decompressed,
-            )
-        # Relocation copies the effective owned ranges into a new filesystem.
-        # Sparse COLD layers can therefore consume up to their logical range
-        # coverage in WARM even after decompression itself preserved holes.
-        reservation += CubeSandboxLifecycle._owned_materialization_headroom(manifest)
-        return reservation
-
-    def _spill_to_cold(self, manifest: SnapshotManifest, *, compress_cold: bool = True) -> None:
-        cold_ready = None
-        cold_generation = None
+    def _spill_to_cold(self, manifest: SnapshotManifest) -> None:
         with self._lock:
             if (self._state is not SandboxState.SWAPPED or self.sandbox is None or
                     self._snapshot_key != manifest.key or self._tier is not SnapshotTier.WARM):
@@ -1309,22 +1100,7 @@ class CubeSandboxLifecycle:
             before = self._state
             started_wall, started_mono = time.time(), time.monotonic()
             host_memory_before = self._observe_physical()
-            spill_snapshot_metrics = None
             try:
-                if self.snapshot_compression == "zstd-page":
-                    from .snapshot import read_snapshot_metadata
-                    if manifest.expanded:
-                        raw_metrics = read_snapshot_metadata(
-                            manifest.path,
-                            require_lineage=self.snapshot_mechanism == "incremental-cow",
-                        )
-                        if self.snapshot_pool is not None:
-                            self.snapshot_pool.validate_expanded(
-                                manifest.key, int(raw_metrics["allocated_bytes"]),
-                            )
-                    # Native relocation decodes compressed owned layers on
-                    # COLD. Expanding the victim on full WARM would require the
-                    # very capacity this spill is supposed to reclaim.
                 with self._transfer("spill"):
                     self.client.relocate_snapshot(
                         self.sandbox, tier=SnapshotTier.COLD.value,
@@ -1332,25 +1108,6 @@ class CubeSandboxLifecycle:
                         generation=manifest.key.generation,
                         **({"storage_domain": self.storage_domain} if self.storage_domain else {}),
                     )
-                if self.snapshot_compression == "zstd-page":
-                    from .snapshot import read_snapshot_metadata
-                    from .snapshot_compression import compress_snapshot, remove_compressed_snapshot
-                    remove_compressed_snapshot(manifest.path)
-                    native_metrics = read_snapshot_metadata(
-                        destination,
-                        require_lineage=self.snapshot_mechanism == "incremental-cow",
-                    )
-                    annotated_metrics = self._annotate_snapshot_lineage(
-                        native_metrics, key=manifest.key,
-                        parent=self._snapshot_parent_key,
-                        tier=SnapshotTier.COLD,
-                    )
-                    spill_snapshot_metrics = annotated_metrics
-                    if compress_cold:
-                        spill_snapshot_metrics = {**annotated_metrics, "compression": compress_snapshot(
-                            destination, binary=self.snapshot_compression_binary,
-                            native_snapshot_metrics=annotated_metrics,
-                        )}
                 self._release_peer_retired_warm_paths()
                 self._verify_warm_files_removed()
                 self._tier = SnapshotTier.COLD
@@ -1363,10 +1120,7 @@ class CubeSandboxLifecycle:
                     tier_to=SnapshotTier.COLD.value,
                     snapshot_generation=manifest.key.generation,
                     snapshot_path=destination,
-                    snapshot_metrics=spill_snapshot_metrics,
                 )
-                cold_ready = self._snapshot_cold_ready
-                cold_generation = manifest.key.generation
             except Exception as exc:
                 self._record(
                     "spill", before, before, started_wall, started_mono,
@@ -1378,49 +1132,8 @@ class CubeSandboxLifecycle:
                     snapshot_path=destination,
                 )
                 raise
-        # The callback only submits bounded background work.  Invoke it after
-        # releasing the lifecycle lock so restore and cleanup never wait for
-        # the session/controller lock.
-        if cold_ready is not None and cold_generation is not None:
-            cold_ready(cold_generation)
 
     pause_and_evict = checkpoint_and_evict
-
-    def _release_page_reclaim_files(self) -> None:
-        # Only after native checkpoint/kill destroyed all mappings. Selected
-        # pages were marked dirty and are now contained in the new snapshot.
-        for path in self._page_reclaim_files:
-            path.unlink(missing_ok=True)
-        self._page_reclaim_files.clear()
-
-    def reclaim_idle_pages(self, spec) -> dict:
-        """Caller must hold the policy's idle pair fence through this operation."""
-        from clawbox.experiments.page_reclaim import invoke
-        import uuid
-        with self._snapshot_access():
-            if self._state is not SandboxState.RUNNING or not self.sandbox_id:
-                raise LifecycleError('private page reclaim requires a resident idle VM')
-            if not self.cold_snapshot_root or self.snapshot_mechanism != 'incremental-cow':
-                raise LifecycleError('private page reclaim requires COLD backing and incremental-cow')
-            directory = Path(self.cold_snapshot_root)/self.sandbox_id
-            directory.mkdir(parents=True, exist_ok=True)
-            path = directory/f'{self.role}-pages-{uuid.uuid4().hex}.mem'
-            self._page_reclaim_files.extend([path, path.with_suffix('.rebase.json')])
-            before = self._state
-            started_wall, started_mono = time.time(), time.monotonic()
-            self._state = SandboxState.CHECKPOINTING
-            try:
-                result = invoke(self.sandbox_id, dict(data_path=str(path.resolve()),
-                    max_bytes=spec.max_mib * 1024**2, min_run_bytes=spec.min_run_kib * 1024))
-                self._state = SandboxState.RUNNING
-                self._record('page_reclaim', before, self._state, started_wall, started_mono,
-                             snapshot_metrics=result)
-                return result
-            except Exception as exc:
-                self._state = SandboxState.UNKNOWN
-                self._record('page_reclaim', before, self._state, started_wall, started_mono,
-                             status='error', error_type=type(exc).__name__)
-                raise
 
     @contextmanager
     def _snapshot_access(self):
@@ -1460,8 +1173,7 @@ class CubeSandboxLifecycle:
             # The package lives below <domain>/.clawbox-peer/replicas/<id>.
             package = Path(ready["target_root"])
             domain_root = package.parents[2]
-            result = import_replica(self.peer_control_socket, ready, str(domain_root),
-                                    compression_binary=self.snapshot_compression_binary)
+            result = import_replica(self.peer_control_socket, ready, str(domain_root))
             if self._snapshot_tier is SnapshotTier.WARM and self._snapshot_key is not None and self.snapshot_pool:
                 old_path = self.snapshot_pool.manifest(self._snapshot_key).path
                 if old_path != result["memory_path"]:
@@ -1478,305 +1190,6 @@ class CubeSandboxLifecycle:
             self._replica_memory_path = result["memory_path"]
             return result
 
-    def prepare_snapshot_pages(
-        self, *, controller: Any, cancel: Any,
-        context: Mapping[str, Any],
-    ) -> dict[str, Any]:
-        """Expand a COLD snapshot and read selected ranges before restore.
-
-        This method never changes the lifecycle state or native lineage.  The
-        normal restore path takes the same snapshot lock and therefore either
-        consumes a completed preparation or waits only for the currently
-        running decompression/read chunk.
-        """
-        started_mono = time.monotonic()
-        with self._snapshot_access():
-            if self._state is not SandboxState.SWAPPED:
-                return {
-                    "status": "skipped",
-                    "reason": f"lifecycle_{self._state.value}",
-                }
-            expected = context.get("expected_generation")
-            if expected is not None and expected != self._generation:
-                return {"status": "skipped", "reason": "snapshot_generation_changed"}
-            if self._snapshot_tier is not SnapshotTier.COLD:
-                # WARM expansion consumes accounted tmpfs capacity.  The P1
-                # experiment targets the dominant COLD path and leaves WARM
-                # accounting/retention unchanged.
-                return {
-                    "status": "skipped",
-                    "reason": "warm_snapshot",
-                    "snapshot_generation": self._generation,
-                    "snapshot_tier": self._snapshot_tier.value,
-                }
-            if self._snapshot_key is None or not self.cold_snapshot_root:
-                return {"status": "skipped", "reason": "snapshot_identity_unavailable"}
-            snapshot = Path(self._replica_memory_path or (
-                f"{self.cold_snapshot_root.rstrip('/')}/{self.sandbox_id}/"
-                f"{self.role}-g{self._snapshot_key.generation}.mem"
-            ))
-            if cancel.is_set():
-                return {
-                    "status": "cancelled",
-                    "reason": "demand_restore_before_expansion",
-                    "snapshot_generation": self._generation,
-                    "snapshot_tier": self._snapshot_tier.value,
-                }
-            decompression = None
-            decompression_wall_started = time.monotonic()
-            if self.snapshot_compression == "zstd-page":
-                from .snapshot_compression import compression_manifest
-                manifest = compression_manifest(snapshot)
-                if manifest.exists():
-                    import json
-                    compressed = json.loads(manifest.read_text(encoding="utf-8"))
-                    metrics = compressed.get("metrics")
-                    expansion_bytes = (
-                        metrics.get("decompression_allocated_bytes")
-                        if isinstance(metrics, dict) else None
-                    )
-                    if type(expansion_bytes) is not int or expansion_bytes < 0:
-                        raise ValueError(f"missing decompression_allocated_bytes in {manifest}")
-                    if not controller.reserve_expansion(self, context["request_id"], expansion_bytes):
-                        return {"status": "skipped", "reason": "expansion_budget",
-                                "expansion_requested_bytes": expansion_bytes}
-            decompression_cpu_started = time.thread_time()
-            if self.snapshot_compression == "zstd-page":
-                from .snapshot_compression import decompress_snapshot
-                decompression = decompress_snapshot(
-                    snapshot,
-                    binary=self.snapshot_compression_binary,
-                    retain_for_reuse=self.snapshot_mechanism == "incremental-cow",
-                )
-                if decompression and decompression.get("reuse_manifest_path"):
-                    self._compression_reuse_manifest = str(
-                        decompression["reuse_manifest_path"]
-                    )
-            expansion_wall = time.monotonic() - decompression_wall_started
-            expansion_cpu = time.thread_time() - decompression_cpu_started
-            base = {
-                "snapshot_generation": self._generation,
-                "snapshot_tier": self._snapshot_tier.value,
-                "snapshot_path": str(snapshot),
-                "expansion_performed": decompression is not None,
-                "expansion_wall_seconds": expansion_wall,
-                "expansion_thread_cpu_seconds": expansion_cpu,
-                "expansion_metrics": decompression,
-            }
-            if cancel.is_set():
-                return {
-                    **base,
-                    "status": "cancelled",
-                    "reason": "demand_restore_after_expansion",
-                    "prepare_service_seconds": time.monotonic() - started_mono,
-                }
-            if controller.cache is not None:
-                self._cache_snapshot = snapshot
-            prefetch = controller.prefetch_snapshot(snapshot, self.role, cancel, vm=self)
-            return {
-                **base,
-                **prefetch,
-                "status": "cancelled" if prefetch["cancelled_for_demand"] else prefetch.get("status", "ok"),
-                "reason": (
-                    "demand_restore_during_prefetch"
-                    if prefetch["cancelled_for_demand"] else prefetch.get("reason", "prepared")
-                ),
-                "prepare_service_seconds": time.monotonic() - started_mono,
-            }
-
-    def _promote_cold_snapshot_if_fit(self) -> None:
-        """Move a complete COLD lineage to WARM only when free space fits it.
-
-        Promotion is deliberately non-evicting: restore must not displace a
-        different WARM snapshot. The ordinary restore path runs afterward and
-        pins/retains the newly committed WARM generation.
-        """
-        if self.restore_promotion != "if_fit":
-            return
-        with self._lock:
-            if (
-                self._state is not SandboxState.SWAPPED
-                or self._snapshot_tier is not SnapshotTier.COLD
-                or self._snapshot_key is None
-            ):
-                return
-            key = self._snapshot_key
-            before = self._state
-            started_wall, started_mono = time.time(), time.monotonic()
-            stage_seconds: dict[str, float] = _StageSeconds()
-            host_memory_before = self._observe_physical()
-            if (
-                self.snapshot_pool is None
-                or self.snapshot_reservation_bytes is None
-                or not self.warm_snapshot_root
-                or not self.cold_snapshot_root
-                or self.sandbox_id is None
-            ):
-                self._record(
-                    "promote", before, before, started_wall, started_mono,
-                    status="skipped", host_memory_before=host_memory_before,
-                    tier_from=SnapshotTier.COLD.value,
-                    tier_to=SnapshotTier.COLD.value,
-                    snapshot_generation=key.generation,
-                    snapshot_metrics={
-                        "outcome": "skipped",
-                        "reason": "warm_promotion_not_configured",
-                    },
-                )
-                return
-
-            source = self._replica_memory_path or (
-                f"{self.cold_snapshot_root.rstrip('/')}/{self.sandbox_id}/"
-                f"{self.role}-g{key.generation}.mem"
-            )
-            destination = (
-                f"{self.warm_snapshot_root.rstrip('/')}/{self.sandbox_id}/"
-                f"{self.role}-g{key.generation}.mem"
-            )
-            from .snapshot import read_snapshot_metadata
-            with self._measure_stage(stage_seconds, "snapshot_promotion_metadata_s"):
-                source_metrics = read_snapshot_metadata(
-                    source,
-                    require_lineage=self.snapshot_mechanism == "incremental-cow",
-                )
-            # COLD generations may contain a complete multi-generation lineage.
-            # Promotion moves its post-decompression representation, which can
-            # exceed both one new delta and the allocation recorded before a
-            # reused compressed parent was decoded.
-            promotion_reservation_bytes = self._promotion_reservation_bytes(
-                source_metrics
-            )
-            try:
-                with self._measure_stage(stage_seconds, "snapshot_promotion_reserve_s"):
-                    self.snapshot_pool.reserve_without_spill(
-                        key, promotion_reservation_bytes,
-                    )
-            except WarmCapacityError:
-                self._record(
-                    "promote", before, before, started_wall, started_mono,
-                    status="skipped", host_memory_before=host_memory_before,
-                    stage_seconds=stage_seconds,
-                    tier_from=SnapshotTier.COLD.value,
-                    tier_to=SnapshotTier.COLD.value,
-                    snapshot_generation=key.generation,
-                    snapshot_metrics={
-                        "outcome": "skipped",
-                        "reason": "insufficient_free_warm_capacity",
-                        "reservation_bytes": promotion_reservation_bytes,
-                    },
-                )
-                return
-            relocated = False
-            committed = False
-            promotion_metrics: dict[str, Any] = {
-                "outcome": "promoted",
-                "source_path": source,
-                "reservation_bytes": promotion_reservation_bytes,
-            }
-            try:
-                if self.snapshot_compression == "zstd-page":
-                    from .snapshot_compression import decompress_snapshot
-                    with self._measure_stage(stage_seconds, "snapshot_promotion_decompress_s"):
-                        decompression = decompress_snapshot(
-                            source, binary=self.snapshot_compression_binary,
-                        )
-                    promotion_metrics["decompression"] = decompression
-                    if decompression and decompression.get("reuse_manifest_path"):
-                        self._compression_reuse_manifest = str(
-                            decompression["reuse_manifest_path"]
-                        )
-                with self._transfer("promote", stage_seconds), self._measure_stage(
-                    stage_seconds, "api_promote_s",
-                ):
-                    relocation = self.client.relocate_snapshot(
-                        self.sandbox, tier=SnapshotTier.WARM.value,
-                        memory_snapshot_path=destination,
-                        generation=key.generation,
-                        **({"storage_domain": self.storage_domain} if self.storage_domain else {}),
-                    )
-                relocated = True
-                with self._measure_stage(stage_seconds, "snapshot_promotion_metadata_s"):
-                    native_metrics = read_snapshot_metadata(
-                        destination,
-                        require_lineage=self.snapshot_mechanism == "incremental-cow",
-                    )
-                promoted = self._annotate_snapshot_lineage(
-                    native_metrics, key=key, parent=self._snapshot_parent_key,
-                    tier=SnapshotTier.WARM,
-                )
-                promotion_metrics.update({
-                    "relocation": dict(relocation),
-                    "snapshot": promoted,
-                })
-                self.snapshot_pool.commit(
-                    key, path=destination,
-                    logical_bytes=int(promoted["logical_bytes"]),
-                    allocated_bytes=int(promoted["allocated_bytes"]),
-                    transferred_bytes=(
-                        int(promoted["transferred_bytes"])
-                        if promoted.get("transferred_bytes") is not None else None
-                    ),
-                    spiller=self._spill_to_cold,
-                    template_id=self.template,
-                    shared_base_identity=promoted.get("external_base_identity"),
-                    shared_base_allocated_bytes=int(
-                        promoted.get("external_base_allocated_bytes") or 0
-                    ),
-                    private_delta_bytes=int(
-                        promoted.get("private_delta_bytes")
-                        or promoted["allocated_bytes"]
-                    ),
-                    dependency_count=int(promoted.get("dependency_count") or 0),
-                    expected_reuse_probability=self.snapshot_reuse_probability,
-                    retention_value_seconds=self._retention_value_seconds(
-                        int(promoted["logical_bytes"])
-                    ),
-                    next_use_monotonic_s=self._snapshot_next_use_monotonic_s,
-                    next_use_expires_at=self._snapshot_next_use_expires_at,
-                    next_use_revision=self._snapshot_next_use_revision,
-                    **self._pool_allocation_fields(promoted),
-                    **self._pool_lineage_fields(promoted),
-                )
-                committed = True
-                self._warm_paths.add(destination)
-                self._replica_memory_path = destination
-                self._snapshot_tier = SnapshotTier.WARM
-                self._tier = SnapshotTier.WARM
-                self.snapshot_pool.update_next_use(
-                    key, self._snapshot_next_use_monotonic_s,
-                    self._snapshot_next_use_revision,
-                    expires_at=self._snapshot_next_use_expires_at,
-                )
-                self._record(
-                    "promote", before, before, started_wall, started_mono,
-                    host_memory_before=host_memory_before,
-                    stage_seconds=stage_seconds,
-                    tier_from=SnapshotTier.COLD.value,
-                    tier_to=SnapshotTier.WARM.value,
-                    snapshot_generation=key.generation,
-                    snapshot_path=destination,
-                    snapshot_metrics=promotion_metrics,
-                )
-            except Exception as exc:
-                if not committed:
-                    self.snapshot_pool.abort(key)
-                if relocated and not committed:
-                    # The native relocation may already be authoritative. Do
-                    # not pretend the old COLD identity is still restorable.
-                    self._state = SandboxState.UNKNOWN
-                self._record(
-                    "promote", before, self._state, started_wall, started_mono,
-                    status="error", error_type=type(exc).__name__,
-                    host_memory_before=host_memory_before,
-                    stage_seconds=stage_seconds,
-                    tier_from=SnapshotTier.COLD.value,
-                    tier_to=SnapshotTier.WARM.value,
-                    snapshot_generation=key.generation,
-                    snapshot_path=destination,
-                    snapshot_metrics={**promotion_metrics, "outcome": "failed"},
-                )
-                raise
-
     def restore(self, *, tool_profile_key=None) -> float:
         stage_seconds: dict[str, float] = _StageSeconds()
         preparation_start = None
@@ -1791,154 +1204,24 @@ class CubeSandboxLifecycle:
                 with self._measure_stage(stage_seconds, 'prefetch_plan_s'):
                     self.managed_snapshot_store.prefetch(
                         self, self.snapshot_hot_prefetch_bytes, tool_profile_key)
-        self._promote_cold_snapshot_if_fit()
         with self._snapshot_access():
             if self.sandbox_id is None or self._state is not SandboxState.SWAPPED:
                 raise LifecycleError("CubeSandbox is not swapped out")
             before = self._state
             started_wall, started_mono = preparation_start or (time.time(), time.monotonic())
-            restore_snapshot_metrics = None
             storage_observations: dict[str, Any] = {}
             with self._measure_stage(stage_seconds, "physical_observation_before_s"):
                 host_memory_before = self._observe_physical()
             resume_attempted = False
             try:
-                expansion_reserved = False
-                if (self.snapshot_compression == "zstd-page"
-                        and self._snapshot_tier is SnapshotTier.WARM
-                        and self._snapshot_key is not None
-                        and self.snapshot_pool is not None
-                        and self.snapshot_storage == "tiered"
-                        and self.cold_snapshot_root):
-                    manifest = self.snapshot_pool.manifest(self._snapshot_key)
-                    if not manifest.expanded and manifest.expansion_allocated_bytes > 0:
-                        try:
-                            with self._measure_stage(stage_seconds, "snapshot_expansion_reserve_s"):
-                                self.snapshot_pool.reserve_expansion_for_restore(
-                                    self._snapshot_key,
-                                    manifest.expansion_allocated_bytes
-                                    + manifest.owned_materialization_headroom_bytes,
-                                    timeout_s=0,
-                                )
-                            expansion_reserved = True
-                        except WarmCapacityError as exc:
-                            # Live lazy restores can retain every other WARM
-                            # generation. Move this still-paused generation to
-                            # COLD instead of failing its command after 120s.
-                            # Native relocation decodes there without requiring
-                            # extra WARM space; retire the charge only on success.
-                            with self._measure_stage(stage_seconds, "snapshot_restore_spill_s"):
-                                # Relocation already materializes raw COLD
-                                # layers. Demand restore uses them immediately.
-                                self._spill_to_cold(manifest, compress_cold=False)
-                                self.snapshot_pool.remove(self._snapshot_key, consume_pinned=True)
-                            storage_observations["warm_expansion_fallback"] = {
-                                "reason": str(exc), "tier": SnapshotTier.COLD.value,
-                            }
                 self._state = SandboxState.RESTORING
                 if self.prepare_cgroup is not None:
                     with self._measure_stage(stage_seconds, "prepare_cgroup_s"):
                         self.prepare_cgroup()
-                if self.snapshot_compression == "zstd-page" and self._snapshot_key is not None:
-                    from .snapshot import read_snapshot_metadata
-                    from .snapshot_compression import decompress_snapshot
-                    snapshot_root = (
-                        self.warm_snapshot_root if self._snapshot_tier is SnapshotTier.WARM
-                        else self.cold_snapshot_root
-                    )
-                    if not snapshot_root:
-                        raise RuntimeError("compressed snapshot root is unavailable")
-                    compressed_path = self._replica_memory_path or (
-                        f"{snapshot_root.rstrip('/')}/{self.sandbox_id}/"
-                        f"{self.role}-g{self._snapshot_key.generation}.mem"
-                    )
-                    pool_manifest = None
-                    if (self._snapshot_tier is SnapshotTier.WARM
-                            and self.snapshot_pool is not None):
-                        pool_manifest = self.snapshot_pool.manifest(self._snapshot_key)
-                    self._capture_storage(storage_observations, "before_expansion")
-                    raw_metadata = None
-                    decompression = None
-                    reused_expanded = (
-                        pool_manifest is not None and pool_manifest.expanded
-                    )
-                    if reused_expanded:
-                        with self._measure_stage(
-                            stage_seconds, "snapshot_expanded_validate_s",
-                        ):
-                            decompression_before = self._observe_physical()
-                            raw_metadata = read_snapshot_metadata(
-                                compressed_path,
-                                require_lineage=self.snapshot_mechanism == "incremental-cow",
-                            )
-                            self.snapshot_pool.validate_expanded(
-                                self._snapshot_key,
-                                int(raw_metadata["allocated_bytes"]),
-                            )
-                            decompression_after = self._observe_physical()
-                    else:
-                        if (pool_manifest is not None
-                                and pool_manifest.expansion_allocated_bytes > 0):
-                            runtime_extra = (
-                                pool_manifest.owned_materialization_headroom_bytes
-                            )
-                            if not expansion_reserved:
-                                with self._measure_stage(
-                                    stage_seconds, "snapshot_expansion_reserve_s",
-                                ):
-                                    self.snapshot_pool.reserve_expansion_for_restore(
-                                        self._snapshot_key,
-                                        pool_manifest.expansion_allocated_bytes
-                                        + runtime_extra,
-                                    )
-                            self._capture_storage(
-                                storage_observations, "after_expansion_reserve",
-                            )
-                        with self._measure_stage(stage_seconds, "snapshot_decompress_s"):
-                            decompression_before = self._observe_physical()
-                            decompression = decompress_snapshot(
-                                compressed_path, binary=self.snapshot_compression_binary,
-                                **({"retain_for_reuse": True} if (
-                                    self.snapshot_mechanism == "incremental-cow"
-                                    and self._snapshot_tier is SnapshotTier.COLD
-                                ) else {}),
-                            )
-                            if (decompression is not None
-                                    and decompression.get("reuse_manifest_path")):
-                                self._compression_reuse_manifest = str(
-                                    decompression["reuse_manifest_path"]
-                                )
-                            decompression_after = self._observe_physical()
-                        self._capture_storage(
-                            storage_observations, "after_decompress",
-                        )
-                        if (pool_manifest is not None
-                                and pool_manifest.expansion_allocated_bytes > 0):
-                            raw_metadata = read_snapshot_metadata(
-                                compressed_path,
-                                require_lineage=self.snapshot_mechanism == "incremental-cow",
-                            )
-                            with self._measure_stage(
-                                stage_seconds, "snapshot_expansion_commit_s",
-                            ):
-                                self._finish_pool_expansion(
-                                    self._snapshot_key, raw_metadata,
-                                )
-                                self._capture_storage(
-                                    storage_observations, "after_raw_accounting",
-                                )
-                    restore_snapshot_metrics = {
-                        "decompression": decompression,
-                        "decompression_host_memory_before": decompression_before,
-                        "decompression_host_memory_after": decompression_after,
-                        "raw_snapshot_metadata": raw_metadata,
-                        "reused_expanded_snapshot": reused_expanded,
-                    }
                 with self._transfer("restore", stage_seconds), self._measure_stage(stage_seconds, "api_restore_s"):
                     resume_attempted = True
                     self.sandbox = self.client.connect_sandbox(
                         self.sandbox_id,
-                        snapshot_mechanism=self.snapshot_mechanism,
                         **({"storage_domain": self.storage_domain} if self.storage_domain else {}),
                         refresh_placement=self.prepare_cgroup,
                     )
@@ -1975,15 +1258,8 @@ class CubeSandboxLifecycle:
                 if self._snapshot_key is not None and self._tier is SnapshotTier.WARM:
                     if self.snapshot_pool is None:
                         raise RuntimeError("WARM snapshot accounting disappeared before restore")
-                    if self.lazy_restore:
-                        self.snapshot_pool.retain_for_vm(self._snapshot_key)
-                    else:
-                        self._verify_warm_files_removed()
-                        self.snapshot_pool.remove(self._snapshot_key, consume_pinned=True)
+                    self.snapshot_pool.retain_for_vm(self._snapshot_key)
                     self._capture_storage(storage_observations, "after_runtime_retain")
-                if not self.lazy_restore:
-                    self._snapshot_key = None
-                    self._snapshot_tier = None
                 self._tier = SnapshotTier.LOCAL
                 self._state = SandboxState.RUNNING
                 if self.uses_tool_warm and self._tool_paused_at is not None:
@@ -1993,8 +1269,6 @@ class CubeSandboxLifecycle:
                 # Native success makes the target hardlinks authoritative. Drop
                 # source names only now; target/successor inode references remain.
                 self._release_peer_retired_warm_paths()
-                if self.snapshot_page_controller is not None:
-                    self.snapshot_page_controller.restored(self, verified_cgroup, self._replica_memory_path)
                 from clawbox.experiments.memory import SandboxRSSSampler
                 with self._measure_stage(stage_seconds, "restore_fault_observation_s"):
                     try:
@@ -2007,31 +1281,10 @@ class CubeSandboxLifecycle:
                         )
                     except OSError:
                         self._restore_fault_sampler = None
-                if self.snapshot_page_profiler is not None:
-                    if verified_cgroup is None:
-                        raise RuntimeError(
-                            "snapshot page profiling requires the verified VM cgroup"
-                        )
-                    if not self._replica_memory_path or self._snapshot_tier is None:
-                        raise RuntimeError(
-                            "snapshot page profiling requires a managed snapshot path and tier"
-                        )
-                    with self._measure_stage(
-                        stage_seconds, "snapshot_page_profile_start_s"
-                    ):
-                        self._emit_snapshot_page_event(
-                            self.snapshot_page_profiler.start(
-                                cgroup=Path(verified_cgroup),
-                                generation=self._generation,
-                                tier=self._snapshot_tier.value,
-                                snapshot_path=self._replica_memory_path,
-                            )
-                        )
                 elapsed = self._record("restore", before, self._state,
                                     started_wall, started_mono,
                                     host_memory_before=host_memory_before,
                                     stage_seconds=stage_seconds,
-                                    snapshot_metrics=restore_snapshot_metrics,
                                     storage_observations=storage_observations,
                                     tier_from=self._snapshot_tier.value if self._snapshot_tier else None,
                                     tier_to=SnapshotTier.LOCAL.value,
@@ -2087,7 +1340,6 @@ class CubeSandboxLifecycle:
                 with self._measure_stage(stage_seconds, "api_crash_rollback_s"):
                     self.sandbox = self.client.crash_rollback_sandbox(
                         self.sandbox_id,
-                        snapshot_mechanism=self.snapshot_mechanism,
                         before_retry=self.prepare_cgroup,
                     )
                 if self.verify_cgroup is not None:
@@ -2260,7 +1512,6 @@ class CubeSandboxLifecycle:
         with self._snapshot_access():
             if self._state is SandboxState.CLOSED:
                 return 0.0
-            self._stop_snapshot_page_profile("session_close")
             before = self._state
             self._state = SandboxState.DESTROYING
             started_wall, started_mono = time.time(), time.monotonic()
@@ -2268,14 +1519,11 @@ class CubeSandboxLifecycle:
             try:
                 if self.sandbox_id is not None:
                     self.client.kill_sandbox(self.sandbox_id)
-                    self._release_page_reclaim_files()
                     if self.numa_borrower is not None:
                         self.numa_borrower.release_destroyed(self.sandbox_id)
                 if (self.managed_snapshot_store is not None
                         and hasattr(self.managed_snapshot_store, 'clear_prefetch')):
                     self.managed_snapshot_store.clear_prefetch(self)
-                if self.snapshot_page_controller is not None:
-                    self.snapshot_page_controller.release_vm(self)
                 # A staged Tool may be bound locally while Master still owns its
                 # source paused handle. After kill succeeds, every path tracked
                 # in _warm_paths is now ClawBox-owned dead state. Cube does not
@@ -2285,22 +1533,6 @@ class CubeSandboxLifecycle:
                 if self.warm_snapshot_root:
                     self._peer_retired_warm_paths.update(self._warm_paths)
                 self._release_peer_retired_warm_paths()
-                # Cube only knows its native snapshot files.  Compressed page
-                # containers are owned by ClawBox and must be removed before
-                # WARM capacity is credited as released.
-                if self.snapshot_compression == "zstd-page":
-                    from .snapshot_compression import remove_compressed_snapshot
-                    for path in self._warm_paths:
-                        remove_compressed_snapshot(path)
-                    if (self._snapshot_key is not None
-                            and self._snapshot_tier is SnapshotTier.COLD
-                            and self.cold_snapshot_root and self.sandbox_id):
-                        remove_compressed_snapshot(
-                            self._replica_memory_path or (
-                                f"{self.cold_snapshot_root.rstrip('/')}/{self.sandbox_id}/"
-                                f"{self.role}-g{self._snapshot_key.generation}.mem"
-                            )
-                        )
                 self._verify_warm_files_removed()
                 if (self._snapshot_key is not None and
                         self._snapshot_tier is SnapshotTier.WARM and
@@ -2316,7 +1548,6 @@ class CubeSandboxLifecycle:
                     if hasattr(self.managed_snapshot_store, 'tracker'):
                         self.managed_snapshot_store.tracker.cancel(self)
                     self.managed_snapshot_store.release_owner((self.ownership.session_id, self.role))
-                self._compression_reuse_manifest = None
                 self.sandbox = None
                 self.sandbox_id = None
                 self._state = SandboxState.CLOSED

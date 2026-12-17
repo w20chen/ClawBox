@@ -202,11 +202,56 @@ def test_template_affinity_only_breaks_balanced_verified_tie():
         template_id='tpl-a',template_aware=True,
         template_sharing_supported=True,balance_slack=.3)=='n0'
     assert events[-1]['template_affinity_applied'] is True
+    assert events[-1]['without_affinity_domain'] == 'n1'
+    assert events[-1]['without_affinity_score'] < events[-1]['score']
+    assert events[-1]['template_affinity_changed'] is True
+    assert events[-1]['same_template_colocated'] is True
+    assert s.session_placement_count == s.template_affinity_decisions == 2
+    assert s.same_template_colocations == s.template_affinity_changes == 1
     for sid in ('a','b'):
         node=s.sessions[sid][0]
         s.domains[node].coordinator.release(sid,1,wait_class='create')
         s.release(sid)
     assert not ledger.claims
+
+
+@pytest.mark.parametrize('enabled', [False, True])
+def test_same_template_colocation_does_not_imply_changed_placement(enabled):
+    s, _, events = scheduler(cpu=(0., .95))
+    for sid in ('a', 'b'):
+        assert s.acquire(sid, vcpus=1, memory_mib=1, timeout=.2,
+                         template_id='tpl', template_aware=enabled,
+                         template_sharing_supported=True) == 'n0'
+    assert events[-1]['same_template_colocated']
+    assert events[-1]['without_affinity_domain'] == 'n0'
+    assert not events[-1]['template_affinity_changed']
+    assert s.session_placement_count == 2
+    assert s.same_template_colocations == 1
+    assert s.template_affinity_decisions == (2 if enabled else 0)
+    assert s.template_affinity_changes == 0
+
+
+def test_template_counters_exclude_retries_and_missing_template_ids(monkeypatch):
+    s, _, events = scheduler()
+    coordinator = s.domains['n0'].coordinator
+    original = coordinator.acquire
+    attempts = []
+
+    def retry_once(*args, **kwargs):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise AdmissionTimeout('retry')
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(coordinator, 'acquire', retry_once)
+    s.acquire('a', vcpus=1, memory_mib=1, timeout=.2, template_id='tpl',
+              template_aware=True, template_sharing_supported=True)
+    assert len(attempts) == 2
+    assert s.session_placement_count == s.template_affinity_decisions == 1
+    for sid in ('b', 'c'):
+        s.acquire(sid, vcpus=1, memory_mib=1, timeout=.2, fixed='n1')
+    assert events[-1]['same_template_peers'] == 0
+    assert s.same_template_colocations == 0
 
 
 def test_unverified_template_sharing_has_no_affinity_bonus():
@@ -295,6 +340,7 @@ def test_placement_event_failure_releases_claim_and_cpu_slot():
     with pytest.raises(OSError,match='event sink'):
         s.acquire('a',vcpus=2,memory_mib=3,timeout=.1)
     assert not ledger.claims and not s.sessions
+    assert s.session_placement_count == 0
 
 
 def test_impossible_cpu_request_fails_actionably():

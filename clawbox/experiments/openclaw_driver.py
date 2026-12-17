@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
-from clawbox.replay.lifecycle import CommandResult
+from clawbox.common.execution import CommandResult
 from .runtime_model_relay import RELAY_PORT, RUNTIME_MODEL_RELAY_SCRIPT
 from .openclaw_module_resolver import OPENCLAW_MODULE_RESOLVER
 
@@ -489,14 +489,8 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
         None if timeout_seconds is None
         else min(86400, max(120, int(timeout_seconds) + 60))
     )
-    # A queued admission must not expire before the experiment arm. Placement
-    # studies retain their explicit control timeout; command execution still
-    # uses its separate deadline, starting only after admission.
-    admission_timeout_seconds = (
-        int(configuration["tool_placement_control_timeout_seconds"])
-        if configuration.get("tool_placement_control_timeout_seconds")
-        else max(3600, int(timeout_seconds) + 60) if timeout_seconds is not None else 3600
-    )
+    # Admission can queue for the entire arm. Command timeout starts after admission.
+    admission_timeout_seconds = max(3600, int(timeout_seconds or 0) + 60)
     tool_timeout_seconds = int(configuration.get("command_timeout_seconds") or 300)
     if tool_timeout_seconds < 1:
         raise ValueError("command_timeout_seconds must be positive")
@@ -638,9 +632,6 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
         f"CLAWBOX_SSH_CONTROL_DIR={shlex.quote(ssh_control_dir)} "
         f"CLAWBOX_SSH_CONTROL_PERSIST_SECONDS={control_persist_seconds} "
         + exec_yield_export
-        + (f"CLAWBOX_PLACEMENT_CAPTURE_ROOT={shlex.quote(home + '/placement-inputs')} "
-           f"CLAWBOX_POLICY_TIMEOUT_SECONDS={int(configuration['tool_placement_control_timeout_seconds'])} "
-           if configuration.get('tool_placement_control_timeout_seconds') else '')
         + f"CLAWTUNE_RUN_ID={shlex.quote(session_id)} CLAWTUNE_SESSION_ID={shlex.quote(session_id)}; "
     )
     # Apply --import only to the native agent launch. The preload restores

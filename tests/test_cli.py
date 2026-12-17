@@ -54,6 +54,8 @@ def test_prove_template_sharing_clears_future_artifact_before_host_check(
         tmp_path / "future-proof.json"
     )
     spec = ExperimentSpec.model_validate(raw)
+    assert spec.resources.template_base_sharing == 'required'
+    assert not spec.policies[0].template_aware_placement
     calls: list[tuple[str, str | None]] = []
     monkeypatch.setattr(cli, "load_experiment", lambda _path: spec)
     monkeypatch.setattr(
@@ -62,12 +64,12 @@ def test_prove_template_sharing_clears_future_artifact_before_host_check(
             "host", observed.resources.template_base_sharing_artifact,
         )),
     )
-    monkeypatch.setattr(
-        qualification, "template_base_sharing_test",
-        lambda observed, **_kwargs: calls.append((
-            "proof", observed.resources.template_base_sharing_artifact,
-        )) or {"passed": True},
-    )
+    def check_explicit_proof(observed, **kwargs):
+        assert kwargs['prove'] is True
+        calls.append(("proof", observed.resources.template_base_sharing_artifact))
+        return {"passed": True}
+
+    monkeypatch.setattr(qualification, "template_base_sharing_test", check_explicit_proof)
     monkeypatch.setattr(
         qualification, "write_template_base_sharing_artifact",
         lambda observed, _result, **_kwargs: calls.append((

@@ -35,25 +35,11 @@ def _allocated_bytes(path: Path, stat: os.stat_result | None = None) -> int:
 
 
 @operation('native.snapshot_metadata')
-def read_snapshot_metadata(path: str, *, require_lineage: bool = False) -> dict[str, Any]:
-    from .snapshot_compression import read_compressed_snapshot_metadata
-    if compressed := read_compressed_snapshot_metadata(path):
-        return compressed
+def read_snapshot_metadata(path: str) -> dict[str, Any]:
     memory = Path(path)
     sidecar = Path(path + ".lineage.json")
     if not sidecar.exists():
-        if require_lineage:
-            raise RuntimeError("incremental checkpoint did not publish a native RAM lineage")
-        stat = memory.stat()
-        result = {"logical_bytes": stat.st_size,
-                  "allocated_bytes": _allocated_bytes(memory, stat)}
-        metrics = Path(path + ".metrics.json")
-        if metrics.exists():
-            result.update(json.loads(metrics.read_text(encoding="utf-8")))
-            result["allocated_bytes"] = (
-                _allocated_bytes(memory, stat) + _allocated_bytes(metrics)
-            )
-        return result
+        raise RuntimeError("incremental checkpoint did not publish a native RAM lineage")
     manifest = json.loads(sidecar.read_text(encoding="utf-8"))
     layers = manifest.get("layers")
     if manifest.get("schema_version") not in {1, 2} or not isinstance(layers, list) or not layers:

@@ -63,7 +63,7 @@ def test_export_rejects_actual_external_host_directory(tmp_path, monkeypatch):
         peer_replica.export_snapshot("socket", storage_domain="node0", domain_root=str(tmp_path), memory_path=str(memory))
 
 
-def test_export_compressed_snapshot_carries_virtual_paths_and_container(tmp_path, monkeypatch):
+def test_export_rejects_retired_compressed_package(tmp_path, monkeypatch):
     catalog, memory = _fixture(tmp_path)
     container = Path(str(memory) + ".zstd-pages") / "000000.zpg"
     container.parent.mkdir()
@@ -72,11 +72,10 @@ def test_export_compressed_snapshot_carries_virtual_paths_and_container(tmp_path
                    "container": str(container), "mode": 0o600}]}
     Path(str(memory) + ".zstd-pages.json").write_text(json.dumps(compression))
     monkeypatch.setattr(peer_replica, "native_control", lambda *args: catalog)
-    manifest = peer_replica.export_snapshot("socket", storage_domain="node0", domain_root=str(tmp_path), memory_path=str(memory))
-    assert not memory.exists()
-    assert str(memory) in manifest["virtual_paths"]
-    assert str(container) in manifest["native"]["source_paths"]
-    assert manifest["native"]["source_paths"][str(memory) + ".zstd-pages.json"] == manifest["virtual_paths"][str(memory)] + ".zstd-pages.json"
+    with pytest.raises(RuntimeError, match="raw incremental"):
+        peer_replica.export_snapshot("socket", storage_domain="node0",
+                                     domain_root=str(tmp_path), memory_path=str(memory))
+    assert container.read_bytes() == b"compressed-fixture"
 
 
 def test_shared_ram_import_uses_real_hardlink_and_private_relocated_lineage(tmp_path, monkeypatch):
@@ -182,7 +181,7 @@ def test_managed_layer_peer_import_preserves_schema_identity(tmp_path, monkeypat
     }, str(target))
 
     metadata = read_snapshot_metadata(
-        result["memory_path"], require_lineage=True,
+        result["memory_path"],
     )
     relocated = metadata["external_layer_allocations"][0]
     assert relocated["layer_id"] == "stable-layer-1"
@@ -249,7 +248,6 @@ def test_pending_tool_roundtrip_keeps_reactivated_source_backing(tmp_path, monke
     vm._lock = RLock()
     vm._state = SandboxState.SWAPPED
     vm.peer_control_socket = "socket"
-    vm.snapshot_compression_binary = "unused"
     vm._snapshot_tier = SnapshotTier.WARM
     vm._snapshot_key = "tool-generation-1"
     manifest = SimpleNamespace(path=replica)

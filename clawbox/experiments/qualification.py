@@ -9,10 +9,8 @@ import os
 import hashlib
 import json
 import shutil
-import shlex
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import ExitStack, nullcontext
 from dataclasses import asdict
 from pathlib import Path
 from threading import Lock
@@ -33,9 +31,10 @@ from .spec import (
     ExperimentSpec, InferenceBackend, ReclamationPolicy, canonical_json,
     expand_matrix, load_workload_cases, resolve_case_sandbox, spec_digest,
 )
-from .spec_types import AdmissionPolicy, ArrivalSchedule, EvictionPolicy, SessionAssignment, SnapshotTier
+from .spec_types import AdmissionPolicy, ArrivalSchedule, SessionAssignment
 from .supervisor import ExperimentSupervisor, process_is_alive, process_identity, terminate_process_tree
-from .worker import atomic_json, session_case_for, session_worker_count
+from .arrivals import session_case_for, session_worker_count
+from .worker import atomic_json
 
 
 QUALIFICATION_SCHEMA_VERSION = 30
@@ -80,7 +79,7 @@ def _peer_probe_options(spec, node=None):
     storage = spec.resources.snapshot_scheduling_storage
     if storage is None or storage.topology != 'peer-local-ssd':
         return {}
-    name = node.node_id if node is not None else sorted(storage.local_roots)[0]
+    name = (node or spec.resources.compute_nodes[0]).node_id
     return {'storage_domain': name, 'storage_domain_root': storage.local_roots[name],
             'peer_control_socket': storage.native_control_socket}
 
@@ -350,25 +349,14 @@ def host_profile_for(spec: ExperimentSpec) -> dict[str, Any]:
     ]
     arms = []
     for arm in expand_matrix(spec):
-        if arm.execution.snapshot_branching is not None:
-            # Parent snapshots are prepared one at a time and their source VM is
-            # killed before rollout admission begins.  A rollout owns only the
-            # sandbox restored from that parent snapshot, not a Runtime VM.
-            arms.append(dict(
-                vm_count=arm.concurrency,
-                cpu_milli=arm.concurrency * arm.sandbox.vcpu * 1000,
-                memory_mib=arm.concurrency * arm.sandbox.memory_mib,
-            ))
-            continue
         assigned = [resolve_case_sandbox(session_case_for(arm, i), arm.sandbox)
                     for i in range(arm.concurrency)]
         active = session_worker_count(arm)
         # Completion order is unknown: reserve for the largest possible active
         # set independently for each resource, not merely the first batch.
-        tool_multiplier = 5 if arm.execution.tool_placement is not None else 1
-        arms.append(dict(vm_count=(1 + tool_multiplier) * active,
-            cpu_milli=(active * arm.runtime.vcpu + tool_multiplier * sum(sorted((t.vcpu for t in assigned), reverse=True)[:active])) * 1000,
-            memory_mib=active * arm.runtime.memory_mib + tool_multiplier * sum(sorted((t.memory_mib for t in assigned), reverse=True)[:active])))
+        arms.append(dict(vm_count=2 * active,
+            cpu_milli=(active * arm.runtime.vcpu + sum(sorted((t.vcpu for t in assigned), reverse=True)[:active])) * 1000,
+            memory_mib=active * arm.runtime.memory_mib + sum(sorted((t.memory_mib for t in assigned), reverse=True)[:active])))
     demand = dict(
         **{key: max(arm[key] for arm in arms) for key in ('vm_count', 'cpu_milli', 'memory_mib')},
         max_vm_cpu_milli=max(spec.runtime.vcpu, *(t.vcpu for t in tools)) * 1000,
@@ -429,22 +417,25 @@ def require_empty_vm_domain(path: str | Path) -> None:
         )
 
 
+def check_template_sharing_evidence(spec: ExperimentSpec) -> None:
+    """All arms use the same Tool templates, host and optional proof."""
+    artifact = spec.resources.template_base_sharing_artifact
+    if artifact is None:
+        return
+    try:
+        validate_template_base_sharing_artifact(spec, Path(artifact))
+    except ValueError as exc:
+        raise ValueError(f'{exc}, run experiment prove-template-sharing for this workload '
+                         '(--resume-result can reuse matching raw proofs), then update '
+                         'evidence.template_base_sharing_artifact') from exc
+
+
 def require_host_ready(spec: ExperimentSpec, *, current_images: bool = True,
                        launch_checks: bool = True) -> None:
     if launch_checks:
         from .preflight import require_prerequisites
         require_prerequisites(spec)
-    from .spec import effective_spec
-    for policy in spec.policies:
-        effective = effective_spec(spec, policy)
-        artifact = effective.resources.template_base_sharing_artifact
-        if artifact and effective.resources.template_base_sharing == 'required':
-            try:
-                validate_template_base_sharing_artifact(effective, Path(artifact))
-            except ValueError as exc:
-                raise ValueError(f'{exc}; run experiment prove-template-sharing for this workload '
-                                 '(--resume-result can reuse matching raw proofs), then update '
-                                 'evidence.template_base_sharing_artifact') from exc
+    check_template_sharing_evidence(spec)
     from .base_cache import check_experiment
     check_experiment(spec.resources)
     from .cpu_qos import check_cpu_qos_support
@@ -476,8 +467,8 @@ def require_host_ready(spec: ExperimentSpec, *, current_images: bool = True,
         spec = spec.model_copy(update={'schema_version': 3, 'resources': physical})
     profile = host_profile_for(spec)
     if spec.resources.snapshot_scheduling_storage is not None:
-        from .snapshot_scheduling import validate_applied_storage
-        validate_applied_storage(spec.resources.snapshot_scheduling_storage)
+        from .snapshot_host import validate_peer_storage
+        validate_peer_storage(spec.resources.snapshot_scheduling_storage)
     apply_environment(profile)
     sibling_clawtune = Path(__file__).resolve().parents[3] / "ClawTune"
     if sibling_clawtune.is_dir():
@@ -487,17 +478,6 @@ def require_host_ready(spec: ExperimentSpec, *, current_images: bool = True,
         for policy in spec.policies
     )
     failures = doctor(profile, warm=warm, current_images=current_images)
-    if spec.execution.snapshot_branching is not None:
-        # This runner creates only Tool rollout VMs in per-node PriorityDomain
-        # cgroups.  Its reviewed tmpfs is validated above and it does not use
-        # Runtime/ClawTune or the ordinary combined LOCAL/WARM live-memory tier.
-        irrelevant = {"combined live memory.max", "LOCAL/shared NUMA nodes"}
-        failures = [
-            failure for failure in failures
-            if failure not in irrelevant
-            and not failure.startswith("runtime current ClawTune")
-            and not failure.startswith("sandbox current ClawTune")
-        ]
     if failures:
         raise RuntimeError("experiment host checks failed: " + ", ".join(failures))
 
@@ -557,34 +537,6 @@ def _snapshot_sandbox_representatives(
     }
 
 
-def _requires_warm_restore_probe(spec) -> bool:
-    storage = spec.resources.snapshot_scheduling_storage
-    pages = spec.execution.snapshot_page_management
-    return (any(p.reclamation is ReclamationPolicy.SNAPSHOT_PAUSE for p in spec.policies)
-            and spec.resources.warm_memory_capacity_mib > 0
-            and spec.resources.snapshot_storage == "tiered"
-            and spec.resources.snapshot_compression == "zstd-page"
-            and spec.resources.snapshot_destination != "cold"
-            and not (storage is not None and storage.topology == "peer-local-ssd")
-            and not (pages is not None and (pages.backend == "warm_blocks"
-                                           or pages.prefetch_merge_kib is not None)))
-
-
-def _warm_restore_fallback_proven(probe) -> bool:
-    if not isinstance(probe, dict) or probe.get("passed") is not True:
-        return False
-    for group in ("templates", "nodes"):
-        if group in probe:
-            children = probe[group]
-            return bool(children) and all(_warm_restore_fallback_proven(child)
-                                          for child in children.values())
-    roles = ["timings", "runtime_timings"] if probe.get("pair_checkpoint_verified") else ["timings"]
-    return all(any(t.get("operation") == "restore" and t.get("status") == "ok"
-                   and (t.get("storage_observations") or {}).get(
-                       "warm_expansion_fallback", {}).get("tier") == "cold"
-                   for t in probe.get(role, [])) for role in roles)
-
-
 def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=None,
                             _template: str | None = None, _peer_nodes=()) -> dict[str, Any]:
     if spec.schema_version == 4:
@@ -625,7 +577,6 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
                     item.get("incremental_delta_verified", False)
                     for item in templates.values()
                 ),
-                "idle_page_reclaim_verified": all(item.get('idle_page_reclaim_verified') is True for item in templates.values()),
                 "cold_relocation_verified": all(
                     item.get("cold_relocation_verified") is True
                     for item in templates.values()
@@ -648,7 +599,6 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
                   "peer_bidirectional_restore_verified": all(r.get('peer_bidirectional_restore_verified') is True for r in nodes.values()),
                   "direct_cold_checkpoint_verified": all(r.get('direct_cold_checkpoint_verified') is True for r in nodes.values()),
                   "incremental_delta_verified": all(r.get("incremental_delta_verified", False) for r in nodes.values()),
-                  "idle_page_reclaim_verified": all(r.get('idle_page_reclaim_verified') is True for r in nodes.values()),
                   "cold_relocation_verified": all(
                       r.get("cold_relocation_verified") is True for r in nodes.values()
                   ) if spec.resources.snapshot_storage == "tiered"
@@ -656,7 +606,7 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
         atomic_json(artifact_root / "result.json", result)
         return result
     from .managed_snapshot_qualification import probe
-    return probe(spec, artifact_root, _node)
+    return probe(spec, artifact_root, _node, **({'peer_nodes': _peer_nodes} if _peer_nodes else {}))
 
 
 def _capture_borrow_residency(borrower, sandbox_id, destination):
@@ -920,16 +870,7 @@ def qualification_spec(spec: ExperimentSpec, *, concurrency: int | None = None) 
         "qualification_case_limit",
         _DEFAULT_QUALIFICATION_CASE_LIMIT,
     )
-    checkpoint_gate = spec.execution.snapshot_checkpoint_gate
-    qualification_source_cases = source_cases
-    if checkpoint_gate is not None:
-        gate_case_ids = set(checkpoint_gate.case_ids)
-        # A matched checkpoint gate must be exercised by qualification, while
-        # the derived smoke spec may contain only its bounded case sample.
-        qualification_source_cases = tuple(
-            case for case in source_cases if case.case_id in gate_case_ids
-        )
-    cases = _qualification_cases(qualification_source_cases, limit=case_limit)
+    cases = _qualification_cases(source_cases, limit=case_limit)
     level = (
         concurrency
         if concurrency is not None
@@ -982,53 +923,8 @@ def qualification_spec(spec: ExperimentSpec, *, concurrency: int | None = None) 
         "session_arrival_offsets_seconds": None,
         "stagger_interval_seconds": 0.0,
     }
-    if checkpoint_gate is not None:
-        selected_case_ids = {case.case_id for case in cases}
-        execution_updates["snapshot_checkpoint_gate"] = checkpoint_gate.model_copy(update={
-            "case_ids": tuple(
-                case_id for case_id in checkpoint_gate.case_ids
-                if case_id in selected_case_ids
-            ),
-        })
     if spec.workload.session_assignment.value == 'grouped':
         execution_updates['concurrency_levels'] = (len(cases),)
-    if spec.execution.tool_placement is not None:
-        # Corpus smokes cover images/SSH; the separate native placement gate
-        # below proves snapshot fork, placement, state restoration and raw PMU.
-        execution_updates.update(tool_placement=None, session_cpu_slots=(), max_active_sessions=level)
-    branching = spec.execution.snapshot_branching
-    if branching is not None:
-        # Exercise both logical nodes and a cross-node choice without turning
-        # qualification into another 16x8 performance run.
-        execution_updates.update({
-            "concurrency_levels": (4,),
-            "snapshot_branching": branching.model_copy(update={
-                "parent_nodes": tuple(dict.fromkeys(branching.parent_nodes)),
-                "branches_per_parent": 2,
-                "arrival_batches": (2, 2),
-                "arrival_batch_interval_seconds": min(
-                    branching.arrival_batch_interval_seconds, 0.1
-                ),
-                "per_node_concurrency": 2,
-                "per_node_memory_mib": max(2 * spec.sandbox.memory_mib, 6144),
-                "parent_memory_state_mib": min(
-                    branching.parent_memory_state_mib, 16
-                ),
-                "parent_rootfs_payload_mib": min(
-                    branching.parent_rootfs_payload_mib, 4
-                ),
-                "branch_memory_work_mib": min(
-                    branching.branch_memory_work_mib, 32
-                ),
-                "branch_file_work_mib": min(
-                    branching.branch_file_work_mib, 8
-                ),
-                "branch_disk_reservation_mib": min(
-                    branching.branch_disk_reservation_mib, 32
-                ),
-                "branch_cpu_rounds": min(branching.branch_cpu_rounds, 8),
-            }),
-        })
     execution = spec.execution.model_copy(update=execution_updates)
     validation = spec.validation.model_copy(update={"command": "true"})
     qualified = spec.model_copy(update={
@@ -1038,15 +934,6 @@ def qualification_spec(spec: ExperimentSpec, *, concurrency: int | None = None) 
         "execution": execution,
         "validation": validation,
     })
-    if spec.execution.tool_placement is not None and spec.schema_version == 4:
-        # Freeze the same declared design the subprocess will load. Editing only
-        # lowered policy overrides changes arm IDs after YAML serialization.
-        from .design import export_design
-        raw = export_design(qualified)
-        raw['mechanisms']['placement']['session_cpu_slots'] = []
-        for arm in raw['comparison']['arms']:
-            arm['override'].pop('placement.session_cpu_slots', None)
-        qualified = ExperimentSpec.model_validate(raw)
     return qualified
 
 
@@ -1320,9 +1207,10 @@ def _validated_prior_template_evidence(
 
 def template_base_sharing_test(
     spec: ExperimentSpec, *, artifact_root: Path,
-    prior_results: tuple[Path, ...] = (),
+    prior_results: tuple[Path, ...] = (), prove: bool = False,
 ) -> dict[str, Any]:
-    if spec.schema_version == 4:
+    """An explicit proof measures the common template set once, regardless of placement."""
+    if spec.schema_version == 4 and not prove:
         return design_probes(
             spec,
             lambda child, *, artifact_root: template_base_sharing_test(
@@ -1330,12 +1218,10 @@ def template_base_sharing_test(
             ),
             artifact_root=artifact_root,
         )
-    """Prove two VMs physically share a large file-backed template mapping."""
-    required = spec.resources.template_base_sharing == "required"
-    if not required:
+    if not prove and spec.resources.template_base_sharing != "required":
         return {"required": False, "passed": True, "supported": False,
                 "reason": "resources.template_base_sharing=disabled"}
-    if spec.resources.template_base_sharing_artifact:
+    if not prove and spec.resources.template_base_sharing_artifact:
         path = Path(spec.resources.template_base_sharing_artifact)
         payload = validate_template_base_sharing_artifact(spec, path)
         return {
@@ -1548,8 +1434,6 @@ def qualify(
     template_sharing_test = template_base_sharing_test(
         spec, artifact_root=probe_root / "template-base-sharing",
     )
-    from .tool_placement_study import qualify_placement
-    placement_test = qualify_placement(spec, artifact_root=probe_root/'tool-placement')
     results = ExperimentSupervisor(
         qualified, run_id=run_id, attempt_id=attempt_id,
         owner_id=run_id, output_root=run_root,
@@ -1591,12 +1475,11 @@ def qualify(
         "live_borrow_roundtrip_test": borrow_test,
         "runtime_control_test": runtime_test,
         "template_base_sharing_test": template_sharing_test,
-        "tool_placement_test": placement_test,
         "arm_ids": [arm.arm_id for arm in expand_matrix(qualified)],
         "cleanup_verified": all(
             item.correctness.get("cleanup_verified") is True for item in results
         ) and snapshot_test["passed"] and borrow_test["passed"] and runtime_test['passed']
-        and template_sharing_test["passed"] and placement_test['passed'],
+        and template_sharing_test["passed"],
         "status": "succeeded",
     }
     if not receipt["cleanup_verified"]:
@@ -1642,8 +1525,6 @@ def validate_receipt(spec: ExperimentSpec, path: Path) -> dict[str, Any]:
     mismatches = [
         key for key, value in expected.items() if receipt.get(key) != value
     ]
-    if spec.execution.tool_placement is not None and not receipt.get('tool_placement_test', {}).get('passed'):
-        mismatches.append('tool_placement_test')
     # Concurrency is the maximum simultaneous smoke size, not the number of
     # sampled cases or evidence of target performance. Bind both the complete
     # source case inventory and the exact deterministic real-VM sample.
@@ -1688,15 +1569,6 @@ def validate_receipt(spec: ExperimentSpec, path: Path) -> dict[str, Any]:
 
 def _probe_mismatches(spec, receipt):
     mismatches = []
-    if (spec.execution.tool_call_cpu_spillover is not None
-            and receipt.get('runtime_control_test', {}).get('spillover_affinity_verified') is not True):
-        mismatches.append('spillover_affinity_verified')
-    if (_requires_warm_restore_probe(spec)
-            and not _warm_restore_fallback_proven(receipt.get("snapshot_roundtrip_test"))):
-        mismatches.append("warm_expansion_fallback_verified")
-    if (spec.execution.idle_page_reclaim is not None
-            and receipt.get('snapshot_roundtrip_test', {}).get('idle_page_reclaim_verified') is not True):
-        mismatches.append('idle_page_reclaim_verified')
     storage = spec.resources.snapshot_scheduling_storage
     if (storage is not None and storage.topology == 'peer-local-ssd'
             and receipt.get('snapshot_roundtrip_test', {}).get('peer_bidirectional_restore_verified') is not True):
@@ -1739,6 +1611,9 @@ def _probe_mismatches(spec, receipt):
             spec.resources.snapshot_storage != "tiered"
             or spec.resources.warm_memory_capacity_mib <= 0
             or spec.resources.snapshot_destination == 'cold'
+            # Peer storage must prove both raw transfer directions above.
+            # It never relocates packed objects into a global cold store.
+            or (storage is not None and storage.topology == 'peer-local-ssd')
             or receipt["snapshot_roundtrip_test"].get(
                 "cold_relocation_verified"
             ) is True
@@ -1776,21 +1651,8 @@ def design_probes(spec, probe, *, artifact_root):
         keys += ('snapshot_scheduling_storage', 'managed_snapshot')
         identity = {key: resources[key] for key in keys}
         identity['snapshot_enabled'] = policy.reclamation.value == 'snapshot_pause'
-        identity['snapshot_page_management'] = (
-            child.execution.snapshot_page_management.model_dump(mode='json')
-            if child.execution.snapshot_page_management is not None else None)
         identity['cpu_qos_policy'] = child.execution.cpu_qos_policy
         identity['cpu_qos_group_idle'] = child.execution.cpu_qos_group_idle
-        identity['tool_call_cpu_spillover'] = (
-            child.execution.tool_call_cpu_spillover.model_dump(mode='json')
-            if child.execution.tool_call_cpu_spillover is not None else None)
-        identity['tool_call_cpu_locality'] = (
-            child.execution.tool_call_cpu_locality.model_dump(mode='json')
-            if child.execution.tool_call_cpu_locality is not None else None)
-        if child.execution.tool_call_cpu_spillover is not None:
-            identity['tool_call_cpu_include_smt'] = child.execution.tool_call_cpu_include_smt
-        if child.execution.idle_page_reclaim is not None:
-            identity['idle_page_reclaim'] = child.execution.idle_page_reclaim.model_dump(mode='json')
         digest = hashlib.sha256(canonical_json(identity).encode()).hexdigest()[:16]
         policies[policy.name] = digest
         if digest not in groups:

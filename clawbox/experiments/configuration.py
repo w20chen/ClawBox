@@ -13,7 +13,7 @@ from .design import (
     Mechanisms, subset,
 )
 from .spec import (
-    AgentSpec, ExperimentSpec, InferenceSpec, StrictFrozenModel, ValidationSpec,
+    AgentSpec, ExperimentSpec, InferenceSpec, MpamClassPolicy, StrictFrozenModel, ValidationSpec,
     WorkloadSpec,
 )
 
@@ -32,10 +32,18 @@ BaselineMeasurement = subset('BaselineMeasurement', Measurement,
                              set(Measurement.model_fields) - {'validation'})
 
 
+class LLCPreset(StrictFrozenModel):
+    """Only LLC-specific differences from a shared C0 baseline."""
+    name: str = Field(pattern=r'^[a-z0-9][a-z0-9_-]{0,63}$')
+    tool_call_cpu_include_smt: bool
+    mpam_class_policy: MpamClassPolicy | None = None
+
+
 class BaselineConfig(StrictFrozenModel):
     kind: Literal['clawbox-baseline'] = 'clawbox-baseline'
     name: str = Field(pattern=r'^[a-z0-9][a-z0-9_-]{0,63}$')
     environment: Environment
+    llc_presets: dict[Literal['c2', 'b', 'mpam'], LLCPreset] = Field(default_factory=dict)
     agent: AgentSpec = Field(default_factory=AgentSpec)
     inference: InferenceSpec
     evidence: Evidence = Field(default_factory=Evidence)
@@ -43,6 +51,34 @@ class BaselineConfig(StrictFrozenModel):
     mechanisms: Mechanisms = Field(default_factory=Mechanisms)
     conditions: Conditions = Field(default_factory=Conditions)
     execution: BaselineExecution = Field(default_factory=BaselineExecution)
+
+    @model_validator(mode='after')
+    def validate_llc_presets(self):
+        placement = self.mechanisms.placement
+        if self.llc_presets and (placement.tool_call_cpu_policy != 'c0'
+                                 or placement.mpam_class_policy is not None):
+            raise ValueError('llc_presets requires a C0 baseline without mpam_class_policy')
+        for policy, preset in self.llc_presets.items():
+            if (policy == 'mpam') != (preset.mpam_class_policy is not None):
+                raise ValueError('only llc_presets.mpam requires mpam_class_policy')
+        return self
+
+    def select_llc(self, policy: str | None) -> BaselineConfig:
+        """Resolve one comparison input before ordinary validation and freezing."""
+        if policy is None:
+            return self
+        if not self.llc_presets or (policy != 'c0' and policy not in self.llc_presets):
+            raise ValueError(f'--llc-policy {policy} unavailable, use a baseline with matching llc_presets')
+        if policy == 'c0':
+            return self
+        preset = self.llc_presets[policy]
+        raw = self.model_dump(mode='json', exclude={'llc_presets'})
+        raw['name'] = preset.name
+        raw['mechanisms']['placement'].update(
+            tool_call_cpu_policy=policy,
+            **preset.model_dump(mode='json', exclude={'name'}),
+        )
+        return BaselineConfig.model_validate(raw)
 
     @model_validator(mode='before')
     @classmethod
@@ -105,10 +141,6 @@ def resolved_documents(baseline_path: Path, workload_path: Path) -> tuple[dict, 
     for key in ('venv', 'trace_catalog', 'tokenizer_dir', 'cache_dir', 'hf_hub_cache'):
         if launch.get(key):
             launch[key] = _file(launch[key], baseline_root)
-    placement = baseline['execution'].get('tool_placement')
-    if placement:
-        for key in ('targets_file', 'prefix_sequences_file'):
-            placement[key] = _file(placement[key], baseline_root)
     tasks = workload.get('tasks', {})
     if tasks.get('input'):
         tasks['input'] = _file(tasks['input'], workload_root)
@@ -116,22 +148,20 @@ def resolved_documents(baseline_path: Path, workload_path: Path) -> tuple[dict, 
         for key in ('replay_trace_reference',):
             if case.get(key):
                 case[key] = _file(case[key], workload_root)
-        # Branching reads source_reference as a scenario file even for synthetic
-        # cases. Other non-replay sources may use opaque provenance identifiers.
-        if (case.get('source') == 'recorded_trace'
-                or baseline['execution'].get('snapshot_branching') is not None):
+        if case.get('source') == 'recorded_trace':
             case['source_reference'] = _file(case['source_reference'], workload_root)
     return baseline, workload
 
 
-def load_configuration(baseline_path: Path, workload_path: Path) -> ExperimentSpec:
+def load_configuration(baseline_path: Path, workload_path: Path, *,
+                       llc_policy: str | None = None) -> ExperimentSpec:
     baseline, workload = resolved_documents(baseline_path, workload_path)
-    return compile_configuration(BaselineConfig.model_validate(baseline),
+    return compile_configuration(BaselineConfig.model_validate(baseline).select_llc(llc_policy),
                                  WorkloadConfig.model_validate(workload))
 
 
 def compile_configuration(baseline: BaselineConfig, workload: WorkloadConfig) -> ExperimentSpec:
-    raw = baseline.model_dump(mode='json')
+    raw = baseline.model_dump(mode='json', exclude={'llc_presets'})
     raw.pop('kind')
     name = raw.pop('name')
     raw.update(schema_version=4, experiment_id=f'{name}-{workload.name}',

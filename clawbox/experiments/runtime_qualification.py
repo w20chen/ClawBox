@@ -250,41 +250,6 @@ def _qualification_compute_placement(resources) -> tuple[int, str]:
     return local_node, cpus
 
 
-def _spillover_affinity_probe(spec, domain, index, lifecycle):
-    """Real vCPU affinity roundtrip; eligibility thresholds are unit-tested separately."""
-    from .llc_spillover import SameSocketSpillover
-    from .priority import physical_cluster_groups
-    settings = spec.execution.tool_call_cpu_spillover
-    if settings is None:
-        return None
-    pools = SameSocketSpillover(
-        {n.numa_node: n.cpus for n in spec.resources.compute_nodes}, settings.model_dump(),
-        lambda cpus, vcpus: physical_cluster_groups(cpus, min_physical_cores=vcpus,
-            include_smt=spec.execution.tool_call_cpu_include_smt))
-    home_cpus, home_node = domain.placements[index]
-    peers = pools.groups(home_node, spec.sandbox.vcpu)
-    if not peers:
-        raise RuntimeError('B spillover qualification needs a same-socket peer for the probe node')
-    selected = min(peers)
-    leaf = domain.leaves[index, 'tool']
-    memory_before = (leaf/'cpuset.mems.effective').read_text().strip()
-    try:
-        remote = domain._apply_thread_affinity(index, 'tool', selected)
-        check = lifecycle.sandbox.commands.run('true', timeout=30)
-        if check.exit_code:
-            raise RuntimeError('B spillover guest liveness failed on peer CPUs')
-        memory_remote = (leaf/'cpuset.mems.effective').read_text().strip()
-    finally:
-        restored = domain._apply_thread_affinity(index, 'tool', home_cpus)
-    memory_restored = (leaf/'cpuset.mems.effective').read_text().strip()
-    if not memory_before == memory_remote == memory_restored:
-        raise RuntimeError('B spillover affinity probe changed memory-node policy')
-    return {'home_numa': home_node, 'execution_numa': peers[selected],
-            'peer_threads': remote, 'restored_threads': restored,
-            'memory_nodes_before_remote_after': [memory_before, memory_remote, memory_restored],
-            'passed': True, 'scope': 'real_vm_affinity_and_liveness_not_load_threshold_activation'}
-
-
 def runtime_roundtrip_test(spec, *, artifact_root: Path) -> dict:
     """Verify both VM roles, priorities and configured snapshot restores."""
     if spec.schema_version == 4:
@@ -312,7 +277,6 @@ def runtime_roundtrip_test(spec, *, artifact_root: Path) -> dict:
     lifecycles = []
     placements = []
     observations = []
-    spillover_observations = []
     primary = None
     cleanup = []
     snapshots = any(p.reclamation is ReclamationPolicy.SNAPSHOT_PAUSE for p in spec.policies)
@@ -344,18 +308,13 @@ def runtime_roundtrip_test(spec, *, artifact_root: Path) -> dict:
                     prepare_cgroup=lambda index=index,role=role: domain.prepare(index,role),
                     warm_snapshot_root=spec.resources.warm_snapshot_root,
                     cold_snapshot_root=cold_root,
-                    snapshot_mechanism=spec.resources.snapshot_mechanism,
                     managed_snapshot_store=store, snapshot_home_node=local_node,
-                    lazy_restore=spec.resources.lazy_restore,
                     snapshot_storage=spec.resources.snapshot_storage, snapshot_pool=pool,
                     default_snapshot_tier=spec.resources.default_snapshot_tier,
                     snapshot_reservation_bytes=(vm.memory_mib+256)*MIB,
                     **peer_options)
                 lifecycles.append(lifecycle)
                 lifecycle.start()
-                if role == 'tool' and spec.execution.tool_call_cpu_spillover is not None:
-                    spillover_observations.append(dict(phase='created',
-                        **_spillover_affinity_probe(spec, domain, index, lifecycle)))
                 from .base_cache import verify_created_mapping
                 cache_mapping = verify_created_mapping(spec.resources, lifecycle.sandbox_id, vm.template)
                 leaf=domain.leaves[index,role]
@@ -367,9 +326,6 @@ def runtime_roundtrip_test(spec, *, artifact_root: Path) -> dict:
                     lifecycle.sandbox.files.write('/tmp/clawbox-priority-marker',probe_id)
                     lifecycle.checkpoint_and_evict()
                     lifecycle.restore()
-                    if role == 'tool' and spec.execution.tool_call_cpu_spillover is not None:
-                        spillover_observations.append(dict(phase='restored',
-                            **_spillover_affinity_probe(spec, domain, index, lifecycle)))
                     observations.append({'phase': 'restored', 'role': role,
                         'base_template_cache': verify_created_mapping(
                             spec.resources, lifecycle.sandbox_id, vm.template)})
@@ -397,9 +353,6 @@ def runtime_roundtrip_test(spec, *, artifact_root: Path) -> dict:
     result={'required':True,'passed':primary is None and not cleanup,
             'neutral_placement_verified': primary is None and len(placements) >= 4,
             'placements':placements,'host_memory_observations':observations,
-            'spillover_affinity_observations': spillover_observations,
-            'spillover_affinity_verified': bool(spillover_observations) and primary is None
-                and len(spillover_observations) == (4 if snapshots else 2),
             'restore_verified':snapshots and primary is None,
             'snapshot_mechanism':spec.resources.snapshot_mechanism,
             'guest_free_releases_host_memory':'not_established_by_this_probe',

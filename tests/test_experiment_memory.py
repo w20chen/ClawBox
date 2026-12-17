@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from clawbox.experiments.worker import CgroupCpuSampler
+from clawbox.experiments.measurements import CgroupCpuSampler
 
 from clawbox.experiments.memory import (
     numa_allocation_counter_deltas,
@@ -31,7 +31,7 @@ def test_cgroup_cpu_sampler_reports_actual_cores_and_throttling(
         encoding="ascii",
     )
     clock = iter((10.0, 11.0, 12.0))
-    monkeypatch.setattr("clawbox.experiments.worker.time.monotonic", lambda: next(clock))
+    monkeypatch.setattr("clawbox.experiments.measurements.time.monotonic", lambda: next(clock))
     sampler = CgroupCpuSampler(tmp_path)
     stat.write_text(
         "usage_usec 5000000\nuser_usec 3500000\nsystem_usec 1500000\n"

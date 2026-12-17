@@ -4,7 +4,7 @@ import hashlib
 import json
 
 from clawbox.experiments.clawtune_trace import ClawTuneTraceWriter
-from clawbox.replay.lifecycle import CommandResult
+from clawbox.common.execution import CommandResult
 from clawbox.tuning.dataset import build_joined_dataset
 
 

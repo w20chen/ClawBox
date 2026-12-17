@@ -3,7 +3,7 @@ from pathlib import Path
 
 
 # Git tree of the bundled package (git rev-parse HEAD:serving_sim).
-SERVING_SIM_REVISION = '1d67c50c346d38f632033e6f06aa081218505d5c'
+SERVING_SIM_REVISION = 'e38039ea618727b65e180aaf2fc05aa357b6f420'
 SERVING_SIM_UPSTREAM_REVISION = 'ab16142d9835052d5966f3c19679ce6d22789004'
 
 
@@ -24,6 +24,7 @@ def verify_simulator_source() -> str:
         root / 'serving_sim/native/Cargo.toml',
         root / 'serving_sim/routers/dynamo_shim_d66/Cargo.toml',
         root / 'serving_sim/routers/dynamo_thunderagent.yaml',
+        root / 'serving_sim/policies/return_cache.py',
         bundled_continuum_profile(),
     )
     missing = [str(path) for path in required if not path.is_file()]

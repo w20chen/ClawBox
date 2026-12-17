@@ -12,7 +12,8 @@ from clawbox.experiments.configuration import (
 from clawbox.experiments.design import design_overview
 from clawbox.experiments.qualification import qualification_spec
 from clawbox.experiments.spec import InferenceSpec, expand_matrix, load_experiment, resolve_case_sandbox
-from clawbox.experiments.worker import ExperimentWorker, session_worker_count
+from clawbox.experiments.arrivals import session_worker_count
+from clawbox.experiments.worker import ExperimentWorker
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -95,7 +96,7 @@ def test_guest_collector_delay_requires_nonnegative_integer(delay):
 @pytest.mark.parametrize('count,grouped,window', [(4, False, 60.), (1, False, None), (4, True, None)])
 def test_api_poisson_needs_no_duration_for_explicit_window_or_single_group(count, grouped, window):
     from clawbox.experiments.inputs import validate_launch_inputs
-    from clawbox.experiments.worker import session_offer_offsets
+    from clawbox.experiments.arrivals import session_offer_offsets
     b, w = documents()
     b['inference'] = dict(backend='api', configuration=dict(model='test', base_url='https://example.invalid/v1'))
     w['tasks'].update(source='synthetic', input='inline-cases',
@@ -278,10 +279,11 @@ def test_describe_reports_actual_cluster_cpu_layout_and_ownership():
     assert report['configuration_ownership']['output_root'] == 'CLI --output-root > CLAWBOX_OUTPUT_ROOT > results'
 
 
-def test_host_readiness_rejects_mismatched_sharing_evidence_before_probes(monkeypatch):
+@pytest.mark.parametrize('affinity', [False, True])
+def test_host_readiness_rejects_mismatched_sharing_evidence_before_probes(monkeypatch, affinity):
     from clawbox.experiments import qualification
     b, w = documents()
-    b['mechanisms']['placement']['template_affinity'] = True
+    b['mechanisms']['placement']['template_affinity'] = affinity
     b['mechanisms']['placement']['policy'] = 'load_aware'
     b['environment']['resources'].update(local_memory_cgroup='/sys/fs/cgroup/clawbox', pool_memory_budget_mib=12288,
         local_numa_node=None,
@@ -299,3 +301,34 @@ def test_host_readiness_rejects_mismatched_sharing_evidence_before_probes(monkey
                         lambda _: pytest.fail('must reject bad evidence before further host operations'))
     with pytest.raises(ValueError, match='prove-template-sharing.*--resume-result'):
         qualification.require_host_ready(spec, launch_checks=False)
+
+
+@pytest.mark.parametrize('proof', [None, '/proof.json'])
+def test_load_only_placement_preserves_explicit_proof_through_freeze(tmp_path, proof):
+    b, w = documents()
+    b['evidence']['template_base_sharing_artifact'] = proof
+    spec = compile_pair(b, w)
+    path = tmp_path / 'resolved.yaml'
+    path.write_text(dump_experiment(spec), encoding='utf-8')
+    loaded = load_experiment(path)
+    arm, = expand_matrix(loaded)
+    assert not arm.policy.template_aware_placement
+    expected = 'required' if proof else 'disabled'
+    assert arm.resources.template_base_sharing == expected
+    assert qualification_spec(loaded).resources.template_base_sharing == expected
+    row, = design_overview(loaded)['arms']
+    assert ('physical template-base sharing qualification' in row['requirements']) == bool(proof)
+
+
+def test_validate_inputs_rejects_missing_proof_without_affinity(tmp_path, capsys):
+    from clawbox import cli
+    b, w = documents()
+    b['evidence']['template_base_sharing_artifact'] = 'missing-proof.json'
+    baseline, workload = tmp_path / 'baseline.yaml', tmp_path / 'workload.yaml'
+    baseline.write_text(yaml.safe_dump(b), encoding='utf-8')
+    workload.write_text(yaml.safe_dump(w), encoding='utf-8')
+    args = ['experiment', 'validate', '--baseline', str(baseline), '--workload', str(workload)]
+    assert cli.main(args + ['--inputs']) == 1
+    error = capsys.readouterr().err
+    assert str(tmp_path / 'missing-proof.json') in error
+    assert 'prove-template-sharing' in error

@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "selection_date": "2026-12-17",
   "status": "four_retained_policies_others_deprecated",
   "recommended_control": "c0",
@@ -11,7 +11,6 @@
   "archived_previous_preset": "../archive/mpam-p1-20261216/manifest.json",
   "policies": {
     "c0": {
-      "baseline": "baseline-c0.yaml",
       "role": "default_control",
       "selected_policy_source_run": "full1280-mpam-c0sched39-w1800-20261216-40",
       "source_input": "../history/selected-inputs/c0sched39.yaml",
@@ -38,17 +37,16 @@
         "session_compute_nodes": [],
         "session_cpu_slots": [],
         "policy": "load_aware",
-        "template_affinity": true
+        "template_affinity": false
       },
-      "baseline_sha256": "e7d1cd1db4eb4a485f4366bb8078608d22d0d53b0f704a3a4d9f61974c4324d9",
       "normalization": [
-        "display name"
+        "display name",
+        "template affinity disabled across all four policies"
       ],
       "new_catalog_real_vm_qualification": "not_run; required before a new performance experiment",
       "performance_claim": "control"
     },
     "c2": {
-      "baseline": "baseline-c2.yaml",
       "role": "retained_reference",
       "selected_policy_source_run": "full1280-mpam-c2-w1800-20261215-26",
       "source_input": "../history/selected-inputs/c2.yaml",
@@ -75,18 +73,17 @@
         "session_compute_nodes": [],
         "session_cpu_slots": [],
         "policy": "load_aware",
-        "template_affinity": true
+        "template_affinity": false
       },
-      "baseline_sha256": "9ea0581115ee801fa0f2fbf5823437bd7d9095ba234b6f3568af5d0bcfb5e780",
       "normalization": [
         "display name",
-        "host vCPU scheduler observation enabled to match C0/MPAM"
+        "host vCPU scheduler observation enabled to match C0/MPAM",
+        "template affinity disabled across all four policies"
       ],
       "new_catalog_real_vm_qualification": "not_run; required before a new performance experiment",
       "performance_claim": "no_verified_joint_throughput_and_latency_gain"
     },
     "b": {
-      "baseline": "baseline-b.yaml",
       "role": "retained_reference",
       "selected_policy_source_run": "full1280-mpam-b-smt-w1800-20261215-24",
       "source_input": "../history/selected-inputs/b-smt.yaml",
@@ -113,21 +110,20 @@
         "session_compute_nodes": [],
         "session_cpu_slots": [],
         "policy": "load_aware",
-        "template_affinity": true
+        "template_affinity": false
       },
-      "baseline_sha256": "15ac7b904b67131806198a883d569711370fa3d28c2fe8feaa02da7ed4253e14",
       "normalization": [
         "display name",
-        "host vCPU scheduler observation enabled to match C0/MPAM"
+        "host vCPU scheduler observation enabled to match C0/MPAM",
+        "template affinity disabled across all four policies"
       ],
       "new_catalog_real_vm_qualification": "not_run; required before a new performance experiment",
       "performance_claim": "no_verified_joint_throughput_and_latency_gain"
     },
     "mpam": {
-      "baseline": "baseline-mpam.yaml",
       "role": "retained_research_candidate",
-      "strategy": "feedback-v1",
-      "predecessor_archive": "../archive/class-duration-v1-20261217/manifest.json",
+      "strategy": "clawtune-predictive-v1",
+      "predecessor_archive": "../archive/feedback-v1-20261217/manifest.json",
       "policy_parameters": {
         "placement_cpu_overcommit": 1024.0,
         "template_balance_slack": 0.1,
@@ -150,45 +146,30 @@
         "session_compute_nodes": [],
         "session_cpu_slots": [],
         "policy": "load_aware",
-        "template_affinity": true,
+        "template_affinity": false,
         "mpam_class_policy": {
-          "layout": "feedback_shared",
-          "feedback": {
-            "enabled": true,
-            "candidate_ways": [
-              8,
-              4,
-              2
-            ],
+          "layout": "predictive_shared",
+          "duration_source": "lattice",
+          "predictive": {
+            "ways": 16,
+            "min_samples": 2,
             "min_active_vms": 4,
-            "cohort_vms": 4,
-            "min_age_seconds": 5,
-            "sample_seconds": 1,
-            "window_seconds": 4,
-            "settle_seconds": 1,
-            "hold_seconds": 30,
-            "cooldown_seconds": 15,
-            "min_gain": 0.02,
-            "max_donor_loss": 0.05,
-            "max_baseline_drift": 0.2,
-            "min_counter_running": 0.95,
-            "confirmations": 2,
-            "donor_vms": 2,
-            "min_window_seconds": 1,
-            "random_seed": 20261216,
-            "min_peer_miss_reduction": 0.01
+            "max_restricted_vms": 1,
+            "confirm_seconds": 1,
+            "min_overlap_seconds": 5,
+            "min_misses_per_cpu_second": 4000000,
+            "min_miss_ratio_gap": 0.1
           }
         }
       },
-      "baseline_sha256": "70ee4aa8054119e96f3450e9dee85939a20685b8d5bf1de675964373fbb0fbae",
       "new_catalog_real_vm_qualification": "not_run; required before a new performance experiment",
-      "performance_claim": "no_established_stable_gain; 18 decisions, zero accepted holds in diagnostic screen",
-      "evidence": "../../../../.artifacts/mpam-feedback-20261216/RESULTS.md"
+      "performance_claim": "unmeasured; real VM qualification required"
     }
   },
   "shared_inputs_sha256": {
     "workload.yaml": "2c9597a75a2e3719d44f27bc87bc3e51398658756c7134770b2359d360b67e49",
-    "host.yaml": "0d69e9fca7ccaa5f7fce5eee9b7d7972da4e88e4a191af1702c1de139c3e8ab3"
+    "host.yaml": "0d69e9fca7ccaa5f7fce5eee9b7d7972da4e88e4a191af1702c1de139c3e8ab3",
+    "baseline.yaml": "04712d9fab48f8b269dc6ffb9e9b1ae9fda6a3f3259858c914a7a890cd6d4941"
   },
   "comparison_contract": {
     "offered_sessions": 1280,
@@ -200,32 +181,59 @@
     "kernel": "6.6.0-145.1.28.165.oe2403sp1.aarch64",
     "unified_nonplacement_settings_source": "full1280-mpam-c0sched39-w1800-20261216-40",
     "all_sessions_finished": false,
-    "timing_note": "Fixed inference configuration, not fixed realized LLM latency. Original arrivals retained."
+    "timing_note": "Fixed inference configuration, not fixed realized LLM latency. Original arrivals retained.",
+    "template_affinity": false,
+    "template_base_sharing": "required"
   },
   "catalog_source": {
-    "base_git_revision": "46239dc148e4f36043d9c4b4d2b2e71ac78a67d1",
+    "base_git_revision": "ab8c654ca53fc5651120e32aeda46adde7a0e139",
     "includes_working_tree_changes": true,
-    "note": "Current catalog assembly hashes; not historical performance source or a qualification receipt.",
+    "note": "Current catalog source hashes use LF line endings. Historical results and real VM qualification have separate records.",
     "sha256": {
-      "clawbox/experiments/configuration.py": "f209d967c2bed443bee267a16f1b7b8edf904ac21058a40533a8734853ca290c",
-      "clawbox/experiments/design.py": "3e635d7112ab45c6869141fc1dcd28c7cfd3b869433abe876564ff4926c2838b",
-      "clawbox/experiments/spec.py": "4e9660afaa70e32b28fabd16d897f4b81e7cf2af0cac441e8ec764aa284a315a",
-      "clawbox/experiments/priority.py": "0b730205473babeaa87ec8c6fa799c1a3f14c9cfa2c4c3aa0f9ebed3f9a276e1",
-      "clawbox/experiments/llc_c2.py": "10b4d675c4a336d7e64813424d8d664d915af0c9825ee1500cf6884911a9b339",
-      "clawbox/experiments/mpam.py": "810c4c312730c4c12af2b9da73b923d90a4000d0a7eef70fd6d30c724b3fda55",
-      "clawbox/experiments/worker.py": "7faf8351e40def71724fe18c15d273bbd830da5862acc944a0bf676352b61216",
+      "clawbox/experiments/configuration.py": "f3e8ef7ffa7ea79f6fd2d4d6f76d2e0c760b275acf55254c976da71564e4a58d",
+      "clawbox/experiments/design.py": "df76735a24d0ee71e27f4aa2e0dba08b167a98bbee2edc8c0c5a49ac5d1e58da",
+      "clawbox/experiments/spec.py": "6d7d577a5cbc53b1b1f7033d056f427d4d171d717b0a04156ab1f5b0b7ab4f15",
+      "clawbox/experiments/priority.py": "86eb03fe5d97c0a4e6806d02d1f35d8b54de3b9509767860a255796f7aea5c3b",
+      "clawbox/experiments/llc_c2.py": "11f26db3ad31bf2245b828f8c442d698f3717940424d38e6b5f55d2a65c49a54",
+      "clawbox/experiments/mpam.py": "4a9e50254eaf99cf167b0dba3889796fec959ceb5064121bfe088ed2530c3978",
+      "clawbox/experiments/worker.py": "8b189c33aa5ac56d3230c95e64e2cb4963f1f1ee3aa12100938a98b18d800f42",
       "clawbox/experiments/host_scheduler.py": "38b5b93cd58aedd8988cd45296ce4fd5f83825ae114455c52c8128b56f17a8cc",
-      "clawbox/experiments/qualification.py": "38689c93d8353f67f770eebeddd719178ce0c2a1377b72fe1acdac77e1e9fee9",
-      "clawbox/experiments/runtime_qualification.py": "dc6d9a1303373c423dea60b80d38f87e73cf946472027aed3c9418917fd37ea6",
-      "clawbox/experiments/prediction.py": "01723e823079124eb6e486a2bca2b0dec6b8bcca8ace0fb347e661c0ec5020f0",
-      "clawbox/experiments/inputs.py": "f7a6c2ae9b53581cc81395e35a3eee4fc500ae7c2355273de091ef8270687445",
+      "clawbox/experiments/qualification.py": "e8c3a3e0b6162e3ffbfd483d9845b035f9cba53655678e5ed57b9be7d41dcd3f",
+      "clawbox/experiments/runtime_qualification.py": "f6045ce768739ebac3f88c5b3d9ba9fb7f395ea33bb1468a8be371cc68a50a36",
+      "clawbox/experiments/prediction.py": "776ecffe0f4f86eb0e022278079a10cfae47de21af9c616115226bffee019d22",
+      "clawbox/experiments/inputs.py": "bb1bebbd2beb0924dcc8f7b129789ae644514dfe61aa0844e6c5e88157113d56",
       "clawbox/experiments/serving_sim_inputs.py": "193331e19a8b981906c23c950d5b92e41f7e65e1276c2d2c01aa7e49952c19eb",
-      "clawbox/experiments/mpam_feedback.py": "24b4b9ebf137640fe7c4ceba62586ea821c65e527aa0f3d60a7f257a065f27b4"
+      "clawbox/experiments/host_kb.py": "34ca5a8a3d99a2f439fb9f3bf04f334128774f55d5d0fd134a809e89c6a7c87a",
+      "clawbox/experiments/mpam_predictive.py": "451058e0be072059a6138d2a3d431a4d7d89513b544b3ad6d07d483d3bdc9e1e",
+      "clawbox/experiments/numa_placement.py": "f2a8304851828058b9d9aa5fd364ffe12a4a8c37dc8b3c770c5c9e99685bcc6a",
+      "clawbox/cli.py": "6bb77fa2dca25b14cabbc0e976d1170f3d7d771a8b16d90d48bb0e682f469625",
+      "clawbox/cube/snapshot_lineage.py": "b437f116c115574d522d376c5297cb6608372936d40b833a892750b4be27017e",
+      "clawbox/cube/managed_snapshot.py": "bee7a7b166331c761fc9c05c7990d9a3d1a19f96e6aa9d3b375e6aa67b8be4be",
+      "clawbox/cube/lifecycle.py": "2a1eec6ae9780d01eb223cc52a037227e67b97d5f87ecf58a24bba2f2a90a3ee",
+      "clawbox/experiments/policy.py": "e6c9ee627125dbe0773ffa7d3c8fdd7dd5a7485e1ac39280a52a16e4c3b7d009",
+      "clawbox/experiments/measurements.py": "a363b464a69a885cabf00f4748e742cfedb07564b60f622a19dbb2972f3dffbc",
+      "clawbox/experiments/watermark.py": "423231650b418daf75e2d848565fe93b81cc3d7d79ebc77897ef89ffc230ccc3",
+      "clawbox/experiments/arrivals.py": "27a558ab4577ab7daf1635abd6fe239542fc88e64ac008b2dbd8d57696406850",
+      "clawbox/cube/client.py": "f16c5ca7d2759ab135f2da5c7f8919cf23c3fd4c4598cbfc9acb91d5795c0cb0",
+      "clawbox/cube/snapshot.py": "623e055dc0f0936ac8af73d3f5b25a93aa45b8f5565fd253080de8ed51f57e4f",
+      "clawbox/cube/peer_replica.py": "dca207fe30f818d1e8b1fcc63b809fadc4271ac2fc073d2acf4d7aec4173cb8e",
+      "clawbox/common/execution.py": "498f71756d056e451a7f2c39a67a6caaf359b2eb1c06b57560eecf7c108252a2",
+      "clawbox/experiments/scheduler_signals.py": "e4813d0e852a5cce51c071323a8e285ea07ca4622d1c2589aa3ba03182319b9a",
+      "clawbox/experiments/peer_resume.py": "81950c3b1ede7be4f197599c4b2f1d3f9d11186c4a4f91bbba65aa465713ff89",
+      "clawbox/experiments/tool_completion.py": "535f70e87898c1235d08bc7b8c9be36a91aa2dd409e58acbefbc9ed22c0d4bf2",
+      "clawbox/experiments/session_binding.py": "d5695d64d87646b9b405d0aa52ba625f0b658ba0604333129d86c372897fc10e",
+      "clawbox/experiments/model_wait.py": "1633e967efbbebcc3131c94b328be97524421278b7afd7b3f408b345240a88ad",
+      "clawbox/experiments/tool_admission.py": "b064f4a9714ce77f22245cd5b5c446a0ed0b1960853ad32290e11a6b6e5c454f"
     }
   },
   "default_policy": "c0",
-  "default_baseline": "baseline-c0.yaml",
+  "default_baseline": "baseline.yaml",
   "deprecated_variants": [
+    {
+      "strategy": "feedback-v1",
+      "status": "deprecated",
+      "reference": "../candidates/feedback-v1/README.md"
+    },
     {
       "strategy": "b-locality-v1",
       "status": "deprecated",

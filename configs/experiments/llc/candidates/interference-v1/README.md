@@ -1,12 +1,10 @@
 > **DEPRECATED (2026-12-17):** historical reproduction only. Use C0 by default
-> or the retained MPAM feedback-v1. This notice supersedes earlier selection labels.
+> or the retained MPAM clawtune-predictive-v1. This notice supersedes earlier selection labels.
 > See [deprecation record](../../DEPRECATED.md).
 
 # Historical MPAM interference candidate
 
-Superseded on 2026-12-17 by [feedback-v1](../feedback-v1/README.md) as the current
-provisional selection; see the [selection record](../../MPAM_SELECTION.md).
-This design and its results remain historical references.
+See the [current selection](../../MPAM_SELECTION.md).
 
 Earlier disposition (2026-12-16): retain this interference-containment
 design as an opt-in research candidate and stop experimentation. Do not promote

@@ -13,7 +13,6 @@ from clawbox.experiments.page_access import (
     _PageIdleSegment,
     discover_virtual_ranges,
 )
-from clawbox.experiments.spec import SnapshotPageProfileSpec
 
 
 def _fixture(tmp_path: Path):
@@ -53,7 +52,7 @@ def test_discovers_gpa_ranges_and_storage_tier(tmp_path):
     ranges, pids = discover_virtual_ranges(
         cgroup=cgroup,
         snapshot=snapshot,
-        proc_root=proc,
+        proc_root=proc, config_path=tmp_path / "store.json",
         warm_root=tmp_path / "warm",
         cold_root=tmp_path / "cold",
     )
@@ -70,7 +69,7 @@ def test_discovers_gpa_ranges_and_storage_tier(tmp_path):
 def test_counts_accessed_sampling_windows_without_per_page_event_log(tmp_path):
     page, pid, hva, proc, cgroup, snapshot = _fixture(tmp_path)
     ranges, pids = discover_virtual_ranges(
-        cgroup=cgroup, snapshot=snapshot, proc_root=proc,
+        cgroup=cgroup, snapshot=snapshot, proc_root=proc, config_path=tmp_path / "store.json",
         warm_root=tmp_path / "warm",
     )
 
@@ -107,15 +106,3 @@ def test_counts_accessed_sampling_windows_without_per_page_event_log(tmp_path):
     samples = (output / "samples.bin").read_bytes()
     assert samples.startswith(SAMPLE_MAGIC)
     assert len(samples) == len(SAMPLE_MAGIC) + SAMPLE_HEADER.size
-
-
-def test_forced_profile_requires_an_explicit_tier_schedule():
-    try:
-        SnapshotPageProfileSpec(
-            case_ids=("case-1",), force_model_wait_checkpoints=True,
-        )
-    except ValueError as exc:
-        assert "checkpoint_tiers" in str(exc)
-    else:
-        raise AssertionError("missing checkpoint tier schedule was accepted")
-

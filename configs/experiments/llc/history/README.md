@@ -1,4 +1,4 @@
-> 当前状态（2026-12-17）：保留 C0（默认）、原始 C2、原始 B 和 MPAM feedback-v1。
+> 当前状态（2026-12-17）：保留 C0（默认）、原始 C2、原始 B 和 MPAM clawtune-predictive-v1。
 > 其余 LLC/MPAM 变体均为 **deprecated**。以下结果及选择标签描述历史整理时点，
 > 不代表当前选择；原始数据与 JSON 索引不改写。见[当前入口](../kunpeng/README.md)和[弃用记录](../DEPRECATED.md)。
 

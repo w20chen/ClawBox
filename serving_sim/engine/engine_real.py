@@ -160,6 +160,11 @@ class RealEngine:
             self.card.parts.append(part)
             if isinstance(part, NixlPull):
                 self.card.nixl = part
+        self.return_cache = None
+        return_cache = sim.cfg.get("collaboration", {}).get("return_cache")
+        if return_cache:
+            from serving_sim.policies.return_cache import ReturnCache
+            self.return_cache = self.v.sched._continuum.return_cache = ReturnCache(self, return_cache)
         if sim.cfg.get("request_signals"):
             from serving_sim.signals.request_signals import Emitter
             from serving_sim.signals.request_signals import attach
@@ -188,6 +193,12 @@ class RealEngine:
         call.kind = kind
         call.engine = self
         call.engine_arrival = self.t if call.engine_arrival < self.t else call.engine_arrival
+        if self.return_cache is not None and kind == "agg":
+            ready_at = self.return_cache.on_demand(call)
+            if ready_at is not None:
+                # Only the demand control pays the copy delay at the worker entrance.
+                call.engine_arrival = max(call.engine_arrival, ready_at)
+                self.sim.push(call.engine_arrival, 'call', self.wake)
         if kind == "decode":
             self.params[call.uid] = kv_transfer_params
         heapq.heappush(self.inbox, (call.engine_arrival, call.uid, call))

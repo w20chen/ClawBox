@@ -1,0 +1,618 @@
+"""LOCAL memory pressure, shared borrowing and idle VM reclaim."""
+from __future__ import annotations
+
+import time
+from dataclasses import asdict
+from threading import Event, Lock, RLock, Thread
+from typing import Any, Literal, TYPE_CHECKING
+
+from .control_timing import operation
+from .numa_borrow import NumaBorrowUnavailable, NumaRebindIncomplete
+from .policy import PressureReclaimRejected
+from .snapshot_pool import WarmCapacityError
+from .spec import ReclamationPolicy
+
+if TYPE_CHECKING:
+    from clawbox.cube import CubeSandboxLifecycle
+    from .measurements import EventWriter
+    from .memory import NumaCgroupMemorySampler
+    from .numa_borrow import SandboxNumaBorrower
+    from .policy import PolicyCoordinator
+    from .snapshot_pool import WarmSnapshotPool
+    from .spec import ExperimentArm
+    from .spec_types import SnapshotTier
+
+
+class WatermarkController:
+    """Enforce LOW/HIGH LOCAL hysteresis with shared-memory OOM protection."""
+
+    def __init__(self, arm: ExperimentArm, coordinator: PolicyCoordinator,
+                 sampler: NumaCgroupMemorySampler, borrower: SandboxNumaBorrower | None,
+                 events: "EventWriter", *, shared_pool: WarmSnapshotPool | None = None,
+                 node_id: str | None = None) -> None:
+        self.arm = arm
+        self.coordinator = coordinator
+        self.sampler = sampler
+        self.borrower = borrower
+        self.shared_pool = shared_pool if shared_pool is not None else borrower.shared_pool
+        self.node_id = node_id if node_id is not None else (borrower.node_id if borrower else None)
+        self.events = events
+        self.low = arm.resources.local_memory_low_watermark_mib * 1024 * 1024
+        self.high = arm.resources.local_memory_high_watermark_mib * 1024 * 1024
+        self.hard = arm.resources.local_memory_capacity_mib * 1024 * 1024
+        self._lifecycles: dict[str, tuple[CubeSandboxLifecycle, CubeSandboxLifecycle]] = {}
+        self._lock = RLock()
+        self._borrow_lock = Lock()
+        self._stop = Event()
+        self._thread: Thread | None = None
+        self._error: Exception | None = None
+        self.high_crossings = 0
+        self.high_overshoot_byte_seconds = 0.0
+        self.hard_overshoot_byte_seconds = 0.0
+        self.high_overshoot_seconds = 0.0
+        self.hard_overshoot_seconds = 0.0
+        self.peak_local_bytes = 0
+        self.peak_admission_bytes = 0
+        self.peak_shared_live_bytes = 0
+        self.peak_combined_live_bytes = 0
+        self.peak_shared_total_bytes = 0
+        self.borrow_count = 0
+        self.borrow_service_seconds = 0.0
+        self.return_count = 0
+        self.return_release_count = 0
+        self.return_service_seconds = 0.0
+        self.reclaim_rejection_count = 0
+        self.checkpoint_timeout_count = 0
+        self.low_route_fast_path_count = 0
+        self._last_reactive_borrow_local_bytes: int | None = None
+        self.memory_scheduling = getattr(arm.resources, 'memory_scheduling', 'static')
+        self.borrow_cooldown = getattr(arm.resources, 'borrow_cooldown_seconds', 5.)
+        self.return_cooldown = getattr(arm.resources, 'return_cooldown_seconds', 5.)
+        self._last_borrow = float('-inf')
+        self._last_return = float('-inf')
+        self._last_borrow_effect: dict[str, Any] | None = None
+        self._last_borrow_rejection: str | None = None
+
+    def register(self, session_id: str, tool: CubeSandboxLifecycle,
+                 runtime: CubeSandboxLifecycle) -> None:
+        with self._lock:
+            self._lifecycles[session_id] = (tool, runtime)
+
+    def unregister(self, session_id: str) -> None:
+        with self._lock:
+            self._lifecycles.pop(session_id, None)
+
+    def start(self) -> None:
+        self._thread = Thread(target=self._run, name="memory-watermarks", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=30)
+            if self._thread.is_alive():
+                raise RuntimeError("memory watermark controller did not stop")
+        if self._error is not None:
+            raise RuntimeError(f"memory watermark controller failed: {self._error}") from self._error
+
+    @operation('prepare.borrow')
+    def _record_borrow(self, lifecycle: CubeSandboxLifecycle, *, reason: str) -> bool:
+        # Rebinding a populated VM can spend seconds in the kernel.  A borrow
+        # already in flight is pressure relief for this NUMA domain; making
+        # every concurrent tool request queue behind the same mutex only moves
+        # the admission queue into memory preparation and creates a long tail.
+        # Let those callers return to the ordinary admission wait, which
+        # rechecks capacity after the in-flight rebind publishes its relief.
+        if not self._borrow_lock.acquire(blocking=False):
+            self._last_borrow_rejection = 'borrow_in_progress'
+            return False
+        try:
+            self._last_borrow_rejection = None
+            binding = getattr(lifecycle, '_session_binding', None)
+            if binding is not None and binding.restore_domain.borrower is not self.borrower:
+                self._last_borrow_rejection = 'session_changed_domain'
+                return False
+            if self.borrower is None or self.memory_scheduling in {'local_only', 'snapshot_only'}:
+                self._last_borrow_rejection = 'borrowing_disabled'
+                return False
+            if (lifecycle.sandbox_id in set(self.borrower.borrowed())
+                    and self.borrower.allocates_shared(lifecycle.sandbox_id)):
+                return True
+            if self.memory_scheduling == 'joint' and time.monotonic()-self._last_borrow < self.borrow_cooldown:
+                self._last_borrow_rejection = 'borrow_cooldown'
+                return False
+            try:
+                record = lifecycle.borrow_shared()
+                if record is None:
+                    self._last_borrow_rejection = 'lifecycle_not_resident'
+                    return False
+            except WarmCapacityError:
+                self._last_borrow_rejection = 'shared_capacity_unavailable'
+                return False
+            except NumaRebindIncomplete as exc:
+                self._last_borrow_rejection = 'borrow_rebind_incomplete'
+                quarantined = lifecycle.quarantine_incomplete_rebind()
+                self.events.write({
+                    'event': 'shared_memory_borrow_rejected',
+                    'role': lifecycle.role,
+                    'reason': self._last_borrow_rejection,
+                    'sandbox_id': lifecycle.sandbox_id,
+                    'error': str(exc),
+                    'quarantined': quarantined,
+                    'reservation_retained': True,
+                })
+                return False
+            except NumaBorrowUnavailable as exc:
+                self._last_borrow_rejection = 'borrow_rebind_unavailable'
+                self.events.write({
+                    'event': 'shared_memory_borrow_rejected',
+                    'role': lifecycle.role,
+                    'reason': self._last_borrow_rejection,
+                    'sandbox_id': lifecycle.sandbox_id,
+                    'error': str(exc),
+                })
+                return False
+            self.borrow_count += 1
+            self._last_borrow = time.monotonic()
+            self.borrow_service_seconds += record.service_seconds
+            self._last_borrow_effect = asdict(record)
+            self.events.write({
+                "event": "shared_memory_borrowed",
+                "role": lifecycle.role,
+                "reason": reason,
+                **asdict(record),
+            })
+            return True
+        finally:
+            self._borrow_lock.release()
+
+    def _decision(self, action: str, reason: str, *,
+                  context: Literal[
+                      'active_progress', 'idle_reclaim', 'low_watermark_return',
+                  ],
+                  attempted_actions: tuple[str, ...],
+                  effect: dict[str, Any] | None = None):
+        primary_action = {
+            'active_progress': 'borrow',
+            'idle_reclaim': 'reclaim',
+            'low_watermark_return': 'return',
+        }[context]
+        fallback_used = bool(
+            attempted_actions
+            and (
+                attempted_actions[0] != primary_action
+                or len(attempted_actions) > 1
+            )
+        )
+        record = {'event': 'memory_scheduling_decision',
+            'compute_node': self.node_id, 'action': action, 'reason': reason,
+            'policy': self.memory_scheduling,
+            'selection_policy': 'context-first', 'context': context,
+            'primary_action': primary_action,
+            'attempted_actions': list(attempted_actions),
+            'fallback_used': fallback_used,
+            'physical_effect': effect}
+        if not getattr(self.events, 'compact_diagnostics', False):
+            record['pool'] = self.shared_pool.snapshot()
+        self.events.write(record)
+
+    def _reclaim_one(self, *, reason: str,
+                     tier: SnapshotTier | None = None,
+                     exclude: str = "") -> bool:
+        """Keep one timed-out Cube victim from killing the shared controller."""
+        try:
+            if tier is None:
+                return self.coordinator.evict_one_for_watermark(exclude=exclude)
+            return self.coordinator.evict_one_for_watermark(tier=tier, exclude=exclude)
+        except Exception as exc:
+            # Cube reports a server-side request timeout as ApiError(408).
+            # The lifecycle has already reconciled the remote state and keeps
+            # an ambiguous VM UNKNOWN; PolicyCoordinator also excludes the
+            # claimed victim when it releases the claim.  This is therefore a
+            # candidate failure, not a failure of this shared controller.
+            checkpoint_timeout = (
+                type(exc).__name__ == 'ApiError'
+                and getattr(exc, 'status_code', None) == 408
+            )
+            if not checkpoint_timeout and not isinstance(
+                    exc, PressureReclaimRejected):
+                raise
+            self.reclaim_rejection_count += 1
+            if checkpoint_timeout:
+                self.checkpoint_timeout_count += 1
+            self.events.write({
+                'event': 'memory_pressure_reclaim_rejected',
+                'compute_node': self.node_id,
+                'action': 'reclaim',
+                'reason': reason,
+                'rejection_reason': (
+                    'cube_checkpoint_http_timeout' if checkpoint_timeout
+                    else 'pressure_candidate_unavailable'
+                ),
+                'status_code': getattr(exc, 'status_code', None),
+                'error_type': type(exc).__name__,
+                'error': str(exc),
+                'controller_continues': True,
+            })
+            return False
+
+    def _next_borrow_candidate(self) -> CubeSandboxLifecycle | None:
+        if self.borrower is None:
+            return None
+        # Ranking reads every candidate's NUMA cgroup. Under pressure this can
+        # consume seconds only to choose a VM that reserve_borrow must reject.
+        # Include potentially reclaimable snapshot storage in this bound;
+        # reservation reclaims it and rechecks capacity under the pool lock.
+        headroom = self.shared_pool.borrow_headroom_bytes
+        if self.shared_pool.managed_store_reclaim is not None:
+            headroom = self.shared_pool.borrow_reclaim_headroom_bytes
+        if headroom == 0:
+            self._last_borrow_rejection = 'shared_capacity_unavailable'
+            return None
+        borrowed = {sandbox_id for sandbox_id in self.borrower.borrowed()
+                    if self.borrower.allocates_shared(sandbox_id)}
+        with self._lock:
+            candidates = [
+                lifecycle
+                for session in self._lifecycles.values()
+                for lifecycle in session
+                if lifecycle.resident and lifecycle.sandbox_id not in borrowed
+                and 0 < (lifecycle.configured_memory_bytes or 0) <= headroom
+            ]
+        if not candidates:
+            self._last_borrow_rejection = 'no_capacity_eligible_borrow_candidate'
+        ranked = []
+        for candidate in candidates:
+            observation = candidate.observe_borrow_candidate()
+            if observation is not None:  # checkpoint/cleanup may have won the lifecycle lock
+                ranked.append((-observation.local_bytes, candidate.sandbox_id or "", candidate))
+        return min(ranked, key=lambda item: item[:2])[2] if ranked else None
+
+    @operation('prepare.joint_reclaim')
+    def _joint_relieve_pressure(self, *,
+                               preferred_borrow: CubeSandboxLifecycle | None = None,
+                               defer_reclaim: bool = False,
+                               context: Literal['active_progress', 'idle_reclaim'],
+                               exclude: str = "",
+                               reason: str) -> str:
+        """Try each safe action once in the order required by its context."""
+        if context not in {'active_progress', 'idle_reclaim'}:
+            raise ValueError(f"unknown pressure-relief context: {context}")
+        self._last_borrow_rejection = None
+        borrowing_enabled = (self.borrower is not None
+                             and self.memory_scheduling not in {'local_only', 'snapshot_only'})
+        borrow_available = borrowing_enabled and not self._borrow_lock.locked()
+        if borrowing_enabled and not borrow_available:
+            self._last_borrow_rejection = 'borrow_in_progress'
+        # A borrow already in flight is the active request's primary relief.
+        # Do not checkpoint an unrelated idle session while that action is
+        # merely pending. The ordinary admission loop will recheck capacity.
+        if context == 'active_progress' and borrowing_enabled and not borrow_available:
+            self._decision(
+                'wait', self._last_borrow_rejection or reason,
+                context=context, attempted_actions=(),
+            )
+            return 'wait'
+
+        order = (
+            ('borrow', 'reclaim')
+            if context == 'active_progress'
+            else ('reclaim', 'borrow')
+        )
+        attempted: list[str] = []
+        for action in order:
+            if action == 'reclaim':
+                if defer_reclaim:
+                    # Prediction is a routing hint. The normal Tool admission check
+                    # below the routing call accounts for all outstanding claims.
+                    self._decision('defer', 'tool_admission_recheck', context=context,
+                                   attempted_actions=tuple(attempted))
+                    return 'defer'
+                attempted.append(action)
+                if self._reclaim_one(reason=reason, exclude=exclude):
+                    self._decision(
+                        'reclaim', reason, context=context,
+                        attempted_actions=tuple(attempted),
+                    )
+                    return 'reclaim'
+            if action == 'borrow':
+                if not borrow_available:
+                    continue
+                if context == 'active_progress' and preferred_borrow is None:
+                    continue
+                attempted.append(action)
+                borrowed = (
+                    self._record_borrow(preferred_borrow, reason=reason)
+                    if preferred_borrow is not None else self._borrow_one()
+                )
+                if borrowed:
+                    self._decision(
+                        'borrow', reason, context=context,
+                        attempted_actions=tuple(attempted),
+                        effect=self._last_borrow_effect,
+                    )
+                    return 'borrow'
+        self._decision(
+            'wait', self._last_borrow_rejection or reason,
+            context=context, attempted_actions=tuple(attempted),
+        )
+        return 'wait'
+
+    @operation('prepare.route')
+    def route_progress_to_shared(self, lifecycle: CubeSandboxLifecycle,
+                                 predicted_increment_mib: int, *,
+                                 session_id: str) -> bool:
+        """Borrow before an existing Tool's prediction would cross LOCAL HARD."""
+        if self.borrower is None or self.memory_scheduling in {'local_only', 'snapshot_only'}:
+            return False
+        if (lifecycle.sandbox_id in set(self.borrower.borrowed())
+                and self.borrower.allocates_shared(lifecycle.sandbox_id)):
+            return True
+        # The watermark thread samples this domain every configured interval
+        # and ``peak_local_bytes`` never decreases.  While that observed peak
+        # plus every nominal pending claim still fits below LOW, this request
+        # cannot require a HIGH/HARD routing action.  Avoid taking the global
+        # admission condition and rereading NUMA files for every Tool call in
+        # that abundant-capacity interval.  Once the conservative upper bound
+        # reaches LOW, retain the exact locked check below.
+        if self.progress_fits_below_low(predicted_increment_mib):
+            return False
+        if not self.coordinator.local_commitment_exceeds(
+                predicted_increment_mib,
+                self.high if self.memory_scheduling == 'joint' else self.hard):
+            return False
+        if not getattr(lifecycle, 'resident', True):
+            return False
+        if self.memory_scheduling == 'joint':
+            action = self._joint_relieve_pressure(
+                preferred_borrow=lifecycle, context='active_progress',
+                exclude=session_id, reason='predicted_local_high_guard',
+                defer_reclaim=self.arm.policy.defer_tool_reclaim,
+            )
+            return action == 'borrow'
+        # Lack of shared capacity means wait on LOCAL admission, not fabricate
+        # shared headroom or invalidate an otherwise healthy execution.
+        borrowed = self._record_borrow(lifecycle, reason=(
+            'predicted_local_high_guard' if self.memory_scheduling == 'joint'
+            else 'predicted_local_hard_guard'))
+        return borrowed
+
+    @operation('prepare.below_low')
+    def progress_fits_below_low(self, predicted_increment_mib: int) -> bool:
+        """Use sampled peak plus nominal claims for the no-pressure fast path."""
+        demand = getattr(self.coordinator, 'demand', None)
+        capacity_claims = getattr(self.coordinator, '_capacity_claims', None)
+        if demand is not None and not capacity_claims:
+            pending = demand.pending_upper_bound(
+                getattr(self.coordinator, 'demand_scope', None),
+            )
+            predicted = predicted_increment_mib * 1024 * 1024
+            headroom = int(getattr(
+                self.coordinator, 'operation_headroom_bytes', 0,
+            ))
+            if max(self.peak_local_bytes, self.peak_admission_bytes) + pending + predicted + headroom <= self.low:
+                self.low_route_fast_path_count += 1
+                return True
+        return False
+
+    def _borrow_one(self) -> bool:
+        candidate = self._next_borrow_candidate()
+        return bool(candidate is not None and self._record_borrow(candidate, reason=(
+            'local_high_or_blocked_demand' if self.memory_scheduling == 'joint'
+            else 'observed_local_hard_guard')))
+
+    def _return_one(self, local_used_bytes: int) -> bool:
+        """Return one VM only when observed shared pages fit below LOCAL HIGH."""
+        if self.borrower is None or self.memory_scheduling != 'joint':
+            return False
+        now = time.monotonic()
+        if now - max(self._last_borrow, self._last_return) < self.return_cooldown:
+            return False
+        borrowed = set(self.borrower.borrowed())
+        if not borrowed:
+            return False
+        with self._lock:
+            lifecycles = {
+                lifecycle.sandbox_id: (session_id, lifecycle)
+                for session_id, session in self._lifecycles.items()
+                for lifecycle in session
+                if lifecycle.resident and lifecycle.sandbox_id in borrowed
+            }
+        candidates = []
+        for sandbox_id, (session_id, lifecycle) in lifecycles.items():
+            # Observe through the lifecycle lock.  A session can finish and
+            # remove its cgroup after the registry snapshot above; in that
+            # case it is no longer a return candidate, not a controller-wide
+            # failure.
+            observation = lifecycle.observe_borrow_candidate()
+            if observation is None:
+                continue
+            # A residual shared page keeps the capacity reservation alive, but
+            # a VM already rebound to LOCAL is not another return candidate.
+            if observation.effective_mems != str(self.borrower.shared_node):
+                continue
+            if local_used_bytes + observation.shared_bytes <= self.high:
+                candidates.append((observation.shared_bytes, sandbox_id,
+                                   session_id, lifecycle, observation))
+        if not candidates:
+            return False
+        record = None
+        before = None
+        lifecycle = None
+        for _shared, _sandbox_id, session_id, candidate, observation in sorted(candidates):
+            binding = getattr(candidate, '_session_binding', None)
+            if binding is not None and binding.restore_domain.borrower is not self.borrower:
+                continue
+            coordinate_tool = candidate.role == "tool"
+            if coordinate_tool and not self.coordinator.claim_memory_return(session_id):
+                continue
+            try:
+                try:
+                    record = candidate.return_local_memory()
+                except NumaRebindIncomplete as exc:
+                    quarantined = candidate.quarantine_incomplete_rebind()
+                    self.events.write({
+                        'event': 'shared_memory_return_rejected',
+                        'role': candidate.role,
+                        'reason': 'return_rebind_incomplete',
+                        'sandbox_id': candidate.sandbox_id,
+                        'error': str(exc),
+                        'quarantined': quarantined,
+                        'reservation_retained': True,
+                    })
+                    record = None
+            finally:
+                if coordinate_tool:
+                    self.coordinator.release_memory_return(session_id)
+            if record is not None:
+                lifecycle = candidate
+                before = observation
+                break
+        if record is None or lifecycle is None or before is None:
+            return False
+        self.return_count += 1
+        self.return_release_count += int(record.reservation_released)
+        self.return_service_seconds += record.service_seconds
+        self._last_return = time.monotonic()
+        effect = asdict(record)
+        effect['eligibility_observation'] = asdict(before)
+        self.events.write({
+            'event': 'shared_memory_returned', 'role': lifecycle.role,
+            'reason': 'local_low_hysteresis', **asdict(record),
+        })
+        self._decision(
+            'return', 'local_low_hysteresis', context='low_watermark_return',
+            attempted_actions=('return',), effect=effect,
+        )
+        return True
+
+    def _run(self) -> None:
+        previous = time.monotonic()
+        above_high = False
+        try:
+            while not self._stop.wait(self.sampler.interval_s):
+                now = time.monotonic()
+                elapsed = max(0.0, now - previous)
+                previous = now
+                above_high = self._sample_once(elapsed, above_high)
+        except Exception as exc:
+            self._error = exc
+            try:
+                self.events.write({
+                    'event': 'memory_watermark_controller_failed',
+                    'compute_node': self.node_id,
+                    'error_type': type(exc).__name__,
+                    'error': str(exc),
+                })
+            except Exception:
+                pass
+
+    def _sample_once(self, elapsed: float, above_high: bool) -> bool:
+        """Apply one deterministic watermark decision; split out for audit tests."""
+        local, shared, combined = self.sampler.tier_usage()
+        charged_local = local
+        local, local_free = self.sampler.pressure_usage(charged_local)
+        accounted_excess = self.shared_pool.observe_shared_live(shared)
+        if accounted_excess:
+            try:
+                spilled = self.shared_pool.spill_observed_excess()
+            except WarmCapacityError as exc:
+                self.events.write({
+                    "event": "warm_resident_headroom_blocked",
+                    "compute_node": self.node_id,
+                    "accounted_excess_bytes": accounted_excess,
+                    "shared_live_used_bytes": shared,
+                    "error": str(exc),
+                })
+            else:
+                self.events.write({
+                    "event": "warm_resident_headroom_restored",
+                    "compute_node": self.node_id,
+                    "accounted_excess_bytes": accounted_excess,
+                    "shared_live_used_bytes": shared,
+                    "spilled_generations": len(spilled),
+                    "spilled_allocated_bytes": sum(
+                        item.allocated_bytes for item in spilled
+                    ),
+                })
+        pool = self.shared_pool.snapshot()
+        snapshot_claim = (int(pool["reserved_bytes"]) + int(pool["committed_bytes"])
+                          + int(pool["managed_snapshot_bytes"]))
+        # Current shared residency already includes its pre-run cache. Only
+        # pre-existing WARM files lie outside this sample and the run ledger.
+        # Try the existing asynchronous spill path before treating a measured
+        # overage as irrecoverable.
+        external_warm = int(pool["external_warm_bytes"])
+        shared_total = shared + snapshot_claim + external_warm
+        if pool.get('shared_accounting_basis') == 'whole_numa_physical':
+            shared_total = int(pool['physical_shared_used_bytes'])
+        self.peak_local_bytes = max(self.peak_local_bytes, charged_local)
+        self.peak_admission_bytes = max(self.peak_admission_bytes, local)
+        self.peak_shared_live_bytes = max(self.peak_shared_live_bytes, shared)
+        self.peak_combined_live_bytes = max(self.peak_combined_live_bytes, combined)
+        self.peak_shared_total_bytes = max(self.peak_shared_total_bytes, shared_total)
+        shared_limit = int(pool.get('physical_shared_limit_bytes', pool['capacity_bytes']))
+        if shared_total > shared_limit:
+            raise RuntimeError(
+                "shared NUMA physical capacity exceeded after spill: "
+                f"live={shared} snapshot_claim={snapshot_claim} "
+                f"external_warm={external_warm} "
+                f"capacity={shared_limit}"
+            )
+        self.high_overshoot_byte_seconds += max(0, local - self.high) * elapsed
+        self.hard_overshoot_byte_seconds += max(0, local - self.hard) * elapsed
+        if local > self.high:
+            self.high_overshoot_seconds += elapsed
+        if local > self.hard:
+            self.hard_overshoot_seconds += elapsed
+        if local >= self.high and not above_high:
+            above_high = True
+            self.coordinator.set_new_session_admission_blocked(True)
+            self.high_crossings += 1
+            self.events.write({
+                "event": "local_high_watermark_crossed", "compute_node": self.node_id,
+                "local_used_bytes": charged_local, "shared_live_used_bytes": shared,
+                "admission_used_bytes": local, "local_free_bytes": local_free,
+                "combined_live_used_bytes": combined,
+            })
+        if local <= self.low and above_high:
+            above_high = False
+            self.coordinator.set_new_session_admission_blocked(False)
+            self.events.write({
+                "event": "local_low_watermark_reached", "compute_node": self.node_id,
+                "local_used_bytes": charged_local, "shared_live_used_bytes": shared,
+                "admission_used_bytes": local, "local_free_bytes": local_free,
+            })
+        blocked_demand = (
+            self.coordinator.blocked_demand_pressure()
+            if self.memory_scheduling == 'joint' else False
+        )
+        if local <= self.low and not above_high and not blocked_demand:
+            if self._return_one(local):
+                return above_high
+        joint_pressure = self.memory_scheduling == 'joint' and (
+            above_high or blocked_demand)
+        if joint_pressure:
+            self._joint_relieve_pressure(reason=(
+                'local_high_or_blocked_demand' if above_high
+                else 'blocked_demand_below_high'
+            ), context='idle_reclaim')
+            return above_high
+        if above_high and self.arm.policy.reclamation is ReclamationPolicy.SNAPSHOT_PAUSE:
+            if self._joint_relieve_pressure(
+                    reason="local_high_watermark", context='idle_reclaim') != "wait":
+                return above_high
+        if self.memory_scheduling in {'local_only', 'snapshot_only'}:
+            return above_high
+        if local >= self.hard:
+            # cpuset rebinding redirects future faults but can leave existing
+            # pages on LOCAL. Borrow again only
+            # when LOCAL keeps growing, not every 200 ms while the same pages
+            # remain charged on the original compute node.
+            growth_step = 64 * 1024 * 1024
+            if (self._last_reactive_borrow_local_bytes is None
+                    or local >= self._last_reactive_borrow_local_bytes + growth_step):
+                if not self._borrow_one():
+                    raise RuntimeError("LOCAL hard watermark reached with no borrowable VM")
+                self._last_reactive_borrow_local_bytes = local
+        return above_high

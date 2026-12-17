@@ -99,14 +99,21 @@ def test_full1280_five_methods_and_one_way_controls_compile():
     for name, (scheduler, mode, enhanced) in methods.METHODS.items():
         row = methods.method_baseline(source, name)
         spec = compile_configuration(BaselineConfig.model_validate(row), workload)
-        launch = spec.inference.configuration['serving_sim_launch']
+        launch = spec.inference.model_dump(mode='json')['configuration']['serving_sim_launch']
         assert (launch['scheduling_policy'], launch['collaboration_policy']) == (scheduler, mode)
+        if enhanced:
+            assert launch['return_cache']['trigger'] == 'tool-finished'
+            assert launch['return_cache']['budget_mib'] == 4096
+        else:
+            assert not launch.get('return_cache')
         assert spec.policies[0].consumes_gpu_signals is enhanced
         assert spec.execution.clawtune_signals.gpu_scheduler_bridge is enhanced
 
     for control, mode, forecasts in [('t0', 'joint-kv', False), ('tplus', 'off', True)]:
         row = methods.method_baseline(source, control)
         row['inference']['configuration']['serving_sim_launch']['collaboration_policy'] = mode
+        if mode == 'off':
+            row['inference']['configuration']['serving_sim_launch'].pop('return_cache')
         row['execution']['clawtune_signals']['gpu_scheduler_bridge'] = mode == 'joint-kv'
         spec = compile_configuration(BaselineConfig.model_validate(row), workload)
         assert spec.policies[0].consumes_gpu_signals is forecasts

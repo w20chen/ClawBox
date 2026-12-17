@@ -1,2 +1,1 @@
-"""Shared settings and authentication for the tuning service."""
-
+"""Shared execution types and tuning service settings."""

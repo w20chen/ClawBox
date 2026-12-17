@@ -10,6 +10,40 @@ import (
 	"time"
 )
 
+func TestProcKiBVmRSS(t *testing.T) {
+	data := []byte("Name:\tVmRSS: 8\nVmHWM:\t99 kB\nVmRSS:\t  42 kB\nRssAnon: 7 kB\n")
+	if got, ok := procKiB(data, "VmRSS:"); !ok || got != 42 {
+		t.Fatalf("VmRSS = %d, %t", got, ok)
+	}
+	for _, input := range []string{"VmHWM: 9 kB", "VmRSS:", "VmRSS: invalid kB"} {
+		if got, ok := procKiB([]byte(input), "VmRSS:"); ok || got != 0 {
+			t.Errorf("%q: expected missing RSS, got %d, %t", input, got, ok)
+		}
+	}
+}
+
+func TestParseGuestUsedMemory(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  int64
+		ok    bool
+	}{
+		{"MemTotal: 1024 kB\nMemFree: 20 kB\nMemAvailable:\t  600 kB\n", 424 * 1024, true},
+		{"MemAvailable: 0 kB\nMemTotal: 20 kB", 20 * 1024, true},
+		{"MemTotal: 20 kB\nMemAvailable: 20 kB", 0, true},
+		{"MemTotal: 20 kB\nMemFree: 10 kB", 0, false},
+		{"MemAvailable: 10 kB", 0, false},
+		{"MemTotal: 20 kB\nMemAvailable: 21 kB", 0, false},
+		{"MemTotal: 20 kB\nMemAvailable: -1 kB", 0, false},
+		{"MemTotal: 20 kB\nMemAvailable: bad kB", 0, false},
+		{"MemTotal: 9007199254740992 kB\nMemAvailable: 0 kB", 0, false},
+	} {
+		if got, ok := parseGuestUsedMemory([]byte(tc.input)); got != tc.want || ok != tc.ok {
+			t.Errorf("%q: got %d, %t, want %d, %t", tc.input, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
 // startCpuBurner launches a detached process group whose shell busy-loops in
 // user space (so the process-tree sampler must observe real utime), plus a
 // short-lived child that allocates ~4MB and sleeps.  Returns the pgid (= the

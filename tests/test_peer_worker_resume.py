@@ -1,15 +1,18 @@
 """Run the ordinary worker's resume callback with controlled native boundaries."""
-import ast
-import time
-from contextlib import ExitStack
-from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
 
 import pytest
 
-from clawbox.experiments.session_binding import choose_resume
+from clawbox.experiments.peer_resume import bind_peer_resume
+from clawbox.experiments.tool_completion import ToolReservations, bind_tool_completion
 from test_session_binding import pair
+
+
+@pytest.fixture(autouse=True)
+def available_space(monkeypatch):
+    monkeypatch.setattr("clawbox.experiments.peer_resume.shutil.disk_usage",
+                        lambda root: SimpleNamespace(total=100*1024**3, used=0))
 
 
 class Settings(SimpleNamespace):
@@ -66,30 +69,17 @@ def callback_environment(tmp_path, *, failure=None):
         if failure == 'transfer':
             raise ConnectionError('transfer failed')
         return {'storage_domain': target}
-    environment = dict(
-        arm=arm, coordinator=source, watermark_controller=None, numa_borrower=None,
-        session_binding=binding, session_placement=scheduler, session_id='session',
-        lifecycle=binding.lifecycles['tool'], runtime_lifecycle=binding.lifecycles['runtime'],
-        reservation_lock=Lock(), pending_admissions=set(), active_reservations={},
-        events=SimpleNamespace(write=events.append), index=0, priority_domain=None,
-        peer_cpu=None,
-        current_memory_samples=lambda: {}, ExitStack=ExitStack, choose_resume=choose_resume,
-        time=time,
-        shutil=SimpleNamespace(disk_usage=lambda root: SimpleNamespace(total=100*1024**3, used=0)),
-        peer_store=SimpleNamespace(
-            estimate_missing=lambda manifest, node: {'payload_bytes': 1024**2},
-            active_transfers=lambda source, target: 1, stage_replica=stage),
+    reservations = ToolReservations()
+    environment = dict(coordinator=source, reservations=reservations)
+    peer_store = SimpleNamespace(
+        estimate_missing=lambda manifest, node: {'payload_bytes': 1024**2},
+        active_transfers=lambda source, target: 1, stage_replica=stage)
+    environment['resume_peer_pair'] = bind_peer_resume(
+        binding=binding, session_placement=scheduler, peer_store=peer_store, peer_cpu=None,
+        priority_domain=None, reservations=reservations, events=SimpleNamespace(write=events.append),
+        current_memory_samples=lambda: {},
+        activate_destination=lambda domain: environment.update(coordinator=domain.coordinator),
     )
-    path = Path(__file__).resolve().parents[1] / 'clawbox/experiments/worker.py'
-    tree = ast.parse(path.read_text(encoding='utf-8'))
-    callback = next(node for node in ast.walk(tree)
-                    if isinstance(node, ast.FunctionDef) and node.name == 'resume_peer_pair')
-    # Execute the exact callback body while exposing its captured cells for
-    # assertions; the worker supplies these cells from _run_session in use.
-    callback.body = [ast.Global(names=node.names) if isinstance(node, ast.Nonlocal) else node
-                     for node in callback.body]
-    module = ast.fix_missing_locations(ast.Module(body=[callback], type_ignores=[]))
-    exec(compile(module, str(path), 'exec'), environment)
     return environment, scheduler, ledger, events, binding, calls
 
 
@@ -99,6 +89,9 @@ def test_worker_stages_both_roles_then_restores_runtime_and_moves_authority(tmp_
     result = env['resume_peer_pair']('runtime', speculative=False, admission_info={})
     assert result['elapsed'] == .1
     assert binding.current == 'n1' and binding.epoch == 1
+    for vm in binding.lifecycles.values():
+        assert vm.snapshot_home_node == 1
+        assert vm.cold_snapshot_root == str(tmp_path / 'n1')
     assert env['coordinator'] is scheduler.domains['n1'].coordinator
     assert env['coordinator']._sessions['session'] is original
     assert 'request' in original.model_waits
@@ -135,8 +128,40 @@ def test_worker_failed_migration_never_resumes_source_implicitly(tmp_path, failu
 def test_worker_pending_tool_request_keeps_pair_home(tmp_path):
     env, scheduler, _, events, binding, calls = callback_environment(tmp_path)
     scheduler.release('other')
-    env['pending_admissions'].add('tool-request')
+    env['reservations'].pending.add('tool-request')
     assert env['resume_peer_pair']('runtime', speculative=False, admission_info={}) is None
     assert binding.current == 'n0' and not calls
     assert scheduler.sessions['session'][0] == 'n0'
     assert any(event.get('reason') == 'pending_tool_admission' for event in events)
+
+
+@pytest.mark.parametrize('abandoned', [False, True])
+def test_tool_release_after_migration_uses_destination(tmp_path, monkeypatch, abandoned):
+    env, scheduler, _, events, binding, _ = callback_environment(tmp_path)
+    reservations = env['reservations']
+    vm = binding.lifecycles['tool']
+    vm.complete_first_tool_after_restore = lambda *a, **kw: None
+    complete, abandon = bind_tool_completion(
+        reservations=reservations, coordinator=env['coordinator'], session_binding=binding,
+        session_id='session', wait_lock=Lock(), events=SimpleNamespace(write=events.append),
+        lifecycle=vm, managed_store=None, priority_domain=None, progress_control=None,
+        prediction_buffer=SimpleNamespace(complete=lambda *a: None), timeline={},
+        progress_event=lambda *a: None, publish_scheduler_tool_event=lambda *a: None)
+    env['resume_peer_pair']('runtime', speculative=False, admission_info={})
+    destination = scheduler.domains['n1'].coordinator
+    actions = []
+    monkeypatch.setattr(destination, 'release',
+                        lambda sid, local, total_mib: actions.append((sid, local, total_mib)))
+    idle = 'set_tool_active_if_registered' if abandoned else 'set_tool_active'
+    monkeypatch.setattr(destination, idle, lambda sid, active: actions.append((sid, active)))
+    reservations.active['exec'] = (8, 12)
+    reservations.routes['exec'] = SimpleNamespace(sandbox_id='tool', epoch=1, host='n1', port=22)
+    reservations.samplers['exec'] = SimpleNamespace(stop=lambda: {})
+    if abandoned:
+        abandon({'execution_id': 'exec'}, {})
+    else:
+        complete(dict(execution_id='exec', execution_started_at=1, ssh_reaped_at=2,
+                      execution_completed_at=3, endpoint_sandbox_id='tool', endpoint_epoch=1,
+                      endpoint_host='n1', endpoint_port=22, exit_code=0))
+    assert actions == [('session', 8, 12), ('session', False)]
+    assert not (reservations.active or reservations.routes or reservations.samplers)

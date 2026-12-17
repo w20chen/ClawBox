@@ -1,9 +1,10 @@
+> Deprecated on 2026-12-17. Historical procedure only. The current
+> [MPAM preset](../../kunpeng/baseline.yaml) with `--llc-policy mpam` uses ClawTune estimates.
+> Frozen inputs are in [the archive](../../archive/feedback-v1-20261217/).
+
 # Adaptive MPAM feedback candidate
 
-Provisionally selected on 2026-12-17 as the single current opt-in MPAM research
-candidate; experiments are stopped at the user's request. See the
-[selection and evidence summary](../../MPAM_SELECTION.md). This supersedes the
-earlier interference-v1 selection without changing policy code or thresholds.
+This historical candidate preceded the [current MPAM selection](../../MPAM_SELECTION.md).
 
 Implemented research candidate; not a validated throughput optimization.
 The first clean 32-session screen completed 18 full/restricted/full decisions:
@@ -11,7 +12,7 @@ none qualified for a provisional hold. This candidate is not promoted to a
 default, and the predeclared repeat gate was not met. Frozen results live in
 `.artifacts/mpam-feedback-20261216/`; the diagnostic uses resident replay with
 zero LLM wait and must not be presented as Full1280 GPU16 evidence.
-Select the canonical [`baseline-mpam.yaml`](../../kunpeng/baseline-mpam.yaml) with the retained Kunpeng workload and host files through
+For reproduction use the [archived input](../../archive/feedback-v1-20261217/baseline-mpam.yaml) with the Kunpeng workload and host files through
 `clawbox experiment`. CPU placement remains C0. No tool-type concurrency cap,
 repository allowlist, duration prediction requirement or exact-command rule.
 
@@ -44,7 +45,7 @@ From the project root on the configured host:
 ```bash
 export CLAWBOX_NOFILE_LIMIT=65536 CLAWBOX_POLICY_PORT=18110 CLAWBOX_MODEL_GATEWAY_PORT=18111
 preset=configs/experiments/llc/kunpeng
-args=(--baseline configs/experiments/llc/kunpeng/baseline-mpam.yaml --workload "$preset/workload.yaml" --host-config "$preset/host.yaml" --creation-standard /home/weitianc/.config/clawbox/standards/creation-145-20261108/manifest.json)
+args=(--baseline configs/experiments/llc/archive/feedback-v1-20261217/baseline-mpam.yaml --workload "$preset/workload.yaml" --host-config "$preset/host.yaml" --creation-standard /home/weitianc/.config/clawbox/standards/creation-145-20261108/manifest.json)
 bash scripts/clawbox --sudo experiment validate "${args[@]}"
 bash scripts/clawbox --sudo experiment qualify "${args[@]}" --concurrency 16 --receipt /tmp/mpam-feedback-qualification.json
 bash scripts/clawbox --sudo experiment preflight "${args[@]}" --qualification /tmp/mpam-feedback-qualification.json

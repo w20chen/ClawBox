@@ -1,4 +1,3 @@
-from copy import deepcopy
 from experiment_fixtures import simulator_configuration
 from pathlib import Path
 import os
@@ -36,7 +35,7 @@ def compile_pair(baseline, workload):
                                  WorkloadConfig.model_validate(workload))
 
 
-@pytest.mark.parametrize('field', ['snapshot_branching', 'snapshot_page_profile', 'idle_page_reclaim'])
+@pytest.mark.parametrize('field', ['snapshot_branching', 'snapshot_page_profile', 'snapshot_checkpoint_gate', 'idle_page_reclaim', 'tool_placement'])
 def test_retired_snapshot_studies_cannot_bypass_managed_store(field):
     baseline, workload = documents()
     baseline.setdefault('execution', {})[field] = {}
@@ -87,8 +86,8 @@ def test_default_configuration_keeps_selected_kb_and_opt_in_snapshot_policies():
     spec = compile_pair(baseline, workload)
     for arm in expand_matrix(spec):
         assert arm.execution.kb_observation_mode == 'sync'
-        assert arm.execution.idle_page_reclaim is None
-        assert arm.execution.snapshot_page_management is None
+        assert 'idle_page_reclaim' not in type(arm.execution).model_fields
+        assert 'snapshot_page_management' not in type(arm.execution).model_fields
         assert arm.resources.pressure_control.idle_cpu_weight is None
         assert arm.policy.snapshot_timing is None
         assert arm.policy.snapshot_cost_aware_reclaim is False
@@ -126,35 +125,6 @@ def test_retired_public_inputs_are_rejected(tmp_path, version):
     path.write_text(yaml.safe_dump({'schema_version': version}))
     with pytest.raises(ValueError, match='--baseline'):
         load_experiment(path)
-
-
-def test_retired_branching_files_fail_after_cwd_change(tmp_path, monkeypatch):
-    from clawbox.experiments.configuration import SUBMISSION_FIELDS
-    from clawbox.experiments.inputs import validate_inputs
-
-    raw = yaml.safe_load((ROOT / 'tests/fixtures/experiments/'
-                         'snapshot-scheduling-correctness-kunpeng.yaml').read_text())
-    baseline = {key: deepcopy(value) for key, value in raw.items()
-                if key not in {'schema_version', 'experiment_id', 'workload', 'comparison'}}
-    baseline.update(kind='clawbox-baseline', name='branching')
-    execution = baseline['execution']
-    submission = {key: execution.pop(key) for key in list(execution)
-                  if key in SUBMISSION_FIELDS}
-    workload = dict(kind='clawbox-workload', name='branching', tasks=raw['workload'],
-                    submission=submission, validation=baseline['measurement'].pop('validation'))
-    configs = tmp_path / 'configs'
-    configs.mkdir()
-    scenario = configs / 'scenario.json'
-    scenario.write_bytes((ROOT / 'examples/workloads/snapshot-branching.json').read_bytes())
-    workload['tasks']['input'] = 'scenario.json'
-    workload['tasks']['cases'][0]['source_reference'] = 'scenario.json'
-    baseline_path, workload_path = configs / 'baseline.yaml', configs / 'workload.yaml'
-    baseline_path.write_text(yaml.safe_dump(baseline))
-    workload_path.write_text(yaml.safe_dump(workload))
-
-    monkeypatch.chdir(tmp_path)
-    with pytest.raises(ValueError, match='snapshot_branching is incompatible'):
-        load_configuration(baseline_path, workload_path)
 
 
 def test_files_have_disjoint_ownership_and_no_overrides():
@@ -196,7 +166,7 @@ def test_old_separate_template_cache_is_rejected():
 def test_specialized_placement_is_rejected_in_ordinary_worker(placement):
     b, w = documents()
     b['mechanisms']['placement']['policy'] = placement
-    with pytest.raises(ValueError, match='snapshot_branching'):
+    with pytest.raises(ValueError, match='placement|policy'):
         compile_pair(b, w)
 
 
@@ -277,9 +247,10 @@ def test_managed_hot_pages_compression_and_borrowing_share_one_configuration():
     assert spec.resources.managed_snapshot.hot_prefetch_mib == 32
     assert spec.resources.shared_memory_borrow_limit_mib == 4096
     assert not spec.policies[0].snapshot_next_use_residency  # no GPU forecast in replay
-    b['execution']['snapshot_page_management'] = {'prefetch_budget_mib': 128}
-    with pytest.raises(ValueError, match='has been replaced'):
-        compile_pair(b, w)
+    for retired in (None, {'prefetch_budget_mib': 128}):
+        b['execution']['snapshot_page_management'] = retired
+        with pytest.raises(ValueError, match='snapshot_page_management'):
+            compile_pair(b, w)
 
 
 def test_old_whole_snapshot_promotion_is_rejected():
@@ -318,9 +289,9 @@ def test_context_first_borrow_only_does_not_require_action_costs():
     b['mechanisms']['shared_memory']['borrow'] = 'pressure'
     b['mechanisms']['coordination']['action_selection'] = 'context-first'
     spec = compile_pair(b, w)
-    assert spec.resources.memory_action_costs is None
+    assert 'memory_action_costs' not in type(spec.resources).model_fields
     b['mechanisms']['idle_reclaim']['policy'] = 'wait'
-    assert compile_pair(b, w).resources.memory_action_costs is None
+    assert compile_pair(b, w).resources.memory_scheduling == 'joint'
 
 
 def test_removed_memory_action_cost_evidence_is_rejected():
@@ -353,9 +324,9 @@ def test_actual_worker_prewarm_callbacks_obey_independent_choices(reclaim, pair_
     env, restored, events, executor = worker_prewarm_environment(
         reclaim=reclaim, runtime_snapshot=pair_scope,
         prewarm='eta' if enabled else 'off')
-    env['runtime_lifecycle'].resident = not pair_scope
+    env.runtime_lifecycle.resident = not pair_scope
     try:
-        env['on_model_signal']({'session_id': 'session', 'request_id': 'request',
+        env.on_model_signal({'session_id': 'session', 'request_id': 'request',
             **__import__('test_gpu_policy').forecast(), 't': 2.})
     finally:
         executor.close()

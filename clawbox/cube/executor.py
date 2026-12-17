@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from clawbox.replay.lifecycle import CommandResult, LifecycleError
+from clawbox.common.execution import CommandResult, LifecycleError
 
 from .client import CubeSandboxClient
 

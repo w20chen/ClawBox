@@ -29,14 +29,14 @@ def test_ram_lineage_counts_unique_layer_inodes_and_rejects_missing_base(tmp_pat
         "full_base": False,
         "layers": [{"name": "000000.mem"}, {"name": "000001.mem"}],
     }))
-    metadata = read_snapshot_metadata(str(head), require_lineage=True)
+    metadata = read_snapshot_metadata(str(head))
     assert metadata["logical_bytes"] == 4 * page
     assert metadata["dirty_bytes"] == metadata["transferred_bytes"] == page
     assert metadata["allocated_bytes"] == (base.stat().st_blocks + delta.stat().st_blocks +
                                             (tmp_path / "guest.mem.lineage.json").stat().st_blocks) * 512
     base.unlink()
     with pytest.raises(FileNotFoundError):
-        read_snapshot_metadata(str(head), require_lineage=True)
+        read_snapshot_metadata(str(head))
 
 
 @pytest.mark.skipif(os.name != "posix", reason="native st_blocks accounting is Linux-only")
@@ -61,7 +61,7 @@ def test_cold_lineages_expose_shared_inode_without_double_counting_transfer(tmp_
             "reused_base_allocated_bytes": base_bytes,
             "layers": [{"name": "000000.mem"}, {"name": "000001.mem"}],
         }))
-        observations.append(read_snapshot_metadata(str(head), require_lineage=True))
+        observations.append(read_snapshot_metadata(str(head)))
     base.unlink()
     a, b = observations
     assert a["transferred_bytes"] == b["transferred_bytes"] == 4 * page
@@ -74,7 +74,7 @@ def test_cold_lineages_expose_shared_inode_without_double_counting_transfer(tmp_
               for item in observations for entry in item["layer_allocations"]}
     assert sum(unique.values()) == base_bytes + sum(
         item["layer_allocations"][1]["allocated_bytes"] for item in observations)
-    assert read_snapshot_metadata(str(tmp_path / "cold1.mem"), require_lineage=True)["layer_allocations"] == b["layer_allocations"]
+    assert read_snapshot_metadata(str(tmp_path / "cold1.mem"))["layer_allocations"] == b["layer_allocations"]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="native st_blocks accounting is Linux-only")
@@ -104,14 +104,14 @@ def test_external_template_base_is_validated_but_not_charged_to_warm(tmp_path):
         ],
     }))
 
-    metadata = read_snapshot_metadata(str(head), require_lineage=True)
+    metadata = read_snapshot_metadata(str(head))
 
     assert metadata["external_base_path"] == str(template)
     assert metadata["full_base"] is False
     assert metadata["allocated_bytes"] == (delta.stat().st_blocks + sidecar.stat().st_blocks) * 512
     template.unlink()
     with pytest.raises(FileNotFoundError):
-        read_snapshot_metadata(str(head), require_lineage=True)
+        read_snapshot_metadata(str(head))
 
 
 @pytest.mark.skipif(os.name != "posix", reason="native st_blocks accounting is Linux-only")
@@ -151,7 +151,7 @@ def test_managed_external_layers_can_occupy_any_position_and_are_not_warm_bytes(
         ],
     }))
 
-    metadata = read_snapshot_metadata(str(label), require_lineage=True)
+    metadata = read_snapshot_metadata(str(label))
 
     assert metadata["lineage_schema_version"] == 2
     assert metadata["external_layer_paths"] == [str(path) for _, path in managed]
@@ -193,7 +193,7 @@ def test_unmanaged_external_layer_above_zero_is_rejected(tmp_path):
     }))
 
     with pytest.raises(RuntimeError, match="legacy external.*layer zero"):
-        read_snapshot_metadata(str(head), require_lineage=True)
+        read_snapshot_metadata(str(head))
 
 
 @pytest.mark.skipif(os.name != "posix", reason="native st_blocks accounting is Linux-only")
@@ -221,8 +221,15 @@ def test_zero_dirty_managed_lineage_accepts_an_empty_placeholder_head(tmp_path):
         }],
     }))
 
-    metadata = read_snapshot_metadata(str(head), require_lineage=True)
+    metadata = read_snapshot_metadata(str(head))
 
     assert metadata["transferred_bytes"] == 0
     assert metadata["private_delta_bytes"] == 0
     assert metadata["managed_external_bytes"] == inherited.stat().st_blocks * 512
+
+
+def test_missing_lineage_never_falls_back_to_a_full_copy(tmp_path):
+    head = tmp_path / "vm.mem"
+    head.write_bytes(bytes(4096))
+    with pytest.raises(RuntimeError, match="native RAM lineage"):
+        read_snapshot_metadata(str(head))

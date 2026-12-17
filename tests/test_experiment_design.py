@@ -10,18 +10,11 @@ from clawbox.experiments.design import (DIMENSIONS, GROUPS, Design, Mechanisms, 
 from clawbox.experiments.spec import ExperimentSpec, effective_spec, expand_matrix, spec_digest
 
 
-
-
-
-
-
-
-
-
 def test_peer_resume_policies_roundtrip_without_branching_or_global_cold_root():
     raw = base()
     resources = raw['environment']['resources']
     resources['cold_snapshot_root'] = None
+    resources['managed_snapshot'] = dict(private_storage='raw')
     resources['snapshot_scheduling_storage'] = dict(
         topology='peer-local-ssd', transport='peer-network',
         local_roots={'node0': '/peer/n0', 'node1': '/peer/n1'},
@@ -40,8 +33,28 @@ def test_peer_resume_policies_roundtrip_without_branching_or_global_cold_root():
                                 for p in ('home', 'load-aware', 'cost-aware')]
     spec = ExperimentSpec.model_validate(raw)
     assert {a.execution.resume_policy for a in expand_matrix(spec)} == {'home', 'load-aware', 'cost-aware'}
-    assert all(a.execution.snapshot_branching is None for a in expand_matrix(spec))
+    assert all('snapshot_branching' not in type(a.execution).model_fields for a in expand_matrix(spec))
     assert ExperimentSpec.model_validate(yaml.safe_load(dump_experiment(spec))['specification']) == spec
+    for field in ('native_control_socket', 'local_capacity_mib_by_node', 'transfer_endpoints'):
+        invalid = deepcopy(raw)
+        del invalid['environment']['resources']['snapshot_scheduling_storage'][field]
+        with pytest.raises(ValueError, match=field):
+            ExperimentSpec.model_validate(invalid)
+    for key, value, error in (
+        ('snapshot_scheduling_storage', dict(resources['snapshot_scheduling_storage'],
+                                             host_receipt='relative.json'), 'host_receipt'),
+        ('managed_snapshot', dict(private_storage='predictive'), 'private_storage=raw'),
+        ('cold_snapshot_root', '/global', 'cold_snapshot_root'),
+        ('warm_snapshot_root', '/different', 'warm_root'),
+        ('snapshot_scheduling_storage', dict(resources['snapshot_scheduling_storage'],
+                                             topology='simulated-shared'), 'topology'),
+        ('snapshot_scheduling_storage', dict(resources['snapshot_scheduling_storage'],
+                                             shared_mounts={}), 'shared_mounts'),
+    ):
+        invalid = deepcopy(raw)
+        invalid['environment']['resources'][key] = value
+        with pytest.raises(ValueError, match=error):
+            ExperimentSpec.model_validate(invalid)
     raw['mechanisms']['idle_reclaim']['scope'] = 'tool'
     with pytest.raises(ValueError, match='agent_and_tool'):
         ExperimentSpec.model_validate(raw)
@@ -56,7 +69,7 @@ def test_host_scheduler_measurement_roundtrip():
 
 
 def test_session_cpu_slots_roundtrip_bound_workers_and_reject_overlap():
-    from clawbox.experiments.worker import session_worker_count
+    from clawbox.experiments.arrivals import session_worker_count
     raw = base()
     raw['mechanisms']['placement']['session_cpu_slots'] = [
         {'node_id': 'node0', 'cpus': '0,2,4,6'}]
@@ -154,82 +167,7 @@ def test_small_tool_admission_bypass_is_an_editable_admission_field(configured, 
     assert ExperimentSpec.model_validate(yaml.safe_load(dump_experiment(spec))['specification']) == spec
 
 
-def test_mpam_cohorts_roundtrip_and_reject_ambiguous_rules():
-    raw = base()
-    placement = raw['mechanisms']['placement']
-    placement.update(tool_call_cpu_policy='b', mpam_tool_masks={'pytest': [15, 4095, 0xfffffff]})
-    spec = ExperimentSpec.model_validate(raw)
-    assert expand_matrix(spec)[0].execution.mpam_tool_masks['pytest'] == (15, 4095, 0xfffffff)
-    assert ExperimentSpec.model_validate(yaml.safe_load(dump_experiment(spec))['specification']) == spec
-    for bad in ({'*': [15, 4095]}, {'ls': [1, 1]}, {'ls': []}, {'ls': [1]}, {'ls': [0, 1]}):
-        placement['mpam_tool_masks'] = bad
-        with pytest.raises(ValueError):
-            ExperimentSpec.model_validate(raw)
-
-
-def test_mpam_deferral_requires_an_explicit_mask_and_window():
-    raw = base()
-    placement = raw['mechanisms']['placement']
-    placement.update(tool_call_cpu_policy='b', mpam_min_recent_calls=16)
-    with pytest.raises(ValueError, match='mpam_min_recent_calls'):
-        ExperimentSpec.model_validate(raw)
-    placement.update(mpam_defer_seconds=10)
-    with pytest.raises(ValueError, match='mpam_defer_seconds'):
-        ExperimentSpec.model_validate(raw)
-    placement.update(mpam_tool_masks={'pytest': 0xfff})
-    spec = ExperimentSpec.model_validate(raw)
-    control = expand_matrix(spec)[0].execution
-    assert (control.mpam_defer_seconds, control.mpam_min_recent_calls) == (10., 16)
-    assert ExperimentSpec.model_validate(yaml.safe_load(dump_experiment(spec))['specification']) == spec
-
-
-def test_mpam_history_hash_roundtrip_and_validation():
-    raw = base()
-    placement = raw['mechanisms']['placement']
-    key = 'sha256:' + 'a' * 64
-    placement.update(tool_call_cpu_policy='mpam', mpam_tool_masks={key: 15})
-    spec = ExperimentSpec.model_validate(raw)
-    assert expand_matrix(spec)[0].execution.mpam_tool_masks == {key: 15}
-    assert ExperimentSpec.model_validate(yaml.safe_load(dump_experiment(spec))['specification']) == spec
-    for key in ('sha256:x', 'sha256:' + 'A'*64, 'sha256:' + '0'*63):
-        placement['mpam_tool_masks'] = {key: 15}
-        with pytest.raises(ValueError, match='MPAM command keys'):
-            ExperimentSpec.model_validate(raw)
-
-
-def test_mpam_mask_priorities_roundtrip_and_require_explicit_class():
-    raw = base()
-    placement = raw['mechanisms']['placement']
-    placement.update(tool_call_cpu_policy='b', mpam_tool_masks={'pytest': 0xfffffff},
-                     mpam_mask_priorities={0xfffffff: 3})
-    spec = ExperimentSpec.model_validate(raw)
-    assert expand_matrix(spec)[0].execution.mpam_mask_priorities == {0xfffffff: 3}
-    assert ExperimentSpec.model_validate(yaml.safe_load(dump_experiment(spec))['specification']) == spec
-    for bad in ({123: 2}, {0xfffffff: -1}, {0xfffffff: 4}):
-        placement['mpam_mask_priorities'] = bad
-        with pytest.raises(ValueError):
-            ExperimentSpec.model_validate(raw)
-
-
-@pytest.mark.parametrize('mode', ['mpam', 'b'])
-def test_mpam_tool_masks_are_bound_to_mpam(mode):
-    raw = base()
-    placement = raw['mechanisms']['placement']
-    placement.update(tool_call_cpu_policy=mode, mpam_tool_masks={'pytest': 0xfffff00, 'pip3': 0x3ffff})
-    placement['mpam_occupancy_interval_seconds'] = 5
-    spec = ExperimentSpec.model_validate(raw)
-    assert expand_matrix(spec)[0].execution.mpam_occupancy_interval_seconds == 5
-    assert expand_matrix(spec)[0].execution.mpam_tool_masks == {'pytest': 0xfffff00, 'pip3': 0x3ffff}
-    assert ExperimentSpec.model_validate(yaml.safe_load(dump_experiment(spec))['specification']) == spec
-    placement['tool_call_cpu_policy'] = 'c0'
-    with pytest.raises(ValueError, match='mpam_occupancy_interval_seconds'):
-        ExperimentSpec.model_validate(raw)
-    placement.pop('mpam_occupancy_interval_seconds')
-    with pytest.raises(ValueError, match='mpam_tool_masks'):
-        ExperimentSpec.model_validate(raw)
-
-
-@pytest.mark.parametrize('mode', ['c2', 'b', 'mpam'])
+@pytest.mark.parametrize('mode', ['c2', 'b'])
 @pytest.mark.parametrize('include_smt', [None, True, False])
 @pytest.mark.parametrize('source', [None, 'tool', 'lattice'])
 def test_llc_tool_call_cpu_policy_roundtrips_and_rejects_os_placement(include_smt, mode, source):
@@ -255,28 +193,6 @@ def test_llc_tool_call_cpu_policy_roundtrips_and_rejects_os_placement(include_sm
 
     raw['mechanisms']['placement']['policy'] = 'os_default'
     with pytest.raises(ValueError, match='LLC Tool-call CPU placement'):
-        ExperimentSpec.model_validate(raw)
-
-
-def test_b_spillover_roundtrip_and_conflicts():
-    raw = base()
-    pl = raw['mechanisms']['placement']
-    pl.update(tool_call_cpu_policy='b', tool_call_cpu_spillover={})
-    spec = ExperimentSpec.model_validate(raw)
-    spill = expand_matrix(spec)[0].execution.tool_call_cpu_spillover
-    assert spill.home_min_utilization == .9
-    assert spill.peer_max_utilization == .8
-    assert spill.group_max_utilization == .65
-    assert ExperimentSpec.model_validate(yaml.safe_load(dump_experiment(spec))['specification']) == spec
-    pl['tool_call_cpu_policy'] = 'c0'
-    with pytest.raises(ValueError, match='spillover requires B'):
-        ExperimentSpec.model_validate(raw)
-    pl.update(tool_call_cpu_policy='b', mpam_tool_masks={'pytest': 255})
-    with pytest.raises(ValueError, match='no MPAM masks'):
-        ExperimentSpec.model_validate(raw)
-    pl.pop('mpam_tool_masks')
-    pl['tool_call_cpu_spillover'] = {'peer_max_utilization': .95}
-    with pytest.raises(ValueError, match='group_max <= peer_max < home_min'):
         ExperimentSpec.model_validate(raw)
 
 
@@ -327,7 +243,7 @@ def test_full_single_capability_ablation_retains_context_coordination(switch, va
     assert differences == {switch}
     assert ablation.mechanisms['coordination']['action_selection'] == 'context-first'
     assert effective_spec(spec, full).resources.physical_live_limit_mib == effective_spec(spec, ablation).resources.physical_live_limit_mib
-    assert effective_spec(spec, ablation).resources.memory_action_costs is None
+    assert 'memory_action_costs' not in type(effective_spec(spec, ablation).resources).model_fields
 
 
 
@@ -390,13 +306,6 @@ def test_os_only_design_checks_common_physical_shared_pool(monkeypatch):
 
 
 
-
-
-
-
-
-
-
 @pytest.mark.parametrize('field,value', [
     ('idle_reclaim.restore', 'reactive'), ('placement.template_base_sharing', 'required'),
     ('checkpoint.lazy_restore', False), ('admission.prediction_mode', 'frozen'),
@@ -408,13 +317,6 @@ def test_removed_or_reclassified_fields_are_not_silently_accepted(field, value):
     raw['comparison']['arms'][0].setdefault('override', {})[field] = value
     with pytest.raises(ValueError, match='unknown mechanism field'):
         ExperimentSpec.model_validate(raw)
-
-
-
-
-
-
-
 
 
 
@@ -468,7 +370,7 @@ def test_disk_snapshots_keep_live_borrow_pool_but_target_cold():
     ({'placement.template_affinity':True}, 'load_aware'),
     ({'idle_reclaim.policy':'release_cost', 'idle_reclaim.scope':'agent_and_tool'}, "Input should be 'off', 'wait' or 'gpu'"),
     ({'coordination.action_selection':'measured_cost'}, 'context-first'),
-    ({'idle_reclaim.policy':'wait', 'checkpoint.residency':'value'}, 'value residency'),
+    ({'idle_reclaim.policy':'wait', 'checkpoint.residency':'value'}, "Input should be 'next-use'"),
     ({'checkpoint.lazy_restore':False}, 'unknown mechanism'),
     ({'resources.pool_memory_budget_mib':1}, 'mechanism field'),
     ({'runtime.misspelled':True}, 'unknown mechanism'),
@@ -504,14 +406,21 @@ def test_os_arm_cannot_hide_invalid_environment(field, value, match):
         ExperimentSpec.model_validate(raw)
 
 
-@pytest.mark.parametrize('storage', ['disk', 'warm-only', 'tiered'])
-def test_resident_checkpoint_settings_are_dormant(storage):
+@pytest.mark.parametrize('storage', ['disk', 'warm-only'])
+def test_retired_checkpoint_tiers_rejected_even_when_resident(storage):
     raw = base()
-    raw['mechanisms']['checkpoint'].update(storage=storage, residency='value')
+    raw['mechanisms']['checkpoint']['storage'] = storage
+    with pytest.raises(ValueError, match="Input should be 'tiered'"):
+        ExperimentSpec.model_validate(raw)
+
+
+def test_resident_checkpoint_settings_are_dormant():
+    raw = base()
+    raw['mechanisms']['checkpoint'].update(storage='tiered', residency='next-use')
     spec = ExperimentSpec.model_validate(raw)
     arm = expand_matrix(spec)[0]
     assert not arm.policy.snapshot_aware_residency
-    assert arm.policy.mechanisms['checkpoint']['storage'] == storage
+    assert arm.policy.mechanisms['checkpoint']['storage'] == 'tiered'
     assert 'inactive' in design_overview(spec)['arms'][0]['warnings'][0]
     assert ExperimentSpec.model_validate(export_design(spec)) == spec
 
@@ -529,13 +438,6 @@ def test_cpu_boost_rejects_os_placement():
     raw['mechanisms']['placement']['policy'] = 'os_default'
     with pytest.raises(ValueError, match='fixed LOCAL NUMA'):
         ExperimentSpec.model_validate(raw)
-
-
-
-
-
-
-
 
 
 
@@ -594,13 +496,6 @@ def test_pure_ledger_rejects_unsupported_mechanism_combinations(group, updates, 
 
 
 
-
-
-
-
-
-
-
 def test_explicit_runtime_shape_survives_runtime_model_conversion():
     from clawbox.experiments.spec import SandboxSpec, RuntimeSandboxSpec
     assert RuntimeSandboxSpec(template_id='runtime').memory_mib == 1024
@@ -630,3 +525,34 @@ def base():
                     snapshot_residency_costs=dict(provenance='unit-test', warm_restore_seconds_per_gib=1, cold_restore_seconds_per_gib=2)),
                 execution=dict(concurrency_levels=[2], randomized_order=False),
                 comparison=dict(recipe='custom', arms=[dict(name='custom')]))
+
+
+@pytest.mark.parametrize('field', [
+    'tool_call_cpu_spillover', 'tool_call_cpu_locality', 'llc_startup_spread',
+    'llc_template_spread', 'mpam_runtime_l3_priority', 'mpam_background_ways',
+    'mpam_tool_masks', 'mpam_mask_priorities', 'mpam_protected_heads',
+    'mpam_defer_seconds', 'mpam_min_recent_calls',
+])
+def test_retired_llc_fields_are_rejected_even_if_empty(field):
+    raw = base()
+    raw['mechanisms']['placement'][field] = None
+    with pytest.raises(ValueError, match=field):
+        ExperimentSpec.model_validate(raw)
+
+
+def test_mpam_requires_host_live_and_predictive_policy():
+    raw = base()
+    placement = raw['mechanisms']['placement']
+    placement['tool_call_cpu_policy'] = 'mpam'
+    with pytest.raises(ValueError, match='mpam_class_policy'):
+        ExperimentSpec.model_validate(raw)
+    placement['mpam_class_policy'] = dict(layout='predictive_shared', predictive={})
+    with pytest.raises(ValueError, match='host-live'):
+        ExperimentSpec.model_validate(raw)
+    raw['conditions'] = {'prediction_source': 'host-live'}
+    spec = ExperimentSpec.model_validate(raw)
+    assert expand_matrix(spec)[0].execution.mpam_class_policy.predictive.ways == 16
+    assert ExperimentSpec.model_validate(yaml.safe_load(dump_experiment(spec))['specification']) == spec
+    placement['mpam_class_policy']['layout'] = 'feedback_shared'
+    with pytest.raises(ValueError, match='predictive_shared'):
+        ExperimentSpec.model_validate(raw)

@@ -2,31 +2,29 @@ from types import SimpleNamespace
 
 import pytest
 
-from clawbox.experiments.worker import WatermarkController, observed_tool_concurrency
+from clawbox.experiments.measurements import observed_tool_concurrency
+from clawbox.experiments.watermark import WatermarkController
 from clawbox.experiments.policy import PressureReclaimRejected
 from clawbox.experiments.snapshot_pool import WarmSnapshotPool
 from clawbox.experiments.snapshot_pool import SnapshotKey
-from clawbox.experiments.memory_actions import MemoryActionCostModel
 from clawbox.experiments.numa_borrow import (
     NumaBorrowRecord, NumaBorrowUnavailable, NumaRebindIncomplete,
     NumaResidencyObservation,
 )
 from clawbox.experiments.spec import (
-    ExperimentSpec, MemoryActionCostSpec, ReclamationPolicy, SnapshotTier,
+    ExperimentSpec, ReclamationPolicy, SnapshotTier,
     expand_matrix,
 )
-from clawbox.experiments.configuration import experiment_overview
 from test_experiments_v2 import raw_spec
 
 
-def controller(mode, *, idle=False, costs=None):
+def controller(mode, *, idle=False):
     events = []
     calls = []
     arm = SimpleNamespace(resources=SimpleNamespace(
         local_memory_low_watermark_mib=28, local_memory_high_watermark_mib=32,
         local_memory_capacity_mib=36, memory_scheduling=mode,
-        borrow_cooldown_seconds=5, return_cooldown_seconds=5,
-        memory_action_costs=costs),
+        borrow_cooldown_seconds=5, return_cooldown_seconds=5),
         policy=SimpleNamespace(reclamation=ReclamationPolicy.SNAPSHOT_PAUSE))
     def evict(**_kwargs):
         calls.append('reclaim')
@@ -280,14 +278,8 @@ def test_snapshot_only_never_borrows():
 
 
 @pytest.mark.parametrize('mode', ['snapshot_only', 'local_only'])
-def test_disabled_borrow_is_not_a_calibrated_candidate(mode):
-    costs = MemoryActionCostSpec(
-        provenance='test-calibration', live_borrow_service_seconds_per_gib=.1,
-        live_borrow_runtime_penalty_seconds_per_gib=.1,
-        warm_checkpoint_seconds_per_gib=.2, warm_restore_seconds_per_gib=.2,
-        expected_restore_probability=1,
-    )
-    c, calls, events = controller(mode, costs=costs)
+def test_disabled_borrow_skips_candidate_scan(mode):
+    c, calls, events = controller(mode)
     c.arm.resources.snapshot_destination = 'warm'
     c.coordinator.watermark_reclaim_candidate = lambda: None
     def unexpected_borrow_scan():
@@ -354,41 +346,14 @@ def test_joint_waits_when_no_capacity_or_candidate():
     assert events[-1]['action'] == 'wait'
 
 
-def test_empirical_cost_model_compares_configured_vm_footprints():
-    costs = MemoryActionCostSpec(
-        provenance='/results/calibration.json',
-        live_borrow_service_seconds_per_gib=.1,
-        live_borrow_runtime_penalty_seconds_per_gib=.4,
-        warm_checkpoint_seconds_per_gib=.2,
-        warm_restore_seconds_per_gib=.4,
-        expected_restore_probability=.5,
-    )
-    action, estimates = MemoryActionCostModel(costs).choose(
-        borrow_bytes=4*1024**3, reclaim_bytes=8*1024**3,
-    )
-    assert action == 'borrow'
-    assert estimates['borrow']['estimated_seconds'] == 2
-    assert estimates['reclaim']['estimated_seconds'] == pytest.approx(3.2)
-    assert estimates['reclaim']['basis'] == 'configured_vm_gib'
-
-
-def test_cost_calibration_rejects_static_scheduling():
+def test_removed_memory_cost_model_rejected_by_worker():
     raw = raw_spec()
-    raw['resources']['memory_action_costs'] = {
-        'provenance': '/results/calibration.json',
-        'live_borrow_service_seconds_per_gib': .1,
-        'live_borrow_runtime_penalty_seconds_per_gib': .4,
-        'warm_checkpoint_seconds_per_gib': .2,
-        'warm_restore_seconds_per_gib': .4,
-        'cold_checkpoint_seconds_per_gib': .8,
-        'cold_restore_seconds_per_gib': .7,
-        'expected_restore_probability': .5,
-    }
-    with pytest.raises(ValueError, match='requires joint or snapshot_only'):
+    raw['resources']['memory_action_costs'] = {}
+    with pytest.raises(ValueError, match='memory_action_costs'):
         ExperimentSpec.model_validate(raw)
 
 
-def test_describe_exposes_joint_calibration_and_return_cooldown():
+def test_describe_exposes_joint_return_cooldown():
     raw = raw_spec()
     raw['policies'] = [raw['policies'][1]]
     raw['resources'].update(
@@ -401,23 +366,9 @@ def test_describe_exposes_joint_calibration_and_return_cooldown():
         local_numa_node=0, warm_numa_node=1,
         warm_snapshot_root='/warm', cold_snapshot_root='/cold',
         return_cooldown_seconds=7,
-        memory_action_costs={
-            'provenance': 'calibration-run-1',
-            'live_borrow_service_seconds_per_gib': .1,
-            'live_borrow_runtime_penalty_seconds_per_gib': .2,
-            'warm_checkpoint_seconds_per_gib': .3,
-            'warm_restore_seconds_per_gib': .4,
-            'cold_checkpoint_seconds_per_gib': .5,
-            'cold_restore_seconds_per_gib': .6,
-            'expected_restore_probability': .75,
-            'remote_access_latency_ns': 400,
-            'remote_stream_bandwidth_mib_per_second': 12000,
-        },
     )
     overview = ExperimentSpec.model_validate(raw).resources.model_dump(mode="json")
     assert overview['return_cooldown_seconds'] == 7
-    assert overview['memory_action_costs']['provenance'] == 'calibration-run-1'
-    assert overview['memory_action_costs']['remote_access_latency_ns'] == 400
 
 
 def test_active_progress_borrows_requester_before_checkpoint_fallback():
@@ -462,7 +413,7 @@ def test_active_progress_borrows_requester_before_checkpoint_fallback():
         local_memory_high_watermark_mib=32*1024,
         local_memory_capacity_mib=36*1024,
         memory_scheduling='joint', borrow_cooldown_seconds=0,
-        return_cooldown_seconds=0, memory_action_costs=None),
+        return_cooldown_seconds=0),
         policy=SimpleNamespace(reclamation=ReclamationPolicy.SNAPSHOT_PAUSE))
     c = WatermarkController(
         arm, coordinator, SimpleNamespace(), Borrower(),
@@ -493,7 +444,7 @@ def test_active_borrow_failure_falls_back_once_and_excludes_requester():
         local_memory_high_watermark_mib=32*1024,
         local_memory_capacity_mib=36*1024,
         memory_scheduling='joint', borrow_cooldown_seconds=0,
-        return_cooldown_seconds=0, memory_action_costs=None),
+        return_cooldown_seconds=0),
         policy=SimpleNamespace(reclamation=ReclamationPolicy.SNAPSHOT_PAUSE))
     borrower = SimpleNamespace(
         node_id='node0', shared_pool=pool, borrowed=lambda: (),
@@ -561,7 +512,7 @@ def test_low_watermark_returns_only_shared_residency_that_fits_below_high():
         local_memory_high_watermark_mib=32,
         local_memory_capacity_mib=36,
         memory_scheduling='joint', borrow_cooldown_seconds=0,
-        return_cooldown_seconds=0, memory_action_costs=None),
+        return_cooldown_seconds=0),
         policy=SimpleNamespace(reclamation=ReclamationPolicy.SNAPSHOT_PAUSE))
     c = WatermarkController(
         arm, SimpleNamespace(claim_memory_return=lambda _: True,
@@ -627,7 +578,7 @@ def test_low_watermark_does_not_return_a_tool_with_inflight_growth():
         local_memory_high_watermark_mib=16,
         local_memory_capacity_mib=18,
         memory_scheduling='joint', borrow_cooldown_seconds=0,
-        return_cooldown_seconds=0, memory_action_costs=None),
+        return_cooldown_seconds=0),
         policy=SimpleNamespace(reclamation=ReclamationPolicy.SNAPSHOT_PAUSE))
     controller = WatermarkController(
         arm, coordinator, SimpleNamespace(), borrower,
@@ -677,7 +628,7 @@ def test_low_watermark_releases_return_claim_when_return_fails():
         local_memory_high_watermark_mib=16,
         local_memory_capacity_mib=18,
         memory_scheduling='joint', borrow_cooldown_seconds=0,
-        return_cooldown_seconds=0, memory_action_costs=None),
+        return_cooldown_seconds=0),
         policy=SimpleNamespace(reclamation=ReclamationPolicy.SNAPSHOT_PAUSE))
     controller = WatermarkController(
         arm, coordinator, SimpleNamespace(), borrower,
@@ -730,7 +681,7 @@ def test_incomplete_return_rebind_quarantines_vm_and_keeps_controller_healthy():
         local_memory_high_watermark_mib=16,
         local_memory_capacity_mib=18,
         memory_scheduling='joint', borrow_cooldown_seconds=0,
-        return_cooldown_seconds=0, memory_action_costs=None),
+        return_cooldown_seconds=0),
         policy=SimpleNamespace(reclamation=ReclamationPolicy.SNAPSHOT_PAUSE))
     controller = WatermarkController(
         arm, coordinator, SimpleNamespace(), borrower,
@@ -798,7 +749,7 @@ def test_low_watermark_runtime_return_does_not_use_tool_coordination():
         local_memory_high_watermark_mib=16,
         local_memory_capacity_mib=18,
         memory_scheduling='joint', borrow_cooldown_seconds=0,
-        return_cooldown_seconds=0, memory_action_costs=None),
+        return_cooldown_seconds=0),
         policy=SimpleNamespace(reclamation=ReclamationPolicy.SNAPSHOT_PAUSE))
     controller = WatermarkController(
         arm, coordinator, SimpleNamespace(), borrower,
@@ -851,7 +802,7 @@ def test_low_watermark_does_not_return_an_already_local_residual_again():
         local_memory_high_watermark_mib=32,
         local_memory_capacity_mib=36,
         memory_scheduling='joint', borrow_cooldown_seconds=0,
-        return_cooldown_seconds=0, memory_action_costs=None),
+        return_cooldown_seconds=0),
         policy=SimpleNamespace(reclamation=ReclamationPolicy.SNAPSHOT_PAUSE))
     controller = WatermarkController(
         arm, SimpleNamespace(claim_memory_return=lambda _: True,
@@ -891,7 +842,7 @@ def test_low_watermark_ignores_lifecycle_removed_after_registry_snapshot():
         local_memory_high_watermark_mib=32,
         local_memory_capacity_mib=36,
         memory_scheduling='joint', borrow_cooldown_seconds=0,
-        return_cooldown_seconds=0, memory_action_costs=None),
+        return_cooldown_seconds=0),
         policy=SimpleNamespace(reclamation=ReclamationPolicy.SNAPSHOT_PAUSE))
     controller = WatermarkController(
         arm, SimpleNamespace(claim_memory_return=lambda _: True,
@@ -941,7 +892,7 @@ def test_rebind_timeout_is_a_recoverable_borrow_rejection():
         local_memory_high_watermark_mib=32,
         local_memory_capacity_mib=36,
         memory_scheduling='joint', borrow_cooldown_seconds=0,
-        return_cooldown_seconds=0, memory_action_costs=None),
+        return_cooldown_seconds=0),
         policy=SimpleNamespace(reclamation=ReclamationPolicy.SNAPSHOT_PAUSE))
     controller = WatermarkController(
         arm, SimpleNamespace(), SimpleNamespace(), borrower,
@@ -977,7 +928,7 @@ def test_incomplete_rebind_quarantines_one_vm_without_failing_controller():
         local_memory_high_watermark_mib=32,
         local_memory_capacity_mib=36,
         memory_scheduling='joint', borrow_cooldown_seconds=0,
-        return_cooldown_seconds=0, memory_action_costs=None),
+        return_cooldown_seconds=0),
         policy=SimpleNamespace(reclamation=ReclamationPolicy.SNAPSHOT_PAUSE))
     controller = WatermarkController(
         arm, SimpleNamespace(), SimpleNamespace(), borrower,

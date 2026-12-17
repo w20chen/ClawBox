@@ -180,7 +180,7 @@ mechanisms:
     session_compute_nodes: []
     session_cpu_slots: []
     policy: load_aware
-    template_affinity: true
+    template_affinity: false
   idle_reclaim:
     checkpoint_restore_headroom_mib: 1024
     policy: gpu
@@ -265,15 +265,9 @@ execution:
   cube_create_capacity_retry_seconds: 60.0
   worker_thread_switch_interval_seconds: 0.001
   worker_cyclic_gc_enabled: false
-  snapshot_page_profile: null
-  snapshot_checkpoint_gate: null
-  snapshot_page_management: null
-  snapshot_branching: null
-  tool_placement: null
   arm_timeout_seconds: 7200
   arm_finalization_timeout_seconds: 1200
   command_timeout_seconds: 1200
   replay_tool_timeout_multiplier: 4.0
   memory_log_interval_seconds: 1.0
   kb_observation_mode: sync
-  idle_page_reclaim: null

@@ -69,6 +69,11 @@ Online ClawBox runs use `clawbox-serving-sim serve --collaboration-policy off`
 by default. Select `joint-kv` with `--scheduling-policy thunderagent` or
 `continuum` to update KV retention deadlines from CPU forecasts and readiness
 events. The scheduler retains its own worker selection and queue ordering.
+The ClawBox launcher also accepts `--return-cache '{"trigger":"tool-finished"}'`
+for joint KV on hybrid A cards. This partitions 4 GiB per worker from the
+existing Mooncake budget. It protects reusable hybrid pages for a single exec
+and can reload missing pages on completion. See the ClawBox option reference
+for the timing controls, demand and timer comparisons, and qualification.
 The timing knobs are `--collaboration-forecast-horizon-seconds`,
 `--collaboration-event-grace-seconds`, and `--collaboration-late-grace-seconds`,
 all in seconds. Decision counts are persisted in `validity.json`.
