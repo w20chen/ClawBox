@@ -20,8 +20,8 @@ replace older experiment inputs.
 
 The kunpeng Full1280 and LLC inputs share a [host configuration](../configs/experiments/llc/kunpeng/host.yaml)
 and a digest-pinned [Tool startup archive](workloads.md#apply-a-small-collector-repair-at-tool-startup).
-Use ClawTune `main` at `b02f9d1` on the host, in the shared Runtime template
-and in the Tool collector. The directory `tool-progress-20261218` stores the
+The checked-in inputs use ClawTune `b02f9d1` on the host, in the shared Runtime
+template and in the Tool collector. The directory `tool-progress-20261218` stores the
 pinned archive. No branch checkout is required at VM startup. Count installation
 time in every arm and run the [kunpeng input checks](#kunpeng-input-checks)
 before qualification.
@@ -2085,13 +2085,28 @@ From a configured checkout on kunpeng, verify the Tool archive and validate
 the current inputs without creating VMs. Pass the same host and creation
 standard to qualification and launch. If the archive is missing, restore the
 matching file or [package a replacement](workloads.md#apply-a-small-collector-repair-at-tool-startup)
-and update both presets together.
+and bind the replacement to each comparison preset. For a Tool-only update,
+[build from source](workloads.md#build-from-the-two-git-checkouts), then
+[verify the archive and write new baselines](workloads.md#select-the-archive-on-the-experiment-host).
+Use the generated baseline path in validation, qualification and launch.
+Keep the matching host configuration, creation standard and workload.
+For the original archive, verify the published checksum first. For a new
+archive, the binding command performs this check against its receipt.
 
 ```bash
 standards=/home/weitianc/.config/clawbox/standards
-(cd "$standards/tool-progress-20261218" && sha256sum -c SHA256SUMS) &&
+baseline=configs/experiments/full1280/kunpeng/baseline.yaml
+(cd "$standards/tool-progress-20261218" && sha256sum -c SHA256SUMS)
+```
+
+For the replacement example set
+`baseline="$HOME/clawbox-builds/tool-progress-v1/full1280/kunpeng/baseline.yaml"`
+and run the following check.
+
+```bash
+standards=/home/weitianc/.config/clawbox/standards
 bash scripts/clawbox experiment validate \
-  --baseline configs/experiments/full1280/kunpeng/baseline.yaml \
+  --baseline "$baseline" \
   --workload configs/experiments/full1280/kunpeng/workload.yaml \
   --host-config configs/experiments/llc/kunpeng/host.yaml \
   --creation-standard "$standards/creation-145-20261108/manifest.json" --inputs

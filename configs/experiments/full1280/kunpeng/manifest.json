@@ -7,7 +7,7 @@
   "updated_date": "2026-12-18",
   "clawbox_code_base_revision": "986371f443442efe79db0f9acbb5755f9bec5289",
   "clawbox_source": "Runtime built from 986371f. Use the checked-in YAML inputs on main and record the checkout revision for each run.",
-  "clawtune_revision": "b02f9d1dd8fda364d1d3f7b0bd472d9c41cd467b",
+  "clawtune_revision": "fae15ef1e99129203b7786fa457dfa2d801c97f1",
   "simulator_revision": "ab16142d9835052d5966f3c19679ce6d22789004",
   "gpu_engines": 16,
   "gpu_topology": "8A x 2 clusters",

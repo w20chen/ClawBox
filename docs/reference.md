@@ -996,6 +996,13 @@ to 64, and `install_timeout_seconds` defaults to 30. The archive produced by
 `scripts/package-tool-runtime-overlay.py` contains the Tool Bridge, sidecar
 sources, contracts, helper, ClawBox protocol code, and compiled jsonschema-rs
 dependency. Installation emits timing evidence and does not mutate the template.
+The [overlay builder](workloads.md#apply-a-small-collector-repair-at-tool-startup)
+accepts one source per invocation. Use `--clawtune-root DIR` for a Linux ARM64
+source build (optional `--validator-wheel FILE`), or `--collector-image IMAGE@sha256:DIGEST`
+for Docker extraction (optional `--guest-collector-helper FILE`). Both write
+`--output ARCHIVE` and an adjacent `ARCHIVE.json` receipt. On the destination
+host, `--bind-archive ARCHIVE --baseline INPUT --output NEW_BASELINE` verifies
+the pair and writes the path and SHA256 to a separate YAML file.
 The default is null. The kunpeng Full1280, paper12 and LLC presets explicitly select
 the same archive. GPU comparison inputs inherit it unless both the path and
 digest are overridden. The generated manifest records the effective selection.

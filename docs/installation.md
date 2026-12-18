@@ -379,7 +379,7 @@ before running experiments that may fill WARM storage.
 ### Refresh the Runtime predictor and KB
 
 The Python dependency, host, Runtime and Tool sidecar use ClawTune `main` at
-`b02f9d1dd8fda364d1d3f7b0bd472d9c41cd467b`. ClawBox owns its host KB adapters,
+`fae15ef1e99129203b7786fa457dfa2d801c97f1`. ClawBox owns its host KB adapters,
 Runtime plugin adaptation, and compact Tool collector. Keep the ClawTune source
 unchanged. The canonical seed contains ToolKB, TrieKB, and LatticeKB; the removed
 execution-context KB is not restored.

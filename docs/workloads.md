@@ -244,18 +244,72 @@ and leaves all these Tool templates reusable.
 
 ### Apply a small collector repair at Tool startup
 
-When old Tool templates must remain available and only the bridge, collector,
-contracts, or host-KB validator changed, package a digest-pinned runtime overlay:
+Use a Tool startup overlay for compatible changes to the bridge, collector,
+contracts or host-KB validator. The examples target existing Linux ARM64
+Tool templates with the Python 3.11 collector environment, BCC and the matching
+mvdan parser already installed. Keep the host and shared Runtime on their
+matching revisions for a Tool-only repair.
+
+#### Build from the two Git checkouts
+
+Run from the ClawBox root on Linux or WSL with Python 3.12+, Git, GNU tar and
+Go 1.25+ on PATH. For the maintained presets use clean Git checkouts with the
+ClawTune revision from the [manifest](../configs/experiments/full1280/kunpeng/manifest.json).
+Use a new output path. The exported Docker build context lacks Git metadata
+and cannot replace the source checkout for this command.
+
+```bash
+bundle="$HOME/clawbox-builds/tool-progress-v1"
+python3 scripts/package-tool-runtime-overlay.py \
+  --clawtune-root ../ClawTune --output "$bundle/overlay.tgz"
+```
+
+This cross-compiles ToolBridge, stages the ClawBox guest helper and compact
+observation code, and copies the selected sidecar and contracts. The builder
+reads tracked working files, including local edits. Save both source revisions
+and any local patches. `overlay.tgz.json` records the Git heads, content digests,
+compiler version and final SHA256. No Docker image or previous archive is needed.
+For an offline build, pre-cache the Go modules and supply `--validator-wheel FILE`
+with the pinned `jsonschema_rs-0.63.2-cp310-abi3-manylinux_2_28_aarch64.whl`.
+The script verifies the same SHA256 for local and downloaded wheels.
+
+#### Build from a validated collector image
+
+If the collector image already contains the desired bridge and sidecar, use
+the existing Docker extraction mode instead.
 
 ```bash
 python scripts/package-tool-runtime-overlay.py \
   --collector-image 'REGISTRY/VALIDATED_TOOL@sha256:DIGEST' \
   --guest-collector-helper scripts/clawbox-guest-collector.py \
-  --output /absolute/path/tool-runtime-overlay.tar.gz
+  --output "$HOME/clawbox-builds/tool-progress-v1/overlay.tgz"
 ```
 
-Set `execution.tool_runtime_overlay.path` and `.sha256` from the receipt. Every
-Tool VM receives and verifies the same compressed archive after creation and
+#### Select the archive on the experiment host
+
+Transfer `overlay.tgz` and `overlay.tgz.json` together to a new permanent
+directory. Use the updated packaging script and Python with PyYAML on the
+destination. Set `bundle` to the destination directory. Run from ClawBox.
+
+```bash
+bundle="$HOME/clawbox-builds/tool-progress-v1"
+for preset in full1280/kunpeng full1280/paper12 llc/kunpeng; do
+  python3 scripts/package-tool-runtime-overlay.py \
+    --bind-archive "$bundle/overlay.tgz" \
+    --baseline "configs/experiments/$preset/baseline.yaml" \
+    --output "$bundle/$preset/baseline.yaml" || exit 1
+done
+```
+
+Binding checks size and SHA256 against the receipt, uses the destination's
+absolute path and preserves the other baseline settings. Existing output
+files are protected. Use the new baseline with its original workload in
+[input validation and qualification](guide.md#kunpeng-input-checks). For GPU
+method generation pass the bound paper12 baseline before generating the arms.
+Binding keeps each preset's progress and scheduler switches unchanged.
+To revert, select the old baseline and its original archive together.
+
+Every Tool VM receives and verifies the same compressed archive after creation and
 before its environment preflight or first Tool call. The original template and
 image remain unchanged. `max_mib` defaults to 64 MiB and
 `install_timeout_seconds` to 30 seconds. Each VM records
