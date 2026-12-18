@@ -179,15 +179,17 @@ def native_tool_workspace_setup_command(tool_workspace: str) -> str:
         # prefix. Alias it to the image's one authoritative Conda tree.
         "if ! test -e /opt/miniconda3 && test -d /opt/conda; then "
         "ln -s /opt/conda /opt/miniconda3; fi; "
-        # Only replay uses this file. Keep image identity when present, but
-        # allow recorded commits in images lacking a name or email. Never
-        # copy safe.directory or credentials from the original config.
+        # Replay can apply an existing commit with its original author.
+        # Supplying a fallback user.* would also invent an author for new
+        # commits, potentially changing the checkout validated at the end.
         "git_config=/run/clawbox-replay.gitconfig; : >\"$git_config\"; "
         "if command -v git >/dev/null; then "
         "name=$(git config --global --get user.name 2>/dev/null || :); "
         "email=$(git config --global --get user.email 2>/dev/null || :); "
-        "git config --file \"$git_config\" user.name \"${name:-ClawBox Replay}\"; "
-        "git config --file \"$git_config\" user.email \"${email:-replay@clawbox.invalid}\"; fi; "
+        "if test -n \"$name\"; then git config --file \"$git_config\" user.name \"$name\"; "
+        "else git config --file \"$git_config\" committer.name 'ClawBox Replay'; fi; "
+        "if test -n \"$email\"; then git config --file \"$git_config\" user.email \"$email\"; "
+        "else git config --file \"$git_config\" committer.email replay@clawbox.invalid; fi; fi; "
         "chmod 644 \"$git_config\""
     )
 

@@ -128,6 +128,9 @@ def _collector_visible_launcher(command: str, execution_id: str) -> str:
     # OpenClaw forwards the Runtime VM's PATH. Restore the task interpreter
     # for SWE replay without rewriting the recorded command or prediction key.
     if os.environ.get('CLAWBOX_REPLAY_TESTBED') == '1':
+        # Python 3.6 in older tasks cannot decode non-ASCII -c payloads
+        # under the VM's default C locale. Leave numeric and time formats alone.
+        assignments.append('LC_CTYPE=C.UTF-8')
         for index, word in enumerate(assignments):
             if word.startswith('PATH='):
                 assignments[index] = 'PATH=/opt/conda/envs/testbed/bin:' + word[5:]

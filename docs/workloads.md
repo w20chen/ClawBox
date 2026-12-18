@@ -132,11 +132,12 @@ the Tool user. Image construction leaves missing identity fields unset.
 
 During replay and serving simulation, the Tool VM uses an isolated
 `/run/clawbox-replay.gitconfig`. It copies the image's global Git name and
-email and fills missing fields with `ClawBox Replay` and `replay@clawbox.invalid`.
-Repository settings still take precedence. This lets recorded local commits
-and cherry-picks run without changing the source image or host Git config.
+email. Missing fields get **committer-only** defaults of `ClawBox Replay` and
+`replay@clawbox.invalid`. A cherry-pick retains its original author. A new
+commit still needs an author. The source image and host Git config stay unchanged.
 For `/testbed` replay the standard OpenClaw SSH launcher puts
-`/opt/conda/envs/testbed/bin` first on PATH. Explicit interpreter paths and
+`/opt/conda/envs/testbed/bin` first on PATH and sets `LC_CTYPE=C.UTF-8`
+so older Python interpreters can decode Unicode. Explicit interpreter paths and
 recorded commands remain unchanged. Missing packages in the task environment
 still require separate investigation. Use a new run ID and requalify.
 

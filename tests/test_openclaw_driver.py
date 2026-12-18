@@ -133,17 +133,16 @@ def test_replay_git_identity_is_vm_local_and_preserves_image_values(tmp_path):
     command = native_tool_workspace_setup_command(str(tmp_path))
     setup = command[command.index('git_config='):].replace('/run/clawbox-replay.gitconfig', str(config))
     for original, name, email in [
-        ('', 'ClawBox Replay', 'replay@clawbox.invalid'),
-        ('[user]\n name = Image User\n', 'Image User', 'replay@clawbox.invalid'),
+        ('', 'committer.name=ClawBox Replay', 'committer.email=replay@clawbox.invalid'),
+        ('[user]\n name = Image User\n', 'user.name=Image User', 'committer.email=replay@clawbox.invalid'),
         ('[user]\n name = Image User\n email = image@example.org\n[safe]\n directory = *\n',
-         'Image User', 'image@example.org'),
+         'user.name=Image User', 'user.email=image@example.org'),
     ]:
         image.write_text(original)
         subprocess.run(['/bin/sh', '-ec', setup], env=env, check=True)
         assert image.read_text() == original
         assert subprocess.check_output(['git', 'config', '--file', config, '--list'],
-                                       env=env, text=True).splitlines() == [
-            'user.name=' + name, 'user.email=' + email]
+                                       env=env, text=True).splitlines() == [name, email]
 
 
 def test_tool_bootstrap_honors_explicit_apt_cache_when_internet_is_enabled() -> None:

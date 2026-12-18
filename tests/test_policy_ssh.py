@@ -798,12 +798,13 @@ def test_visible_launcher_leaves_other_shell_programs_intact(command):
 
 
 def test_replay_testbed_path_preserves_payload_and_other_launchers(monkeypatch):
-    payload = 'cd /testbed && python3 -m pytest tests/ -v 2>&1'
+    payload = 'cd /testbed && python3 -c \'print("📁")\''
     launcher = 'env PATH=/usr/bin:/bin CLAWTUNE_EXECUTION_ID=exec-test /bin/sh -c ' + shlex.quote(payload)
     for flag, prefix in [('0', ''), ('1', '/opt/conda/envs/testbed/bin:')]:
         monkeypatch.setenv('CLAWBOX_REPLAY_TESTBED', flag)
         visible = policy_ssh._collector_visible_launcher(launcher, 'exec-test')
-        assert visible == f'export PATH={prefix}/usr/bin:/bin CLAWTUNE_EXECUTION_ID=exec-test\n{payload}'
+        locale = ' LC_CTYPE=C.UTF-8' if flag == '1' else ''
+        assert visible == f'export PATH={prefix}/usr/bin:/bin CLAWTUNE_EXECUTION_ID=exec-test{locale}\n{payload}'
 
 
 def test_cancellation_keeps_ssh_alive_until_remote_cleanup(monkeypatch):
