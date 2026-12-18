@@ -56,7 +56,7 @@ they rewrite result artifacts.
 | Command | Purpose and main options |
 | --- | --- |
 | `prepare DIRECTORY --baseline B --workload W --machine-env M` | Create editable copies plus `experiment.sh` bound to the selected checkout, environment and output root. Optional `--host-config H`, `--creation-standard S`; never overwrite. Does not apply settings or validate live readiness. |
-| `preflight SPEC [--json] [--qualification FILE]` | Aggregate read-only launch checks and remedies; exit 0 if ready, 2 for failed checks, 1 for configuration/read errors. An explicit invalid receipt fails; without one, launch decides reuse/qualification. |
+| `preflight SPEC [--json] [--qualification FILE]` | Read-only launch checks, including the presence of the managed simulator's three native libraries in the current checkout. Exit 0 if ready, 2 for failed checks, 1 for configuration/read errors. An explicit invalid receipt fails. Without one, launch decides reuse or qualification. |
 | `schema baseline\|workload` | Print the full editable JSON Schema, including defaults and constraints. |
 | `host inspect` | Read NUMA topology, CPUs, and memory. |
 | `host init FILE [--detect] [--from-profile PROFILE]` | Write a new editable host YAML; existing files are preserved. |
@@ -1008,6 +1008,10 @@ to 64, and `install_timeout_seconds` defaults to 30. The archive produced by
 sources, contracts, helper, ClawBox protocol code, and compiled jsonschema-rs
 dependency. Installation emits timing evidence and does not mutate the template.
 With host-live prediction, the guest helper must return compact observations.
+Receipt version 31 requires a nonzero prediction count in each host-live arm,
+all claims committed per scope, and valid online learning. Changing the archive
+digest, GPU bridge, host-live selection or observation mode requires new
+qualification. A successful smoke only covers the sampled calls.
 For command-native progress, the guest sidecar must also support
 `mapping_command` and `transparent_supervisor` in `begin_tool_call`.
 Use a new digest, qualification and run ID for a replacement overlay. Apply
@@ -1614,6 +1618,9 @@ plus `CUBE_RESTORE_MAP_RESERVE` (default 4096) to stay strictly below this
 limit. The managed path rejects the whole-memory copy fallback. Check that
 lineage copy is not forced if the budget is already sufficient.
 
+For snapshot policies with a demand of 2,560 VM slots or more, preflight
+requires at least 1,048,576 mappings per process. This floor covers the tested
+3 GiB profile. Larger or more fragmented restores still check their own budget.
 Use the [host check and temporary adjustment](guide.md#managed-snapshot-mapping-limit)
 before running the 3 GiB Full1280 profile. A live sysctl adjustment requires
 host privileges and takes effect immediately without host apply, image rebuild

@@ -405,6 +405,7 @@ def test_dense_multi_numa_qualification_does_not_require_shared_memory(tmp_path)
 def _receipt(spec, *, concurrency: int | None = None) -> dict:
     qualified = qualification_spec(spec, concurrency=concurrency)
     return {
+        "tool_capabilities": qualification_module._tool_capabilities(spec),
         "schema_version": QUALIFICATION_SCHEMA_VERSION,
         "source_spec_digest": spec_digest(spec),
         "qualification_contract_digest": qualification_contract_digest(spec),
@@ -491,6 +492,48 @@ def test_receipt_requires_executed_runtime_preflight_only_when_configured(
             validate_receipt(spec, path)
     else:
         assert validate_receipt(spec, path)["status"] == "succeeded"
+
+
+def test_receipt_binds_guest_capabilities_and_actual_archive(tmp_path: Path) -> None:
+    import hashlib
+    from clawbox.experiments.spec import ToolRuntimeOverlaySpec
+
+    spec = worker_fixture(EXAMPLE)
+    path = tmp_path / "receipt.json"
+    archive = tmp_path / "overlay.tgz"
+    archive.write_bytes(b"tested")
+    overlay = ToolRuntimeOverlaySpec.model_construct(
+        path=str(archive), sha256=hashlib.sha256(archive.read_bytes()).hexdigest())
+    def changed(**kwargs):
+        return spec.model_copy(update={"execution": spec.execution.model_copy(update=kwargs)})
+    tested = changed(tool_runtime_overlay=overlay)
+    path.write_text(json.dumps(_receipt(tested)))
+    validate_receipt(tested, path)
+    signals = spec.execution.clawtune_signals
+    for other in (spec, changed(tool_runtime_overlay=overlay, kb_observation_mode="async"),
+                  changed(tool_runtime_overlay=overlay, clawtune_signals=signals.model_copy(
+                      update={"gpu_scheduler_bridge": not signals.gpu_scheduler_bridge}))):
+        with pytest.raises(ValueError, match="tool_capabilities"):
+            validate_receipt(other, path)
+    archive.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="SHA256 mismatch"):
+        validate_receipt(tested, path)
+    replacement = overlay.model_copy(update={"sha256": hashlib.sha256(archive.read_bytes()).hexdigest()})
+    with pytest.raises(ValueError, match="tool_capabilities"):
+        validate_receipt(changed(tool_runtime_overlay=replacement), path)
+
+
+def test_host_live_requires_real_observation_delivery(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    def result(valid, claimed, committed):
+        return SimpleNamespace(correctness=dict(online_learning_valid=valid, host_knowledge=dict(
+            scopes={"one": dict(claimed_executions=claimed, committed_executions=committed)})))
+    check = qualification_module._require_verified_learning
+    ok = result(True, 1, 1)
+    check([ok], tmp_path)
+    for bad in (result(False, 1, 1), result(True, 0, 0), result(True, 2, 1)):
+        with pytest.raises(RuntimeError, match="host-live"):
+            check([ok, bad], tmp_path)
 
 
 def test_receipt_binds_the_tested_collector_delay(tmp_path: Path) -> None:

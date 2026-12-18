@@ -69,6 +69,14 @@ def test_tap_count_excludes_owned_and_duplicate_entries(monkeypatch):
     assert preflight.tap_inventory('unused') == dict(total=7, ready_unowned=2)
 
 
+def test_full_snapshot_mapping_budget(monkeypatch):
+    monkeypatch.setattr(Path, 'read_text', lambda path: '65530\n')
+    with pytest.raises(RuntimeError, match='vm.max_map_count=65530'):
+        preflight._snapshot_map_limit()
+    monkeypatch.setattr(Path, 'read_text', lambda path: '2097152\n')
+    assert preflight._snapshot_map_limit() == dict(actual=2097152, required=1048576)
+
+
 def test_actual_process_limit_is_read(monkeypatch):
     import psutil
     monkeypatch.setattr(preflight, 'command', lambda *_: '42')
@@ -173,9 +181,23 @@ def test_owner_report_omits_this_command_and_sudo_parent(monkeypatch):
     assert preflight.active_experiments() == [dict(pid=99, run_id='other-run', output_root=None)]
 
 
+def test_reused_simulator_venv_needs_checkout_local_libraries(tmp_path):
+    for library in ('native/target/release/libsim_native.so',
+                    'routers/dynamo_shim_d66/target/release/libdynamo_shim_d66.so',
+                    'engine/kv_pool/mooncake_shim/lib/libmooncake_sim.so'):
+        with pytest.raises(FileNotFoundError, match='setup --venv') as error:
+            preflight._check_simulator_libraries(tmp_path, '/venv')
+        assert library in str(error.value)
+        target = tmp_path / library
+        target.parent.mkdir(parents=True)
+        target.touch()
+    preflight._check_simulator_libraries(tmp_path, '/venv')
+
+
 @pytest.mark.skipif(sys.platform != 'linux', reason='Linux flock and proc')
 def test_simulator_ports_reserved_ephemeral_and_occupied(tmp_path, monkeypatch):
     import socket
+    monkeypatch.setattr(preflight, '_check_simulator_libraries', lambda *args: None)
     monkeypatch.setattr(preflight.os, 'access', lambda *a: True)
     monkeypatch.setattr(preflight.os, 'sched_getaffinity', lambda _: {0})
     original = Path.read_text

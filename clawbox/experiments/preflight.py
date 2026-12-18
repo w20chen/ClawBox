@@ -96,12 +96,27 @@ def process_nofile(unit: str) -> dict:
     return dict(pid=pid, soft=soft, hard=hard)
 
 
+def _check_simulator_libraries(root: Path, venv: str) -> None:
+    # setup builds these beside the bundled source, outside the reusable venv.
+    libraries = (
+        'native/target/release/libsim_native.so',
+        'routers/dynamo_shim_d66/target/release/libdynamo_shim_d66.so',
+        'engine/kv_pool/mooncake_shim/lib/libmooncake_sim.so',
+    )
+    missing = [name for name in libraries if not (root / name).is_file()]
+    if missing:
+        raise FileNotFoundError(
+            f"missing simulator libraries under {root}: {', '.join(missing)}. "
+            f"Run python3 -m clawbox.integrations.serving_sim setup --venv {shlex.quote(venv)} "
+            "in this checkout, then repeat with check.")
+
+
 def check_ports(configuration: dict) -> dict:
     from .spec import ServingSimLaunchSpec
     from .serving_sim_client import serving_sim_bases
     from urllib.parse import urlsplit
     launch = ServingSimLaunchSpec.model_validate(configuration['serving_sim_launch'])
-    from clawbox.integrations.serving_sim_source import verify_simulator_source
+    from clawbox.integrations.serving_sim_source import bundled_simulator_root, verify_simulator_source
     verify_simulator_source()
     for key in ('venv', 'trace_catalog', 'tokenizer_dir', 'cache_dir', 'hf_hub_cache'):
         value = getattr(launch, key)
@@ -109,6 +124,7 @@ def check_ports(configuration: dict) -> dict:
             raise FileNotFoundError(f'serving_sim_launch.{key}: {value}')
     if not os.access(Path(launch.venv) / 'bin/python', os.X_OK):
         raise ValueError(f'{launch.venv}/bin/python is not executable; run serving_sim setup with this venv')
+    _check_simulator_libraries(bundled_simulator_root() / 'serving_sim', launch.venv)
     if not set(launch.cpu_affinity) <= os.sched_getaffinity(0):
         raise ValueError('simulator cpu_affinity is outside the current process allowed CPUs')
     low, high = map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split())
@@ -136,6 +152,16 @@ def check_ports(configuration: dict) -> dict:
         for probe in sockets:
             probe.close()
     return dict(ports=ports, ephemeral_range=[low, high], cpu_affinity=launch.cpu_affinity)
+
+
+def _snapshot_map_limit() -> dict:
+    # A fragmented 3 GiB Tool restore can exceed the default 65,530 VMAs
+    # even though the one-turn smoke succeeds. Keep the Full1280 host floor.
+    actual = int(Path('/proc/sys/vm/max_map_count').read_text())
+    required = 1_048_576
+    if actual < required:
+        raise RuntimeError(f'vm.max_map_count={actual}, required >= {required}')
+    return dict(actual=actual, required=required)
 
 
 def prerequisites(spec, *, output_root: Path | None = None) -> dict:
@@ -195,6 +221,11 @@ def prerequisites(spec, *, output_root: Path | None = None) -> dict:
         probe('Cubelet NUMA policy', lambda: verify_numa_policy(host.cubelet_numa_policy),
               'Apply the selected host plan on an idle VM pool; Cubelet must restart to pass its NUMA policy to new VMs.')
     demand = host_profile_for(spec)['cube_capacity_demand']['vm_count']
+    from .spec import ReclamationPolicy
+    if demand >= 2560 and any(p.reclamation is ReclamationPolicy.SNAPSHOT_PAUSE for p in spec.policies):
+        probe('Full1280 snapshot mappings', _snapshot_map_limit,
+              'On the idle host, raise vm.max_map_count to at least 1048576 with sudo sysctl -w '
+              'vm.max_map_count=1048576. Keep higher limits and requalify after changing the host.')
     required_taps = max(demand, int(standard.get('required_unowned_ready_taps_full1280', 0)) if demand >= 2560 else 0)
     def taps():
         result = tap_inventory(host.cubelet_tap_url if host else 'http://127.0.0.1:9998/v1/network/taps')

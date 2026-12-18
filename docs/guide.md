@@ -1601,6 +1601,12 @@ Changing only offered concurrency or arrival timing does not require repeating
 the capability smoke; `launch` decides whether to
 reuse it.
 
+Requalify once when upgrading to receipt version 31. It checks the actual
+Tool overlay digest, GPU bridge, host-live selection and observation mode.
+Each host-live arm must exercise prediction and commit its observations.
+If this fails, inspect the arm's `host_knowledge` and ToolBridge `kb_error`.
+For older templates, use the [startup overlay](workloads.md#apply-a-small-collector-repair-at-tool-startup).
+
 For template-aware placement, prepare reusable
 [physical-sharing evidence](workloads.md#prove-template-sharing). A new Tool
 template requires a new proof; ordinary predictor-only changes do not.
@@ -1704,9 +1710,10 @@ rerunning it. See the [option reference](reference.md#cubeapi-open-file-limit).
 
 ## Managed snapshot mapping limit
 
-Before a long Full1280 run with incremental managed snapshots, check the host
-limit on virtual memory areas per process. A short qualification can pass
-before repeated checkpoints fragment the memory image.
+For snapshot policies requiring at least 2,560 VM slots, preflight checks
+that the host allows at least 1,048,576 virtual memory areas per process.
+It never changes the limit. Short runs can pass before repeated checkpoints
+fragment the memory image.
 
 ```bash
 sysctl vm.max_map_count
@@ -1815,7 +1822,9 @@ python3 -m clawbox.integrations.serving_sim setup --cores 4
 python3 -m clawbox.integrations.serving_sim check --cores 4
 ```
 
-Setup builds the Rust simulator extension and native shims from ClawBox. Existing
+Setup builds the Rust simulator extension and native shims in the current
+checkout. Preflight checks that all three libraries exist even when reusing
+a virtual environment. Run `check` above to verify dynamic loading. Existing
 pinned tokenizer caches can be reused. Point the new experiment at this
 environment and use a new run ID with fresh qualification; the simulator update
 alone needs no VM image rebuild, host apply or retraining.

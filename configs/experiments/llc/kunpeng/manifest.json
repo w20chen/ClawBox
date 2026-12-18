@@ -186,7 +186,7 @@
     "template_base_sharing": "required"
   },
   "catalog_source": {
-    "base_git_revision": "3eff3098fd438b9dbeb64a11d08728a0fbca5ae3",
+    "base_git_revision": "59fe924c38290c1d4782a9daeca1e54438ce65fa",
     "includes_working_tree_changes": true,
     "note": "Current catalog source hashes use LF line endings. Historical results and real VM qualification have separate records.",
     "sha256": {
@@ -198,7 +198,7 @@
       "clawbox/experiments/mpam.py": "4a9e50254eaf99cf167b0dba3889796fec959ceb5064121bfe088ed2530c3978",
       "clawbox/experiments/worker.py": "8b189c33aa5ac56d3230c95e64e2cb4963f1f1ee3aa12100938a98b18d800f42",
       "clawbox/experiments/host_scheduler.py": "38b5b93cd58aedd8988cd45296ce4fd5f83825ae114455c52c8128b56f17a8cc",
-      "clawbox/experiments/qualification.py": "e8c3a3e0b6162e3ffbfd483d9845b035f9cba53655678e5ed57b9be7d41dcd3f",
+      "clawbox/experiments/qualification.py": "f12589f68b57adbc070a58bc43d24f14830df6910865dc6d253126093eb275c8",
       "clawbox/experiments/runtime_qualification.py": "f6045ce768739ebac3f88c5b3d9ba9fb7f395ea33bb1468a8be371cc68a50a36",
       "clawbox/experiments/prediction.py": "776ecffe0f4f86eb0e022278079a10cfae47de21af9c616115226bffee019d22",
       "clawbox/experiments/inputs.py": "bb1bebbd2beb0924dcc8f7b129789ae644514dfe61aa0844e6c5e88157113d56",

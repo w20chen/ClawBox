@@ -37,7 +37,7 @@ from .arrivals import session_case_for, session_worker_count
 from .worker import atomic_json
 
 
-QUALIFICATION_SCHEMA_VERSION = 30
+QUALIFICATION_SCHEMA_VERSION = 31
 _TEMPLATE_PROBE_TRANSIENT_RETRY_LIMIT = 2
 _DEFAULT_QUALIFICATION_CASE_LIMIT = 16
 _DEFAULT_QUALIFICATION_SIMULATOR_CLUSTER_COUNT = 1
@@ -1406,11 +1406,46 @@ def template_base_sharing_test(
     return result
 
 
+def _tool_capabilities(spec: ExperimentSpec) -> dict:
+    """Bind guest capabilities without invalidating unrelated scheduling changes."""
+    overlay = spec.execution.tool_runtime_overlay
+    digest = None
+    if overlay is not None:
+        path = Path(overlay.path)
+        if path.stat().st_size > overlay.max_mib * 1024**2:
+            raise ValueError(f"Tool runtime overlay exceeds max_mib: {path}")
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if digest != overlay.sha256:
+            raise ValueError(f"Tool runtime overlay SHA256 mismatch: {path}")
+    return {
+        "tool_runtime_overlay_sha256": digest,
+        "gpu_scheduler_bridge": spec.execution.clawtune_signals.gpu_scheduler_bridge,
+        "host_live": spec.resources.prediction_mode == "host-live",
+        "kb_observation_mode": spec.execution.kb_observation_mode,
+    }
+
+
+def _require_verified_learning(results, run_root: Path) -> None:
+    for item in results:
+        scopes = (item.correctness.get("host_knowledge") or {}).get("scopes", {})
+        claimed = sum(scope["claimed_executions"] for scope in scopes.values())
+        if (item.correctness.get("online_learning_valid") is not True or not claimed
+                or any(scope["claimed_executions"] != scope["committed_executions"]
+                       for scope in scopes.values())):
+            raise RuntimeError(
+                f"host-live qualification did not verify prediction and observation delivery; "
+                f"inspect {run_root}/summary.json and ToolBridge kb_error, check the guest "
+                "collector or overlay and qualify again"
+            )
+
+
 def qualify(
     spec: ExperimentSpec, *, output_base: Path, receipt_path: Path,
     concurrency: int | None = None,
     validated_inputs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    capabilities = _tool_capabilities(spec)
     require_host_ready(spec)
     validated_inputs = (
         validated_inputs
@@ -1440,7 +1475,10 @@ def qualify(
     ).run()
     if not results or any(item.status is not RunStatus.SUCCEEDED for item in results):
         raise RuntimeError(f"qualification failed; inspect {run_root}")
+    if capabilities["host_live"]:
+        _require_verified_learning(results, run_root)
     receipt = {
+        "tool_capabilities": capabilities,
         "schema_version": QUALIFICATION_SCHEMA_VERSION,
         "source_spec_digest": spec_digest(spec),
         "qualification_contract_digest": qualification_contract_digest(spec),
@@ -1497,6 +1535,7 @@ def validate_receipt(spec: ExperimentSpec, path: Path) -> dict[str, Any]:
         raise ValueError(f"cannot read qualification receipt {path}: {exc}") from exc
     expected = {
         "schema_version": QUALIFICATION_SCHEMA_VERSION,
+        "tool_capabilities": _tool_capabilities(spec),
         "input_manifest": current_qualification_input_manifest(spec),
         "implementation_digest": implementation_digest(),
         "target_node": spec.resources.target_node,
