@@ -169,7 +169,7 @@
   "shared_inputs_sha256": {
     "workload.yaml": "2c9597a75a2e3719d44f27bc87bc3e51398658756c7134770b2359d360b67e49",
     "host.yaml": "0d69e9fca7ccaa5f7fce5eee9b7d7972da4e88e4a191af1702c1de139c3e8ab3",
-    "baseline.yaml": "04712d9fab48f8b269dc6ffb9e9b1ae9fda6a3f3259858c914a7a890cd6d4941"
+    "baseline.yaml": "f79716dad82695904555389df64cb519049dc4f4dc7b5382dc7a5094b3a7afd2"
   },
   "comparison_contract": {
     "offered_sessions": 1280,

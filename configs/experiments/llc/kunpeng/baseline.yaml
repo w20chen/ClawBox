@@ -249,6 +249,9 @@ mechanisms:
 conditions:
   prediction_source: host-live
 execution:
+  tool_runtime_overlay:
+    path: /home/weitianc/.config/clawbox/standards/tool-progress-20261218/overlay.tgz
+    sha256: ecd40f9ac862d0056c4283f96b39f2a9033cd284c30935261de0b51ac3f8427a
   clawtune_signals:
     admission_eta: true
     endpoint: null

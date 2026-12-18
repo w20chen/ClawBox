@@ -1007,6 +1007,9 @@ to 64, and `install_timeout_seconds` defaults to 30. The archive produced by
 `scripts/package-tool-runtime-overlay.py` contains the Tool Bridge, sidecar
 sources, contracts, helper, ClawBox protocol code, and compiled jsonschema-rs
 dependency. Installation emits timing evidence and does not mutate the template.
+The default is null. The kunpeng Full1280 and LLC presets explicitly select
+the same archive. GPU comparison inputs inherit it unless both the path and
+digest are overridden. The generated manifest records the effective selection.
 With host-live prediction, the guest helper must return compact observations.
 Receipt version 31 requires a nonzero prediction count in each host-live arm,
 all claims committed per scope, and valid online learning. Changing the archive

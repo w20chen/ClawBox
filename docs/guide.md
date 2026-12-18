@@ -18,6 +18,13 @@ throughput results do not validate it. The CLI always
 uses the explicitly supplied `--baseline` and `--workload`; it does not silently
 replace older experiment inputs.
 
+The kunpeng Full1280 and LLC inputs share a [host configuration](../configs/experiments/llc/kunpeng/host.yaml)
+and a digest-pinned [Tool startup archive](workloads.md#apply-a-small-collector-repair-at-tool-startup).
+Keep ClawTune `5fc6e11` on the host and Runtime. Only the Tool VM loads
+`b02f9d1` from `tool-progress-20261218`. Include installation time in each
+comparison arm. Use the [kunpeng input checks](#kunpeng-input-checks)
+before qualification.
+
 ### Full1280 paper comparison on kunpeng
 
 For the **12-engine, 900-second** comparison use the paired
@@ -2076,12 +2083,22 @@ The previous standard and frozen 32-engine performance inputs remain unchanged.
 This selection needs no image rebuild, retraining or host apply; qualify the
 new combination before its first formal run.
 
-From a configured checkout on kunpeng, validate the current inputs without creating VMs:
+### Kunpeng input checks
+
+From a configured checkout on kunpeng, verify the Tool archive and validate
+the current inputs without creating VMs. Pass the same host and creation
+standard to qualification and launch. If the archive is missing, restore the
+matching file or [package a replacement](workloads.md#apply-a-small-collector-repair-at-tool-startup)
+and update both presets together.
 
 ```bash
+standards=/home/weitianc/.config/clawbox/standards
+(cd "$standards/tool-progress-20261218" && sha256sum -c SHA256SUMS) &&
 bash scripts/clawbox experiment validate \
   --baseline configs/experiments/full1280/kunpeng/baseline.yaml \
-  --workload configs/experiments/full1280/kunpeng/workload.yaml --inputs
+  --workload configs/experiments/full1280/kunpeng/workload.yaml \
+  --host-config configs/experiments/llc/kunpeng/host.yaml \
+  --creation-standard "$standards/creation-145-20261108/manifest.json" --inputs
 ```
 
 Leave both decode override fields null to use the simulator's native model;

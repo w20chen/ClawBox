@@ -147,7 +147,7 @@ def main() -> int:
                    'arrivals': 'unchanged prefix of frozen Full1280 offsets'},
         'tool_runtime_overlay': (
             {'path': args.tool_runtime_overlay, 'sha256': args.tool_runtime_overlay_sha256}
-            if args.tool_runtime_overlay else None),
+            if args.tool_runtime_overlay else baseline['execution'].get('tool_runtime_overlay')),
         'files': written,
     }
     (args.output / 'manifest.json').write_text(json.dumps(manifest, indent=2), encoding='utf-8')

@@ -1,4 +1,6 @@
 from copy import deepcopy
+import json
+import sys
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
@@ -85,6 +87,18 @@ def test_tool_runtime_overlay_requires_an_absolute_digest_pinned_pair():
             pass
         else:
             raise AssertionError(f'accepted invalid overlay settings: {kwargs}')
+
+
+def test_comparison_manifest_records_inherited_overlay(tmp_path, monkeypatch):
+    root = path.parents[1] / 'configs/experiments/full1280/kunpeng'
+    out = tmp_path / 'comparison'
+    monkeypatch.setattr(sys, 'argv', [str(path), '--baseline', str(root / 'baseline.yaml'),
+        '--workload', str(root / 'workload.yaml'), '--output', str(out)])
+    assert methods.main() == 0
+    overlay = json.loads((out / 'manifest.json').read_text())['tool_runtime_overlay']
+    assert overlay == yaml.safe_load((root / 'baseline.yaml').read_text())['execution']['tool_runtime_overlay']
+    for method in methods.METHODS:
+        assert yaml.safe_load((out / f'baseline-{method}.yaml').read_text())['execution']['tool_runtime_overlay'] == overlay
 
 
 def test_full1280_five_methods_and_one_way_controls_compile():

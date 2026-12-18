@@ -25,6 +25,10 @@ C2/B 的新配置统一启用与 C0/MPAM 相同的 host scheduler 观测，其�
 
 ## 如何阅读数据
 
+部分历史筛选实验的运行日志已压缩到对应的 `attempts/<attempt>/<arm>/screening-details.tar.zst`。
+冻结配置、状态、事件、Tool 记录和 KB 仍可直接读取。需要查看压缩的日志时，先在该目录执行
+`sha256sum -c screening-details.tar.zst.sha256`，再按同目录的 `ARCHIVE.txt` 解包。
+
 本目录 JSON 索引包含研究目录的 32 个 Full1280 运行记录，不含 qualification：
 28 个完整观测窗口（11×900 s、15×1800 s、2×7200 s），2 个容量交叉实验，
 2 个未完成窗口。其中 C0 共 6 轮。全体窗口都不等于 1280 会话成功跑完。

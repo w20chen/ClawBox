@@ -161,8 +161,15 @@ def test_full1280_default_change_preserves_other_conditions_and_invalidates_rece
     for retired in ('snapshot_branching', 'snapshot_page_profile', 'snapshot_checkpoint_gate',
                     'idle_page_reclaim', 'tool_placement', 'snapshot_page_management'):
         assert old['execution'].pop(retired) is None
+    overlay = current['execution'].pop('tool_runtime_overlay')
+    assert overlay == yaml.safe_load((PRESET / 'baseline.yaml').read_text())['execution']['tool_runtime_overlay']
     assert current == old
     manifest = json.loads((full / 'manifest.json').read_text())
+    from clawbox.experiments.qualification import QUALIFICATION_SCHEMA_VERSION
+    assert manifest['qualification_schema_version'] == QUALIFICATION_SCHEMA_VERSION
+    host = yaml.safe_load((full / manifest['host_config']).read_text())
+    for key in ('runtime_template', 'tool_template'):
+        assert manifest[key] == host[key]
     assert manifest['qualification_receipt'] is None
     assert manifest['status'] == 'selected-c0-requalification-required'
     assert manifest['baseline_sha256'] == hashlib.sha256((full / 'baseline.yaml').read_bytes()).hexdigest()
