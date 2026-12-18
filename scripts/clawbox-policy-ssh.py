@@ -125,6 +125,12 @@ def _collector_visible_launcher(command: str, execution_id: str) -> str:
                                for word in assignments)
             or f'CLAWTUNE_EXECUTION_ID={execution_id}' not in assignments):
         return command
+    # OpenClaw forwards the Runtime VM's PATH. Restore the task interpreter
+    # for SWE replay without rewriting the recorded command or prediction key.
+    if os.environ.get('CLAWBOX_REPLAY_TESTBED') == '1':
+        for index, word in enumerate(assignments):
+            if word.startswith('PATH='):
+                assignments[index] = 'PATH=/opt/conda/envs/testbed/bin:' + word[5:]
     return 'export ' + ' '.join(shlex.quote(word) for word in assignments) + '\n' + words[-1]
 
 

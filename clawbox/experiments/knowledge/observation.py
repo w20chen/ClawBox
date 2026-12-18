@@ -49,7 +49,10 @@ def compact_observation(*, call, artifact, stats, repository, session_id, execut
         cpu_avg_cores=cpu / duration if cpu is not None and duration > 0 else None,
         cpu_peak_cores=profile.get('peak_cpu_cores'), cpu_peak_window_ms=500 if profile.get('peak_cpu_cores') is not None else None,
         cpu_peak_cores_eligible=availability.get('cpu') == 'ok',
-        sampled_peak_rss_bytes=(profile['sampled_peak_rss_mb'] * 1000000 if profile.get('sampled_peak_rss_mb') is not None else None),
+        # ClawTune exports whole-page RSS in decimal MB. Undo float roundoff
+        # before validating the integer byte count on the wire.
+        sampled_peak_rss_bytes=(round(profile['sampled_peak_rss_mb'] * 1_000_000)
+                                if profile.get('sampled_peak_rss_mb') is not None else None),
         sampled_peak_rss_eligible=availability.get('memory') == 'ok',
         memory_baseline_bytes=environment.get('memory_baseline_bytes'),
         memory_total_peak_bytes=environment.get('memory_total_peak_bytes'),

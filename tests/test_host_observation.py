@@ -29,6 +29,19 @@ def test_compact_targets_keep_measured_zero_imputation_and_guest_source():
     assert 'memory_timeline' not in str(payload)
 
 
+def test_compact_rss_restores_integer_bytes_after_decimal_mb_round_trip():
+    for size in (0, 32_038_912, 66_437_120):
+        payload = compact_observation(
+            call={'command': 'find', 'clauses': [],
+                  'call_resource': {'sampled_peak_rss_mb': size / 1_000_000,
+                                    'availability': {'memory': 'ok'}}},
+            artifact={}, stats={'ts_start': 1., 'ts_end': 2.}, repository='repo',
+            session_id='pair', execution_id='exec', receipt='receipt', command='find', exit_code=0)
+        assert type(payload['call']['sampled_peak_rss_bytes']) is int
+        assert payload['call']['sampled_peak_rss_bytes'] == size
+        assert payload['call']['sampled_peak_rss_eligible']
+
+
 def test_cancelled_execution_is_censored_without_timeout_label():
     payload = compact_observation(call={'command': 'sleep 1', 'clauses': []},
         artifact={}, stats={'ts_start': 1., 'ts_end': 2.}, repository='repo', session_id='pair',

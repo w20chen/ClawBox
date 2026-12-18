@@ -124,6 +124,28 @@ def test_tool_workspace_restores_recorded_conda_prefix_and_isolates_git_config()
     assert "safe.directory" not in command
 
 
+@pytest.mark.skipif(os.name != 'posix' or not shutil.which('git'), reason='requires POSIX Git')
+def test_replay_git_identity_is_vm_local_and_preserves_image_values(tmp_path):
+    image = tmp_path / 'original'
+    config = tmp_path / 'replay'
+    env = dict(PATH=os.environ['PATH'], HOME=str(tmp_path), GIT_CONFIG_NOSYSTEM='1',
+               GIT_CONFIG_GLOBAL=str(image))
+    command = native_tool_workspace_setup_command(str(tmp_path))
+    setup = command[command.index('git_config='):].replace('/run/clawbox-replay.gitconfig', str(config))
+    for original, name, email in [
+        ('', 'ClawBox Replay', 'replay@clawbox.invalid'),
+        ('[user]\n name = Image User\n', 'Image User', 'replay@clawbox.invalid'),
+        ('[user]\n name = Image User\n email = image@example.org\n[safe]\n directory = *\n',
+         'Image User', 'image@example.org'),
+    ]:
+        image.write_text(original)
+        subprocess.run(['/bin/sh', '-ec', setup], env=env, check=True)
+        assert image.read_text() == original
+        assert subprocess.check_output(['git', 'config', '--file', config, '--list'],
+                                       env=env, text=True).splitlines() == [
+            'user.name=' + name, 'user.email=' + email]
+
+
 def test_tool_bootstrap_honors_explicit_apt_cache_when_internet_is_enabled() -> None:
     default = native_tool_bridge_setup_command()
     assert "rm -f /etc/apt/apt.conf.d/01clawbox-package-cache" in default
@@ -430,6 +452,7 @@ def test_openclaw_runner_uses_native_ssh_for_all_workspace_tools(
     )
     assert f"CLAWBOX_REPLAY_NO_AUTO_COMPACTION={int(gateway_mode == 'replay')} " in patch_command
     assert f"CLAWBOX_REPLAY_NO_REMOTE_SKILLS={int(gateway_mode == 'replay')} " in patch_command
+    assert f"CLAWBOX_REPLAY_TESTBED={int(gateway_mode == 'replay' and workspace == '/testbed')} " in patch_command
     allowed = [name for name in TOOL_VM_TOOLS if name != "process" or gateway_mode != "replay"]
     assert config["tools"]["allow"] == [*allowed, *RUNTIME_LOCAL_TOOLS]
     assert config["tools"]["sandbox"]["tools"]["allow"] == allowed

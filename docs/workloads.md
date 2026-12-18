@@ -128,7 +128,17 @@ substitutes `rasterio 1.3.11` for `1.4.3` to match the base system's GDAL.
 Git author identity and `safe.directory` settings come from that original
 configuration. The normalized Tool image exposes a writable copy through
 `GIT_CONFIG_GLOBAL`, so recorded `git config --global` commands still work as
-the Tool user. Source images without that file receive no invented identity.
+the Tool user. Image construction leaves missing identity fields unset.
+
+During replay and serving simulation, the Tool VM uses an isolated
+`/run/clawbox-replay.gitconfig`. It copies the image's global Git name and
+email and fills missing fields with `ClawBox Replay` and `replay@clawbox.invalid`.
+Repository settings still take precedence. This lets recorded local commits
+and cherry-picks run without changing the source image or host Git config.
+For `/testbed` replay the standard OpenClaw SSH launcher puts
+`/opt/conda/envs/testbed/bin` first on PATH. Explicit interpreter paths and
+recorded commands remain unchanged. Missing packages in the task environment
+still require separate investigation. Use a new run ID and requalify.
 
 `--workers` bounds build pipelines; `--min-free-gib` is the free-space floor
 before downloads. Temporary task workspaces are removed unless
@@ -239,6 +249,7 @@ contracts, or host-KB validator changed, package a digest-pinned runtime overlay
 ```bash
 python scripts/package-tool-runtime-overlay.py \
   --collector-image 'REGISTRY/VALIDATED_TOOL@sha256:DIGEST' \
+  --guest-collector-helper scripts/clawbox-guest-collector.py \
   --output /absolute/path/tool-runtime-overlay.tar.gz
 ```
 

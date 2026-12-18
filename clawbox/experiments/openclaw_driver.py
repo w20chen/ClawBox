@@ -179,13 +179,15 @@ def native_tool_workspace_setup_command(tool_workspace: str) -> str:
         # prefix. Alias it to the image's one authoritative Conda tree.
         "if ! test -e /opt/miniconda3 && test -d /opt/conda; then "
         "ln -s /opt/conda /opt/miniconda3; fi; "
-        # Do not leak ClawBox's safe.directory entry into replay. Preserve
-        # only the image's Git identity in a per-VM global configuration.
+        # Only replay uses this file. Keep image identity when present, but
+        # allow recorded commits in images lacking a name or email. Never
+        # copy safe.directory or credentials from the original config.
         "git_config=/run/clawbox-replay.gitconfig; : >\"$git_config\"; "
-        "if value=$(git config --global --get user.name 2>/dev/null); then "
-        "git config --file \"$git_config\" user.name \"$value\"; fi; "
-        "if value=$(git config --global --get user.email 2>/dev/null); then "
-        "git config --file \"$git_config\" user.email \"$value\"; fi; "
+        "if command -v git >/dev/null; then "
+        "name=$(git config --global --get user.name 2>/dev/null || :); "
+        "email=$(git config --global --get user.email 2>/dev/null || :); "
+        "git config --file \"$git_config\" user.name \"${name:-ClawBox Replay}\"; "
+        "git config --file \"$git_config\" user.email \"${email:-replay@clawbox.invalid}\"; fi; "
         "chmod 644 \"$git_config\""
     )
 
@@ -624,6 +626,7 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
         f"CLAWBOX_POLICY_ADMISSION_TIMEOUT_SECONDS={admission_timeout_seconds} "
         f"CLAWBOX_REPLAY_NO_AUTO_COMPACTION={int(replay_mode)} "
         f"CLAWBOX_REPLAY_NO_REMOTE_SKILLS={int(replay_mode)} "
+        f"CLAWBOX_REPLAY_TESTBED={int(replay_mode and ssh.workspace_root == '/testbed')} "
         f"CLAWBOX_REAL_SSH={shlex.quote(real_ssh)} "
         "CLAWBOX_POLICY_REQUIRE_ENVELOPE=1 "
         f"CLAWBOX_RUNTIME_PREDICTION_FILE={shlex.quote(prediction_file)} "
