@@ -161,10 +161,20 @@ def test_full1280_default_change_preserves_other_conditions_and_invalidates_rece
     for retired in ('snapshot_branching', 'snapshot_page_profile', 'snapshot_checkpoint_gate',
                     'idle_page_reclaim', 'tool_placement', 'snapshot_page_management'):
         assert old['execution'].pop(retired) is None
-    overlay = current['execution'].pop('tool_runtime_overlay')
-    assert overlay == yaml.safe_load((PRESET / 'baseline.yaml').read_text())['execution']['tool_runtime_overlay']
-    assert current == old
     manifest = json.loads((full / 'manifest.json').read_text())
+    runtime = current['environment']['runtime']
+    assert runtime['template_id'] == manifest['runtime_template']
+    assert runtime['source_image_reference'].endswith('@' + runtime['image_digest'])
+    # The new shared Runtime replaces only image identity, never VM resources.
+    for key in ('template_id', 'source_image_reference', 'image_digest'):
+        old['environment']['runtime'][key] = runtime[key]
+    overlay = current['execution'].pop('tool_runtime_overlay')
+    for preset in (PRESET, full.parent / 'paper12'):
+        shared = yaml.safe_load((preset / 'baseline.yaml').read_text())
+        assert overlay == shared['execution']['tool_runtime_overlay']
+        for key in ('template_id', 'source_image_reference', 'image_digest'):
+            assert shared['environment']['runtime'][key] == runtime[key]
+    assert current == old
     from clawbox.experiments.qualification import QUALIFICATION_SCHEMA_VERSION
     assert manifest['qualification_schema_version'] == QUALIFICATION_SCHEMA_VERSION
     host = yaml.safe_load((full / manifest['host_config']).read_text())

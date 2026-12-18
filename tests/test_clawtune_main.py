@@ -21,6 +21,18 @@ def script(name):
     return module
 
 
+def test_clawtune_package_export_and_kunpeng_use_one_revision():
+    import tomllib
+
+    root = Path(__file__).resolve().parents[1]
+    selected = json.loads((root / 'configs/experiments/full1280/kunpeng/manifest.json').read_text())
+    revision = selected['clawtune_revision']
+    assert script('prepare-clawtune.py').PINNED_REVISION == revision
+    dependencies = tomllib.loads((root / 'pyproject.toml').read_text(encoding='utf-8'))['project']['dependencies']
+    sidecar, = [d for d in dependencies if d.startswith('clawtune-sidecar ')]
+    assert sidecar.endswith(f'@{revision}#subdirectory=services/sidecar')
+
+
 def test_export_fetches_pinned_revision_without_touching_checkout(tmp_path, monkeypatch):
     def git(root, *args):
         return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()

@@ -11,7 +11,7 @@ import zipfile
 from pathlib import Path
 
 
-PINNED_REVISION = "5fc6e1145ca35ebb40323e814abd22e5c891738b"
+PINNED_REVISION = "b02f9d1dd8fda364d1d3f7b0bd472d9c41cd467b"
 
 
 def prepare(root: Path, output: Path, *, working_tree: bool = False) -> str:

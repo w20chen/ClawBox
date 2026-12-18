@@ -20,9 +20,10 @@ replace older experiment inputs.
 
 The kunpeng Full1280 and LLC inputs share a [host configuration](../configs/experiments/llc/kunpeng/host.yaml)
 and a digest-pinned [Tool startup archive](workloads.md#apply-a-small-collector-repair-at-tool-startup).
-Keep ClawTune `5fc6e11` on the host and Runtime. Only the Tool VM loads
-`b02f9d1` from `tool-progress-20261218`. Include installation time in each
-comparison arm. Use the [kunpeng input checks](#kunpeng-input-checks)
+Use ClawTune `main` at `b02f9d1` on the host, in the shared Runtime template
+and in the Tool collector. The directory `tool-progress-20261218` stores the
+pinned archive. No branch checkout is required at VM startup. Count installation
+time in every arm and run the [kunpeng input checks](#kunpeng-input-checks)
 before qualification.
 
 ### Full1280 paper comparison on kunpeng
@@ -39,9 +40,9 @@ It loads private SSD pages on demand using direct reads. Fault observation
 stays enabled with `hot_prefetch_mib: 0`. To compare page prediction, use
 64 MiB with `prefetch_profile: role` or `generic` while keeping VM preparation
 enabled. Qualify each configuration separately with a new run ID.
-The measured host paths include a private snapshot library and the
-authenticated Tool runtime overlay. Use the original qualified assets on
-kunpeng. For a different host, provision the host and templates as described
+This profile shares the current Runtime template and authenticated Tool archive
+with Full1280. Qualify the pair before use. Keep historical inputs with their
+original assets. For a different host, provision the host and templates as described
 below, build a direct library with
 `bash scripts/build-snapshot-store.sh "$PWD/build/direct" direct`, and set
 `environment.resources.managed_snapshot.library` in a copy of the baseline.
@@ -60,7 +61,7 @@ out=/data/clawbox-results
 id="paper12-$(date -u +%Y%m%d-%H%M%S)"
 mkdir -p "$out"
 inputs=(--baseline "$profile/baseline.yaml" --workload "$profile/workload.yaml")
-host=(--host-config "$std/host.yaml" --creation-standard "$std/manifest.json")
+host=(--host-config configs/experiments/llc/kunpeng/host.yaml --creation-standard "$std/manifest.json")
 cli=(bash scripts/clawbox --sudo --output-root "$out" experiment)
 "${cli[@]}" validate "${inputs[@]}" &&
 "${cli[@]}" qualify "${inputs[@]}" "${host[@]}" --concurrency 16 --receipt "$out/$id.qual.json" &&

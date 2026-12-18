@@ -378,8 +378,8 @@ before running experiments that may fill WARM storage.
 
 ### Refresh the Runtime predictor and KB
 
-The Python dependency is pinned to unchanged ClawTune
-`5fc6e1145ca35ebb40323e814abd22e5c891738b`. ClawBox owns its host KB adapters,
+The Python dependency, host, Runtime and Tool sidecar use ClawTune `main` at
+`b02f9d1dd8fda364d1d3f7b0bd472d9c41cd467b`. ClawBox owns its host KB adapters,
 Runtime plugin adaptation, and compact Tool collector. Keep the ClawTune source
 unchanged. The canonical seed contains ToolKB, TrieKB, and LatticeKB; the removed
 execution-context KB is not restored.
@@ -405,6 +405,12 @@ endpoints. The updated host adapter also supplies read-only Session previews.
 ClawBox keeps host execution receipts in the control response, outside public
 prediction signals. Optional publication is configured under baseline
 `execution.clawtune_signals`; see the [walkthrough](guide.md#4-set-arrival-and-execution-limits).
+
+For an existing kunpeng installation with the pinned Tool archive, run only
+the Runtime refresh when the Runtime revision differs. The 502 task templates
+remain reusable. Verify the selected archive and [host inputs](guide.md#kunpeng-input-checks)
+and qualify the new Runtime before launch. Keep the previous profile and
+template for runs that still use the previous revision.
 
 For the first host-live deployment, refresh one Runtime and one Tool template,
 then validate a small experiment before refreshing the task corpus:

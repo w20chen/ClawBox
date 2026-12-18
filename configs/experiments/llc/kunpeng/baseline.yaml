@@ -25,10 +25,10 @@ llc_presets:
         min_miss_ratio_gap: 0.1
 environment:
   runtime:
-    template_id: tpl-b0a7d998b338482a83717d55
+    template_id: tpl-fd39bca93e8c48e7a90e9c9c
     template_alias: null
-    source_image_reference: 127.0.0.1:5000/clawbox/lab-runtime@sha256:76a23a1ff3b7b9270db623c6eed4750afad98282b9367b8d4dc280def63b114d
-    image_digest: sha256:76a23a1ff3b7b9270db623c6eed4750afad98282b9367b8d4dc280def63b114d
+    source_image_reference: 127.0.0.1:5000/clawbox/lab-runtime@sha256:37fdb142cd3db1e14a7f754581954a839fda4f2afa2a7136070ae6f0e101e9d7
+    image_digest: sha256:37fdb142cd3db1e14a7f754581954a839fda4f2afa2a7136070ae6f0e101e9d7
     architecture: arm64
     vcpu: 2
     memory_mib: 1024
