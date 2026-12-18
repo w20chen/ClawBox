@@ -17,7 +17,6 @@
       "source_input_sha256": "f7d76a8a19caa2c0a415579a742374b112146614df76f60c92914daf028d5ac9",
       "policy_parameters": {
         "placement_cpu_overcommit": 1024.0,
-        "template_balance_slack": 0.1,
         "resume_policy": "home",
         "migration_threshold_seconds": 0.25,
         "tool_call_cpu_policy": "c0",
@@ -36,12 +35,11 @@
         "tool_call_cpu_observe_wait": false,
         "session_compute_nodes": [],
         "session_cpu_slots": [],
-        "policy": "load_aware",
-        "template_affinity": false
+        "policy": "load_aware"
       },
       "normalization": [
         "display name",
-        "template affinity disabled across all four policies"
+        "template affinity removed across all four policies"
       ],
       "new_catalog_real_vm_qualification": "not_run; required before a new performance experiment",
       "performance_claim": "control"
@@ -53,7 +51,6 @@
       "source_input_sha256": "987b9d3bf8db6e83eedf9ce64f0a6f42a39d7c991368056ca9ff01c2670db25f",
       "policy_parameters": {
         "placement_cpu_overcommit": 1024.0,
-        "template_balance_slack": 0.1,
         "resume_policy": "home",
         "migration_threshold_seconds": 0.25,
         "tool_call_cpu_policy": "c2",
@@ -72,13 +69,12 @@
         "tool_call_cpu_observe_wait": false,
         "session_compute_nodes": [],
         "session_cpu_slots": [],
-        "policy": "load_aware",
-        "template_affinity": false
+        "policy": "load_aware"
       },
       "normalization": [
         "display name",
         "host vCPU scheduler observation enabled to match C0/MPAM",
-        "template affinity disabled across all four policies"
+        "template affinity removed across all four policies"
       ],
       "new_catalog_real_vm_qualification": "not_run; required before a new performance experiment",
       "performance_claim": "no_verified_joint_throughput_and_latency_gain"
@@ -90,7 +86,6 @@
       "source_input_sha256": "615cd132b9d23abb027b4c18958d2c72251b695c7fd82e7723757981ffd44286",
       "policy_parameters": {
         "placement_cpu_overcommit": 1024.0,
-        "template_balance_slack": 0.1,
         "resume_policy": "home",
         "migration_threshold_seconds": 0.25,
         "tool_call_cpu_policy": "b",
@@ -109,13 +104,12 @@
         "tool_call_cpu_observe_wait": false,
         "session_compute_nodes": [],
         "session_cpu_slots": [],
-        "policy": "load_aware",
-        "template_affinity": false
+        "policy": "load_aware"
       },
       "normalization": [
         "display name",
         "host vCPU scheduler observation enabled to match C0/MPAM",
-        "template affinity disabled across all four policies"
+        "template affinity removed across all four policies"
       ],
       "new_catalog_real_vm_qualification": "not_run; required before a new performance experiment",
       "performance_claim": "no_verified_joint_throughput_and_latency_gain"
@@ -126,7 +120,6 @@
       "predecessor_archive": "../archive/feedback-v1-20261217/manifest.json",
       "policy_parameters": {
         "placement_cpu_overcommit": 1024.0,
-        "template_balance_slack": 0.1,
         "resume_policy": "home",
         "migration_threshold_seconds": 0.25,
         "tool_call_cpu_policy": "mpam",
@@ -146,7 +139,6 @@
         "session_compute_nodes": [],
         "session_cpu_slots": [],
         "policy": "load_aware",
-        "template_affinity": false,
         "mpam_class_policy": {
           "layout": "predictive_shared",
           "duration_source": "lattice",
@@ -169,7 +161,7 @@
   "shared_inputs_sha256": {
     "workload.yaml": "2c9597a75a2e3719d44f27bc87bc3e51398658756c7134770b2359d360b67e49",
     "host.yaml": "a3ce8b262efaca4adaf9cac7740df91263f909ce2b4dedd9ed8bee8b92218021",
-    "baseline.yaml": "2bee1d53b4f19291cb01b97d0fbd83679f3450ddbefa3f165e05f6a5dcb26278"
+    "baseline.yaml": "8945db1838b7c597771f241e4b57485bf0b1dd39b703a6d333326996d4918076"
   },
   "comparison_contract": {
     "offered_sessions": 1280,
@@ -182,34 +174,33 @@
     "unified_nonplacement_settings_source": "full1280-mpam-c0sched39-w1800-20261216-40",
     "all_sessions_finished": false,
     "timing_note": "Fixed inference configuration, not fixed realized LLM latency. Original arrivals retained.",
-    "template_affinity": false,
     "template_base_sharing": "required"
   },
   "catalog_source": {
-    "base_git_revision": "641c5c74e55bae08a07d11bc6df7a9af624d1893",
+    "base_git_revision": "681f3acdbe5bb8cf7ddcd94deb52ea80a9dda467",
     "includes_working_tree_changes": true,
     "note": "Current catalog source hashes use LF line endings. Historical results and real VM qualification have separate records.",
     "sha256": {
       "clawbox/experiments/configuration.py": "f3e8ef7ffa7ea79f6fd2d4d6f76d2e0c760b275acf55254c976da71564e4a58d",
-      "clawbox/experiments/design.py": "df76735a24d0ee71e27f4aa2e0dba08b167a98bbee2edc8c0c5a49ac5d1e58da",
-      "clawbox/experiments/spec.py": "6d7d577a5cbc53b1b1f7033d056f427d4d171d717b0a04156ab1f5b0b7ab4f15",
+      "clawbox/experiments/design.py": "fab7786f49a68750ec0ffc7c87a8f8fdec707dd9ace603edf466ce0d8662594d",
+      "clawbox/experiments/spec.py": "121b5221bb353a681f18eda8b7c17a14b292edb124139375840afc4e522f7d6c",
       "clawbox/experiments/priority.py": "86eb03fe5d97c0a4e6806d02d1f35d8b54de3b9509767860a255796f7aea5c3b",
       "clawbox/experiments/llc_c2.py": "11f26db3ad31bf2245b828f8c442d698f3717940424d38e6b5f55d2a65c49a54",
       "clawbox/experiments/mpam.py": "4a9e50254eaf99cf167b0dba3889796fec959ceb5064121bfe088ed2530c3978",
-      "clawbox/experiments/worker.py": "8b189c33aa5ac56d3230c95e64e2cb4963f1f1ee3aa12100938a98b18d800f42",
+      "clawbox/experiments/worker.py": "cdb636ffff44360ce08b319f822b94622d8417de22b4b4468bb936f32f0ff4b2",
       "clawbox/experiments/host_scheduler.py": "38b5b93cd58aedd8988cd45296ce4fd5f83825ae114455c52c8128b56f17a8cc",
-      "clawbox/experiments/qualification.py": "f12589f68b57adbc070a58bc43d24f14830df6910865dc6d253126093eb275c8",
-      "clawbox/experiments/runtime_qualification.py": "f6045ce768739ebac3f88c5b3d9ba9fb7f395ea33bb1468a8be371cc68a50a36",
+      "clawbox/experiments/qualification.py": "1caecebb3b636744b7df185dc49e6c3abcc7041953b13ca7e8b6f0ee7382be07",
+      "clawbox/experiments/runtime_qualification.py": "99955862f910a04a847c5360c84a882e58ac104ead28e318d57faa11836e1f68",
       "clawbox/experiments/prediction.py": "776ecffe0f4f86eb0e022278079a10cfae47de21af9c616115226bffee019d22",
       "clawbox/experiments/inputs.py": "bb1bebbd2beb0924dcc8f7b129789ae644514dfe61aa0844e6c5e88157113d56",
       "clawbox/experiments/serving_sim_inputs.py": "193331e19a8b981906c23c950d5b92e41f7e65e1276c2d2c01aa7e49952c19eb",
       "clawbox/experiments/host_kb.py": "34ca5a8a3d99a2f439fb9f3bf04f334128774f55d5d0fd134a809e89c6a7c87a",
       "clawbox/experiments/mpam_predictive.py": "451058e0be072059a6138d2a3d431a4d7d89513b544b3ad6d07d483d3bdc9e1e",
-      "clawbox/experiments/numa_placement.py": "f2a8304851828058b9d9aa5fd364ffe12a4a8c37dc8b3c770c5c9e99685bcc6a",
-      "clawbox/cli.py": "6bb77fa2dca25b14cabbc0e976d1170f3d7d771a8b16d90d48bb0e682f469625",
+      "clawbox/experiments/numa_placement.py": "d1f4552be0a04017c26c41747e2213f6b15bcc6364012a9f7553780bd075fbd0",
+      "clawbox/cli.py": "d8ca1764abbbdee99deb717526e34f7de4be51188ec23fcf7b0af16cf1822bdf",
       "clawbox/cube/snapshot_lineage.py": "b437f116c115574d522d376c5297cb6608372936d40b833a892750b4be27017e",
-      "clawbox/cube/managed_snapshot.py": "bee7a7b166331c761fc9c05c7990d9a3d1a19f96e6aa9d3b375e6aa67b8be4be",
-      "clawbox/cube/lifecycle.py": "2a1eec6ae9780d01eb223cc52a037227e67b97d5f87ecf58a24bba2f2a90a3ee",
+      "clawbox/cube/managed_snapshot.py": "1540aadba66adb8c22767a51207ecd16484eee56f89f9a943df6652150edf8c1",
+      "clawbox/cube/lifecycle.py": "8ff359b620c97d02c7248d2a190fa6f786d2611aa12560e7a5aa9bb79f41f0ba",
       "clawbox/experiments/policy.py": "e6c9ee627125dbe0773ffa7d3c8fdd7dd5a7485e1ac39280a52a16e4c3b7d009",
       "clawbox/experiments/measurements.py": "c6654b432f42be9aebb09e156ff24a5ca20a8d0fab9a3afbda3a3e1f4ab544a4",
       "clawbox/experiments/watermark.py": "423231650b418daf75e2d848565fe93b81cc3d7d79ebc77897ef89ffc230ccc3",
@@ -220,10 +211,10 @@
       "clawbox/common/execution.py": "498f71756d056e451a7f2c39a67a6caaf359b2eb1c06b57560eecf7c108252a2",
       "clawbox/experiments/scheduler_signals.py": "b2502cd542fa7c62364442d8c61e4fa20787b74fc7d801107610afbd9b74b677",
       "clawbox/experiments/peer_resume.py": "81950c3b1ede7be4f197599c4b2f1d3f9d11186c4a4f91bbba65aa465713ff89",
-      "clawbox/experiments/tool_completion.py": "535f70e87898c1235d08bc7b8c9be36a91aa2dd409e58acbefbc9ed22c0d4bf2",
+      "clawbox/experiments/tool_completion.py": "38e94f7d36116fec668b120fb5f5df73c6e67a0075cb7ee19df051c145e840a1",
       "clawbox/experiments/session_binding.py": "d5695d64d87646b9b405d0aa52ba625f0b658ba0604333129d86c372897fc10e",
       "clawbox/experiments/model_wait.py": "1633e967efbbebcc3131c94b328be97524421278b7afd7b3f408b345240a88ad",
-      "clawbox/experiments/tool_admission.py": "b064f4a9714ce77f22245cd5b5c446a0ed0b1960853ad32290e11a6b6e5c454f"
+      "clawbox/experiments/tool_admission.py": "7eb71de9c961558c9b64d5823c7c1125fa76085990f52b282eeb89c007110955"
     }
   },
   "default_policy": "c0",

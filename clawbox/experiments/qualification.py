@@ -37,7 +37,7 @@ from .arrivals import session_case_for, session_worker_count
 from .worker import atomic_json
 
 
-QUALIFICATION_SCHEMA_VERSION = 31
+QUALIFICATION_SCHEMA_VERSION = 32
 _TEMPLATE_PROBE_TRANSIENT_RETRY_LIMIT = 2
 _DEFAULT_QUALIFICATION_CASE_LIMIT = 16
 _DEFAULT_QUALIFICATION_SIMULATOR_CLUSTER_COUNT = 1
@@ -118,12 +118,10 @@ def qualification_input_manifest(
 ) -> dict[str, Any]:
     """Bind a receipt to the exact mutable files used by the specification."""
     inputs = validated_inputs if validated_inputs is not None else validate_inputs(spec)
-    from .base_cache import qualification_input
     sharing_artifact = spec.resources.template_base_sharing_artifact
     return {
         **serving_sim_input_identity(spec),
         **_peer_qualification_inputs(spec),
-        **qualification_input(spec.resources),
         "managed_snapshot_binaries": _managed_snapshot_binary_identity(spec),
         "traces": [
             {
@@ -229,11 +227,9 @@ def current_qualification_input_manifest(spec: ExperimentSpec) -> dict[str, Any]
                 for value in paths
             ]
     sharing_artifact = spec.resources.template_base_sharing_artifact
-    from .base_cache import qualification_input
     return {
         **serving_sim_input_identity(spec),
         **_peer_qualification_inputs(spec),
-        **qualification_input(spec.resources),
         "managed_snapshot_binaries": _managed_snapshot_binary_identity(spec),
         "traces": traces,
         "prediction_files": prediction_files,
@@ -449,8 +445,6 @@ def require_host_ready(spec: ExperimentSpec, *, current_images: bool = True,
             PressureControl(
                 spec.resources.local_memory_cgroup, mode=policy.runtime_control,
                 options=spec.resources.pressure_control,
-                memory_protection=policy.memory_protection,
-                cpu_release_boost=policy.cpu_release_boost,
             ).check_prerequisites()
     if spec.schema_version == 4:
         from .spec import ResourcesSpec
@@ -519,10 +513,8 @@ def _snapshot_sandbox_representatives(
 ) -> tuple[int, dict[str, Any]]:
     """Pick one Tool template for each snapshot-relevant VM shape.
 
-    Qualification later creates and executes every workload template. Repeating
-    the same backend checkpoint round-trip for hundreds of task-specific images
-    adds no mechanism coverage; memory size, CPU shape, and architecture are the
-    relevant configured differences.
+    The snapshot probe covers shapes across the full input. The separate
+    workload smoke runs only the cases listed in the receipt's qualified_case_ids.
     """
     by_template: dict[str, Any] = {}
     for case in load_workload_cases(spec.workload):
@@ -564,7 +556,6 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
                 "representative_basis": [
                     "memory_mib", "vcpu", "architecture",
                 ],
-                "all_templates_exercised_by_qualification_replay": True,
                 "mechanism": spec.resources.snapshot_mechanism,
                 "storage": spec.resources.snapshot_storage,
                 "peer_bidirectional_restore_verified": all(
@@ -669,10 +660,8 @@ def live_borrow_roundtrip_test(
     artifact_root.mkdir(parents=True, exist_ok=False)
     journal = OwnedSandboxJournal(artifact_root / "owned-sandboxes.jsonl")
     client = CubeSandboxClient(journal=journal)
-    from .base_cache import qualification_warm_bytes
     shared_pool = WarmSnapshotPool(
         spec.resources.warm_memory_capacity_mib * 1024 * 1024,
-        external_warm_bytes=qualification_warm_bytes(spec.resources),
         borrow_capacity_bytes=limit_mib * 1024 * 1024,
         transfer_concurrency=spec.resources.pool_transfer_concurrency,
         snapshot_transfer_concurrency=spec.resources.snapshot_transfer_concurrency,

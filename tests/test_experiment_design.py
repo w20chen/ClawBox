@@ -229,7 +229,7 @@ def test_c0_and_c2_effective_arms_differ_only_in_cpu_policy():
 def test_full_single_capability_ablation_retains_context_coordination(switch, value):
     raw = base()
     raw['mechanisms']['placement']['policy'] = 'load_aware'
-    raw['mechanisms']['runtime'].update(memory_protection=True, cpu_release_boost=True)
+    raw['mechanisms']['runtime'].update(memory_protection=True)
     raw['mechanisms']['admission']['tool'] = 'predicted'
     raw['mechanisms']['shared_memory']['borrow'] = 'pressure'
     raw['mechanisms']['idle_reclaim']['policy'] = 'wait'
@@ -262,7 +262,7 @@ def test_wait_checkpoint_does_not_require_llm_duration_evidence():
 
 def test_resident_arm_keeps_common_physical_shared_pool_capacity():
     raw = base()
-    raw['mechanisms']['runtime'].update(memory_protection=True, cpu_release_boost=True)
+    raw['mechanisms']['runtime'].update(memory_protection=True)
     spec = ExperimentSpec.model_validate(raw)
     arm = expand_matrix(spec)[0]
     assert arm.resources.warm_memory_capacity_mib == raw['environment']['resources']['warm_memory_capacity_mib']
@@ -285,9 +285,8 @@ def test_os_only_design_checks_common_physical_shared_pool(monkeypatch):
         coordination={'action_selection': 'context-first'},
         admission={**raw['mechanisms']['admission'], 'tool': 'off'},
         runtime={**raw['mechanisms']['runtime'], 'memory_protection': False,
-                 'cpu_release_boost': False, 'proactive_memory_reclaim': False},
-        placement={**raw['mechanisms']['placement'], 'policy': 'os_default',
-                   'template_affinity': False},
+                 'proactive_memory_reclaim': False},
+        placement={**raw['mechanisms']['placement'], 'policy': 'os_default'},
         idle_reclaim={**raw['mechanisms']['idle_reclaim'], 'policy': 'off'},
         shared_memory={**raw['mechanisms']['shared_memory'], 'borrow': 'off'},
     )
@@ -367,7 +366,7 @@ def test_disk_snapshots_keep_live_borrow_pool_but_target_cold():
 
 @pytest.mark.parametrize('patch,match', [
     ({'runtime.backend':'agentcgroup', 'runtime.cpu_release_boost': True}, 'unknown mechanism'),
-    ({'placement.template_affinity':True}, 'load_aware'),
+    ({'placement.template_affinity':True}, 'unknown mechanism'),
     ({'idle_reclaim.policy':'release_cost', 'idle_reclaim.scope':'agent_and_tool'}, "Input should be 'off', 'wait' or 'gpu'"),
     ({'coordination.action_selection':'measured_cost'}, 'context-first'),
     ({'idle_reclaim.policy':'wait', 'checkpoint.residency':'value'}, "Input should be 'next-use'"),
@@ -419,7 +418,6 @@ def test_resident_checkpoint_settings_are_dormant():
     raw['mechanisms']['checkpoint'].update(storage='tiered', residency='next-use')
     spec = ExperimentSpec.model_validate(raw)
     arm = expand_matrix(spec)[0]
-    assert not arm.policy.snapshot_aware_residency
     assert arm.policy.mechanisms['checkpoint']['storage'] == 'tiered'
     assert 'inactive' in design_overview(spec)['arms'][0]['warnings'][0]
     assert ExperimentSpec.model_validate(export_design(spec)) == spec
@@ -432,11 +430,11 @@ def test_pressure_borrow_without_reclaim_needs_no_snapshot_paths():
     assert expand_matrix(ExperimentSpec.model_validate(raw))[0].resources.memory_scheduling == 'joint'
 
 
-def test_cpu_boost_rejects_os_placement():
+def test_cpu_boost_is_retired():
     raw = base()
     raw['mechanisms']['runtime']['cpu_release_boost'] = True
     raw['mechanisms']['placement']['policy'] = 'os_default'
-    with pytest.raises(ValueError, match='fixed LOCAL NUMA'):
+    with pytest.raises(ValueError, match='cpu_release_boost'):
         ExperimentSpec.model_validate(raw)
 
 
@@ -521,8 +519,7 @@ def base():
                                  resources={k: v for k, v in r.items() if k in EnvironmentResources.model_fields}),
                 workload=raw['workload'], inference=dict(backend='replay', configuration={'model': 'test'}),
                 mechanisms=Mechanisms().model_dump(mode='json'),
-                evidence=dict(prediction_artifact='/separate-training/prediction.json',
-                    snapshot_residency_costs=dict(provenance='unit-test', warm_restore_seconds_per_gib=1, cold_restore_seconds_per_gib=2)),
+                evidence=dict(prediction_artifact='/separate-training/prediction.json'),
                 execution=dict(concurrency_levels=[2], randomized_order=False),
                 comparison=dict(recipe='custom', arms=[dict(name='custom')]))
 

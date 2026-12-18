@@ -93,9 +93,6 @@ class CubeSandboxLifecycle:
                  verify_cgroup: Callable[[str], Any] | None = None,
                  prepare_cgroup: Callable[[], Any] | None = None,
                  default_snapshot_tier: SnapshotTier | None = None,
-                 snapshot_reuse_probability: float | None = None,
-                 warm_restore_seconds_per_gib: float | None = None,
-                 cold_restore_seconds_per_gib: float | None = None,
                  next_use_residency: bool = False,
                  managed_snapshot_store: Any = None,
                  snapshot_home_node: int | None = None,
@@ -134,9 +131,6 @@ class CubeSandboxLifecycle:
         self.cold_snapshot_root = cold_snapshot_root
         self.snapshot_pool = snapshot_pool
         self.default_snapshot_tier = default_snapshot_tier
-        self.snapshot_reuse_probability = snapshot_reuse_probability
-        self.warm_restore_seconds_per_gib = warm_restore_seconds_per_gib
-        self.cold_restore_seconds_per_gib = cold_restore_seconds_per_gib
         self.next_use_residency = next_use_residency
         self._snapshot_next_use_monotonic_s: float | None = None
         self._snapshot_next_use_revision = 0
@@ -525,8 +519,6 @@ class CubeSandboxLifecycle:
                 key = SnapshotKey(self.ownership.session_id, self.role, self._generation + 1)
                 self.snapshot_pool.reserve_for_admission(
                     key, self.snapshot_reservation_bytes, timeout_s=0,
-                    retention_value_seconds=self._retention_value_seconds(
-                        self.configured_memory_bytes or self.snapshot_reservation_bytes),
                     next_use_monotonic_s=self._snapshot_next_use_monotonic_s,
                     next_use_expires_at=self._snapshot_next_use_expires_at,
                 )
@@ -644,10 +636,6 @@ class CubeSandboxLifecycle:
                     if self.snapshot_pool is None or self.snapshot_reservation_bytes is None:
                         raise RuntimeError("WARM snapshot accounting is not configured")
                     try:
-                        retention_value = self._retention_value_seconds(
-                            self.configured_memory_bytes
-                            or self.snapshot_reservation_bytes
-                        )
                         if self.uses_tool_warm:
                             # No tier copies or peer evictions on the pause path.
                             self.snapshot_pool.reserve_without_spill(key, self.snapshot_reservation_bytes)
@@ -655,7 +643,6 @@ class CubeSandboxLifecycle:
                             self.snapshot_pool.reserve_for_admission(
                                 key, self.snapshot_reservation_bytes,
                                 timeout_s=0 if predecessor is not None or self.default_snapshot_tier is not None else 120,
-                                retention_value_seconds=retention_value,
                                 next_use_monotonic_s=self._snapshot_next_use_monotonic_s,
                                 next_use_expires_at=self._snapshot_next_use_expires_at,
                             )
@@ -737,10 +724,6 @@ class CubeSandboxLifecycle:
                             manifest.get("private_delta_bytes") or manifest["allocated_bytes"]
                         ),
                         dependency_count=int(manifest.get("dependency_count") or 0),
-                        expected_reuse_probability=self.snapshot_reuse_probability,
-                        retention_value_seconds=self._retention_value_seconds(
-                            int(manifest["logical_bytes"])
-                        ),
                         next_use_monotonic_s=self._snapshot_next_use_monotonic_s,
                         next_use_expires_at=self._snapshot_next_use_expires_at,
                         next_use_revision=self._snapshot_next_use_revision,
@@ -863,10 +846,6 @@ class CubeSandboxLifecycle:
                                     manifest.get("private_delta_bytes") or manifest["allocated_bytes"]
                                 ),
                                 dependency_count=int(manifest.get("dependency_count") or 0),
-                                expected_reuse_probability=self.snapshot_reuse_probability,
-                                retention_value_seconds=self._retention_value_seconds(
-                                    int(manifest["logical_bytes"])
-                                ),
                                 next_use_monotonic_s=self._snapshot_next_use_monotonic_s,
                                 next_use_expires_at=self._snapshot_next_use_expires_at,
                                 next_use_revision=self._snapshot_next_use_revision,
@@ -931,29 +910,6 @@ class CubeSandboxLifecycle:
                     stage_seconds=stage_seconds,
                 )
                 raise
-
-    def _retention_value_seconds(self, state_bytes: int) -> float:
-        """Expected restore-time saving for logical VM state.
-
-        WARM capacity is charged by private allocated bytes, while restore cost
-        is calibrated per GiB of logical guest state. Keeping those quantities
-        separate lets value density reward a small Delta that avoids restoring
-        a much larger self-contained COLD Base.
-        """
-        if (
-            self.snapshot_reuse_probability is None
-            or self.warm_restore_seconds_per_gib is None
-            or self.cold_restore_seconds_per_gib is None
-        ):
-            return 0.0
-        saved_per_gib = max(
-            0.0,
-            self.cold_restore_seconds_per_gib - self.warm_restore_seconds_per_gib,
-        )
-        return (
-            self.snapshot_reuse_probability * saved_per_gib
-            * state_bytes / 1024**3
-        )
 
     def _lineage_snapshot_id(self, key: SnapshotKey | None) -> str | None:
         if key is None:
@@ -1199,7 +1155,7 @@ class CubeSandboxLifecycle:
                     (self.ownership.session_id, self.role), cancel_if_queued=True,
                 )
             self.managed_snapshot_store.check()
-            if hasattr(self.managed_snapshot_store, 'tracker'):
+            if hasattr(self.managed_snapshot_store, 'prefetch'):
                 preparation_start = time.time(), time.monotonic()
                 with self._measure_stage(stage_seconds, 'prefetch_plan_s'):
                     self.managed_snapshot_store.prefetch(

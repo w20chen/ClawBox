@@ -323,8 +323,8 @@ def render_run_report(run_root: Path) -> str:
                 m = policy.mechanisms
                 lines.append('| ' + ' | '.join((policy.name,
                     m['admission']['tool'],
-                    f"memory={m['runtime']['memory_protection']} cpu={m['runtime']['cpu_release_boost']} reclaim={m['runtime']['proactive_memory_reclaim']}",
-                    m['placement']['policy'] + f" affinity={m['placement']['template_affinity']}",
+                    f"memory={m['runtime']['memory_protection']} reclaim={m['runtime']['proactive_memory_reclaim']}",
+                    m['placement']['policy'],
                     m['idle_reclaim']['policy'] + '/' + m['idle_reclaim']['scope'],
                     m['shared_memory']['borrow'],
                     '/'.join(m['checkpoint'][key] for key in ('mechanism','storage','residency')),

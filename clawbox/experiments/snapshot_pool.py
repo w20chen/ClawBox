@@ -48,8 +48,6 @@ class SnapshotManifest:
     shared_base_allocated_bytes: int = 0
     private_delta_bytes: int = 0
     dependency_count: int = 0
-    expected_reuse_probability: float | None = None
-    retention_value_seconds: float = 0.0
     next_use_monotonic_s: float | None = None
     next_use_expires_at: float | None = None
     next_use_revision: int = 0
@@ -81,7 +79,6 @@ class WarmSnapshotPool:
                  transfer_concurrency: int = 1,
                  snapshot_transfer_concurrency: int | None = None,
                  transfer_timeout_seconds: float = 120,
-                 snapshot_aware: bool = False,
                  next_use_aware: bool = False,
                  clock: Callable[[], float] = time.monotonic) -> None:
         if capacity_bytes < 0:
@@ -120,9 +117,6 @@ class WarmSnapshotPool:
         self.transfer_concurrency = transfer_concurrency
         self.snapshot_transfer_concurrency = snapshot_transfer_concurrency
         self.transfer_timeout_seconds = transfer_timeout_seconds
-        if snapshot_aware and next_use_aware:
-            raise ValueError("snapshot value and next-use policies are mutually exclusive")
-        self.snapshot_aware = snapshot_aware
         self.next_use_aware = next_use_aware
         self._transfer_slots = BoundedSemaphore(transfer_concurrency)
         # Cube create, checkpoint, restore, spill and NUMA rebind still share
@@ -469,8 +463,6 @@ class WarmSnapshotPool:
                shared_base_allocated_bytes: int = 0,
                private_delta_bytes: int = 0,
                dependency_count: int = 0,
-               expected_reuse_probability: float | None = None,
-               retention_value_seconds: float = 0.0,
                next_use_monotonic_s: float | None = None,
                next_use_expires_at: float | None = None,
                next_use_revision: int = 0,
@@ -529,8 +521,6 @@ class WarmSnapshotPool:
                 shared_base_allocated_bytes=shared_base_allocated_bytes,
                 private_delta_bytes=private_delta_bytes,
                 dependency_count=dependency_count,
-                expected_reuse_probability=expected_reuse_probability,
-                retention_value_seconds=retention_value_seconds,
                 next_use_monotonic_s=next_use_monotonic_s,
                 next_use_expires_at=next_use_expires_at,
                 next_use_revision=next_use_revision,
@@ -592,7 +582,6 @@ class WarmSnapshotPool:
                 # lifecycle->admission order used by checkpoint writers.
                 spill = self.spill_for_admission(
                     additional, exclude={key},
-                    candidate_retention_value_seconds=float("inf"),
                     enforce_admission_policy=False,
                 )
                 with self._admission_lock:
@@ -715,7 +704,6 @@ class WarmSnapshotPool:
 
     def reserve_for_admission(self, key: SnapshotKey, upper_bound_bytes: int,
                               *, timeout_s: float = 120,
-                              retention_value_seconds: float = 0.0,
                               next_use_monotonic_s: float | None = None,
                               next_use_expires_at: float | None = None) -> None:
         """Spill eligible state, then atomically reserve against other writers.
@@ -733,7 +721,6 @@ class WarmSnapshotPool:
                 # atomic and retries if another writer used the freed bytes.
                 self.spill_for_admission(
                     upper_bound_bytes, exclude={key},
-                    candidate_retention_value_seconds=retention_value_seconds,
                     candidate_next_use_monotonic_s=next_use_monotonic_s,
                     candidate_next_use_expires_at=next_use_expires_at,
                 )
@@ -767,7 +754,6 @@ class WarmSnapshotPool:
 
     def spill_for_admission(self, required_bytes: int, *,
                             exclude: set[SnapshotKey] | None = None,
-                            candidate_retention_value_seconds: float = 0.0,
                             candidate_next_use_monotonic_s: float | None = None,
                             candidate_next_use_expires_at: float | None = None,
                             enforce_admission_policy: bool = True,
@@ -775,7 +761,6 @@ class WarmSnapshotPool:
         """Relocate and retire the deterministic pinned LRU prefix."""
         victims = self.lru_victims(
             required_bytes, exclude=exclude,
-            candidate_retention_value_seconds=candidate_retention_value_seconds,
             candidate_next_use_monotonic_s=candidate_next_use_monotonic_s,
             candidate_next_use_expires_at=candidate_next_use_expires_at,
             enforce_admission_policy=enforce_admission_policy,
@@ -813,7 +798,7 @@ class WarmSnapshotPool:
         # This is a physical safety action, not a value comparison against a
         # new candidate. Any spillable generation may move to COLD.
         return self.spill_for_admission(
-            0, candidate_retention_value_seconds=float("inf"),
+            0,
             enforce_admission_policy=False,
         )
 
@@ -904,18 +889,15 @@ class WarmSnapshotPool:
             return removed
 
     def lru_victims(self, required_bytes: int, *, exclude: set[SnapshotKey] | None = None,
-                    candidate_retention_value_seconds: float = 0.0,
                     candidate_next_use_monotonic_s: float | None = None,
                     candidate_next_use_expires_at: float | None = None,
                     enforce_admission_policy: bool = True,
                     ) -> tuple[SnapshotManifest, ...]:
         """Return and pin deterministic victims needed for admission.
 
-        Legacy mode is strict LRU. Value-aware mode evicts the lowest expected
-        restore-time saving per allocated byte. Next-use mode evicts only
-        snapshots whose predicted next use is strictly later than the new
-        candidate, in latest-use-first order. Either policy can reject a new
-        candidate so its lifecycle writes it directly to SSD.
+        Standard eviction uses LRU. Next-use eviction considers only
+        snapshots with a later predicted use than the candidate. If no
+        eligible set fits, the lifecycle writes the candidate to SSD.
         """
         if required_bytes < 0:
             raise ValueError("required_bytes must be non-negative")
@@ -953,10 +935,7 @@ class WarmSnapshotPool:
                 )
                 if compare_next_use:
                     return (-item.next_use_monotonic_s, *stable)
-                if not self.snapshot_aware:
-                    return stable
-                density = item.retention_value_seconds / max(1, item.allocated_bytes)
-                return (density, *stable)
+                return stable
             candidates = sorted(
                 (item for key, item in self._manifests.items()
                  if (key not in excluded and key not in self._expansion_reservations
@@ -1007,15 +986,6 @@ class WarmSnapshotPool:
                     f"writer_reserved_bytes={sum(self._reservations.values())}, "
                     f"expansion_reserved_bytes={sum(self._expansion_reservations.values())}"
                 )
-            if (self.snapshot_aware and enforce_admission_policy
-                    and candidate_retention_value_seconds <= sum(
-                item.retention_value_seconds for item in victims
-            )):
-                for item in victims:
-                    item.pinned -= 1
-                raise WarmAdmissionRejected(
-                    "candidate has no greater expected restore saving than WARM victims"
-                )
             return tuple(victims)
 
     def usage_snapshot(self) -> dict[str, int]:
@@ -1058,7 +1028,7 @@ class WarmSnapshotPool:
                 "bandwidth_measurement": "unavailable",
                 "residency_policy": (
                     "next_use" if self.next_use_aware
-                    else "value_aware" if self.snapshot_aware else "lru"
+                    else "lru"
                 ),
                 "warm_admissions": self._warm_admissions,
                 "value_rejections_to_cold": self._value_rejections,

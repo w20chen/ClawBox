@@ -300,7 +300,7 @@ it requires neither host apply nor predictor retraining.
 
 ## Prove template sharing
 
-You can verify physical RAM-base sharing with template affinity on or off.
+You can verify physical RAM-base sharing independently of placement.
 The proof covers the exact Tool template set. Keep the raw artifacts with it.
 
 ```bash

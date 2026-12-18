@@ -48,7 +48,6 @@ include = ["clawbox*", "serving_sim*"]
 [tool.setuptools.package-data]
 "clawbox.integrations" = ["serving_sim_requirements_aarch64.lock"]
 "clawbox.experiments.knowledge" = ["contracts/*.schema.json", "LICENSE", "PROVENANCE.md"]
-"clawbox.experiments.vendor.agentcgroup" = ["LICENSE", "PROVENANCE.md"]
 serving_sim = [
   "README.md", "AGENTS.md", "requirements.lock",
   "examples/*.json", "examples/*.jsonl",

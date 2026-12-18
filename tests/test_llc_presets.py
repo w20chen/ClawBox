@@ -35,7 +35,8 @@ def test_four_policies_have_only_placement_differences():
         placement = parsed.mechanisms.placement
         assert placement.tool_call_cpu_policy == policy
         assert placement.policy == 'load_aware'
-        assert not placement.template_affinity
+        assert 'template_affinity' not in actual
+        assert not parsed.mechanisms.runtime.memory_protection
         assert parsed.evidence.template_base_sharing_artifact
         assert parsed.measurement.tool_host_scheduler_observation
         assert 'tool_call_cpu_spillover' not in type(placement).model_fields
@@ -80,7 +81,7 @@ def test_four_policies_compile_on_prepared_host():
         arm, = expand_matrix(spec)
         assert arm.execution.tool_call_cpu_policy == policy
         assert arm.resources.template_base_sharing == 'required'
-        assert not arm.policy.template_aware_placement
+        assert not arm.policy.runtime_control.adaptive
         assert arm.execution.tool_host_scheduler_observation
         assert 'tool_call_cpu_spillover' not in type(arm.execution).model_fields
 
@@ -97,7 +98,8 @@ def test_selected_policies_retain_frozen_parameters_and_input_provenance():
         original = yaml.safe_load(source.read_text())
         assert original['mechanisms']['placement']['template_affinity'] is True
         assert record['policy_parameters'] == {
-            **original['mechanisms']['placement'], 'template_affinity': False,
+            k: v for k, v in original['mechanisms']['placement'].items()
+            if k not in ('template_affinity', 'template_balance_slack')
         }
     for name, digest in manifest['shared_inputs_sha256'].items():
         assert hashlib.sha256((PRESET / name).read_bytes()).hexdigest() == digest
@@ -157,7 +159,16 @@ def test_full1280_default_change_preserves_other_conditions_and_invalidates_rece
     assert old['mechanisms']['placement']['tool_call_cpu_policy'] == 'c2'
     old['mechanisms']['placement']['tool_call_cpu_policy'] = 'c0'
     assert old['mechanisms']['placement']['template_affinity'] is True
-    old['mechanisms']['placement']['template_affinity'] = False
+    for field in ('template_affinity', 'template_balance_slack'):
+        old['mechanisms']['placement'].pop(field)
+    assert old['mechanisms']['restore'].pop('promotion') == 'off'
+    old['evidence'].pop('snapshot_residency_costs')
+    runtime_settings = old['mechanisms']['runtime']
+    runtime_settings.pop('cpu_release_boost')
+    runtime_settings['memory_protection'] = False
+    for field in ('idle_cpu_weight', 'release_history_samples', 'release_forecast_ttl_factor',
+                  'max_boosted_vms', 'boost_cpu_weight', 'min_release_mib'):
+        runtime_settings['pressure_control'].pop(field)
     for retired in ('snapshot_branching', 'snapshot_page_profile', 'snapshot_checkpoint_gate',
                     'idle_page_reclaim', 'tool_placement', 'snapshot_page_management'):
         assert old['execution'].pop(retired) is None

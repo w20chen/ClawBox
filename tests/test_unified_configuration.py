@@ -88,20 +88,16 @@ def test_default_configuration_keeps_selected_kb_and_opt_in_snapshot_policies():
         assert arm.execution.kb_observation_mode == 'sync'
         assert 'idle_page_reclaim' not in type(arm.execution).model_fields
         assert 'snapshot_page_management' not in type(arm.execution).model_fields
-        assert arm.resources.pressure_control.idle_cpu_weight is None
+        assert 'idle_cpu_weight' not in type(arm.resources.pressure_control).model_fields
         assert arm.policy.snapshot_timing is None
         assert arm.policy.snapshot_cost_aware_reclaim is False
         assert arm.policy.runtime_checkpoint == 'always'
         assert arm.policy.snapshot_victim_order == 'lru'
 
 
-def test_idle_cpu_weight_enables_control_and_rejects_qos_overlap():
+def test_idle_cpu_weight_is_retired():
     baseline, workload = documents()
-    baseline.setdefault('mechanisms', {}).setdefault('runtime', {}).setdefault('pressure_control', {})['idle_cpu_weight'] = 1
-    spec = compile_pair(baseline, workload)
-    assert spec.resources.pressure_control.idle_cpu_weight == 1
-    assert all(p.runtime_control.adaptive for p in spec.policies)
-    baseline['mechanisms'].setdefault('placement', {})['cpu_qos_policy'] = 'idle'
+    baseline.setdefault('mechanisms', {}).setdefault('runtime', {})['pressure_control'] = {'idle_cpu_weight': 1}
     with pytest.raises(ValueError, match='idle_cpu_weight'):
         compile_pair(baseline, workload)
 

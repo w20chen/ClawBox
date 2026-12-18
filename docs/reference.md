@@ -302,7 +302,7 @@ requires enough distinct cases for the offered concurrency. Each case records
 its `case_id`, source, prompt, repository/revision, replay reference, optional
 validation command, and metadata. A case-level `sandbox` is a complete Tool VM
 description, not a partial override. Optional `snapshot_reuse_probability` is a
-value in `[0,1]` used by value-based snapshot residency.
+recorded workload attribute in `[0,1]`. Placement uses online response forecasts and ignores this attribute.
 
 `grouped` assigns each case a contiguous group of `tasks.rollouts_per_case`
 independent sessions (default 1, positive integer).
@@ -322,12 +322,12 @@ validation checks their dependencies.
 | Group | Principal fields and defaults |
 | --- | --- |
 | `admission` | `tool: off` (`off`, `fixed`, `predicted`); `startup_headroom_mib: 256`; `admission_margin_mib: 256`; `restore_growth_margin_mib: null`; fixed/non-command budgets unset; `prediction_reservation_scale: 1.0`; `small_tool_admission_bypass_mib: 4` |
-| `runtime` | `memory_protection: false`; `cpu_release_boost: false`; `proactive_memory_reclaim: false`; `runtime_poll_interval_seconds: 0.5`; nested `pressure_control` below |
-| `placement` | `policy: round_robin` (`os_default`, `round_robin`, `explicit`, `load_aware`); `template_affinity: false`; `placement_cpu_overcommit: 1024.0`; `template_balance_slack: 0.10`; `session_compute_nodes: []`; Tool-call CPU fields below |
+| `runtime` | `memory_protection: false`; `proactive_memory_reclaim: false`; `runtime_poll_interval_seconds: 0.5`; nested `pressure_control` below |
+| `placement` | `policy: round_robin` (`os_default`, `round_robin`, `explicit`, `load_aware`); `placement_cpu_overcommit: 1024.0`; `session_compute_nodes: []`; Tool-call CPU fields below |
 | `idle_reclaim` | `policy: off` (`off`, `wait`, `gpu`); `scope: tool` (`tool`, `agent_and_tool`); `checkpoint_restore_headroom_mib: 1024`; `gpu_reclaim_min_remaining_seconds: 1.0`; `gpu_signal_max_age_seconds: 5.0`. GPU policy requires `serving_sim`; scope is independent; see the inference options below. |
 | `shared_memory` | `borrow: off` (`off`, `hard`, `pressure`); `borrow_cooldown_seconds: 5`; `return_cooldown_seconds: 5`; `shared_memory_resident_headroom_mib: null` |
 | `checkpoint` | `mechanism: incremental-cow`; `storage: tiered`; `residency: next-use`; transfer limits below |
-| `restore` | `prewarm: off` (`off`, `eta`), `prewarm_lead_seconds: 2.0` (positive seconds, restore budget including margin). Requires snapshot reclaim and serving_sim; independent of victim selection and scope. `promotion: off` is fixed; the managed store controls per-version residency. |
+| `restore` | `prewarm: off` (`off`, `eta`), `prewarm_lead_seconds: 2.0` (positive seconds, restore budget including margin). Requires snapshot reclaim and serving_sim; independent of victim selection and scope. The managed store controls per-version residency. |
 | `deployment` | `mode: managed` (`managed`, `os-default`); `resident_capacity_accounting: false`; `lifecycle_reservation_scale: 1.0` |
 | `coordination` | `action_selection: context-first` |
 
@@ -421,46 +421,38 @@ outstanding growth claims.
 
 ### Pressure control
 
-These fields are under `mechanisms.runtime.pressure_control`:
+With `mechanisms.runtime.memory_protection: true`, the controller checks
+memory PSI and reclaim activity on active Tool VMs. It applies a bounded
+`memory.low` protection budget. `runtime_poll_interval_seconds` sets the delay
+between polls. With protection off there is no poller or per-command release
+history. Proactive cache reclaim and LS/BE scheduling remain independent.
+Requalify and use a new run ID after changing these settings. No rebuild or
+retraining is required on a host with verified cgroup routing and memory PSI.
+
+The following fields belong to `mechanisms.runtime.pressure_control`.
 
 | Field | Default | Unit / meaning |
 | --- | --- | --- |
-| `idle_cpu_weight` | `null` | Optional cgroup CPU weight, integer 1–99. During an actual LLM wait, lower both VM groups only if no Tool is executing or ready to execute. Restore original weights synchronously on response generation, nondeferred Tool demand, lifecycle transition, or cleanup. Requires managed cgroup routing, `agent.subagents: false`, and `cpu_qos_policy: off`. This is proportional CPU scheduling, not a CPU quota or VM freeze. New run ID and qualification; no host apply, image rebuild, or retraining. |
-| `release_history_samples` | 3 | Samples, range 3–8 |
-| `release_forecast_ttl_factor` | 3 | Dimensionless validity multiplier, greater than 1 |
 | `psi_ratio` | 0.10 | Pressure threshold, fraction in `(0,1]` |
 | `exit_hysteresis_seconds` | 1 | Seconds before leaving pressure mode |
 | `cooldown_seconds` | 10 | Seconds between eligible actions |
 | `action_window_seconds` | 2 | Seconds per action window |
 | `protection_budget_mib` | 256 | MiB of memory-protection budget |
-| `max_boosted_vms` | 1 | VMs, range 0–4 |
-| `boost_cpu_weight` | 200 | cgroup weight, range 100–400 |
-| `min_release_mib` | 64 | Minimum predicted release, MiB |
+
+### Retired template RAM cache
+
+`experiment base-cache status [--verify-bytes]` checks the old registry.
+`experiment base-cache cleanup [--config PLAN] [--apply]` previews removal
+by default. Provide the original plan for interrupted preparations. Apply
+requires an idle host and root privileges. New caches cannot be created.
 
 ### Initial session placement
 
-`mechanisms.placement.template_affinity` defaults to false. Enabling it requires
-`policy: load_aware`, configured compute nodes and verified Tool template sharing.
-Among feasible nodes within `template_balance_slack` of the lowest pressure score
-(default 0.10, unitless, range 0 to 1), prefer the node with the most sessions
-assigned the same Tool template. Ties use pressure then node ID. This affects
-initial placement only. Changes require qualification and a new run ID.
-Unchanged CPU pools and templates need no host apply, rebuild or retraining.
-
-The worker counts successful initial placements once, excluding admission retries.
-
-| Run counter | Meaning |
-| --- | --- |
-| `session_placement_count` | Total successful placements through the node selector |
-| `same_template_colocations` | The selected node already had a session assigned the same Tool template, including a pending reservation. This can occur with affinity off. |
-| `template_affinity_decisions` | The preference was evaluated on a feasible set, even when only one node qualified. |
-| `template_affinity_changes` | The preference selected a different node than the same candidates would yield with affinity off. |
-
-For each `session_placement` event, compare `compute_domain` and `score` with
-`without_affinity_domain` and `without_affinity_score`. The flags
-`same_template_colocated` and `template_affinity_changed` count separate effects.
-These observations establish neither page residency nor cache hits. A matched
-run with affinity off is needed to measure throughput impact.
+With `policy: load_aware`, the scheduler prefers feasible nodes, then the
+lowest combined CPU and memory pressure score, then the node ID. Admission
+checks actual available memory. Inspect `session_placement` events for the
+selected compute domain, score and candidates. Providing a template sharing
+proof requires physical verification and does not alter the ranking.
 
 ### Tool-call CPU placement
 
@@ -479,7 +471,7 @@ Each entry under `llc_presets` supplies its arm `name` and
 Tool-call CPU parameters. C0 is the default in both the schema and maintained
 Full1280 input. MPAM selects clawtune-predictive-v1. Its throughput benefit
 is unproven. Host SMT stays on for all four. `tool_call_cpu_include_smt` only
-changes C2/B's CPU masks. All four presets disable initial template affinity.
+changes C2/B's CPU masks. All four presets use load-aware placement.
 Changing parameters creates a custom policy. Removed variants and their
 configuration fields require the original experiment revision for reproduction.
 See the [deprecation record](../configs/experiments/llc/DEPRECATED.md).
@@ -579,7 +571,7 @@ no host apply, image rebuild or retraining.
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `mechanisms.placement.cpu_qos_policy` | `"off"` | `off` keeps ordinary scheduling; `idle` applies `SCHED_IDLE` to BE host vCPU threads; `idle_core` also applies distinct Linux core-scheduling cookies to LS and BE. Quote `"off"` in YAML. |
-| `mechanisms.placement.cpu_qos_group_idle` | `false` | With `idle` or `idle_core`, also set each BE VM's cgroup `cpu.idle=1` and verify LS groups use `cpu.idle=0`. This lowers the whole VM group, including its helper threads, relative to sibling LS groups. Policy readback uses `cpu.idle`; `cpu.weight` is recorded as a kernel-dependent diagnostic. Requires explicit LS/BE labels, writable cgroup v2 `cpu.idle`, and host privileges. Use a new run ID and qualification; no image rebuild or retraining. Original group settings are restored during cleanup. Runtime memory protection remains enabled; CPU release boosts do not override idle BE groups. |
+| `mechanisms.placement.cpu_qos_group_idle` | `false` | With `idle` or `idle_core`, also set each BE VM's cgroup `cpu.idle=1` and verify LS groups use `cpu.idle=0`. This lowers the whole VM group, including its helper threads, relative to sibling LS groups. Policy readback uses `cpu.idle`; `cpu.weight` is recorded as a kernel-dependent diagnostic. Requires explicit LS/BE labels, writable cgroup v2 `cpu.idle`, and host privileges. Use a new run ID and qualification; no image rebuild or retraining. Original group settings are restored during cleanup. |
 | `tasks.cases[].qos_class` | `neutral` | `ls`, `be`, or `neutral`; also accepted on each manifest task/case. `idle_core` requires every offered session to be explicitly `ls` or `be`. |
 
 Policies cover host vCPU threads of both Runtime and Tool VMs; auxiliary VMM
@@ -670,7 +662,7 @@ experiment qualification separately to verify
 the managed snapshot store and VM placement.
 
 `mechanisms.checkpoint` supports one policy: `mechanism: incremental-cow`,
-`storage: tiered`, `residency: next-use`. `restore.promotion` is `off`;
+`storage: tiered`, `residency: next-use`.
 placement belongs to the managed store. Native checkpoint paths are SSD staging
 metadata and do not describe all ancestor placements. Object events report the
 actual raw/compressed DRAM or SSD representation. Remove old whole-layer codecs
@@ -701,7 +693,7 @@ Under `environment.resources.managed_snapshot`:
 | `prefetch_profile` | `role` | Use Tool categories and optional role/template fault history. `generic` uses VM access history only. Same MiB cap. Requalify with a new run ID. No host apply, image rebuild or retraining. |
 | `restore_fault_history` | `false` | Requires `raw` or `tool_warm` and a rebuilt native snapshot library. Record up to 1023 demand fault offsets per private layer through cgroup verification. For each role and template, pages in at least two of the last eight nonempty samples compete with Tool history within `hot_prefetch_mib`. Prefetched pages themselves generate no fault samples. Counts are not hit rates. |
 | `access_sample_every` | 8 | For each normalized Tool category, sample its first eligible window after creation/restore and then every N eligible windows; retain the last 3 valid per-VM samples. Restore selection uses per-VM category history, then the last 32 same-template/category samples, then the VM-wide fallback. |
-| `hot_prefetch_mib` | 64 | Maximum private pages materialized per restore. A hot 4 KiB page selects authoritative private pages in its 64 KiB storage block while budget remains, avoiding another storage read/decode; private pages use VM memory. Events attribute sampled hits separately to predicted and same-block spatial pages. |
+| `hot_prefetch_mib` | 64 | MiB of private pages per restore. Zero skips Tool page sampling and hint generation while preserving requested fault observations. Resident VMs skip sampling even with a positive budget. With snapshots enabled, a positive budget activates sampling and prefetch. Requalify with a new run ID, no image rebuild or retraining. A hot 4 KiB page selects authoritative private pages in its 64 KiB storage block while budget remains, avoiding another storage read/decode; private pages use VM memory. Events attribute sampled hits separately to predicted and same-block spatial pages. |
 | `local_compressed_mib` | 256 | Reserved local compressed capacity per compute node, subtracted from VM admission budgets; 0 disables this tier |
 | `local_root` | `/dev/shm` | tmpfs parent for per-node, experiment-owned compressed objects |
 | `shared_high`, `shared_low` | 0.9, 0.75 | Shared snapshot pressure/reclamation fractions; 0 < LOW < HIGH < 1 |
@@ -813,14 +805,11 @@ Evidence models that remain part of the supported workflow require a nonempty
 
 | Evidence field | Required content |
 | --- | --- |
-| `snapshot_residency_costs` | WARM and COLD restore seconds/GiB |
-| `template_base_sharing_artifact` | Optional proof path relative to the baseline or absolute on the host. Default `null`. A supplied path requires verification even with template affinity off. |
+| `template_base_sharing_artifact` | Optional proof path relative to the baseline or absolute on the host. Default `null`. A supplied path requires verification. |
 
 `validate --inputs` and preflight check the exact Tool template set, target
-node and raw proof hashes. With no path, qualification probes physical sharing
-only when template affinity is enabled. The standalone `prove-template-sharing`
-command can generate a proof in either mode. The placement switch does not
-alter Cube's physical RAM mappings. A changed task cohort may need a new proof even when each
+node and raw proof hashes. A null path skips this check. Use
+`prove-template-sharing` to generate a proof. A changed task cohort may need a new proof even when each
 template is unchanged; `prove-template-sharing --resume-result FILE` reuses
 matching prior raw measurements. Preserve old proofs and update only the new baseline.
 
@@ -1425,8 +1414,7 @@ no guest-image rebuild or retraining.
 
 Changing these fields requires a new run ID and qualification, but no host apply,
 guest-image rebuild or ClawTune retraining. Storage and simulator settings remain
-independent. `prewarm_lead_seconds` is ignored while `timing` is enabled; promotion
-and page preparation retain their separate settings.
+independent. `prewarm_lead_seconds` is ignored while `timing` is enabled. Page preparation has a separate budget.
 
 The GPU-side adapter emits `response_forecast` for the current request, without
 changing native scheduling, simulated clock, arrivals or generation timing:

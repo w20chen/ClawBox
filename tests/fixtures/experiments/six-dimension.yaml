@@ -29,8 +29,8 @@ mechanisms:
   deployment: {mode: managed}
   coordination: {action_selection: context-first}
   admission: {tool: 'off'}
-  runtime: {memory_protection: false, cpu_release_boost: false, proactive_memory_reclaim: false}
-  placement: {policy: round_robin, template_affinity: false}
+  runtime: {memory_protection: false, proactive_memory_reclaim: false}
+  placement: {policy: round_robin}
   idle_reclaim: {policy: 'off', scope: tool}
   shared_memory: {borrow: 'off'}
   checkpoint: {mechanism: incremental-cow, storage: tiered, residency: next-use}

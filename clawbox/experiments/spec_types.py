@@ -39,21 +39,11 @@ class AdmissionPolicy(StrEnum):
 
 class RuntimeControl(StrEnum):
     OFF = "off"
-    NO_CONTROL = "no_control"
-    PHASE_MEMCG = "phase_memcg"
-    RELEASE_CPU = "release_cpu"
-    PRESSURE_LIFECYCLE = "pressure_lifecycle"
-    ADAPTIVE_JOINT = "adaptive_joint"
     EXPLICIT = "explicit"
 
     @property
     def adaptive(self):
-        return self in {self.EXPLICIT, self.PHASE_MEMCG, self.RELEASE_CPU,
-                        self.PRESSURE_LIFECYCLE, self.ADAPTIVE_JOINT}
-
-    @property
-    def coordinates_release(self):
-        return self in {self.PRESSURE_LIFECYCLE, self.ADAPTIVE_JOINT}
+        return self is self.EXPLICIT
 
 
 class ReclamationPolicy(StrEnum):
@@ -63,13 +53,8 @@ class ReclamationPolicy(StrEnum):
 
 class EvictionPolicy(StrEnum):
     NONE = "none"
-    EAGER = "eager"
-    FIXED_DELAY = "fixed_delay"
     WAIT_AWARE_PRESSURE = "wait_aware_pressure"
     GPU_AWARE_PRESSURE = "gpu_aware_pressure"
-    TIME_ORACLE = "time_oracle"
-    TIERED_LRU_ORACLE = "tiered_lru_oracle"
-    TIERED_TIME_ORACLE = "tiered_time_oracle"
 
 
 class SnapshotTier(StrEnum):
@@ -81,4 +66,3 @@ class SnapshotTier(StrEnum):
 class RestorePolicy(StrEnum):
     NONE = "none"
     REACTIVE = "reactive"
-    PROACTIVE = "proactive"

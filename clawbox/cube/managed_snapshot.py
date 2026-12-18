@@ -237,7 +237,7 @@ class ObjectRecord:
 
 class SnapshotStore:
     @classmethod
-    def for_experiment(cls, resources, artifact_root, run_id, *, pool, emit):
+    def for_experiment(cls, resources, artifact_root, run_id, *, pool, emit, snapshots_enabled=True):
         settings = resources.managed_snapshot
         storage = getattr(resources, 'snapshot_scheduling_storage', None)
         peer = storage is not None and storage.topology == 'peer-local-ssd'
@@ -290,9 +290,10 @@ class SnapshotStore:
         result.tool_return_history = settings.tool_return_history
         result.restore_fault_history = settings.restore_fault_history
         result.prefetch_profile = settings.prefetch_profile
-        result.attach_tracker(resources.cubelet_storage_root, settings.access_sample_every,
-                              settings.access_sample_pages, settings.access_max_windows,
-                              settings.access_window_seconds)
+        if snapshots_enabled and settings.hot_prefetch_mib:
+            result.attach_tracker(resources.cubelet_storage_root, settings.access_sample_every,
+                                  settings.access_sample_pages, settings.access_max_windows,
+                                  settings.access_window_seconds)
         return result
 
     def __init__(self, *, library, root, shared_root, cold_root, shared_node,
@@ -1120,6 +1121,16 @@ class SnapshotStore:
     def prefetch(self, vm, budget_bytes, profile_key=None):
         # Publish GPA hints only; native code batches decode before vCPUs resume.
         started = time.monotonic()
+        if not budget_bytes:
+            # A demand-only restore still needs a clean hint file and may
+            # collect native fault counters independently of Tool sampling.
+            path = vm._replica_memory_path
+            if path:
+                atomic_json(Path(path+'.managed-hot.json'), [])
+                if self.restore_fault_history:
+                    layers = json.loads(Path(path+'.lineage.json').read_text())['layers']
+                    self._arm_fault_windows(vm, Path(path), layers)
+            return
         if self.prefetch_profile == 'generic':
             profile_key = None
         hot = self.tracker.profile(vm, profile_key)

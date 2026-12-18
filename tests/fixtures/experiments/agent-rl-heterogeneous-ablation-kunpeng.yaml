@@ -93,7 +93,6 @@ sandbox:
   allow_internet_access: false
 execution:
   placement_cpu_overcommit: 8.0
-  template_balance_slack: 0.10
   concurrency_levels: [3, 6, 10]
   randomized_order: true
   random_seed: 20261016
@@ -128,9 +127,5 @@ resources:
   pool_transfer_concurrency: 1
   pool_transfer_timeout_seconds: 120
   template_base_sharing: required
-  snapshot_residency_costs:
-    provenance: /home/weitianc/clawbox-agent-rl-20261015/evidence/restore-cost-a634cc24/result.json; 3 repeats; configured 4 GiB Tool VM; current page-cache state
-    warm_restore_seconds_per_gib: 0.06460686
-    cold_restore_seconds_per_gib: 0.06392617
 validation: {command: null}
 output: {directory: /data/clawbox-results}

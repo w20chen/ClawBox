@@ -117,20 +117,6 @@ inference:
     policy_ssh_preload: true
 evidence:
   prediction_artifact: /data/clawbox-e2e-commit-20261201/ClawTune/seeds/bootstrap-v2
-  snapshot_residency_costs:
-    provenance: 'measured on hostname-txyuq.foreman.pxe from /home/weitianc/clawbox-high-density-20261017/action-costs-03;
-      immutable copies at /data/clawbox-performance-20261022T154600Z/diagnostic/admission-concurrency-poisson-c256-v4-20261023T101000CST/action-cost-evidence;
-      sha256 borrow=17826054df68a35d40bbe41d06788c7f0229b03a99477c165e9d0ea2c21d5a74,
-      snapshot=c04cf919795407b41456041f7520e2d7d70deb0fff7b4548708a8badcc44d605, penalty=8ef8dce989884c8d3448e26987a59672681f8790870e5f6cb53125140dd4fd27.
-      Two compute NUMA nodes, 4 GiB Tool VM, incremental-cow tiered snapshots. Per-GiB
-      means: borrow is mean of the two node borrow service times divided by 4; warm
-      checkpoint and restore are first-generation means divided by 4; cold checkpoint
-      is the mean of second-generation checkpoint plus spill divided by 4; cold restore
-      is the COLD restore mean divided by 4. Runtime penalty is the paired real pytest
-      mean nonnegative slowdown per GiB. These are scheduling priors normalized for
-      the current 3 GiB Tool VM; experiment latency remains measured separately.'
-    warm_restore_seconds_per_gib: 0.09528314949997707
-    cold_restore_seconds_per_gib: 0.1151175211249722
   template_base_sharing_artifact: /data/clawbox-e2e-collector-sync-20261203/qualification/template-base-sharing.json
 measurement:
   memory_sample_interval_seconds: 1.0
@@ -150,24 +136,16 @@ mechanisms:
     reuse_paused_capacity: false
   runtime:
     pressure_control:
-      release_history_samples: 3
-      release_forecast_ttl_factor: 3.0
       psi_ratio: 0.1
       exit_hysteresis_seconds: 1.0
       cooldown_seconds: 5.0
       action_window_seconds: 2.0
       protection_budget_mib: 4096
-      max_boosted_vms: 4
-      boost_cpu_weight: 200
-      min_release_mib: 64
-      idle_cpu_weight: null
     runtime_poll_interval_seconds: 0.5
     proactive_memory_reclaim: true
-    memory_protection: true
-    cpu_release_boost: true
+    memory_protection: false
   placement:
     placement_cpu_overcommit: 1024.0
-    template_balance_slack: 0.1
     resume_policy: home
     migration_threshold_seconds: 0.25
     tool_call_cpu_policy: c2
@@ -187,7 +165,6 @@ mechanisms:
     session_compute_nodes: []
     session_cpu_slots: []
     policy: load_aware
-    template_affinity: false
   idle_reclaim:
     checkpoint_restore_headroom_mib: 1024
     policy: gpu
@@ -212,7 +189,6 @@ mechanisms:
   restore:
     prewarm: eta
     prewarm_lead_seconds: 2.0
-    promotion: 'off'
     timing:
       initial_checkpoint_seconds: 2.0
       initial_restore_seconds: 3.0

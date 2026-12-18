@@ -285,6 +285,10 @@ def analyze(root, *, arm_id=None, cohorts=None, baseline=None, slo_multiplier=No
             execution = positive_interval(completion.get("execution_started_at"), completion.get("execution_completed_at"))
             execution_source = 'completion_timestamps' if execution is not None else None
             if execution is None:
+                execution = positive_interval(host_completed.get("execution_started_at"),
+                                              host_completed.get("execution_completed_at"))
+                execution_source = 'tool_completed_timestamps' if execution is not None else None
+            if execution is None:
                 execution = positive_interval(span.get("start_unix_s"), span.get("end_unix_s"))
                 execution_source = 'session_tool_operation_span' if execution is not None else None
             # Both existing control events receive the same validated

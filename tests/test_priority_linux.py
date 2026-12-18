@@ -57,13 +57,6 @@ os._exit(0)
     assert not any((REGISTRY/token).exists() for token in record['tokens'])
 
 
-def test_real_kernel_upstream_activation_and_low_throttling(parent):
-    from clawbox.experiments.runtime_qualification import kernel_control_probe
-    result=kernel_control_probe(parent)
-    assert result['activation_verified'] and result['low_throttling_verified']
-    assert result['oom_kill']==0
-
-
 def test_flat_vm_defaults_and_recovery(parent, tmp_path):
     from clawbox.experiments.priority import PriorityDomain, cleanup_priority_domains
     domain = PriorityDomain(parent, concurrency=2, repetition=0,
@@ -85,11 +78,10 @@ def test_flat_vm_defaults_and_recovery(parent, tmp_path):
         from clawbox.experiments.pressure import PressureControl
         from clawbox.experiments.spec import PressureControlSpec
         # This test exercises manual writes/restoration, not PSI activation.
-        control = PressureControl(parent, mode='no_control', options=PressureControlSpec())
+        control = PressureControl(parent, mode='explicit', options=PressureControlSpec())
         control.register('test', 'tool', leaf, None, None)
         vm = control.vms['test', 'tool']
-        vm.modified.update(('cpu.weight', 'memory.low'))
-        (leaf/'cpu.weight').write_text('200')
+        vm.modified.add('memory.low')
         (leaf/'memory.low').write_text(str(32*1024**2))
         control.close()
         assert (leaf/'cpu.weight').read_text().strip() == '100'
@@ -165,13 +157,13 @@ time.sleep(120)
 
 
 def test_cgroup_oom_is_counted_even_with_runtime_control_off(parent):
-    from clawbox.experiments.congestion import RuntimeMemoryControl
+    from clawbox.experiments.pressure import read_domain_oom_kills
     from clawbox.experiments.priority import PriorityDomain
     from clawbox.experiments.worker import classify_arm_failure
     from clawbox.experiments.results import FailureCategory
     domain = PriorityDomain(parent, concurrency=2, repetition=0)
     domain.start()
-    control = RuntimeMemoryControl(parent, high=domain.high, low=domain.low, enabled=False)
+    before = read_domain_oom_kills(parent)
     program = '''
 import mmap, os, pathlib, sys
 pathlib.Path(sys.argv[1], 'cgroup.procs').write_text(str(os.getpid()))
@@ -181,16 +173,14 @@ for i in range(0,len(data),4096): data[i]=1
     proc = subprocess.Popen([sys.executable, '-c', program, str(domain.leaves[1, 'tool'])])
     try:
         assert proc.wait(timeout=15) == -9
-        control.close()
-        assert control.stats['oom_kill_events'] == 1
-        assert control.stats['polls'] == 0
+        kills = read_domain_oom_kills(parent) - before
+        assert kills == 1
         assert classify_arm_failure(RuntimeError('CubeSandbox RPC disconnected'),
-            domain_oom_kills=control.stats['oom_kill_events']) is FailureCategory.OOM
+            domain_oom_kills=kills) is FailureCategory.OOM
     finally:
         if proc.poll() is None:
             proc.kill()
         proc.wait(timeout=5)
-        control.close()
         domain.close()
 
 

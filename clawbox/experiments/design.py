@@ -31,7 +31,7 @@ RESOURCE_FIELDS = {
     'checkpoint': ('pool_transfer_concurrency', 'snapshot_transfer_concurrency',
                    'pool_transfer_timeout_seconds'),
 }
-EVIDENCE_FIELDS = ('prediction_artifact', 'snapshot_residency_costs',
+EVIDENCE_FIELDS = ('prediction_artifact',
                    'template_base_sharing_artifact')
 DERIVED_FIELDS = ('memory_scheduling', 'snapshot_mechanism', 'snapshot_storage',
                   'snapshot_destination', 'template_base_sharing', 'observe_predictions', 'lazy_restore', 'physical_live_limit_mib',
@@ -39,7 +39,7 @@ DERIVED_FIELDS = ('memory_scheduling', 'snapshot_mechanism', 'snapshot_storage',
                   'resident_capacity_accounting', 'lifecycle_reservation_scale')
 PLACEMENT_FIELDS = (
     'resume_policy', 'migration_threshold_seconds',
-    'placement_cpu_overcommit', 'template_balance_slack', 'session_compute_nodes', 'session_cpu_slots',
+    'placement_cpu_overcommit', 'session_compute_nodes', 'session_cpu_slots',
     'tool_call_cpu_policy', 'cpu_qos_policy', 'cpu_qos_group_idle', 'tool_call_cpu_pressure_ratio',
     'tool_call_cpu_pressure_samples', 'tool_call_cpu_group_max_active',
     'tool_call_cpu_pressure_duration_seconds',
@@ -66,12 +66,11 @@ Admission = subset('Admission', ResourcesSpec, RESOURCE_FIELDS['admission'],
                    tool=(Literal['off', 'fixed', 'predicted'], 'off'))
 Runtime = subset('Runtime', ResourcesSpec, RESOURCE_FIELDS['runtime'],
                  proactive_memory_reclaim=(bool, False),
-                 memory_protection=(bool, False), cpu_release_boost=(bool, False))
+                 memory_protection=(bool, False))
 Placement = subset('Placement', ExecutionSpec, PLACEMENT_FIELDS,
                    policy=(Literal[
                        'os_default', 'round_robin', 'explicit', 'load_aware',
-                   ], 'round_robin'),
-                   template_affinity=(bool, False))
+                   ], 'round_robin'))
 IdleReclaim = subset('IdleReclaim', ResourcesSpec, RESOURCE_FIELDS['idle_reclaim'],
                      policy=(Literal['off', 'wait', 'gpu'], 'off'),
                      cost_aware=(bool, False),
@@ -92,7 +91,6 @@ class Restore(StrictFrozenModel):
     prewarm: Literal['off', 'eta'] = 'off'
     prewarm_lead_seconds: float = Field(default=2., gt=0, allow_inf_nan=False)
     timing: SnapshotTimingSpec | None = None
-    promotion: Literal['off'] = 'off'
 
 
 class Deployment(StrictFrozenModel):
@@ -226,10 +224,9 @@ def lower_arm(design, name, m):
         if pl['policy'] == 'os_default':
             raise ValueError(f'{name}: LLC Tool-call CPU placement requires managed NUMA placement')
     if os_deployment and (pl['policy'] != 'os_default' or a['tool'] != 'off'
-            or snapshots or shared['borrow'] != 'off' or pl['template_affinity']
-            or rt['memory_protection'] or rt['cpu_release_boost'] or rt['proactive_memory_reclaim']
-            or rt['pressure_control']['idle_cpu_weight'] is not None):
-        raise ValueError(f'{name}: os-default deployment requires OS placement, no tool admission, resident VMs and all runtime controls/borrowing/affinity off')
+            or snapshots or shared['borrow'] != 'off'
+            or rt['memory_protection'] or rt['proactive_memory_reclaim']):
+        raise ValueError(f'{name}: os-default deployment requires OS placement, no tool admission, resident VMs and all runtime controls/borrowing off')
     r['lifecycle_admission'] = 'os-managed' if os_deployment else 'configured-capacity'
     r['resident_capacity_accounting'] = m['deployment']['resident_capacity_accounting']
     r['lifecycle_reservation_scale'] = m['deployment']['lifecycle_reservation_scale']
@@ -244,9 +241,6 @@ def lower_arm(design, name, m):
     if r['resident_capacity_accounting']:
         # The static ledger uses allocated LOCAL capacity, not pressure thresholds.
         r['pool_memory_budget_mib'] = r['local_memory_capacity_mib'] or r['pool_memory_budget_mib']
-    if rt['cpu_release_boost'] and (pl['policy'] == 'os_default' or
-            (not r['compute_nodes'] and r['local_numa_node'] is None)):
-        raise ValueError(f'{name}: cpu_release_boost requires fixed LOCAL NUMA placement; configure compute_nodes or local_numa_node and use managed placement')
     if shared['borrow'] != 'off' and not r['shared_memory_borrow_limit_mib']:
         raise ValueError(f'{name}: borrowing requires a positive environment shared_memory_borrow_limit_mib')
     if snapshots and (not r['warm_memory_capacity_mib'] or not r['warm_snapshot_root']):
@@ -266,7 +260,7 @@ def lower_arm(design, name, m):
                               'static' if shared['borrow'] == 'hard' else
                               'snapshot_only' if snapshots else 'local_only')
     # A supplied proof binds the workload even for a load-only control arm.
-    sharing_required = pl['template_affinity'] or r['template_base_sharing_artifact'] is not None
+    sharing_required = r['template_base_sharing_artifact'] is not None
     r['template_base_sharing'] = 'required' if sharing_required else 'disabled'
     r['snapshot_mechanism'] = ck['mechanism']
     # This internal flag retains WARM accounting; it is not a backend loading switch.
@@ -277,10 +271,10 @@ def lower_arm(design, name, m):
     # boundary. Existing charged shared-node pages can outlive a prior VM;
     # treating the pool as zero makes a resident arm fail on those pages.
     if pl['policy'] == 'os_default':
-        if (shared['borrow'] != 'off' or pl['template_affinity']
+        if (shared['borrow'] != 'off'
                 or pl['tool_call_cpu_policy'] != 'c0'):
             raise ValueError(
-                f'{name}: OS placement cannot enforce per-node borrowing, template affinity, '
+                f'{name}: OS placement cannot enforce per-node borrowing '
                 'or topology CPU placement'
             )
         # OS baseline inherits exactly the same host live-memory boundary.
@@ -289,16 +283,13 @@ def lower_arm(design, name, m):
         r.update(compute_nodes=[], local_numa_node=None, local_memory_capacity_mib=capacity,
                  pool_memory_budget_mib=capacity, local_memory_low_watermark_mib=None,
                  local_memory_high_watermark_mib=None)
-    idle_cpu = rt['pressure_control']['idle_cpu_weight'] is not None
-    if idle_cpu and (design.agent.subagents or pl['cpu_qos_policy'] != 'off'):
-        raise ValueError(f'{name}: idle_cpu_weight requires subagents=false and cpu_qos_policy=off')
-    adaptive = rt['memory_protection'] or rt['cpu_release_boost'] or idle_cpu
+    adaptive = rt['memory_protection']
     p = dict(name=name, deployment=m['deployment']['mode'], admission=a['tool'],
              defer_tool_reclaim=a['defer_tool_reclaim'],
              reuse_paused_capacity=a['reuse_paused_capacity'],
              runtime_control='explicit' if adaptive else 'off',
-             memory_protection=rt['memory_protection'], cpu_release_boost=rt['cpu_release_boost'],
-             idle_release_ranking=False, runtime_snapshot=idle['scope'] == 'agent_and_tool',
+             memory_protection=rt['memory_protection'],
+             runtime_snapshot=idle['scope'] == 'agent_and_tool',
              reclamation='snapshot_pause' if snapshots else 'resident',
              eviction='gpu_aware_pressure' if idle['policy'] == 'gpu' else 'wait_aware_pressure' if snapshots else 'none',
              restore='reactive' if snapshots else 'none',
@@ -312,13 +303,10 @@ def lower_arm(design, name, m):
              snapshot_timing=m['restore']['timing'],
              gpu_signals=False,
              gpu_response_forecasts=design.execution.clawtune_signals.gpu_response_forecasts,
-             template_aware_placement=pl['template_affinity'],
-             snapshot_aware_residency=False,
              snapshot_next_use_residency=(
                  snapshots and design.inference.backend == 'serving_sim'
                  and design.execution.clawtune_signals.gpu_response_forecasts
              ),
-             snapshot_restore_promotion=m['restore']['promotion'],
              mechanisms=m, resource_overrides=r,
              execution_overrides={key: x[key] for key in (*PLACEMENT_FIELDS, 'placement_policy')})
     return p, r, x
@@ -392,7 +380,7 @@ def design_overview(spec):
         if p.admission.value == 'predicted':
             requirements.append('validated independent prediction artifact matching the Tool environment')
         if p.runtime_control.adaptive:
-            requirements.append('progress-enabled Toolbridge; relevant PSI and measured release history for CPU boost')
+            requirements.append('progress-enabled Toolbridge; memory PSI for optional memory.low protection')
         if p.reclamation.value == 'snapshot_pause':
             requirements.append('snapshot/restore qualification; actual outstanding model requests')
         if resolved.resources.template_base_sharing == 'required':
@@ -405,9 +393,6 @@ def design_overview(spec):
             warnings.append(
                 'next-use uses expiring native-response ETA from completed responses and online progress; excludes HTTP and VM restore.'
             )
-        costs = resolved.resources.snapshot_residency_costs
-        if p.snapshot_aware_residency and costs and costs.cold_restore_seconds_per_gib <= costs.warm_restore_seconds_per_gib:
-            warnings.append('Measured COLD restore is no slower than WARM: retention value is zero.')
         rows.append(dict(name=p.name, mechanisms=p.mechanisms, requirements=requirements, warnings=warnings,
                          differences={f'{d}.{k}': v for d in GROUPS for k, v in p.mechanisms[d].items()
                                       if common[d][k] != v},

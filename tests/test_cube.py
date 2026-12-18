@@ -128,15 +128,6 @@ def test_runtime_ssh_warmup_records_execution_and_retry_time(monkeypatch, succee
     assert second['identity_matches'] is succeeds
 
 
-def test_snapshot_retention_value_uses_logical_state_not_private_delta() -> None:
-    lifecycle = object.__new__(CubeSandboxLifecycle)
-    lifecycle.snapshot_reuse_probability = 0.5
-    lifecycle.warm_restore_seconds_per_gib = 0.1
-    lifecycle.cold_restore_seconds_per_gib = 0.7
-
-    assert lifecycle._retention_value_seconds(4 * 1024**3) == pytest.approx(1.2)
-
-
 def test_next_use_update_does_not_wait_for_lifecycle_io_lock():
     lifecycle = CubeSandboxLifecycle(
         CubeSandboxClient(sandbox_class=_Sandbox), template="tpl",
@@ -2253,7 +2244,7 @@ def test_openclaw_snapshot_pauses_runtime_and_restores_it_before_model_response(
 
         def kill(self):
             if agent_finished[0]:
-                assert all(not controller.vms for controller in pressure_instances)
+                assert not pressure_instances
             super().kill()
 
     SnapshotSandbox.items = {}
@@ -2277,8 +2268,8 @@ def test_openclaw_snapshot_pauses_runtime_and_restores_it_before_model_response(
     from clawbox.experiments import tool_admission
     monkeypatch.setattr(tool_admission, "SandboxRSSSampler",
                         lambda sandbox_id, **kw: SandboxRSSSampler(sandbox_id, proc_root=proc_root, **kw))
-    # Emulate only cgroup I/O; exercise the real demand ledger and independent
-    # OFF runtime controller through the complete worker lifecycle.
+    # Emulate only cgroup I/O; exercise the real demand ledger and disabled
+    # pressure path through the complete worker lifecycle.
     cg = tmp_path/'cg'
     cg.mkdir()
     def files(path):

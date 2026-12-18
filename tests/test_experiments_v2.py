@@ -565,25 +565,15 @@ def test_round_robin_requires_multiple_explicit_cases() -> None:
         ExperimentSpec.model_validate(raw)
 
 
-def test_value_residency_requires_restore_costs_and_case_reuse() -> None:
+def test_value_residency_is_retired() -> None:
     raw = raw_spec()
     raw["resources"].update(
         snapshot_storage="tiered", warm_snapshot_root="/warm",
         warm_memory_capacity_mib=8192,
     )
     raw["policies"][1]["snapshot_aware_residency"] = True
-    with pytest.raises(ValidationError, match="snapshot_residency_costs"):
+    with pytest.raises(ValidationError, match="snapshot_aware_residency"):
         ExperimentSpec.model_validate(raw)
-    raw["resources"]["snapshot_residency_costs"] = {
-        "provenance": "three measured repetitions",
-        "warm_restore_seconds_per_gib": 0.2,
-        "cold_restore_seconds_per_gib": 0.1,
-    }
-    with pytest.raises(ValidationError, match="snapshot_reuse_probability"):
-        ExperimentSpec.model_validate(raw)
-    raw["workload"]["cases"][0]["snapshot_reuse_probability"] = 0.5
-    spec = ExperimentSpec.model_validate(raw)
-    assert spec.resources.snapshot_residency_costs.cold_restore_seconds_per_gib == 0.1
 
 
 def test_arrival_schedule_is_explicit_and_validated() -> None:
@@ -1179,7 +1169,7 @@ def test_llm_duration_settings_are_rejected_even_for_resident_arms(field, value)
 def test_unsupported_oracle_is_rejected_at_schema_boundary() -> None:
     raw = raw_spec()
     raw["policies"][1]["eviction"] = "time_oracle"
-    with pytest.raises(ValidationError, match="supported eviction"):
+    with pytest.raises(ValidationError, match=r"eviction[\s\S]*Input should be"):
         ExperimentSpec.model_validate(raw)
 
 
@@ -1305,7 +1295,7 @@ def test_v2_rejects_backend_transport_and_invalid_policy() -> None:
         ExperimentSpec.model_validate(raw)
     raw = raw_spec()
     raw["policies"][0]["eviction"] = "eager"
-    with pytest.raises(ValidationError, match="supported eviction"):
+    with pytest.raises(ValidationError, match=r"eviction[\s\S]*Input should be"):
         ExperimentSpec.model_validate(raw)
 
 

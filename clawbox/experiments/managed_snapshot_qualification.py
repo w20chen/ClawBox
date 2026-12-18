@@ -54,13 +54,11 @@ def _peer_roundtrip(vm, domain, nodes, store, digest):
 
 def probe(spec, artifact_root, node=None, *, peer_nodes=()):
     from .qualification import _native_probe_domain, _native_probe_options, _peer_probe_options
-    from .congestion import locate_cgroup
+    from .pressure import locate_cgroup
     artifact_root.mkdir(parents=True, exist_ok=False)
     probe_id = 'managed-snapshot-'+uuid.uuid4().hex[:12]
     client = CubeSandboxClient(journal=OwnedSandboxJournal(artifact_root/'owned-sandboxes.jsonl'))
-    from .base_cache import qualification_warm_bytes
-    pool = WarmSnapshotPool(spec.resources.warm_memory_capacity_mib*1024**2,
-        external_warm_bytes=qualification_warm_bytes(spec.resources))
+    pool = WarmSnapshotPool(spec.resources.warm_memory_capacity_mib*1024**2)
     events, proofs, cold_io_proofs, raw_io_proofs = [], [], [], []
     def emit(event):
         events.append(event)
@@ -119,10 +117,10 @@ time.sleep(600)
             ready = vm.sandbox.commands.run('for i in $(seq 1 300); do test -s /tmp/clawbox-managed-witness && exit 0; sleep 0.1; done; exit 1', timeout=35)
             if ready.exit_code:
                 raise RuntimeError('RAM witness startup timed out')
-            if role == 'tool':
+            if role == 'tool' and hasattr(store, 'tracker'):
                 store.tracker.begin(vm, 'witness', cgroup)
             expected = digest('USR1')
-            if role == 'tool':
+            if role == 'tool' and hasattr(store, 'tracker'):
                 store.tracker.finish(vm, 'witness')
             # Force the production skip path once. The unencoded private
             # increment must still use the direct-I/O userfaultfd pager;

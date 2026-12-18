@@ -78,9 +78,6 @@ class SessionPlacement:
         self.suspended = {}
         self.waiting = set()
         self.session_placement_count = 0
-        self.same_template_colocations = 0
-        self.template_affinity_decisions = 0
-        self.template_affinity_changes = 0
         self._memory_feedback = {}
         # A session waiting for capacity repeatedly releases the admission
         # condition, but 1,280 simultaneous waiters create a wake-up herd that
@@ -112,8 +109,7 @@ class SessionPlacement:
         return cached
 
     def acquire(self, session_id, *, vcpus, memory_mib, timeout, fixed=None,
-                template_id=None, template_aware=False,
-                template_sharing_supported=False, balance_slack=0.10):
+                template_id=None):
         with timed_lock(self.condition, 'placement.condition'):
             if session_id in self.sessions or session_id in self.waiting:
                 raise RuntimeError(f'duplicate session placement: {session_id}')
@@ -133,9 +129,6 @@ class SessionPlacement:
                     session_id, vcpus=vcpus, memory_mib=memory_mib,
                     timeout=max(0., timeout - (time.monotonic() - gate_started)),
                     fixed=fixed, template_id=template_id,
-                    template_aware=template_aware,
-                    template_sharing_supported=template_sharing_supported,
-                    balance_slack=balance_slack,
                 )
             finally:
                 gate.release()
@@ -144,8 +137,7 @@ class SessionPlacement:
                 self.waiting.remove(session_id)
 
     def _acquire(self, session_id, *, vcpus, memory_mib, timeout, fixed=None,
-                 template_id=None, template_aware=False,
-                 template_sharing_supported=False, balance_slack=0.10):
+                 template_id=None):
         started = time.monotonic()
         keys = [fixed] if fixed is not None else list(self.domains)
         if not any(vcpus <= self.capacity[k] for k in keys):
@@ -183,20 +175,12 @@ class SessionPlacement:
                     cpu_pressure = max([offered/self.capacity[key], *measured])
                     if c.creation_watermark_blocked():
                         reasons += ('local_high_hysteresis',)
-                    same_template_peers = sum(
-                        item[0] == key and item[2] == template_id
-                        for item in self.sessions.values()
-                    ) if template_id else 0
                     evidence = dict(cpu[key], offered_vcpus=offered, cpu_capacity=self.capacity[key],
                                     resident_bytes=used, outstanding_bytes=pending,
                                     memory_budget_bytes=c.budget_bytes, safety_reasons=list(reasons),
                                     feedback_sample_age_seconds=max(0,time.monotonic()-sampled_at))
                     evidence['outstanding_bytes_kind'] = 'nominal_upper_bound'
-                    evidence.update(
-                        template_id=template_id,
-                        same_template_peers=same_template_peers,
-                        template_sharing_supported=template_sharing_supported,
-                    )
+                    evidence['template_id'] = template_id
                     candidates.append((bool(reasons), (cpu_pressure+memory_pressure)/2, key, evidence))
                 if not candidates:
                     with span('placement.cpu_capacity_wait'):
@@ -205,31 +189,8 @@ class SessionPlacement:
                 # A feasible node always wins. With none feasible, use the
                 # existing admission queue/reclamation briefly, then resample
                 # all nodes rather than permanently waiting on one domain.
-                feasible = [item for item in candidates if not item[0]]
-                ranked = feasible or candidates
-                # Compare both choices on the same observation, before reserving CPU.
-                ordinary = min(ranked, key=lambda item: item[:3])
-                _, best_pressure, ordinary_key, _ = ordinary
-                affinity_applied = bool(
-                    fixed is None and template_aware and template_id
-                    and template_sharing_supported and feasible
-                )
-                if affinity_applied:
-                    balanced = [
-                        item for item in feasible
-                        if item[1] <= best_pressure + balance_slack
-                    ]
-                    _, score, key, evidence = min(
-                        balanced,
-                        key=lambda item: (
-                            -item[3]["same_template_peers"],
-                            item[1], item[2],
-                        ),
-                    )
-                else:
-                    _, score, key, evidence = ordinary
-                changed = key != ordinary_key
-                colocated = evidence["same_template_peers"] > 0
+                # Feasible first, then load and a deterministic node tie-break.
+                _, score, key, evidence = min(candidates, key=lambda item: item[:3])
                 c = self.domains[key].coordinator
                 self.sessions[session_id] = key, vcpus, template_id
             try:
@@ -252,20 +213,6 @@ class SessionPlacement:
                 self.emit({'event':'session_placement', 'session_id':session_id, 'compute_domain':key,
                            'after_pause_session':admission_info.get('after_pause_session'),
                            'score':score, 'wait_seconds':time.monotonic()-started,
-                           'without_affinity_domain': ordinary_key,
-                           'without_affinity_score': best_pressure,
-                           'same_template_colocated': colocated,
-                           'template_affinity_changed': changed,
-                           'template_aware_requested':template_aware,
-                           'template_affinity_applied':affinity_applied,
-                           'template_affinity_reason':(
-                               'disabled' if not template_aware else
-                               'fixed_placement' if fixed is not None else
-                               'no_template' if not template_id else
-                               'sharing_not_verified' if not template_sharing_supported else
-                               'no_feasible_node' if not feasible else
-                               'changed_node' if changed else 'same_choice'
-                           ),
                            'candidates':{item[2]:item[3] for item in candidates}, **evidence})
             except BaseException:
                 c.release(session_id, memory_mib, wait_class='create')
@@ -277,9 +224,6 @@ class SessionPlacement:
             # Count committed placements only. Admission can time out and retry.
             with self.condition:
                 self.session_placement_count += 1
-                self.same_template_colocations += int(colocated)
-                self.template_affinity_decisions += int(affinity_applied)
-                self.template_affinity_changes += int(changed)
             return key
 
     def sample(self, *, memory_by_domain=None, queue_by_domain=None,

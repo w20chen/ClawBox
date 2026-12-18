@@ -1010,13 +1010,13 @@ def test_wait_plan_needs_pressure_but_not_duration_prediction() -> None:
 
 @pytest.mark.parametrize("eviction", ["eager", "fixed_delay", "time_oracle", "tiered_time_oracle", "tiered_lru_oracle"])
 def test_unsupported_evictions_fail_before_execution(eviction):
-    with pytest.raises(ValueError, match="supported eviction"):
+    with pytest.raises(ValueError, match=r"eviction[\s\S]*Input should be"):
         PolicySpec(name="unsupported", admission="fixed", reclamation="snapshot_pause",
                    eviction=eviction, restore="reactive")
 
 
 def test_unsupported_proactive_restore_fails_before_execution():
-    with pytest.raises(ValueError, match="supported restore"):
+    with pytest.raises(ValueError, match=r"restore[\s\S]*Input should be"):
         PolicySpec(name="unsupported", admission="fixed", reclamation="snapshot_pause",
                    eviction="wait_aware_pressure", restore="proactive")
 
@@ -1107,6 +1107,6 @@ def test_admission_uses_configured_selector_instead_of_direct_checkpoint():
 
 @pytest.mark.parametrize("runtime", ["pressure_lifecycle", "adaptive_joint"])
 def test_llm_prediction_dependent_runtime_modes_are_rejected(runtime):
-    with pytest.raises(ValueError, match="CPU-side model-wait runtime prediction is unsupported"):
+    with pytest.raises(ValueError, match="runtime_control"):
         PolicySpec(name="invalid", admission="off", reclamation="snapshot_pause",
                    eviction="wait_aware_pressure", restore="reactive", runtime_control=runtime)

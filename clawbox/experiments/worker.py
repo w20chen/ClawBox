@@ -66,10 +66,9 @@ from .openclaw_driver import (
 )
 from .policy import PolicyCoordinator, PolicyEventExecutor, PressureReclaimRejected
 from .control_timing import monitor_gc, span, timed_lock, trace_callback, trace_scope, timing_details, worker_cyclic_gc
-from .pressure import PressureControl
+from .pressure import PressureControl, read_domain_oom_kills, verify_leaf_controls
 from .prediction_records import PredictionRecordBuffer, compact_prediction_records
 from .priority import PriorityDomain
-from .spec_types import RuntimeControl
 from .snapshot_pool import WarmSnapshotPool
 from .topology import place_session
 from .numa_placement import CpuMonitor, SessionPlacement
@@ -888,7 +887,6 @@ class ExperimentWorker:
             transfer_concurrency=arm.resources.pool_transfer_concurrency,
             snapshot_transfer_concurrency=arm.resources.snapshot_transfer_concurrency,
             transfer_timeout_seconds=arm.resources.pool_transfer_timeout_seconds,
-            snapshot_aware=arm.policy.snapshot_aware_residency,
             next_use_aware=arm.policy.snapshot_next_use_residency,
         )
         first_event_started = time.monotonic()
@@ -1163,6 +1161,7 @@ class ExperimentWorker:
         # It never occupies a create slot until its reservation is ready, and
         # at most create_limit reservations can queue ahead of the workers.
         sandbox_prepare_gate = Semaphore(create_limit)
+        oom_before = None
         self._runtime_memory = None
         self._priority_domain = None
         if arm.resources.local_memory_cgroup:
@@ -1198,18 +1197,17 @@ class ExperimentWorker:
                 placements={i: (session_domain(i).cpus,
                                 session_domain(i).arm.resources.local_numa_node)
                             for i in range(arm.concurrency)}
-                    if arm.execution.placement_policy not in {'os_default', 'load_aware'}
-                    and not arm.policy.template_aware_placement else {})
+                    if arm.execution.placement_policy not in {'os_default', 'load_aware'} else {})
             try:
                 self._priority_domain.start()
-                self._runtime_memory = PressureControl(
-                    Path(arm.resources.local_memory_cgroup), mode=arm.policy.runtime_control,
-                    options=arm.resources.pressure_control,
-                    memory_protection=arm.policy.memory_protection,
-                    cpu_release_boost=arm.policy.cpu_release_boost,
-                    interval=arm.resources.runtime_poll_interval_seconds, emit=events.write)
-                self._runtime_memory.start()
-                demand_ledger.check = self._runtime_memory.check
+                oom_before = read_domain_oom_kills(arm.resources.local_memory_cgroup)
+                if arm.policy.memory_protection:
+                    self._runtime_memory = PressureControl(
+                        Path(arm.resources.local_memory_cgroup), mode=arm.policy.runtime_control,
+                        options=arm.resources.pressure_control,
+                        interval=arm.resources.runtime_poll_interval_seconds, emit=events.write)
+                    self._runtime_memory.start()
+                    demand_ledger.check = self._runtime_memory.check
             except BaseException:
                 try:
                     if self._runtime_memory is not None:
@@ -1360,11 +1358,6 @@ class ExperimentWorker:
                         session_id, vcpus=arm.runtime.vcpu+tool_sandbox.vcpu,
                         memory_mib=pair_mib, timeout=arm.execution.arm_timeout_seconds,
                         fixed=fixed, template_id=tool_sandbox.template,
-                        template_aware=arm.policy.template_aware_placement,
-                        template_sharing_supported=(
-                            arm.resources.template_base_sharing == 'required'
-                        ),
-                        balance_slack=arm.execution.template_balance_slack,
                     )
                 domain = domains[key]
             waited = time.monotonic()-started
@@ -1393,8 +1386,7 @@ class ExperimentWorker:
                     telemetry_warmup_pool=telemetry_warmup_pool,
                     managed_store=managed_store,
                     arm_cancel=arm_cancel, session_binding=binding,
-                    session_placement=placement, peer_store=peer_store, peer_cpu=peer_cpu,
-                    base_cache_receipt=base_cache_receipt)
+                    session_placement=placement, peer_store=peer_store, peer_cpu=peer_cpu)
                 result['placement_wait_seconds'] = waited if placement is not None else 0.
                 offered = arm_started_wall + offer_offsets[index]
                 result['offered_to_completion_seconds'] = max(0.,
@@ -1425,10 +1417,12 @@ class ExperimentWorker:
             from clawbox.cube.managed_snapshot import SnapshotStore
             managed_store = SnapshotStore.for_experiment(arm.resources,
                 self.output_root/'snapshot-store'/arm.arm_id, self.run_id,
-                pool=snapshot_pool, emit=events.write)
+                pool=snapshot_pool, emit=events.write,
+                snapshots_enabled=arm.policy.reclamation is ReclamationPolicy.SNAPSHOT_PAUSE)
             managed_store.start()
             settings = arm.resources.managed_snapshot
             events.write(dict(event='managed_snapshot_started', configuration=settings.model_dump(),
+                              tool_access_sampling=hasattr(managed_store, 'tracker'),
                               shared_bytes=managed_store.used, compression_block_bytes=65536,
                               ssd_io=('O_DIRECT' if settings.raw_restore_io == 'direct'
                                       else 'buffered_raw_restore')))
@@ -1628,8 +1622,15 @@ class ExperimentWorker:
             if cleanup_error is not None:
                 infrastructure_error = infrastructure_error or cleanup_error
                 failure = failure or cleanup_error
-            domain_oom_kills = (self._runtime_memory.stats.get('oom_kill_events', 0)
-                                if self._runtime_memory is not None else 0)
+            domain_oom_kills = 0
+            if oom_before is not None:
+                try:
+                    domain_oom_kills = read_domain_oom_kills(arm.resources.local_memory_cgroup) - oom_before
+                    if domain_oom_kills < 0:
+                        raise RuntimeError("experiment memory.events reset during the run")
+                except Exception as exc:
+                    infrastructure_error = infrastructure_error or exc
+                    failure = failure or exc
             if domain_oom_kills:
                 failure = failure or RuntimeError(f'experiment cgroup OOM kills: {domain_oom_kills}')
             if memory.host_oom_kill_events:
@@ -1887,7 +1888,7 @@ class ExperimentWorker:
                 "runtime_memory_control": ({**self._runtime_memory.provenance,
                                             **self._runtime_memory.stats,
                                             "priority_cpu_weights": self._priority_domain.cpu_weights}
-                                           if self._runtime_memory else None),
+                                           if self._runtime_memory else {"backend": "off", "memory_protection_enabled": False}),
                 "priority_sessions": {
                     priority: {
                         "offered": sum(p == priority for p in self._priority_domain.priorities.values()),
@@ -1905,18 +1906,12 @@ class ExperimentWorker:
                           'transition': binding.transition}
                     for key, binding in session_bindings.items()
                 },
-                "template_aware_placement": arm.policy.template_aware_placement,
                 "template_sharing_required": arm.resources.template_base_sharing == "required",
                 "session_placement_count": placement.session_placement_count if placement else 0,
-                "same_template_colocations": placement.same_template_colocations if placement else 0,
-                "template_affinity_decisions": placement.template_affinity_decisions if placement else 0,
-                "template_affinity_changes": placement.template_affinity_changes if placement else 0,
                 "tool_call_cpu_policy": (
                     self._priority_domain.topology_summary() if self._priority_domain else None
                 ),
-                "snapshot_aware_residency": arm.policy.snapshot_aware_residency,
                 "snapshot_next_use_residency": arm.policy.snapshot_next_use_residency,
-                "snapshot_restore_promotion": arm.policy.snapshot_restore_promotion,
                 "snapshot_pool": snapshot_pool.snapshot(),
                 "tool_execution_observations": tool_execution_observations,
                 **observation_summary,
@@ -2037,7 +2032,6 @@ class ExperimentWorker:
                       session_placement: SessionPlacement | None = None,
                       peer_store=None,
                       peer_cpu=None,
-                      base_cache_receipt=None,
                       ) -> dict[str, Any]:
         session_case = session_case_for(arm, index)
         tool_sandbox = resolve_case_sandbox(session_case, arm.sandbox)
@@ -2065,12 +2059,10 @@ class ExperimentWorker:
             def verify(sandbox_id):
                 evidence = priority_domain.verify(index, role, sandbox_id)
                 if session_binding is not None and role not in verified_creation_roles:
-                    from .base_cache import verify_created_mapping, observe_local_ssd_backing
+                    from .base_cache import observe_local_ssd_backing
                     observed_at = time.monotonic()
                     pids = [int(pid) for pid in (Path(evidence['cgroup'])/'cgroup.procs').read_text().split()]
                     template = arm.runtime.template if role == 'runtime' else arm.sandbox.template
-                    mapping = verify_created_mapping(arm.resources, sandbox_id, template,
-                        receipt=base_cache_receipt, pids=pids, fail_on_miss=False)
                     domain = session_binding.pending or session_binding.current
                     backing = observe_local_ssd_backing(
                         arm.resources.snapshot_scheduling_storage.local_roots[domain], template, pids)
@@ -2079,21 +2071,22 @@ class ExperimentWorker:
                         'sandbox_id': sandbox_id, 'compute_domain': domain,
                         'group_index': index // arm.rollouts_per_case if arm.session_assignment is SessionAssignment.GROUPED else None,
                         'rollout_index': index % arm.rollouts_per_case if arm.session_assignment is SessionAssignment.GROUPED else None,
-                        'warm_base': mapping, 'local_ssd_base': backing,
+                        'local_ssd_base': backing,
                         'observation_seconds': time.monotonic()-observed_at})
-                    if arm.resources.base_template_cache == 'required' and not mapping.get('cache_hit'):
-                        raise RuntimeError(f'created {role} did not map its required prepared WARM base: {template}')
                     verified_creation_roles.add(role)
                 if peer_cpu is not None:
                     peer_cpu.register(session_id, role, evidence['cgroup'],
                                       session_binding.pending or session_binding.current)
-                if progress_control:
+                cpu_idle = bool(evidence.get('cpu_qos', {}).get('cgroup', {}).get('effective_idle', 0))
+                if not progress_control:
+                    verify_leaf_controls(evidence['cgroup'], cpu_idle=cpu_idle)
+                else:
                     restore_domain = session_binding.restore_domain if session_binding else None
                     progress_control.register(
                         session_id, role, evidence['cgroup'],
                         restore_domain.arm.resources.local_numa_node if restore_domain else arm.resources.local_numa_node,
                         restore_domain.coordinator if restore_domain else coordinator,
-                        cpu_idle=bool(evidence.get('cpu_qos', {}).get('cgroup', {}).get('effective_idle', 0)),
+                        cpu_idle=cpu_idle,
                     )
                     progress_control.generation(session_id, role, sandbox_id)
                 events.write({'event': 'runtime_memory_placement', 'session_id': session_id, **evidence})
@@ -2211,15 +2204,6 @@ class ExperimentWorker:
             snapshot_reservation_bytes=(arm.runtime.memory_mib + 256) * 1024 * 1024,
             numa_borrower=numa_borrower,
             configured_memory_bytes=arm.runtime.memory_mib * 1024 * 1024,
-            snapshot_reuse_probability=arm.case.snapshot_reuse_probability,
-            warm_restore_seconds_per_gib=(
-                arm.resources.snapshot_residency_costs.warm_restore_seconds_per_gib
-                if arm.resources.snapshot_residency_costs else None
-            ),
-            cold_restore_seconds_per_gib=(
-                arm.resources.snapshot_residency_costs.cold_restore_seconds_per_gib
-                if arm.resources.snapshot_residency_costs else None
-            ),
             **priority_options('runtime'),
             **({'storage_domain': session_binding.current,
                 'storage_domain_root': arm.resources.snapshot_scheduling_storage.local_roots[session_binding.current],
@@ -2270,15 +2254,6 @@ class ExperimentWorker:
             snapshot_reservation_bytes=(arm.sandbox.memory_mib + 256) * 1024 * 1024,
             numa_borrower=numa_borrower,
             configured_memory_bytes=arm.sandbox.memory_mib * 1024 * 1024,
-            snapshot_reuse_probability=arm.case.snapshot_reuse_probability,
-            warm_restore_seconds_per_gib=(
-                arm.resources.snapshot_residency_costs.warm_restore_seconds_per_gib
-                if arm.resources.snapshot_residency_costs else None
-            ),
-            cold_restore_seconds_per_gib=(
-                arm.resources.snapshot_residency_costs.cold_restore_seconds_per_gib
-                if arm.resources.snapshot_residency_costs else None
-            ),
             **priority_options('tool'),
             **({'storage_domain': session_binding.current,
                 'storage_domain_root': arm.resources.snapshot_scheduling_storage.local_roots[session_binding.current],
@@ -2828,7 +2803,7 @@ class ExperimentWorker:
                     route_cache=route_cache, resolve_native_ssh_route=resolve_native_ssh_route,
                     prepare_restored_tool=prepare_restored_tool, restore=self._restore_with_one_victim,
                     wait_lock=wait_lock, tool_prewarm_gate=tool_prewarm_gate, events=events,
-                    priority_domain=priority_domain, managed_store=managed_store,
+                    priority_domain=priority_domain, access_tracker=getattr(managed_store, "tracker", None),
                     prediction_provider=prediction_provider, prediction_buffer=prediction_buffer,
                     progress_control=progress_control, progress_event=progress_event,
                     signals=signals, policy_control=self.policy_control, admission_eta=admission_eta,
@@ -2837,7 +2812,7 @@ class ExperimentWorker:
                 complete_openclaw_tool, abandon_openclaw_tool = bind_tool_completion(
                     reservations=reservations, session_id=session_id, coordinator=coordinator,
                     session_binding=session_binding, wait_lock=wait_lock, events=events,
-                    lifecycle=lifecycle, managed_store=managed_store, priority_domain=priority_domain,
+                    lifecycle=lifecycle, access_tracker=getattr(managed_store, "tracker", None), priority_domain=priority_domain,
                     prediction_buffer=prediction_buffer, progress_control=progress_control,
                     timeline=timeline, progress_event=progress_event,
                     publish_scheduler_tool_event=signals.tool_event,

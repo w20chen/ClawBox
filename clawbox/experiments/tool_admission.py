@@ -10,7 +10,7 @@ import time
 from typing import Any, Callable, TYPE_CHECKING
 
 from clawbox.common.execution import LifecycleError
-from .congestion import locate_cgroup
+from .pressure import locate_cgroup
 from .control_timing import operation, span, trace_callback
 from .memory import SandboxRSSSampler
 from .openclaw_driver import NativeSSHRoute, native_ssh_host_key_alias, openclaw_real_ssh_path
@@ -228,7 +228,7 @@ def bind_tool_admission(
     *, session_id, index, resources: SessionResources, reservations: ToolReservations,
     lifecycle, tool_sandbox, client, runtime_executor, runtime_memory,
     route_cache: ToolRoute, resolve_native_ssh_route, prepare_restored_tool, restore,
-    wait_lock, tool_prewarm_gate, events, priority_domain, managed_store,
+    wait_lock, tool_prewarm_gate, events, priority_domain, access_tracker,
     prediction_provider, prediction_buffer, progress_control, progress_event,
     signals, policy_control, admission_eta, gpu_scheduler_bridge,
 ):
@@ -254,8 +254,7 @@ def bind_tool_admission(
             'logical_session_id', 'session_key', 'agent_id', 'tool_call_id', 'run_id')
             if request.get(name) is not None}
         if progress_control:
-            progress_control.execution_ready(session_id, execution_id,
-                (arm.sandbox.template_id, request['command_sha256']))
+            progress_control.event(session_id, 'ready', execution_id)
         execution_scope = str(
             request.get("execution_scope") or "agent-tool"
         )
@@ -272,7 +271,7 @@ def bind_tool_admission(
                     or type(adapter).exact_remaining is not ToolProgress.exact_remaining):
                 live_progress_adapter = type(adapter).__name__
         tool_access_profile_key = None
-        if managed_store is not None:
+        if access_tracker is not None:
             from .tool_access import tool_profile_key
             tool_access_profile_key = tool_profile_key(
                 request.get('operation'), command)
@@ -381,11 +380,8 @@ def bind_tool_admission(
                     cgroup=cgroup)
                 host_sampler.start()
                 control_marks["sampler_start"] = time.monotonic()
-                if managed_store is not None:
-                    managed_store.tracker.begin(lifecycle, execution_id, cgroup, tool_access_profile_key)
-                if progress_control:
-                    progress_control.execution_admitted(session_id, execution_id,
-                                                        host_sampler.charge_baseline)
+                if access_tracker is not None:
+                    access_tracker.begin(lifecycle, execution_id, cgroup, tool_access_profile_key)
                 with reservation_lock:
                     if execution_scope == "agent-tool":
                         lifecycle.claim_first_tool_after_restore(execution_id)
@@ -403,8 +399,8 @@ def bind_tool_admission(
                         host_sampler.stop()
                     except Exception as stop_error:
                         exc.add_note(f"Tool sampler cleanup failed: {stop_error}")
-                if managed_store is not None:
-                    managed_store.tracker.finish(lifecycle, execution_id, cancelled=True)
+                if access_tracker is not None:
+                    access_tracker.finish(lifecycle, execution_id, cancelled=True)
                 progress_event('complete', execution_id)
                 with reservation_lock:
                     pending_admissions.discard(execution_id)

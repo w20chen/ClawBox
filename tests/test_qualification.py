@@ -181,7 +181,7 @@ def test_template_sharing_retries_only_explicit_cube_ttrpc_create_errors():
     ))
 
 
-def test_snapshot_probe_uses_one_template_per_vm_shape() -> None:
+def test_snapshot_probe_uses_one_template_per_vm_shape(tmp_path, monkeypatch) -> None:
     spec = worker_fixture(EXAMPLE)
     cases = []
     for index, memory_mib in enumerate((3072, 3072, 4096)):
@@ -203,6 +203,16 @@ def test_snapshot_probe_uses_one_template_per_vm_shape() -> None:
 
     assert observed == 3
     assert list(representatives) == ["tool-0", "tool-2"]
+
+    def probe(spec, *, artifact_root, _template):
+        return {"required": True, "passed": True}
+
+    roundtrip = qualification_module.snapshot_roundtrip_test
+    monkeypatch.setattr(qualification_module, "snapshot_roundtrip_test", probe)
+    result = roundtrip(spec, artifact_root=tmp_path)
+    assert result["observed_template_count"] == 3
+    assert result["representative_template_count"] == 2
+    assert "all_templates_exercised_by_qualification_replay" not in result
 
 
 def test_qualification_rejects_populated_vm_domain_before_expensive_work(

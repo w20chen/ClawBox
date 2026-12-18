@@ -36,7 +36,7 @@ The selected kunpeng Full1280 defaults are the maintained
 [workload](configs/experiments/full1280/kunpeng/workload.yaml), with source and
 host asset references in the [manifest](configs/experiments/full1280/kunpeng/manifest.json).
 They use 16 GPU engines and retained collector templates. Full1280 and all four
-LLC presets use load-aware initial placement with template affinity off.
+LLC presets use load-aware initial placement.
 They still validate [physical template sharing](docs/workloads.md#prove-template-sharing).
 The paths refer to assets on kunpeng. Use the generic examples above for a new host.
 

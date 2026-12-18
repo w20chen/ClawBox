@@ -82,16 +82,11 @@ qualifies. Neither path skips execution or final validation.
 
 ## Runtime pressure control
 
-Pressure control is independent of admission and idle checkpointing. It samples
-VM cgroups, CPU pressure, command progress, and release history. Memory
-protection and CPU release boost require their configured evidence and
-contention conditions. Guest command completion alone does not prove host
-memory release.
-
-CPU boost changes cgroup weight, not vCPU count or affinity. Memory protection
-changes reclaim priority without pinning the guest working set. Required PSI
-interfaces are checked during qualification. Controls reset after completion,
-timeout, loss of pressure, or VM replacement.
+The maintained presets reclaim file cache under pressure. Optional working-set
+protection uses memory PSI and page scans to decide whether to raise
+`memory.low` on active Tool VMs. Protection resets on completion, timeout,
+loss of pressure or VM replacement. The default path skips the controller
+and still verifies cgroup settings and counts OOM kills.
 
 ## CPU placement and NUMA memory
 

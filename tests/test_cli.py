@@ -55,7 +55,6 @@ def test_prove_template_sharing_clears_future_artifact_before_host_check(
     )
     spec = ExperimentSpec.model_validate(raw)
     assert spec.resources.template_base_sharing == 'required'
-    assert not spec.policies[0].template_aware_placement
     calls: list[tuple[str, str | None]] = []
     monkeypatch.setattr(cli, "load_experiment", lambda _path: spec)
     monkeypatch.setattr(

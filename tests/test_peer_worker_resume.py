@@ -144,7 +144,7 @@ def test_tool_release_after_migration_uses_destination(tmp_path, monkeypatch, ab
     complete, abandon = bind_tool_completion(
         reservations=reservations, coordinator=env['coordinator'], session_binding=binding,
         session_id='session', wait_lock=Lock(), events=SimpleNamespace(write=events.append),
-        lifecycle=vm, managed_store=None, priority_domain=None, progress_control=None,
+        lifecycle=vm, access_tracker=None, priority_domain=None, progress_control=None,
         prediction_buffer=SimpleNamespace(complete=lambda *a: None), timeline={},
         progress_event=lambda *a: None, publish_scheduler_tool_event=lambda *a: None)
     env['resume_peer_pair']('runtime', speculative=False, admission_info={})

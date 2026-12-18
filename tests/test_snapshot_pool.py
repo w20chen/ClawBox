@@ -254,30 +254,17 @@ def test_slow_spill_does_not_hold_admission_lock():
     assert checked.is_set()
 
 
-def test_snapshot_aware_rejects_lower_value_candidate_without_spilling():
-    pool = WarmSnapshotPool(100, snapshot_aware=True)
-    pool.reserve(key(1), 100)
-    pool.commit(key(1), path="/warm/1", logical_bytes=100,
-                allocated_bytes=100, transferred_bytes=100,
-                retention_value_seconds=10)
-    with pytest.raises(WarmAdmissionRejected):
-        pool.reserve_for_admission(
-            key(2), 100, timeout_s=.01, retention_value_seconds=5,
-        )
-    assert pool.manifest(key(1)).path == "/warm/1"
-
-
-def test_snapshot_aware_spills_lower_value_state_and_reports_base_refs():
-    pool = WarmSnapshotPool(100, snapshot_aware=True)
+def test_lru_spills_state_and_reports_base_refs():
+    pool = WarmSnapshotPool(100)
     pool.reserve(key(1), 100)
     spilled=[]
     pool.commit(key(1), path="/warm/1", logical_bytes=150,
                 allocated_bytes=100, transferred_bytes=100,
-                retention_value_seconds=2, template_id="tpl-a",
+                template_id="tpl-a",
                 shared_base_identity="base-a", private_delta_bytes=100,
                 dependency_count=1, spiller=spilled.append)
     pool.reserve_for_admission(
-        key(2), 100, timeout_s=.01, retention_value_seconds=8,
+        key(2), 100, timeout_s=.01,
     )
     assert [item.key for item in spilled] == [key(1)]
     assert pool.snapshot()["shared_base_references"] == {}
@@ -368,7 +355,6 @@ def test_resident_borrow_accounting_keeps_full_charge_until_observed():
 def test_resident_growth_spills_warm_state_before_physical_capacity():
     pool = WarmSnapshotPool(
         100, borrow_capacity_bytes=100, borrow_resident_headroom_bytes=10,
-        snapshot_aware=True,
     )
     pool.reserve_borrow("vm-a", 60)
     pool.observe_shared_live(20, settle_borrow="vm-a")
@@ -376,7 +362,7 @@ def test_resident_growth_spills_warm_state_before_physical_capacity():
     pool.reserve(key(1), 60)
     pool.commit(
         key(1), path="/warm/1", logical_bytes=60, allocated_bytes=60,
-        transferred_bytes=60, retention_value_seconds=100,
+        transferred_bytes=60,
         spiller=spilled.append,
     )
     assert pool.accounted_bytes == 90
@@ -604,15 +590,14 @@ def test_overlapping_restore_expansions_are_serialized_by_capacity() -> None:
     assert pool.accounted_bytes == 90
 
 
-def test_snapshot_aware_restore_expansion_spills_without_candidate_rejection() -> None:
-    pool = WarmSnapshotPool(100, snapshot_aware=True)
+def test_restore_expansion_spills_unpinned_state() -> None:
+    pool = WarmSnapshotPool(100)
     spilled = []
     for index in (1, 2):
         pool.reserve(key(index), 40)
         pool.commit(
             key(index), path=f"/warm/{index}", logical_bytes=40,
             allocated_bytes=40, transferred_bytes=40,
-            retention_value_seconds=1,
             spiller=lambda item: spilled.append(item.key),
         )
 

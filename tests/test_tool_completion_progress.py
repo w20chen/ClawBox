@@ -247,11 +247,11 @@ def test_completion_releases_memory_before_waiting_for_lifecycle_lock(runtime_en
     reservations.samplers['exec'] = SimpleNamespace(stop=lambda: {})
     if another_pending:
         reservations.pending.add('next')
-    progress = SimpleNamespace(execution_complete=lambda *a: progress_recorded.set())
+    progress = SimpleNamespace(event=lambda *a: progress_recorded.set())
     on_complete, _ = bind_tool_completion(
         reservations=reservations, session_binding=None, wait_lock=wait_lock,
         priority_domain=None, progress_control=progress if runtime_enabled else None,
-        managed_store=None, prediction_buffer=PredictionRecordBuffer(),
+        access_tracker=None, prediction_buffer=PredictionRecordBuffer(),
         lifecycle=SimpleNamespace(complete_first_tool_after_restore=lambda *args, **kwargs: None),
         coordinator=SimpleNamespace(release=lambda *args, **kwargs: released.set(),
                                     set_tool_active=lambda *args: idle_updates.append(args)),

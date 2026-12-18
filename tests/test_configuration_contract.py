@@ -279,11 +279,9 @@ def test_describe_reports_actual_cluster_cpu_layout_and_ownership():
     assert report['configuration_ownership']['output_root'] == 'CLI --output-root > CLAWBOX_OUTPUT_ROOT > results'
 
 
-@pytest.mark.parametrize('affinity', [False, True])
-def test_host_readiness_rejects_mismatched_sharing_evidence_before_probes(monkeypatch, affinity):
+def test_host_readiness_rejects_mismatched_sharing_evidence_before_probes(monkeypatch):
     from clawbox.experiments import qualification
     b, w = documents()
-    b['mechanisms']['placement']['template_affinity'] = affinity
     b['mechanisms']['placement']['policy'] = 'load_aware'
     b['environment']['resources'].update(local_memory_cgroup='/sys/fs/cgroup/clawbox', pool_memory_budget_mib=12288,
         local_numa_node=None,
@@ -312,7 +310,6 @@ def test_load_only_placement_preserves_explicit_proof_through_freeze(tmp_path, p
     path.write_text(dump_experiment(spec), encoding='utf-8')
     loaded = load_experiment(path)
     arm, = expand_matrix(loaded)
-    assert not arm.policy.template_aware_placement
     expected = 'required' if proof else 'disabled'
     assert arm.resources.template_base_sharing == expected
     assert qualification_spec(loaded).resources.template_base_sharing == expected

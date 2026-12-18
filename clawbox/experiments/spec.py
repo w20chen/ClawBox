@@ -45,14 +45,6 @@ class MpamClassPolicy(StrictFrozenModel):
     predictive: MpamPredictivePolicy
 
 
-class SnapshotResidencyCostSpec(StrictFrozenModel):
-    """Measured restore costs used by the WARM/SSD residency policy."""
-
-    provenance: str = Field(min_length=1)
-    warm_restore_seconds_per_gib: float = Field(gt=0, allow_inf_nan=False)
-    cold_restore_seconds_per_gib: float = Field(gt=0, allow_inf_nan=False)
-
-
 class WorkloadCase(StrictFrozenModel):
     case_id: str = Field(min_length=1)
     qos_class: Literal["neutral", "ls", "be"] = "neutral"
@@ -553,7 +545,6 @@ class ExecutionSpec(StrictFrozenModel):
         "os_default", "round_robin", "load_aware", "explicit",
     ] = "round_robin"
     placement_cpu_overcommit: float = Field(default=1024.0, ge=1, allow_inf_nan=False)
-    template_balance_slack: float = Field(default=0.10, ge=0, le=1, allow_inf_nan=False)
     resume_policy: Literal["home", "load-aware", "cost-aware"] = "home"
     migration_threshold_seconds: float = Field(default=0.25, ge=0, allow_inf_nan=False)
     # C0 is the pre-extension behavior: full selected-NUMA CPU masks and Linux
@@ -732,17 +723,11 @@ class ExecutionSpec(StrictFrozenModel):
 
 
 class PressureControlSpec(StrictFrozenModel):
-    idle_cpu_weight: int | None = Field(default=None, ge=1, lt=100)
-    release_history_samples: int = Field(default=3, ge=3, le=8)
-    release_forecast_ttl_factor: float = Field(default=3., gt=1, allow_inf_nan=False)
     psi_ratio: float = Field(default=.10, gt=0, le=1, allow_inf_nan=False)
     exit_hysteresis_seconds: float = Field(default=1., gt=0, allow_inf_nan=False)
     cooldown_seconds: float = Field(default=10., gt=0, allow_inf_nan=False)
     action_window_seconds: float = Field(default=2., gt=0, allow_inf_nan=False)
     protection_budget_mib: int = Field(default=256, ge=0)
-    max_boosted_vms: int = Field(default=1, ge=0, le=4)
-    boost_cpu_weight: int = Field(default=200, ge=100, le=400)
-    min_release_mib: int = Field(default=64, ge=1)
 
 
 class ManagedSnapshotSpec(StrictFrozenModel):
@@ -830,7 +815,6 @@ class ResourcesSpec(StrictFrozenModel):
     pool_transfer_timeout_seconds: float = Field(default=120, gt=0, allow_inf_nan=False)
     borrow_cooldown_seconds: float = Field(default=5, ge=0, allow_inf_nan=False)
     return_cooldown_seconds: float = Field(default=5, ge=0, allow_inf_nan=False)
-    snapshot_residency_costs: SnapshotResidencyCostSpec | None = None
     template_base_sharing: Literal["disabled", "required"] = "disabled"
     template_base_sharing_artifact: str | None = Field(default=None, min_length=1)
     base_template_cache: Literal["disabled"] = "disabled"
@@ -863,12 +847,6 @@ class ResourcesSpec(StrictFrozenModel):
 
     @model_validator(mode="after")
     def valid_shared_memory_watermarks(self) -> "ResourcesSpec":
-        if self.base_template_cache == "required" and (
-            self.snapshot_mechanism != "incremental-cow" or not self.lazy_restore
-            or not self.warm_snapshot_root or not self.warm_memory_capacity_mib
-            or self.warm_numa_node is None
-        ):
-            raise ValueError("base_template_cache requires incremental-cow, lazy restore and a configured WARM NUMA pool")
         if (self.snapshot_transfer_concurrency is not None
                 and self.snapshot_transfer_concurrency > self.pool_transfer_concurrency):
             raise ValueError(
@@ -988,13 +966,8 @@ class PolicySpec(StrictFrozenModel):
     reclamation: ReclamationPolicy
     eviction: EvictionPolicy
     restore: RestorePolicy
-    template_aware_placement: bool = False
-    snapshot_aware_residency: bool = False
     snapshot_next_use_residency: bool = False
-    snapshot_restore_promotion: Literal["off"] = "off"
     memory_protection: bool = False
-    cpu_release_boost: bool = False
-    idle_release_ranking: bool = False
     runtime_snapshot: bool = True
     gpu_reclaim_min_remaining_seconds: float = Field(default=1.0, ge=0, allow_inf_nan=False)
     gpu_signal_max_age_seconds: float = Field(default=5.0, gt=0, allow_inf_nan=False)
@@ -1019,12 +992,6 @@ class PolicySpec(StrictFrozenModel):
     resource_overrides: dict[str, Any] = Field(default_factory=dict)
     execution_overrides: dict[str, Any] = Field(default_factory=dict)
     mechanisms: dict[str, Any] = Field(default_factory=dict)
-
-    @property
-    def coordinates_release(self):
-        return self.reclamation is ReclamationPolicy.SNAPSHOT_PAUSE and (
-            self.idle_release_ranking or self.runtime_control.coordinates_release
-        )
 
     @model_validator(mode="after")
     def valid_tuple(self) -> "PolicySpec":
@@ -1056,36 +1023,20 @@ class PolicySpec(StrictFrozenModel):
                         or self.runtime_checkpoint == 'amortized'
                         or self.snapshot_timing.demand_restore_headroom)):
             raise ValueError('restore.timing requires snapshot pause and cost-aware reclaim, amortized runtime checkpoint, demand restore headroom or ETA prewarm')
-        if self.idle_release_ranking or self.runtime_control.coordinates_release:
-            raise ValueError("CPU-side model-wait runtime prediction is unsupported; use GPU response forecasts or wait_aware_pressure, without idle_release_ranking or release-cost runtime control")
         if self.deployment == "os-default" and (
             self.admission is not AdmissionPolicy.OFF
-            or self.runtime_control not in {RuntimeControl.OFF, RuntimeControl.NO_CONTROL}
+            or self.runtime_control is not RuntimeControl.OFF
             or self.reclamation is not ReclamationPolicy.RESIDENT
-            or self.template_aware_placement or self.snapshot_aware_residency
             or self.snapshot_next_use_residency
         ):
             raise ValueError("os-default deployment requires resident VMs with admission and runtime control off")
-        if self.eviction not in {EvictionPolicy.NONE, EvictionPolicy.WAIT_AWARE_PRESSURE, EvictionPolicy.GPU_AWARE_PRESSURE}:
-            raise ValueError("supported eviction policies: none, wait_aware_pressure, gpu_aware_pressure")
-        if self.restore not in {RestorePolicy.NONE, RestorePolicy.REACTIVE}:
-            raise ValueError("supported restore policies: none, reactive")
+        if self.memory_protection != self.runtime_control.adaptive:
+            raise ValueError("memory_protection must match the explicit runtime control")
         if self.reclamation is ReclamationPolicy.RESIDENT:
             if self.eviction is not EvictionPolicy.NONE or self.restore is not RestorePolicy.NONE:
                 raise ValueError("resident requires eviction=none and restore=none")
         elif self.eviction is EvictionPolicy.NONE or self.restore is RestorePolicy.NONE:
             raise ValueError("snapshot_pause requires an eviction and restore policy")
-        if self.snapshot_aware_residency and (
-            self.reclamation is not ReclamationPolicy.SNAPSHOT_PAUSE
-            or self.eviction is EvictionPolicy.NONE
-        ):
-            raise ValueError(
-                "snapshot_aware_residency requires snapshot_pause with an eviction policy"
-            )
-        if self.snapshot_aware_residency and self.snapshot_next_use_residency:
-            raise ValueError(
-                "snapshot value and next-use residency policies are mutually exclusive"
-            )
         if self.snapshot_next_use_residency and (
             self.reclamation is not ReclamationPolicy.SNAPSHOT_PAUSE
         ):
@@ -1235,33 +1186,6 @@ class ExperimentSpec(StrictFrozenModel):
             if offsets is not None and any(len(set(offsets[i:i+rollouts])) != 1
                                            for i in range(0, required, rollouts)):
                 raise ValueError('grouped rollouts of each case must have the same offered arrival offset')
-        if any(policy.template_aware_placement for policy in self.policies):
-            if not self.resources.compute_nodes:
-                raise ValueError("template_aware_placement requires resources.compute_nodes")
-            if self.execution.placement_policy != "load_aware":
-                raise ValueError(
-                    "template_aware_placement requires load_aware placement for matched comparisons"
-                )
-            if self.resources.template_base_sharing != "required":
-                raise ValueError("template_aware_placement requires template_base_sharing=required")
-        if any(policy.snapshot_aware_residency for policy in self.policies):
-            if not cases:
-                raise ValueError("snapshot_aware_residency requires explicit workload.cases with reuse probabilities")
-            if self.resources.snapshot_storage != "tiered":
-                raise ValueError("snapshot_aware_residency requires tiered snapshot storage")
-            if self.resources.snapshot_residency_costs is None:
-                raise ValueError(
-                    "snapshot_aware_residency requires measured resources.snapshot_residency_costs"
-                )
-            missing_reuse = [
-                case.case_id for case in cases
-                if case.snapshot_reuse_probability is None
-            ]
-            if missing_reuse:
-                raise ValueError(
-                    "snapshot_aware_residency requires snapshot_reuse_probability for "
-                    + ", ".join(missing_reuse)
-                )
         if any(policy.snapshot_next_use_residency for policy in self.policies):
             if self.inference.backend is not InferenceBackend.SERVING_SIM:
                 raise ValueError(

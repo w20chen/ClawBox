@@ -75,9 +75,8 @@ def emit_overview(value: dict[str, Any]) -> None:
             m = arm['mechanisms']
             print(' | '.join((arm['name'],
                 m['admission']['tool'],
-                f"memory={m['runtime']['memory_protection']} cpu={m['runtime']['cpu_release_boost']} reclaim={m['runtime']['proactive_memory_reclaim']}",
+                f"memory={m['runtime']['memory_protection']} reclaim={m['runtime']['proactive_memory_reclaim']}",
                 m['placement']['policy'] + f" llc={m['placement']['tool_call_cpu_policy']}"
-                + f" affinity={m['placement']['template_affinity']}"
                 + f" sharing_check={arm['effective_resources']['template_base_sharing']}",
                 m['idle_reclaim']['policy'] + '/' + m['idle_reclaim']['scope'],
                 m['shared_memory']['borrow'],
@@ -164,19 +163,8 @@ def parser() -> argparse.ArgumentParser:
     resolve = sub.add_parser('resolve', help='freeze a baseline and workload without launching VMs')
     configuration_arguments(resolve)
     resolve.add_argument('--output', type=Path, required=True)
-    cache = sub.add_parser('base-cache', help='prepare fixed shared-DRAM template RAM caches before VM arrivals')
+    cache = sub.add_parser('base-cache', help='inspect or clean up previously prepared shared-DRAM template caches')
     cache_actions = cache.add_subparsers(dest='cache_action', required=True)
-    cache_init = cache_actions.add_parser('init', help='resolve selected template RAM files from native catalogs into a reviewable YAML')
-    cache_init.add_argument('config', type=Path)
-    cache_init.add_argument('--baseline', type=Path, required=True)
-    cache_init.add_argument('--workload', type=Path, required=True)
-    cache_init.set_defaults(spec=None)
-    cache_init.add_argument('--template', action='append', required=True)
-    cache_init.add_argument('--capacity-mib', type=int, required=True)
-    cache_init.add_argument('--vmm-binary', help='explicit installed Shim file for nonstandard component roots; default: template catalog component version')
-    cache_prepare = cache_actions.add_parser('prepare', help='preview a cache YAML; --apply prewarms and activates it on an idle host')
-    cache_prepare.add_argument('config', type=Path)
-    cache_prepare.add_argument('--apply', action='store_true')
     cache_status = cache_actions.add_parser('status', help='verify active cache identities and report actual allocation')
     cache_status.add_argument('--verify-bytes', action='store_true', help='also hash source and cache files; preparation cost, not a per-VM check')
     cache_cleanup = cache_actions.add_parser('cleanup', help='preview owned cache cleanup; original SSD templates are preserved')
@@ -624,13 +612,7 @@ def main(argv: list[str] | None = None) -> int:
             return subprocess.call(command, env=environment)
         if args.command == "base-cache":
             from clawbox.experiments import base_cache
-            if args.cache_action == "init":
-                spec = configured_spec(args)
-                emit(base_cache.init_plan(args.config, spec_path=materialize_configuration(args, spec), templates=args.template,
-                                         capacity_mib=args.capacity_mib, vmm_binary=args.vmm_binary))
-            elif args.cache_action == "prepare":
-                emit(base_cache.prepare(base_cache.load_plan(args.config), apply=args.apply))
-            elif args.cache_action == "status":
+            if args.cache_action == "status":
                 emit(base_cache.status(full=args.verify_bytes))
             else:
                 emit(base_cache.cleanup(apply=args.apply, plan=base_cache.load_plan(args.config) if args.config else None))

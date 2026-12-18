@@ -29,7 +29,7 @@ at least five seconds of expected overlap. Each LLC can restrict one VM.
 Expired predictions, lost support or conflicting calls restore full width.
 See [selection and limits](../MPAM_SELECTION.md). No gain has been established.
 
-All four use load-aware initial placement with template affinity off.
+All four use load-aware initial placement.
 They still require the saved proof of physical Tool template sharing.
 All four use the [Full1280 Tool collector archive](../../../../docs/guide.md#kunpeng-input-checks)
 at startup. Include installation time for every arm.

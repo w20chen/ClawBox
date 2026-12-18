@@ -24,7 +24,7 @@ class ToolReservations:
 
 
 def bind_tool_completion(*, reservations: ToolReservations, session_id, coordinator,
-                         session_binding, wait_lock, events, lifecycle, managed_store,
+                         session_binding, wait_lock, events, lifecycle, access_tracker,
                          priority_domain, prediction_buffer, progress_control, timeline,
                          progress_event, publish_scheduler_tool_event):
     """Bind once per session. Resolve the owner again after waiting for migration."""
@@ -85,8 +85,8 @@ def bind_tool_completion(*, reservations: ToolReservations, session_id, coordina
                     "completion endpoint does not match its admission: "
                     f"expected={expected_route!r} got={completion_route!r}"
                 )
-            if managed_store is not None:
-                managed_store.tracker.finish(lifecycle, execution_id)
+            if access_tracker is not None:
+                access_tracker.finish(lifecycle, execution_id)
             active_reservations.pop(execution_id)
             admitted_routes.pop(execution_id)
             host_rss_samplers.pop(execution_id)
@@ -108,10 +108,8 @@ def bind_tool_completion(*, reservations: ToolReservations, session_id, coordina
                 if execution_id in active_cpu_placements:
                     priority_domain.release_tool_call(execution_id)
                     active_cpu_placements.remove(execution_id)
-            with span('pressure.complete'):
-                if progress_control:
-                    progress_control.execution_complete(
-                        session_id, execution_id, host_observation, tool_seconds, succeeded)
+            if progress_control:
+                progress_control.event(session_id, 'complete', execution_id)
             _record_time_span(
                 timeline, "tool.operation",
                 timestamps["execution_started_at"],
@@ -165,8 +163,8 @@ def bind_tool_completion(*, reservations: ToolReservations, session_id, coordina
                 )
             local_amount, total_amount = reservation
             host_sampler.stop()
-            if managed_store is not None:
-                managed_store.tracker.finish(lifecycle, execution_id, cancelled=True)
+            if access_tracker is not None:
+                access_tracker.finish(lifecycle, execution_id, cancelled=True)
             report = lifecycle.complete_first_tool_after_restore(
                 execution_id, tool_seconds=0.0,
                 status="admission_response_lost",

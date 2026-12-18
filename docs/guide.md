@@ -200,14 +200,21 @@ hashes or overwrite frozen bundles; the recorded responses and times stay intact
 
 ## 1. Check the host
 
-To evaluate CPU competition from waiting VMs, edit a copy of the baseline and set
-`mechanisms.runtime.pressure_control.idle_cpu_weight: 1` (default `null`, disabled).
-Keep `agent.subagents: false` and `mechanisms.placement.cpu_qos_policy: off`.
-This lowers both Runtime and Tool group weights during actual model waits
-with no executing or ready Tool request.
-Response generation and admission restore the original weights before work
-resumes; the VMs remain alive and are not frozen. It does not change arrivals,
-CPU affinity or memory admission; dependency installation has no separate cap.
+On a host that previously used a separate template RAM cache, check
+`bash scripts/clawbox --sudo experiment base-cache status`. If it is active,
+stop all VM workloads and preview `bash scripts/clawbox --sudo experiment base-cache cleanup`.
+Review the listed files before adding `--apply`. Template sources stay on SSD.
+Use a fresh qualification and run ID after cleanup.
+
+Use the current presets with a fresh qualification and run ID. They keep
+proactive cache reclaim enabled and leave dynamic Tool working-set protection
+off. For a separate pressure experiment, set `mechanisms.runtime.memory_protection`
+to `true` and verify memory PSI support. This requires no template rebuild or
+retraining. Check `runtime_memory_control` in the arm result and
+`pressure_control_action` events for actual changes to `memory.low`.
+Use the same setting in matched arms. OOM counts come from the experiment
+cgroup's hierarchical counters even when protection is disabled.
+
 To diagnose Tool VM CPU scheduling, set
 `measurement.tool_host_scheduler_observation: true` in the baseline before the
 qualification and run steps below. Use the same setting in all comparison arms.
@@ -216,12 +223,6 @@ files: require `status: measured`, the expected vCPU thread count and nonnegativ
 runtime/wait deltas. Missing data is an observation failure, not zero waiting.
 This option needs no host apply, template rebuild or retraining; it requires a
 new run ID and real-VM qualification. See the [measurement reference](reference.md).
-
-Use the host checks, `experiment qualify`, and `experiment launch` steps below
-with a new run ID. No host apply, image rebuild, or retraining is needed when
-the existing per-VM cgroup routing is verified. Compare full-window Tool and
-model delivery throughput and check `idle_cpu_weight_changed` events; do not
-interpret reduced idle CPU time alone as an application speedup.
 
 ```bash
 cd "$HOME/src/ClawBox"
@@ -423,16 +424,9 @@ identities in `tasks.cases[].sandbox` when tasks need different images. The
 baseline's `environment.sandbox` supplies defaults for cases without overrides.
 
 Full1280 and the four LLC presets place new sessions by load. Run
-`experiment describe` and check for `load_aware affinity=False sharing_check=required`.
+`experiment describe` and check for `load_aware llc=c0 sharing_check=required`.
 The saved proof still has to match the Tool templates. Run `validate --inputs`
 to check it without creating VMs.
-
-To measure template affinity, copy the baseline next to the original and change
-only `mechanisms.placement.template_affinity` to `true`. Keep the proof, workload,
-CPU policy and load tolerance fixed. Qualify the new input and use a fresh run ID.
-Compare `template_affinity_changes` with `session_placement_count` to see how
-often the preference changed the selected node. See the
-[placement counters](reference.md#initial-session-placement) for interpretation.
 
 For LLC comparisons, keep the [Kunpeng baseline and workload](../configs/experiments/llc/kunpeng/README.md)
 together. Use the same `--llc-policy` value for validation, qualification,
@@ -773,8 +767,7 @@ host apply, image rebuild, or retraining is needed if the CPU controller is
 already enabled. Cleanup restores the original group settings.
 Policy verification reads `cpu.idle`; the reported `cpu.weight` is diagnostic
 and can differ between kernels (for example, 0 or 1 for an idle group).
-The runtime memory controller retains memory protection for these groups,
-but does not apply CPU release boosts to idle BE groups.
+Optional memory protection operates independently of LS/BE CPU scheduling.
 
 Prepare a separate no-BE reference containing the same LS cases. Set
 `submission.session_arrival_offsets_seconds` to the frozen offered-arrival
@@ -1051,8 +1044,11 @@ the direct build above with `private_storage: raw` or `tool_warm` and set
 Requalify and use a new run ID. No host apply, image build or retraining is
 required. Check `restore_fault_sample` for attached layers and observed pages,
 then `snapshot_hot_prefetch_planned.restore_fault_pages` for pages selected
-on later restores. To isolate materialization, leave observation enabled and
-set `hot_prefetch_mib: 0` in the control. A cold start has no history.
+on later restores. With `hot_prefetch_mib: 0`, native fault observation stays enabled when
+requested. Tool page sampling, profile learning and prefetch planning are skipped.
+This control measures the whole prefetch strategy including sampling. A resident
+run also skips Tool page sampling. Check `managed_snapshot_started.tool_access_sampling`
+and `snapshot_tool_access` events. For a cold start there is no history.
 For a same-budget comparison set `prefetch_profile: generic` to use only
 the VM's access history. The default `role` also uses available Tool keys
 and per-role/template fault history when enabled. Rebuild the native library
@@ -1615,7 +1611,7 @@ Each host-live arm must exercise prediction and commit its observations.
 If this fails, inspect the arm's `host_knowledge` and ToolBridge `kb_error`.
 For older templates, use the [startup overlay](workloads.md#apply-a-small-collector-repair-at-tool-startup).
 
-For template-aware placement, prepare reusable
+For baselines that require shared template RAM, prepare reusable
 [physical-sharing evidence](workloads.md#prove-template-sharing). A new Tool
 template requires a new proof; ordinary predictor-only changes do not.
 
@@ -1782,8 +1778,7 @@ or set it to the simulator's configured key. Remove any provider-specific
 overrides direct model and endpoint settings.
 
 After changing the set of Tool templates, [generate a matching proof](workloads.md#prove-template-sharing)
-and update `evidence.template_base_sharing_artifact`. With a null path, qualification
-probes the templates only if template affinity is enabled.
+and update `evidence.template_base_sharing_artifact`. A null path skips the sharing check.
 
 The CPU runtime needs only `workload.json` and `manifest.json`; these can be copied
 to its host without either input trace or the GPU catalog. The GPU service needs
@@ -2251,7 +2246,7 @@ For traces without reasoning counts (including the 502-trace workload), use:
 mechanisms:
   idle_reclaim: {policy: gpu, scope: agent_and_tool}
   checkpoint: {mechanism: incremental-cow, storage: tiered, residency: next-use}
-  restore: {prewarm: eta, prewarm_lead_seconds: 2.0, promotion: 'off'}
+  restore: {prewarm: eta, prewarm_lead_seconds: 2.0}
 ```
 Merge these fields into the existing baseline; keep its qualified environment,
 shared capacity and managed-snapshot budgets. Replace the removed `prewarm_events`
@@ -2304,7 +2299,6 @@ mechanisms:
     cost_aware: true
   restore:
     prewarm: eta
-    promotion: 'off'
     timing:
       initial_checkpoint_seconds: 2.0
       initial_restore_seconds: 3.0

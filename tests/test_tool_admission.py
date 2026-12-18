@@ -45,7 +45,7 @@ def admission(monkeypatch):
         prepare_restored_tool=lambda **kw: cache.invalidate(),
         restore=lambda *args: setattr(vm, 'resident', True),
         wait_lock=Lock(), tool_prewarm_gate=Lock(), events=events, priority_domain=priority,
-        managed_store=None, prediction_provider=None, prediction_buffer=[],
+        access_tracker=None, prediction_provider=None, prediction_buffer=[],
         progress_control=None, progress_event=Mock(), signals=SimpleNamespace(coordinated=False),
         policy_control=None, admission_eta=False, gpu_scheduler_bridge=False,
     )
