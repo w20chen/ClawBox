@@ -441,6 +441,99 @@ run the Runtime refresh above with the current ClawBox source. Preserve the
 Tool template and seed, select the new Runtime template in the host plan, and
 qualify a new run. Both Runtime image build paths apply the same OpenClaw patch.
 
+### Upgrade a retained kunpeng installation
+
+Use this procedure when the host, shared Runtime and guest collector all
+move to the same ClawTune revision. Keep the previous checkout, machine
+environment, profile, Runtime template and Tool archive together for rollback.
+Use separate, clean sibling Git checkouts named `ClawBox` and `ClawTune` in
+a new release directory. Run from ClawBox with the existing SDK and Python
+environment. Check out the pinned ClawTune commit in the **new** clone.
+
+```bash
+release=$(dirname "$PWD")
+rev=$(python -c 'import json; print(json.load(open("configs/experiments/full1280/kunpeng/manifest.json"))["clawtune_revision"])')
+git -C ../ClawTune checkout --detach "$rev"
+cp -n "$HOME/.config/clawbox/host.json" "$release/profile.json"
+cp -n "$HOME/.config/clawbox/machine.env" "$release/machine.env"
+chmod 600 "$release/machine.env"
+```
+
+In that copy set `CLAWTUNE_ROOT` to the absolute path of the new clone and
+`CLAWTUNE_SIDECAR_SRC` to its `services/sidecar/src`. If the recorded Runtime
+already exists and matches the revision, reuse it. Otherwise build one shared
+Runtime using the previous profile as the starting point.
+
+```bash
+bash scripts/clawbox --machine-env "$release/machine.env" experiment images \
+  --role runtime --profile "$release/profile.json"
+cat "$release/profile.images.json"
+```
+
+Check `clawtune_revision` against the pin. Use the reported Runtime
+`template_id` and `source_image_reference` for `CLAWBOX_RUNTIME_TEMPLATE` and
+`CLAWBOX_RUNTIME_IMAGE` in the staged environment. Use that same ID in the
+host plan and the same ID, image reference and `image_digest` under
+`environment.runtime` in each new baseline. Keep the Tool identities and
+resource budgets unchanged. Use the [source build and binding commands](workloads.md#build-from-the-two-git-checkouts)
+for the Tool archive. The selected archive was built with Go 1.26.1 and
+GNU tar. For an exact reproduction compare its SHA256 with the baseline.
+Bind any different build to new baselines and qualify them separately.
+
+Restore the [simulator libraries](guide.md#connect-the-gpu-serving-simulator)
+in the new checkout before the VM checks. Reuse native assets only with
+matching sources. Include the Mooncake shim's versioned dependencies when
+copying its library directory. Run the probe below and the
+[input checks](guide.md#kunpeng-input-checks) with the staged environment
+(`export CLAWBOX_MACHINE_ENV="$release/machine.env"`). Qualify and preflight
+each baseline with its workload and a fresh output path. A small smoke can
+use a workload copy with `submission.max_active_sessions: 16`. Keep the
+original workload for formal preflight and launch. The smoke does not
+establish full capacity.
+
+Once verified on an idle host, switch the saved `machine.env`, `host.json`,
+`host.images.json` and Runtime ID in `host.yaml` together. Use the new checkout
+for future commands. To roll back, restore the previous files and run from
+the previous checkout with its baseline and archive. Leave frozen runs intact.
+
+### Verify Tool progress in a VM pair
+
+Run on an idle host with the configured SDK, a free policy port and a
+selected baseline. The Tool template needs curl, Python 3 and pytest in
+`/opt/conda/envs/testbed`. For a staged release set `CLAWBOX_MACHINE_ENV`
+to its machine file. The following command reads both template IDs and the
+overlay digest from the selected baseline.
+
+```bash
+(
+  set -ea
+  source "${CLAWBOX_MACHINE_ENV:-$HOME/.config/clawbox/machine.env}"
+  export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+  baseline=configs/experiments/full1280/kunpeng/baseline.yaml
+  read -r runtime tool archive digest < <(python - "$baseline" <<'PY'
+import sys, yaml
+b = yaml.safe_load(open(sys.argv[1]))
+env, overlay = b["environment"], b["execution"]["tool_runtime_overlay"]
+print(env["runtime"]["template_id"], env["sandbox"]["template_id"],
+      overlay["path"], overlay["sha256"])
+PY
+  )
+  out=$(mktemp -d "$HOME/clawbox-pair-XXXXXXXX")
+  python scripts/smoke-cubesandbox-agent-pair.py \
+    --runtime-template "$runtime" --tool-template "$tool" --node "$CUBE_NODE" \
+    --control-host "$CLAWBOX_CONTROL_HOST" --policy-port 18114 \
+    --tool-runtime-overlay "$archive" --tool-runtime-overlay-sha256 "$digest" \
+    --tool-progress-probe --output "$out/pair.json"
+  echo "$out/pair.json"
+)
+```
+
+Require exit status zero and `status: PASS`. The probe checks pytest with
+6 selected out of 100 tests, a paced guest-local curl download and a deliberately
+missing interpreter. The last command should exit 127 with an eBPF failure
+record. The probe also checks pause, restore, telemetry and VM cleanup.
+Continue with normal experiment qualification.
+
 ### Apply SDK timeout patches
 
 The release builder applies the required source patches. For an existing SDK

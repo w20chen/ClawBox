@@ -20,9 +20,13 @@ replace older experiment inputs.
 
 The kunpeng Full1280 and LLC inputs share a [host configuration](../configs/experiments/llc/kunpeng/host.yaml)
 and a digest-pinned [Tool startup archive](workloads.md#apply-a-small-collector-repair-at-tool-startup).
-The checked-in inputs use ClawTune `b02f9d1` on the host, in the shared Runtime
-template and in the Tool collector. The directory `tool-progress-20261218` stores the
-pinned archive. No branch checkout is required at VM startup. Count installation
+The checked-in inputs use ClawTune `fae15ef` on the host, in the shared Runtime
+template and in the Tool collector. The directory `tool-progress-fae15ef` stores the
+pinned archive. The matching kunpeng checkout is
+`$HOME/clawbox-main-fae15ef/ClawBox`. Start a fresh shell there and use
+`bash scripts/clawbox` to load the saved environment. For another host or
+revision, follow the [upgrade procedure](installation.md#upgrade-a-retained-kunpeng-installation).
+No branch checkout is required at VM startup. Count installation
 time in every arm and run the [kunpeng input checks](#kunpeng-input-checks)
 before qualification.
 
@@ -559,8 +563,9 @@ restricted `ffmpeg` commands. The bridge requires host-live prediction,
 with an external signal receiver. `finishing_lead_seconds` controls the positive
 remaining-time crossing that emits `tool.finishing`; progress is forwarded when
 its due time changes by `progress_min_delta_seconds` or the minimum interval has
-elapsed. Use a new run ID and rebuild the selected Tool templates with the
-current ToolBridge; qualification rejects older bridges that can report start/end
+elapsed. Use a new run ID and deploy the current ToolBridge with the
+[startup overlay](workloads.md#apply-a-small-collector-repair-at-tool-startup)
+or a rebuilt Tool image. Qualification rejects older bridges that can report start/end
 events but cannot supervise command-native progress. Keep
 `runtime_session_signals: false` for large-concurrency runs: historical Tool
 prediction plus exact start/end and supported Tool progress remain enabled,
@@ -581,8 +586,9 @@ does not provide this guest capability. Package the matching sidecar with
 `scripts/clawbox-guest-collector.py` and the current ToolBridge in the Tool image
 or a [startup overlay](workloads.md#apply-a-small-collector-repair-at-tool-startup).
 Qualify the changed guest and check `online_learning_valid` in the run summary.
-A first-call smoke may never invoke a supported command. Check a short replay
-with a progress adapter before using the bridge for comparisons.
+A first-call smoke may never invoke a supported command. Run the
+[paired VM progress probe](installation.md#verify-tool-progress-in-a-vm-pair)
+to check supervised commands before using the bridge for comparisons.
 
 `admission_eta` (default `true`) includes host admission waiting in Session ETA
 for host-live shell tools. Install the updated Runtime adapter and a Tool image
@@ -2096,7 +2102,7 @@ archive, the binding command performs this check against its receipt.
 ```bash
 standards=/home/weitianc/.config/clawbox/standards
 baseline=configs/experiments/full1280/kunpeng/baseline.yaml
-(cd "$standards/tool-progress-20261218" && sha256sum -c SHA256SUMS)
+(cd "$standards/tool-progress-fae15ef" && sha256sum -c SHA256SUMS)
 ```
 
 For the replacement example set

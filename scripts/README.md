@@ -24,6 +24,7 @@ point in new terminals to avoid repeating environment and privilege setup.
 | Register a prepared immutable task image in a separate profile | [register-task-image.py](register-task-image.py) |
 | Refresh Tool collectors while retaining task dependencies | [refresh-swe-collector-images.py](refresh-swe-collector-images.py) |
 | Build a Tool overlay from source or an image, verify it and bind a new baseline | [package-tool-runtime-overlay.py](package-tool-runtime-overlay.py) · [deployment steps](../docs/workloads.md#apply-a-small-collector-repair-at-tool-startup) |
+| Verify SSH, Tool progress and eBPF evidence in two VMs | [smoke-cubesandbox-agent-pair.py](smoke-cubesandbox-agent-pair.py) · [probe instructions](../docs/installation.md#verify-tool-progress-in-a-vm-pair) |
 | Cache recorded Conda environment packages for offline replay | [cache-recorded-conda-environments.py](cache-recorded-conda-environments.py) |
 | Run persistent host-local APT and pip caches | [clawbox-package-cache](clawbox-package-cache), [clawbox-pypi-cache](clawbox-pypi-cache) |
 | Inspect cold-start prediction coverage without VMs | [evaluate-cold-start-coverage.py](evaluate-cold-start-coverage.py) |

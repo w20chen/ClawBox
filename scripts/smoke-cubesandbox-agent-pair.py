@@ -181,11 +181,13 @@ def ssh_config_dump(runtime, ssh: NativeSSHConfig, identity: str,
 
 
 def policy_ssh_call(runtime, ssh: NativeSSHConfig, identity: str, known_hosts: str,
-                    session, execution_id: str, remote_command: str, *, cancel: bool = False):
-    metadata = json.dumps(
-        {"v": 1, "execution_id": execution_id, "tool_name": "exec"},
-        separators=(",", ":"),
-    ).encode()
+                    session, execution_id: str, remote_command: str, *, cancel: bool = False,
+                    workdir: bool = False):
+    fields = {"v": 1, "execution_id": execution_id, "tool_name": "exec"}
+    if workdir:
+        fields["profile_command_b64"] = base64.urlsafe_b64encode(remote_command.encode()).decode()
+        remote_command = "cd /workspace && " + remote_command
+    metadata = json.dumps(fields, separators=(",", ":")).encode()
     encoded = base64.urlsafe_b64encode(metadata).decode().rstrip("=")
     envelope = ENVELOPE + "b64:" + encoded + "\n" + remote_command
     command = (
@@ -305,6 +307,55 @@ def validate_tool_artifacts(tool, policy_session, expected_ids: set[str]) -> dic
     }
 
 
+def check_wrapped_curl(tool, execute, signals):
+    """Use a guest-local transfer and an executable with a missing interpreter."""
+    server = """
+from http.server import HTTPServer, BaseHTTPRequestHandler
+import time
+class Download(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header('Content-Length', '1048576')
+        self.end_headers()
+        for _ in range(32):
+            self.wfile.write(b'x' * 32768)
+            time.sleep(.15)
+with HTTPServer(('127.0.0.1', 0), Download) as http:
+    http.timeout = 30
+    print(http.server_port, flush=True)
+    http.handle_request()
+"""
+    directory = "/tmp/clawbox-progress-qualification"
+    setup = tool.commands.run(
+        f"set -eu; cd {directory}; command -v curl >/dev/null; "
+        "printf '#!/nonexistent-clawbox-interpreter\\n' > curl; chmod +x curl; "
+        f"python3 -c {shlex.quote(server)} > port 2> server.log </dev/null & "
+        "for i in $(seq 1 100); do if test -s port; then cat port; exit 0; fi; sleep .05; done; exit 1",
+        timeout=10, cwd="/workspace",
+    )
+    if setup.exit_code or not setup.stdout.strip().isdigit():
+        raise AssertionError(f"curl fixture setup failed: {setup.stderr}")
+    url = f"http://127.0.0.1:{int(setup.stdout)}/payload"
+    key, result = execute(f"curl -q --noproxy '*' -o /dev/null {url}")
+    updates = [row["payload"]["remaining_duration_ms"] for row in signals
+               if row["identity"]["execution_id"] == key and row["type"] == "execution.progress"
+               and row["payload"]["remaining_source"] == "curl.time_left"]
+    if result.exit_code or not updates or min(updates) <= 0:
+        received = [row['payload'] for row in signals if row['identity']['execution_id'] == key]
+        raise AssertionError(f"wrapped curl failed: {result.exit_code}, signals={received}, "
+                             f"stdout={result.stdout[-1500:]!r}, stderr={result.stderr[-500:]!r}")
+    failed_id, failed = execute(f"{directory}/curl {url}")
+    telemetry = json.loads(tool.files.read(ARTIFACT_ROOT + f"clause-telemetry-{failed_id}.json"))
+    call, = telemetry["calls"]
+    attempts = [attempt for item in call.get("no_runtime_exec", [])
+                if item["status"]["state"] == "exec_failed"
+                for attempt in item["provenance"]["failed_exec_attempts"]]
+    if failed.exit_code != 127 or not attempts or not call["eligible_for_kb"]:
+        raise AssertionError(f"missing failed exec evidence: {failed.exit_code}, {call.get('no_runtime_exec')}")
+    return {"remaining_ms": updates, "failed_exit": failed.exit_code,
+            "failed_exec_attempts": len(attempts), "failed_call_eligible": True}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--runtime-template", required=True)
@@ -320,7 +371,7 @@ def main() -> int:
     parser.add_argument("--cancel-probe", action="store_true",
                         help="Also verify cancellation and telemetry after process-group termination")
     parser.add_argument("--tool-progress-probe", action="store_true",
-                        help="Also verify command-native pytest progress through the real Tool VM")
+                        help="Verify pytest, wrapped curl progress and failed exec evidence in the Tool VM")
     parser.add_argument("--tool-runtime-overlay", type=Path)
     parser.add_argument("--tool-runtime-overlay-sha256")
     args = parser.parse_args()
@@ -444,7 +495,7 @@ def main() -> int:
             server.advertised_port = server.actual_port
         with server:
             progress_signals: list[dict] = []
-            progress_execution_ids: set[str] = set()
+            progress_adapters: dict[str, str] = {}
 
             def admit(request: dict) -> dict:
                 nonlocal restore_count
@@ -469,12 +520,12 @@ def main() -> int:
                     "host": route.host, "port": route.port,
                 }
                 admission_routes.append(rendered)
-                progress = str(request.get("execution_id") or "") in progress_execution_ids
+                adapter = progress_adapters.get(request.get("execution_id"))
                 return {
                     "decision": "ADMIT", "restore_count": restore_count, **rendered,
-                    "notify_execution_start": progress,
-                    "signal_progress": progress,
-                    "progress_adapter": "PytestProgress" if progress else None,
+                    "notify_execution_start": bool(adapter),
+                    "signal_progress": bool(adapter),
+                    "progress_adapter": adapter,
                     "progress_timeout_seconds": 1.0,
                 }
 
@@ -496,10 +547,11 @@ def main() -> int:
                 raise AssertionError(f"native SSH reached the wrong Tool before pause: {result}")
             progress_validation = None
             progress_id = None
-            progress_baseline_id = None
             if args.tool_progress_probe:
                 test_source = (
-                    "import time\n"
+                    "import time, pytest\n"
+                    "@pytest.mark.parametrize('i', range(94))\n"
+                    "def test_excluded(i): assert False\n"
                     "def test_01(): time.sleep(0.7)\n"
                     "def test_02(): time.sleep(0.7)\n"
                     "def test_03(): time.sleep(0.7)\n"
@@ -518,7 +570,8 @@ def main() -> int:
                     raise AssertionError(f"progress probe setup failed: {created.stderr}")
                 progress_command = (
                     "/opt/conda/envs/testbed/bin/python -m pytest "
-                    "/tmp/clawbox-progress-qualification/test_progress.py -vv -s"
+                    "/tmp/clawbox-progress-qualification/test_progress.py -vv -s "
+                    "-o console_output_style=classic -k 'not excluded'"
                 )
                 progress_baseline_id = "exec-progress-baseline-" + uuid.uuid4().hex
                 expected_ids.add(progress_baseline_id)
@@ -533,7 +586,7 @@ def main() -> int:
                         f"pytest progress baseline failed: {baseline_result.stderr}"
                     )
                 progress_id = "exec-progress-" + uuid.uuid4().hex
-                progress_execution_ids.add(progress_id)
+                progress_adapters[progress_id] = "PytestProgress"
                 expected_ids.add(progress_id)
                 supervised_started = time.monotonic()
                 result = policy_ssh_call(
@@ -554,8 +607,13 @@ def main() -> int:
                         f"signals={matching} stdout={result.stdout!r} stderr={result.stderr!r}"
                     )
                 remainings = [row["payload"]["remaining_duration_ms"] for row in progress_rows]
-                if any(value <= 0 for value in remainings):
-                    raise AssertionError(f"progress probe emitted nonpositive remaining time: {remainings}")
+                # With 0.7 s between outcomes, using all 100 tests instead of the
+                # six selected tests would predict over a minute of work.
+                if ("94 deselected" not in result.stdout or "6 passed" not in result.stdout
+                        or any(row["payload"]["remaining_source"] != "pytest.completed_tests"
+                        for row in progress_rows)
+                        or not 0 < min(remainings) <= max(remainings) < 10000):
+                    raise AssertionError(f"invalid selected-test progress: {remainings}")
                 overhead_seconds = supervised_seconds - baseline_seconds
                 overhead_fraction = overhead_seconds / baseline_seconds
                 if overhead_seconds > max(.1, baseline_seconds * .05):
@@ -565,6 +623,7 @@ def main() -> int:
                     )
                 progress_validation = {
                     "adapter": "PytestProgress", "started": 1,
+                    "collected": 100, "selected": 6,
                     "progress_updates": len(progress_rows),
                     "remaining_ms_first": remainings[0],
                     "remaining_ms_last": remainings[-1],
@@ -578,11 +637,17 @@ def main() -> int:
                         "acceptance": "delta <= max(0.1 seconds, 5 percent)",
                     },
                 }
-            pre_pause_validation = validate_tool_artifacts(
-                tool, policy_session,
-                {before_id, progress_baseline_id, progress_id}
-                if args.tool_progress_probe else {before_id},
-            )
+                def run_curl(command):
+                    key = "exec-curl-" + uuid.uuid4().hex
+                    expected_ids.add(key)
+                    progress_adapters[key] = "CurlProgress"
+                    return key, policy_ssh_call(
+                        runtime, initial_ssh, identity, known_hosts, policy_session,
+                        key, command, workdir=True,
+                    )
+
+                progress_validation["wrapped_curl"] = check_wrapped_curl(tool, run_curl, progress_signals)
+            pre_pause_validation = validate_tool_artifacts(tool, policy_session, expected_ids)
             unwrapped = unwrapped_ssh_call(
                 runtime, initial_ssh, identity, known_hosts, policy_session,
             )
@@ -658,7 +723,7 @@ def main() -> int:
             )
             if result.exit_code != 0 or result.stdout.strip() != tool_id:
                 raise AssertionError(f"native SSH reached the wrong Tool after restore: {result}")
-            expected_routes = 4 if args.tool_progress_probe else 2
+            expected_routes = len(expected_ids)
             if len(admission_routes) != expected_routes:
                 raise AssertionError(
                     f"expected {expected_routes} admission endpoint resolutions: "

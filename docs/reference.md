@@ -1007,12 +1007,18 @@ The default is null. The kunpeng Full1280, paper12 and LLC presets explicitly se
 the same archive. GPU comparison inputs inherit it unless both the path and
 digest are overridden. The generated manifest records the effective selection.
 With host-live prediction, the guest helper must return compact observations.
-Receipt version 31 requires a nonzero prediction count in each host-live arm,
+The current receipt requires a nonzero prediction count in each host-live arm,
 all claims committed per scope, and valid online learning. Changing the archive
 digest, GPU bridge, host-live selection or observation mode requires new
 qualification. A successful smoke only covers the sampled calls.
 For command-native progress, the guest sidecar must also support
 `mapping_command` and `transparent_supervisor` in `begin_tool_call`.
+The [VM pair probe](installation.md#verify-tool-progress-in-a-vm-pair)
+accepts `--tool-runtime-overlay PATH` together with
+`--tool-runtime-overlay-sha256 HEX`. Add `--tool-progress-probe` to check
+selected pytest counts, curl progress through the SSH wrapper and failed
+execution evidence. The probe needs Python 3, curl and the testbed pytest
+environment in the guest. It does not issue an experiment qualification receipt.
 Use a new digest, qualification and run ID for a replacement overlay. Apply
 the same overlay to all comparison arms. No host apply or retraining is needed.
 

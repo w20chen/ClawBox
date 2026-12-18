@@ -25,10 +25,10 @@ llc_presets:
         min_miss_ratio_gap: 0.1
 environment:
   runtime:
-    template_id: tpl-fd39bca93e8c48e7a90e9c9c
+    template_id: tpl-7e62910bb5424adc92a8f364
     template_alias: null
-    source_image_reference: 127.0.0.1:5000/clawbox/lab-runtime@sha256:37fdb142cd3db1e14a7f754581954a839fda4f2afa2a7136070ae6f0e101e9d7
-    image_digest: sha256:37fdb142cd3db1e14a7f754581954a839fda4f2afa2a7136070ae6f0e101e9d7
+    source_image_reference: 127.0.0.1:5000/clawbox/lab-runtime@sha256:b356e1a41148edb76f1761bba1df5df3fec9dd88cf7f7d6761f93d9ae8241301
+    image_digest: sha256:b356e1a41148edb76f1761bba1df5df3fec9dd88cf7f7d6761f93d9ae8241301
     architecture: arm64
     vcpu: 2
     memory_mib: 1024
@@ -226,8 +226,8 @@ conditions:
   prediction_source: host-live
 execution:
   tool_runtime_overlay:
-    path: /home/weitianc/.config/clawbox/standards/tool-progress-20261218/overlay.tgz
-    sha256: ecd40f9ac862d0056c4283f96b39f2a9033cd284c30935261de0b51ac3f8427a
+    path: /home/weitianc/.config/clawbox/standards/tool-progress-fae15ef/overlay.tgz
+    sha256: 288c8a5412e5e080bb4c71036dbe3009e4a6d7fd24dc5a1bb797de4af5d9e0b8
   clawtune_signals:
     admission_eta: true
     endpoint: null
