@@ -364,6 +364,10 @@ class _Session:
             self.lifecycle = SessionLifecycle.DRAINING
             while any(item.admission is not None and item.completion is None
                       for item in self.executions.values()):
+                # A concurrent discard after VM teardown closes the session
+                # without fabricating completions for interrupted executions.
+                if self.lifecycle is SessionLifecycle.CLOSED:
+                    return True
                 if deadline is None:
                     self.condition.wait()
                     continue
@@ -533,8 +537,9 @@ class PolicyControlServer:
         drained = state.drain(timeout)
         if drained:
             with self._lock:
-                self._sessions.pop(token, None)
-            self.forecaster.discard(state.session_id)
+                removed = self._sessions.pop(token, None)
+            if removed is not None:
+                self.forecaster.discard(state.session_id)
         return drained
 
     def discard(self, token: str) -> None:

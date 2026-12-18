@@ -79,9 +79,23 @@ class SchedulerSignals:
     def publish(
         self, event: str, *, wait: bool = False, **fields: Any,
     ) -> dict[str, Any] | concurrent.futures.Future | None:
+        with self.lock:
+            return self._publish_locked(event, wait=wait, **fields)
+
+    def _publish_locked(
+        self, event: str, *, wait: bool = False, **fields: Any,
+    ) -> dict[str, Any] | concurrent.futures.Future | None:
         if self.client is None:
             return None
         if not _scheduler_signal_required(self.collaboration, event):
+            return None
+        # A late SSH completion can arrive after the simulator acknowledged
+        # cancellation. Preserve local accounting without reopening the program.
+        if self.terminal:
+            self.events.write({
+                'event': 'gpu_scheduler_signal_dropped', 'session_id': self.session_id,
+                'signal': event, 'reason': 'program_already_terminal',
+            })
             return None
         method = (self.client.scheduler_signal if wait
                   else self.client.submit_scheduler_signal)
@@ -176,7 +190,7 @@ class SchedulerSignals:
                               valid_for_s=max(.05, float(
                                   remaining_s if valid_for_s is None else valid_for_s
                               )))
-            self.publish(event, **fields)
+            self._publish_locked(event, **fields)
             if not repeatable:
                 self.sent.add(marker)
 
@@ -254,7 +268,7 @@ class SchedulerSignals:
             fields: dict[str, Any] = {'completed': completed}
             if self.turn > 0:
                 fields['turn_id'] = self.turn
-            self.publish(
+            self._publish_locked(
                 'program.cancelled' if cancelled else 'program.finished',
                 wait=True, **fields,
             )

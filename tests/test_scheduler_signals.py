@@ -99,6 +99,29 @@ def test_tool_forecast_timing_identity_and_teardown(policy, live, monkeypatch):
                    for e in sent[:-1])
 
 
+@pytest.mark.parametrize('cancelled', [True, False])
+def test_late_ssh_completion_after_terminal_stays_local(cancelled):
+    from clawbox.experiments.scheduler_signals import SchedulerSignals
+
+    audit, progress, sent = [], [], []
+    def acknowledge(**fields):
+        sent.append(fields['event'])
+        return {'accepted': True, 'revision': 1}
+
+    signals = SchedulerSignals(
+        client=SimpleNamespace(scheduler_signal=acknowledge),
+        binding={'trace_id': 'trace'}, session_id='session', collaboration='joint-kv',
+        settings=None, live_bridge=True, events=SimpleNamespace(write=audit.append),
+        progress_event=lambda *args: progress.append(args))
+    signals.finish(cancelled, completed=not cancelled)
+    signals.tool_progress({'execution_id': 'late', 'phase': 'end'})
+    signals.publish('runtime.ready', turn_id=1)
+    assert sent == ['program.cancelled' if cancelled else 'program.finished']
+    assert progress == [('complete', 'late')]
+    assert [e['signal'] for e in audit if e.get('reason') == 'program_already_terminal'] == [
+        'tool.finished', 'runtime.ready']
+
+
 def test_tool_runtime_overlay_is_authenticated_installed_and_timed(tmp_path):
     from clawbox.experiments.spec import ToolRuntimeOverlaySpec
     from clawbox.experiments.worker import (

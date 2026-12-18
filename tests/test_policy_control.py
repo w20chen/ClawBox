@@ -379,6 +379,28 @@ def test_failed_session_can_be_discarded_after_guest_cleanup() -> None:
         assert error.value.code == 401
 
 
+def test_discard_after_vm_teardown_releases_concurrent_drain(monkeypatch):
+    server = PolicyControlServer(advertise_host="127.0.0.1", advertised_port=0,
+                                 bind_host="127.0.0.1", bind_port=0)
+    server.advertised_port = server.actual_port
+    with server, ThreadPoolExecutor(max_workers=1) as pool:
+        session = server.register("session-a", admit=lambda _: {}, complete=lambda _: {})
+        _post(session, "/v1/tool/admit", "exec-a")
+        waiting = Event()
+        condition = session._state.condition
+        wait = condition.wait
+        def notify_wait(timeout=None):
+            waiting.set()
+            return wait(timeout)
+        monkeypatch.setattr(condition, "wait", notify_wait)
+        drain = pool.submit(session.close, timeout=2)
+        assert waiting.wait(1)
+        session.discard()
+        assert drain.result(timeout=1)
+        assert server.session_count == 0
+        assert session.records()[0]["completion"] is None
+
+
 def test_policy_control_rejects_wrong_session_and_execution_id_reuse() -> None:
     server = PolicyControlServer(advertise_host="127.0.0.1", advertised_port=0,
                                  bind_host="127.0.0.1", bind_port=0)

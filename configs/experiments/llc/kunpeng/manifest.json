@@ -186,7 +186,7 @@
     "template_base_sharing": "required"
   },
   "catalog_source": {
-    "base_git_revision": "59fe924c38290c1d4782a9daeca1e54438ce65fa",
+    "base_git_revision": "641c5c74e55bae08a07d11bc6df7a9af624d1893",
     "includes_working_tree_changes": true,
     "note": "Current catalog source hashes use LF line endings. Historical results and real VM qualification have separate records.",
     "sha256": {
@@ -218,7 +218,7 @@
       "clawbox/cube/snapshot.py": "623e055dc0f0936ac8af73d3f5b25a93aa45b8f5565fd253080de8ed51f57e4f",
       "clawbox/cube/peer_replica.py": "dca207fe30f818d1e8b1fcc63b809fadc4271ac2fc073d2acf4d7aec4173cb8e",
       "clawbox/common/execution.py": "498f71756d056e451a7f2c39a67a6caaf359b2eb1c06b57560eecf7c108252a2",
-      "clawbox/experiments/scheduler_signals.py": "e4813d0e852a5cce51c071323a8e285ea07ca4622d1c2589aa3ba03182319b9a",
+      "clawbox/experiments/scheduler_signals.py": "b2502cd542fa7c62364442d8c61e4fa20787b74fc7d801107610afbd9b74b677",
       "clawbox/experiments/peer_resume.py": "81950c3b1ede7be4f197599c4b2f1d3f9d11186c4a4f91bbba65aa465713ff89",
       "clawbox/experiments/tool_completion.py": "535f70e87898c1235d08bc7b8c9be36a91aa2dd409e58acbefbc9ed22c0d4bf2",
       "clawbox/experiments/session_binding.py": "d5695d64d87646b9b405d0aa52ba625f0b658ba0604333129d86c372897fc10e",
