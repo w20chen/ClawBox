@@ -303,6 +303,7 @@ def lower_arm(design, name, m):
              snapshot_timing=m['restore']['timing'],
              gpu_signals=False,
              gpu_response_forecasts=design.execution.clawtune_signals.gpu_response_forecasts,
+             gpu_response_forecast_source=design.execution.clawtune_signals.gpu_response_forecast_source,
              snapshot_next_use_residency=(
                  snapshots and design.inference.backend == 'serving_sim'
                  and design.execution.clawtune_signals.gpu_response_forecasts

@@ -89,6 +89,17 @@ class SchedulerSignals:
             return None
         if not _scheduler_signal_required(self.collaboration, event):
             return None
+        information = self.settings.gpu_scheduler_information
+        forecasts = {'handoff.forecast', 'runtime.restore_eta'}
+        progress = {'tool.progress', 'tool.finishing'}
+        if ((information == 'completion' and event in forecasts | progress)
+                or (information == 'duration' and event in progress)):
+            self.events.write({
+                'event': 'gpu_scheduler_information_filtered',
+                'session_id': self.session_id, 'signal': event,
+                'information': information,
+            })
+            return None
         # A late SSH completion can arrive after the simulator acknowledged
         # cancellation. Preserve local accounting without reopening the program.
         if self.terminal:

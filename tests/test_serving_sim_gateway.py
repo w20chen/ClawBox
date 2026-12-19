@@ -208,7 +208,7 @@ def simulator(mode="success", *, clock_offset_s=0., info_override=None):
 
 @pytest.fixture
 def client_factory(monkeypatch, tmp_path):
-    def make(server, *, model_process=False):
+    def make(server, *, model_process=False, forecast_source='gpu'):
         monkeypatch.setattr("clawbox.experiments.serving_sim_inputs.load_serving_sim_manifest",
                             lambda *_args, **_kwargs: {"catalog": {"catalog_digest": "catalog"},
                                 "cases": [dict(case_id='case', trace_id='trace', model_calls=1,
@@ -218,7 +218,7 @@ def client_factory(monkeypatch, tmp_path):
             "serving_sim_catalog_manifest": str(tmp_path / "manifest.json"),
             "serving_sim_launch": dict(venv='/venv',
                 trace_catalog='/catalog.json', cpu_affinity=[0], cores=1,
-                topology='8A')}, "", tmp_path / "client")
+                topology='8A')}, "", tmp_path / "client", response_forecast_source=forecast_source)
 
     return make
 

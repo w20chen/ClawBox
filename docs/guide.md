@@ -2017,6 +2017,25 @@ adds live Tool progress to `joint-kv`. To disable CPU feedback completely,
 select `"off"` and disable the bridge together. Run `clawbox experiment validate
 --baseline FILE --workload WORKLOAD` before qualification.
 
+For information comparisons within the two coordination directions, keep the
+same baseline, workload and budgets, then edit `execution.clawtune_signals`.
+Set `gpu_response_forecast_source: history` to replace GPU-derived estimates
+with host-observed completed-response history. Keep `gpu_response_forecasts:
+true` and the existing cost-aware reclaim, storage and restore settings.
+The history is empty at startup, learns only successful model responses before
+restoration, and refreshes at the configured forecast interval. Unknown
+estimates retain the configured unknown-information behavior.
+
+For CPU-to-GPU comparisons, keep `gpu_scheduler_bridge: true`,
+`collaboration_policy: joint-kv`, the Tool overlay and Return Cache settings
+identical. Compare `gpu_scheduler_information: completion`, `duration`, and
+`all`. These expose completion/readiness, then initial duration/restore ETA,
+then live progress/finishing information respectively. All three still collect
+Tool progress. Inspect `gpu_scheduler_information_filtered` and the actual
+scheduler signal and KV deadline logs for the selected information level.
+Validate each baseline with the command above, qualify it, and run a new ID.
+Neither field requires host apply, an image rebuild or retraining.
+
 Scheduler collaboration delivery is ordered per program in the background.
 Tool start/completion callbacks enqueue the observation and do not wait for the
 GPU HTTP acknowledgement. The terminal program event is the delivery barrier;

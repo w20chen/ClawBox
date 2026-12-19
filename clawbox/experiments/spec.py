@@ -437,6 +437,8 @@ class ClawTuneSignalsSpec(StrictFrozenModel):
     gpu_scheduler_bridge: bool = False
     gpu_response_forecasts: bool = True
     runtime_session_signals: bool = False
+    gpu_response_forecast_source: Literal['gpu', 'history'] = 'gpu'
+    gpu_scheduler_information: Literal['completion', 'duration', 'all'] = 'all'
     finishing_lead_seconds: float = Field(default=5., gt=0, allow_inf_nan=False)
     progress_min_interval_seconds: float = Field(default=1., gt=0, allow_inf_nan=False)
     progress_min_delta_seconds: float = Field(default=.5, gt=0, allow_inf_nan=False)
@@ -453,6 +455,10 @@ class ClawTuneSignalsSpec(StrictFrozenModel):
 
     @model_validator(mode='after')
     def one_signal_destination(self):
+        if self.gpu_response_forecast_source == 'history' and not self.gpu_response_forecasts:
+            raise ValueError('history response forecasts require gpu_response_forecasts')
+        if self.gpu_scheduler_information != 'all' and not self.gpu_scheduler_bridge:
+            raise ValueError('restricted GPU information requires gpu_scheduler_bridge')
         if self.gpu_scheduler_bridge and self.endpoint is not None:
             raise ValueError(
                 'clawtune_signals.gpu_scheduler_bridge and endpoint are mutually exclusive'
@@ -979,6 +985,7 @@ class PolicySpec(StrictFrozenModel):
     snapshot_timing: SnapshotTimingSpec | None = None
     gpu_signals: bool = False
     gpu_response_forecasts: bool = True
+    gpu_response_forecast_source: Literal['gpu', 'history'] = 'gpu'
 
     @property
     def consumes_gpu_signals(self) -> bool:

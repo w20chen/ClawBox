@@ -61,7 +61,7 @@ def test_tool_forecast_timing_identity_and_teardown(policy, live, monkeypatch):
     signals = SchedulerSignals(
         client=SimpleNamespace(scheduler_signal=send, submit_scheduler_signal=submit),
         binding={'trace_id': 'trace'}, session_id='session', collaboration=policy,
-        settings=SimpleNamespace(finishing_lead_seconds=5, progress_min_delta_seconds=.5,
+        settings=SimpleNamespace(gpu_scheduler_information='all', finishing_lead_seconds=5, progress_min_delta_seconds=.5,
                                  progress_min_interval_seconds=1),
         live_bridge=live, events=SimpleNamespace(write=audit.append),
         progress_event=lambda *args: progress.append(args),
@@ -111,7 +111,7 @@ def test_late_ssh_completion_after_terminal_stays_local(cancelled):
     signals = SchedulerSignals(
         client=SimpleNamespace(scheduler_signal=acknowledge),
         binding={'trace_id': 'trace'}, session_id='session', collaboration='joint-kv',
-        settings=None, live_bridge=True, events=SimpleNamespace(write=audit.append),
+        settings=SimpleNamespace(gpu_scheduler_information='all'), live_bridge=True, events=SimpleNamespace(write=audit.append),
         progress_event=lambda *args: progress.append(args))
     signals.finish(cancelled, completed=not cancelled)
     signals.tool_progress({'execution_id': 'late', 'phase': 'end'})

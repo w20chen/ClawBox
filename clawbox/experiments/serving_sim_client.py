@@ -52,7 +52,12 @@ def assign_trace_clusters(case_bindings: dict, cluster_count: int) -> dict[str, 
 
 
 class ServingSimClient(ModelHTTPTransport):
-    def __init__(self, configuration: dict, credential: str, output: Path):
+    def __init__(self, configuration: dict, credential: str, output: Path, *,
+                 response_forecast_source: str = 'gpu'):
+        if response_forecast_source not in {'gpu', 'history'}:
+            raise ValueError('response forecast source must be gpu or history')
+        self.response_forecast_source = response_forecast_source
+        self.history_forecasts = None
         self.configuration = configuration
         self.bases = serving_sim_bases(configuration)
         self.base = self.bases[0]
@@ -244,6 +249,12 @@ class ServingSimClient(ModelHTTPTransport):
         self.signal_callback_tasks = [
             asyncio.create_task(self._signal_callbacks(inbox)) for inbox in self.signal_queues
         ]
+        if self.response_forecast_source == 'history':
+            from .response_history import ResponseHistoryForecasts
+            self.history_forecasts = ResponseHistoryForecasts(
+                interval=launch.forecast_interval_seconds, validity=launch.forecast_validity_seconds,
+                clock=time.monotonic, publish=self._publish_history, clusters=len(self.bases))
+            self.history_task = asyncio.create_task(self._history_loop())
         self.signal_ready = [asyncio.Event() for _ in self.bases]
         self.signal_tasks = [
             asyncio.create_task(self._signals(cluster_id))
@@ -273,6 +284,24 @@ class ServingSimClient(ModelHTTPTransport):
                 )),
             ),
         )
+
+    def _publish_history(self, event):
+        event['received_unix_s'] = time.time()
+        self._signal_queue(event['session_id']).put((
+            event, self.callbacks.get(event['request_id']), time.monotonic()))
+
+    async def _history_loop(self):
+        try:
+            while not self.stopping:
+                self.history_forecasts.tick()
+                await asyncio.sleep(self.history_forecasts.interval)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.error = exc
+            self.diagnostics.write('history_forecast_failure', error=exception_record(exc))
+            for task in list(self.requests.values()):
+                task.cancel()
 
     def _write_signal_log(self, record: dict[str, Any]) -> None:
         encoded = json.dumps(record, separators=(",", ":")) + "\n"
@@ -313,6 +342,7 @@ class ServingSimClient(ModelHTTPTransport):
                 'forecast_protocol', 'phase', 'remaining_s', 'valid_for_s', 'unavailable_reason',
                 'target', 'output_length_source', 'output_tokens', 'rate_s_per_token',
                 'estimated_tokens_left', 'history_samples', 'estimated_queue_s', 'remaining_p25_s',
+                'history_group', 'elapsed_seconds',
                 'adapter_emit_unix_s', 'received_unix_s', 'signal_age_seconds',
                 'transport_age_seconds', 'callback_queue_seconds', 'callback_seconds')
                 if k in record} if self.compact_diagnostics else record)
@@ -362,6 +392,10 @@ class ServingSimClient(ModelHTTPTransport):
                                       - self.clock_offsets_s[cluster_id]
                                       + self.clock_uncertainties_s[cluster_id]))
                     binding = self.callbacks.get(record.get("request_id"))
+                    if self.history_forecasts is not None:
+                        binding = None
+                        record['_clawbox_log_signal'] = self.history_forecasts.log_native(
+                            record.get('request_id'), record.get('event'), record.get('engine_id'))
                     self._signal_queue(record.get("session_id")).put((
                         record, binding, time.monotonic(),
                     ))
@@ -408,6 +442,10 @@ class ServingSimClient(ModelHTTPTransport):
         self.check()
         self.callbacks[rid] = sid, on_signal
         self.requests[rid] = asyncio.current_task()
+        history = self.history_forecasts
+        successful = False
+        if history is not None:
+            history.begin(sid, rid, self.trace_clusters[trace_id], call_id == 0)
         try:
             payload = {**payload, 'scheduler': dict(
                 protocol=1, program_id=sid, turn_id=call_id + 1, tool_names=[],
@@ -416,13 +454,17 @@ class ServingSimClient(ModelHTTPTransport):
                 result = await asyncio.wrap_future(self.model_io.submit(
                     sid, rid, trace_id, call_id, payload, timeout_s))
                 self.check()
-                return result
-            return await self._read_response(sid, rid, trace_id, call_id, payload, timeout_s)
+            else:
+                result = await self._read_response(sid, rid, trace_id, call_id, payload, timeout_s)
+            successful = True
+            return result
         except asyncio.CancelledError:
             if self.model_io is not None:
                 self.model_io.cancel(rid)
             raise
         finally:
+            if history is not None:
+                history.finish(rid, successful=successful)
             self.callbacks.pop(rid, None)
             self.requests.pop(rid, None)
 
@@ -640,6 +682,9 @@ class ServingSimClient(ModelHTTPTransport):
 
     async def _close(self):
         self.stopping = True
+        if hasattr(self, 'history_task'):
+            self.history_task.cancel()
+            await asyncio.gather(self.history_task, return_exceptions=True)
         with self.scheduler_signal_futures_lock:
             pending_signals = list(self.scheduler_signal_futures)
         if pending_signals:

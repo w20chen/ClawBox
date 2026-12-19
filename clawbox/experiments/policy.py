@@ -542,14 +542,15 @@ class PolicyCoordinator:
             if phase == "response_forecast":
                 estimate, validity = event.get("remaining_s"), event.get("valid_for_s")
                 age = event.get("signal_age_seconds", 0.)
+                history = self.policy.gpu_response_forecast_source == 'history'
                 if type(age) not in (int, float) or not math.isfinite(age) or age < 0:
                     raise ValueError("GPU signal_age_seconds must be finite and nonnegative")
                 valid = (
                     event.get("forecast_protocol") == response_forecast.PROTOCOL
-                    and event.get("target") == "native_response_ready"
-                    and event.get("source") == response_forecast.SOURCE
-                    and event.get("output_length_source") == response_forecast.LENGTH_SOURCE
-                    and event.get("phase") in {"queued", "decoding"}
+                    and event.get("target") == ("host_response_ready" if history else "native_response_ready")
+                    and event.get("source") == ("conditional_response_duration" if history else response_forecast.SOURCE)
+                    and event.get("output_length_source") == ("unused" if history else response_forecast.LENGTH_SOURCE)
+                    and event.get("phase") in ({"waiting"} if history else {"queued", "decoding"})
                     and type(estimate) in (int, float) and math.isfinite(estimate) and estimate >= 0
                     and type(validity) in (int, float) and math.isfinite(validity) and validity > 0
                 )
@@ -752,7 +753,8 @@ class PolicyCoordinator:
                     'preparation_overlap_seconds': max(0., min(now, wait.prewarm_ready_at or now) - wait.prewarm_started_at)
                         if wait.prewarm_started_at is not None else 0.,
                     'last_forecast_error_seconds': now - predicted if predicted is not None else None,
-                    'forecast_information': response_forecast.SOURCE}
+                    'forecast_information': ('conditional_response_duration'
+                        if self.policy.gpu_response_forecast_source == 'history' else response_forecast.SOURCE)}
 
     def _publish_snapshot_next_use(
         self, state: SessionState, deadline: float | None, revision: int,
