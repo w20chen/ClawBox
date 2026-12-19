@@ -819,6 +819,8 @@ class ExperimentWorker:
             state: Any, tool_elapsed: float | None,
             runtime_elapsed: float | None, reason: str,
         ) -> None:
+            # Model-response callbacks may remove waits while this event is recorded.
+            request_ids = list(state.model_waits.copy())
             if state.runtime_checkpoint_decision is not None:
                 events.write({'event': 'runtime_checkpoint_decision',
                               'session_id': state.session_id,
@@ -836,8 +838,8 @@ class ExperimentWorker:
                     "role": role,
                     "service_seconds": elapsed,
                     "reason": reason,
-                    "request_id": next(iter(state.model_waits)) if len(state.model_waits) == 1 else None,
-                    "request_ids": list(state.model_waits),
+                    "request_id": request_ids[0] if len(request_ids) == 1 else None,
+                    "request_ids": request_ids,
                     "snapshot_tier": lifecycle.tier.value,
                     "victim_selection": state.snapshot_victim_selection,
                     "lifecycle_timing": timings[-1] if timings else None,
