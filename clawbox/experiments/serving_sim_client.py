@@ -53,10 +53,16 @@ def assign_trace_clusters(case_bindings: dict, cluster_count: int) -> dict[str, 
 
 class ServingSimClient(ModelHTTPTransport):
     def __init__(self, configuration: dict, credential: str, output: Path, *,
-                 response_forecast_source: str = 'gpu'):
+                 response_forecast_source: str = 'gpu', response_information: str = 'all'):
         if response_forecast_source not in {'gpu', 'history'}:
             raise ValueError('response forecast source must be gpu or history')
         self.response_forecast_source = response_forecast_source
+        if response_information not in {'all', 'no_queue', 'no_decode'}:
+            raise ValueError('invalid GPU response information mode')
+        if response_information != 'all' and response_forecast_source != 'gpu':
+            raise ValueError('GPU phase ablations require GPU response forecasts')
+        self.response_information = response_information
+        self.filtered_forecast_phase = {'no_queue': 'queued', 'no_decode': 'decoding'}.get(response_information)
         self.history_forecasts = None
         self.configuration = configuration
         self.bases = serving_sim_bases(configuration)
@@ -328,7 +334,15 @@ class ServingSimClient(ModelHTTPTransport):
                     record['transport_age_seconds'] = record['signal_age_seconds']
                     record['signal_age_seconds'] += delay
                     try:
-                        callback(record)
+                        # Preserve transport, timestamps, logging and native
+                        # lifecycle facts. Only the selected numerical forecast
+                        # is unavailable to the VM policy in an ablation.
+                        phase = self.filtered_forecast_phase
+                        if (phase is not None and record.get('event') == 'response_forecast'
+                                and record.get('phase') == phase):
+                            record['forecast_information_filtered'] = self.response_information
+                        else:
+                            callback(record)
                     except Exception as exc:
                         callback_error = exc
                     record['callback_seconds'] = time.monotonic() - started
@@ -342,7 +356,7 @@ class ServingSimClient(ModelHTTPTransport):
                 'forecast_protocol', 'phase', 'remaining_s', 'valid_for_s', 'unavailable_reason',
                 'target', 'output_length_source', 'output_tokens', 'rate_s_per_token',
                 'estimated_tokens_left', 'history_samples', 'estimated_queue_s', 'remaining_p25_s',
-                'history_group', 'elapsed_seconds',
+                'history_group', 'elapsed_seconds', 'forecast_information_filtered',
                 'adapter_emit_unix_s', 'received_unix_s', 'signal_age_seconds',
                 'transport_age_seconds', 'callback_queue_seconds', 'callback_seconds')
                 if k in record} if self.compact_diagnostics else record)

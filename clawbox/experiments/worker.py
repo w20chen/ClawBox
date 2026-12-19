@@ -632,7 +632,8 @@ class ExperimentWorker:
                         configuration, credential = resolve_llm_configuration(arm.inference.configuration, live=False)
                         simulator_context = ServingSimClient(configuration, credential,
                             self.output_root / "serving-sim" / arm.arm_id,
-                            response_forecast_source=arm.execution.clawtune_signals.gpu_response_forecast_source)
+                            response_forecast_source=arm.execution.clawtune_signals.gpu_response_forecast_source,
+                            response_information=arm.execution.clawtune_signals.gpu_response_information)
                     with simulator_context as simulator:
                         self.serving_sim = simulator
                         self.results.append(self._run_arm(arm, result_path, marker_path))

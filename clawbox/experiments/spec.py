@@ -438,6 +438,7 @@ class ClawTuneSignalsSpec(StrictFrozenModel):
     gpu_response_forecasts: bool = True
     runtime_session_signals: bool = False
     gpu_response_forecast_source: Literal['gpu', 'history'] = 'gpu'
+    gpu_response_information: Literal['all', 'no_queue', 'no_decode'] = 'all'
     gpu_scheduler_information: Literal['completion', 'duration', 'all'] = 'all'
     finishing_lead_seconds: float = Field(default=5., gt=0, allow_inf_nan=False)
     progress_min_interval_seconds: float = Field(default=1., gt=0, allow_inf_nan=False)
@@ -455,6 +456,9 @@ class ClawTuneSignalsSpec(StrictFrozenModel):
 
     @model_validator(mode='after')
     def one_signal_destination(self):
+        if self.gpu_response_information != 'all' and (
+                not self.gpu_response_forecasts or self.gpu_response_forecast_source != 'gpu'):
+            raise ValueError('GPU phase ablations require GPU response forecasts')
         if self.gpu_response_forecast_source == 'history' and not self.gpu_response_forecasts:
             raise ValueError('history response forecasts require gpu_response_forecasts')
         if self.gpu_scheduler_information != 'all' and not self.gpu_scheduler_bridge:

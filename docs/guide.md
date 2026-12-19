@@ -2026,6 +2026,14 @@ The history is empty at startup, learns only successful model responses before
 restoration, and refreshes at the configured forecast interval. Unknown
 estimates retain the configured unknown-information behavior.
 
+For a GPU information ablation, retain the GPU forecast source and all VM
+policy settings. Set `gpu_response_information: no_queue` or `no_decode` to
+withhold only the corresponding numerical response forecasts. Native phase
+boundaries, forecast expiry and actual response delivery remain intact. Inspect
+`forecast_information_filtered` in the observation log and verify absent CPU
+policy observations for the removed phase. Validate, qualify and use a new run
+ID. This needs no host apply, image rebuild or retraining.
+
 For CPU-to-GPU comparisons, keep `gpu_scheduler_bridge: true`,
 `collaboration_policy: joint-kv`, the Tool overlay and Return Cache settings
 identical. Compare `gpu_scheduler_information: completion`, `duration`, and
