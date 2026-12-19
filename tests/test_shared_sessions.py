@@ -202,3 +202,29 @@ def test_pressure_pause_records_all_waiting_request_ids():
     env['record_pressure_pause'](state, .1, None, 'pressure')
     assert records[0]['request_id'] is None
     assert records[0]['request_ids'] == ['root', 'child']
+
+
+def test_pressure_pause_request_ids_survive_concurrent_wait_changes():
+    import ast
+    from pathlib import Path
+
+    class ChangingWaits(dict):
+        def __iter__(self):
+            iterator = super().__iter__()
+            self['arriving-request'] = object()
+            return iterator
+
+    source = Path(__file__).parents[1] / 'clawbox/experiments/worker.py'
+    callback = next(n for n in ast.walk(ast.parse(source.read_text(encoding='utf-8')))
+                    if isinstance(n, ast.FunctionDef) and n.name == 'record_pressure_pause')
+    records = []
+    env = dict(Any=object, events=SimpleNamespace(write=records.append), peer_enabled=False)
+    exec(compile(ast.Module(body=[callback], type_ignores=[]), str(source), 'exec'), env)
+    vm = SimpleNamespace(timings=[], tier=SimpleNamespace(value='warm'))
+    state = SimpleNamespace(session_id='pair', lifecycle=vm, runtime_lifecycle=vm,
+                            runtime_checkpoint_decision=None, snapshot_victim_selection=None,
+                            model_waits=ChangingWaits({'root': object()}))
+    env['record_pressure_pause'](state, .1, .2, 'pressure')
+    assert len(records) == 2
+    assert all(row['request_id'] == 'root' and row['request_ids'] == ['root']
+               for row in records)
