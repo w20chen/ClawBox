@@ -339,7 +339,8 @@ class ServingSimClient(ModelHTTPTransport):
                         # is unavailable to the VM policy in an ablation.
                         phase = self.filtered_forecast_phase
                         if (phase is not None and record.get('event') == 'response_forecast'
-                                and record.get('phase') == phase):
+                                and record.get('phase') == phase
+                                and record.get('remaining_s') is not None):
                             record['forecast_information_filtered'] = self.response_information
                         else:
                             callback(record)
