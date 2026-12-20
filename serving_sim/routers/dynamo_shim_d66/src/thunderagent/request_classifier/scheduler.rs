@@ -38,7 +38,7 @@ pub(crate) struct Program {
     marked_for_pause: bool,
     acting_since: Option<Instant>,
     deferred_since: Option<Instant>,
-    cpu_lent_until: Option<Instant>,
+    cpu_yield_eligible_until: Option<Instant>,
 }
 
 impl Program {
@@ -53,7 +53,7 @@ impl Program {
             marked_for_pause: false,
             acting_since: None,
             deferred_since: None,
-            cpu_lent_until: None,
+            cpu_yield_eligible_until: None,
         }
     }
 }
@@ -322,10 +322,7 @@ impl State {
             return None;
         }
         let worker = program.assigned_worker?;
-        let tokens = if program.status == ProgramStatus::Acting
-            && program.cpu_lent_until.is_some_and(|until| until > Instant::now()) {
-            0 // Logical retention charge only; native vLLM still owns physical capacity.
-        } else if program.status == ProgramStatus::Acting {
+        let tokens = if program.status == ProgramStatus::Acting {
             scale_tokens(
                 current_token_total(program),
                 self.config.acting_token_weight,
@@ -433,6 +430,7 @@ impl State {
         let mut changed = self.expire_retained_programs(now);
         changed |= self.clear_removed_workers(capacities);
         changed |= self.admit_front_requests(capacities, now);
+        changed |= self.yield_far_for_waiting_requests(capacities, now);
         let mut usage = self.worker_usage(now);
         changed |= self.greedy_resume(capacities, &mut usage, now);
         let forced_resumes = self.force_timed_out(capacities, &mut usage, now);
@@ -1053,6 +1051,55 @@ impl State {
         true
     }
 
+    fn yield_far_for_waiting_requests(&mut self, capacities: &WorkerCapacitySnapshot,
+                                     now: Instant) -> bool {
+        let mut ready: Vec<String> = self.paused_programs.iter()
+            .filter(|id| self.programs[*id].status == ProgramStatus::Reasoning)
+            .cloned().collect();
+        ready.sort_by_key(|id| (self.resume_group(id), self.buffered_program_tokens(id), id.clone()));
+        let ceiling = (self.config.pause_threshold - self.config.resume_hysteresis).max(0.);
+        for id in ready {
+            let required = self.buffered_program_tokens(&id);
+            let pin = self.waiting_pin(&id);
+            let workers: Vec<_> = capacities.iter().filter(|(w, _)| capacities.is_live(*w)
+                && pin.is_none_or(|p| p == *w)).collect();
+            if workers.iter().any(|(w, cap)| scale_tokens(*cap, ceiling)
+                    .saturating_sub(*self.normal_usage.get(w).unwrap_or(&0)) >= required) {
+                continue;
+            }
+            let mut choices = Vec::new();
+            for (worker, capacity) in workers {
+                let available = scale_tokens(capacity, ceiling)
+                    .saturating_sub(*self.normal_usage.get(&worker).unwrap_or(&0));
+                let mut victims: Vec<_> = self.programs.iter().filter(|(_, p)|
+                    p.lifecycle == ProgramLifecycle::Active && p.status == ProgramStatus::Acting
+                    && p.assigned_worker == Some(worker)
+                    && p.cpu_yield_eligible_until.is_some_and(|until| until > now))
+                    .map(|(sid, p)| (self.program_charge(p).unwrap().1, sid.clone())).collect();
+                victims.sort_by_key(|(tokens, sid)| (Reverse(*tokens), sid.clone()));
+                let mut freed = 0usize;
+                let mut selected = Vec::new();
+                for (tokens, sid) in victims {
+                    freed = freed.saturating_add(tokens);
+                    selected.push(sid);
+                    if available.saturating_add(freed) >= required { break; }
+                }
+                if available.saturating_add(freed) >= required {
+                    choices.push((selected.len(), freed, worker, selected));
+                }
+            }
+            choices.sort_by_key(|(count, freed, worker, _)| (*count, *freed, *worker));
+            if let Some((_, _, _, victims)) = choices.into_iter().next() {
+                tracing::debug!(target: "thunderagent", cpu_yielded_programs = victims.len() as u64,
+                                "CPU forecast yields retention for a waiting GPU request");
+                for victim in victims { self.pause_acting(&victim); }
+                // Resume once using upstream grouping/packing, then reassess at the next event.
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) fn cpu_return(&mut self, session: String, remaining: Duration,
                             valid_for: Duration, horizon: Duration, lend: bool, now: Instant) -> bool {
         if !self.programs.get(&session).is_some_and(|p| p.status == ProgramStatus::Acting) {
@@ -1060,7 +1107,7 @@ impl State {
         }
         let lent_until = (lend && remaining > horizon)
             .then(|| now + valid_for.min(remaining - horizon));
-        self.update_program(&session, |p| p.cpu_lent_until = lent_until);
+        self.update_program(&session, |p| p.cpu_yield_eligible_until = lent_until);
         self.cpu_returns.insert(session, (now + remaining, now + valid_for, horizon));
         true
     }
@@ -1151,7 +1198,7 @@ impl State {
             let pause = self
                 .update_program(&request.session_id, |program| {
                     program.status = ProgramStatus::Acting;
-                    program.cpu_lent_until = None;
+                    program.cpu_yield_eligible_until = None;
                     program.token_total =
                         context_tokens.unwrap_or_else(|| request.progress.context_tokens());
                     program.request_progress = None;
@@ -1336,9 +1383,6 @@ impl State {
         if program.status != ProgramStatus::Acting {
             return token_total;
         }
-        if program.cpu_lent_until.is_some_and(|until| until > now) {
-            return 0;
-        }
         let weight = if decayed {
             let idle = program
                 .acting_since
@@ -1453,7 +1497,7 @@ mod tests {
             marked_for_pause: false,
             acting_since: Some(now),
             deferred_since: Some(now),
-            cpu_lent_until: None,
+            cpu_yield_eligible_until: None,
         }
     }
 
@@ -1500,6 +1544,33 @@ mod tests {
     }
 
     #[test]
+    fn cpu_reservation_is_yielded_only_to_actual_gpu_demand_within_capacity() {
+        let now = Instant::now();
+        let worker = WorkerWithDpRank::new(0, 0);
+        let mut state = state(ThunderAgentConfig { buffer_per_program: 0, ..Default::default() });
+        for (id, tokens) in [("far", 700), ("near", 100)] {
+            let mut program = Program::new(tokens);
+            program.status = ProgramStatus::Acting;
+            program.assigned_worker = Some(worker);
+            state.insert_program(id.into(), program);
+        }
+        state.cpu_return("far".into(), Duration::from_secs(30), Duration::from_secs(20),
+                         Duration::from_secs(5), true, now);
+        let capacity = capacities(&[(0, 1000)]);
+        assert!(!state.yield_far_for_waiting_requests(&capacity, now));
+        assert_eq!(state.normal_usage[&worker], 800);
+        let mut waiting = paused_program(400, now);
+        waiting.status = ProgramStatus::Reasoning;
+        state.insert_program("ready".into(), waiting);
+        assert!(state.yield_far_for_waiting_requests(&capacity, now));
+        let mut usage = state.worker_usage(now);
+        assert!(state.greedy_resume(&capacity, &mut usage, now));
+        assert_eq!(state.programs["ready"].lifecycle, ProgramLifecycle::Active);
+        assert_eq!(state.paused_programs, HashSet::from(["far".into()]));
+        assert_eq!(state.normal_usage[&worker], 500);
+    }
+
+    #[test]
     fn lending_restores_charge_for_an_actual_gpu_request_and_keeps_capacity_buffer() {
         let now = Instant::now();
         let worker = WorkerWithDpRank::new(0, 0);
@@ -1510,7 +1581,7 @@ mod tests {
         state.insert_program("cpu".into(), program);
         state.cpu_return("cpu".into(), Duration::from_secs(30), Duration::from_secs(20),
                          Duration::from_secs(5), true, now);
-        assert_eq!(state.normal_usage[&worker], 10);
+        assert_eq!(state.normal_usage[&worker], 510);
         assert_eq!(state.program_tokens(&state.programs["cpu"], false,
                                        now + Duration::from_secs(21)), 500);
         state.update_program("cpu", |p| p.status = ProgramStatus::Reasoning);

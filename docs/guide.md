@@ -2481,10 +2481,12 @@ request remains eligible regardless of an earlier CPU forecast. Keep the origina
 KV capacity for the primary comparison. This candidate also requires measured
 benefit before drawing a performance conclusion.
 
-The optional `cpu_kv.lend_native_reservations` also lends the native classifier's
-logical retention allowance while a fresh CPU forecast places return beyond the
-pause horizon. It does not change physical GPU capacity. Keep it explicit in the
-run configuration and compare against native behavior at the same KV budget.
+The optional `cpu_kv.lend_native_reservations` lets an actual waiting GPU request
+reclaim the native classifier's retention allowance from a freshly predicted
+far-returning CPU program. It pauses only enough eligible programs to fit the
+waiting request within the native resume threshold. Without waiting GPU demand,
+it leaves their charges intact. It does not increase physical GPU capacity. Keep
+it explicit in the run configuration and compare at the same KV budget.
 
 For a GPU memory sensitivity study, save an explicit topology file and set
 `serving_sim_launch.topology` to its absolute host path. Start from the expanded

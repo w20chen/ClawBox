@@ -1650,7 +1650,7 @@ reservations, Continuum retention, or an extra DRAM partition. Optional `cpu_kv`
 | `reorder_kv` | true | Enable the soft free-block replacement preference. Set false to test native classifier changes alone. |
 | `rank_native_pauses` | false | Use fresh CPU return forecasts to pause far-returning Acting programs before unknown and near-returning programs. Do not resume idle far-returning programs solely to reserve capacity. Actual GPU requests override forecasts; expired information restores native behavior. Requires rebuilding the bundled Dynamo shim with `bash serving_sim/routers/dynamo_shim_d66/build.sh`. |
 | `pause_horizon_s` | 5 | Seconds separating near and far return forecasts for native classifier decisions. |
-| `lend_native_reservations` | false | With `rank_native_pauses`, temporarily omit a far-returning Acting program's context from the classifier's logical retention charge, keeping its per-program buffer. Physical KV capacity remains enforced by vLLM. The charge returns on forecast expiry, near readiness, or an actual GPU request. |
+| `lend_native_reservations` | false | With `rank_native_pauses`, let an actual waiting GPU request reclaim native logical retention capacity from freshly predicted far-returning Acting programs. Pause only enough such programs for that request to fit the native resume threshold. Without waiting GPU demand, preserve their charges. Actual GPU requests override earlier CPU forecasts; physical KV allocation remains native. |
 
 Unknown/expired forecasts follow native order. Parallel tools must all be accounted
 for; runtime readiness alone is not tool completion. Changes require a new run ID
