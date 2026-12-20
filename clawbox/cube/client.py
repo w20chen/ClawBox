@@ -364,8 +364,19 @@ class CubeSandboxClient:
                 before_retry=reconcile_placement,
                 deadline_s=self.restore_retry_deadline_s,
             )
-        self._handles[sandbox_id] = sandbox
+        self._replace_handle(sandbox_id, sandbox)
         return sandbox
+
+    def _replace_handle(self, sandbox_id: str, sandbox: Any) -> None:
+        previous = self._handles.get(sandbox_id)
+        self._handles[sandbox_id] = sandbox
+        # SDK handles contain cycles. With worker cyclic GC disabled, a
+        # replaced handle otherwise retains its pause/info HTTP connections
+        # until the entire experiment ends. close() does not destroy the VM.
+        if previous is not None and previous is not sandbox:
+            close = getattr(previous, "close", None)
+            if callable(close):
+                close()
 
     def crash_rollback_sandbox(
         self, sandbox_id: str, *,
@@ -389,7 +400,7 @@ class CubeSandboxClient:
             before_retry=before_retry,
             deadline_s=self.restore_retry_deadline_s,
         )
-        self._handles[sandbox_id] = sandbox
+        self._replace_handle(sandbox_id, sandbox)
         return sandbox
 
     def get_sandbox_state(self, sandbox_or_id: Any) -> str | None:
