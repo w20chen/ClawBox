@@ -43,7 +43,7 @@ def test_live_tool_progress_is_aged_once_and_crosses_finishing_threshold():
     )['finishing'] is False
 
 
-@pytest.mark.parametrize('policy,live', [('off', False), ('joint-kv', False), ('joint-kv', True)])
+@pytest.mark.parametrize('policy,live', [('off', False), ('joint-kv', False), ('joint-kv', True), ('cpu-kv', False), ('cpu-kv', True)])
 def test_tool_forecast_timing_identity_and_teardown(policy, live, monkeypatch):
     from clawbox.experiments.scheduler_signals import SchedulerSignals
 
@@ -70,10 +70,10 @@ def test_tool_forecast_timing_identity_and_teardown(policy, live, monkeypatch):
     if signals.coordinated:
         identity = signals.tool_identity('e', 'bash')
         signals.forecast_tool('e', identity, 7.5)
-    assert len(sent) == int(policy == 'joint-kv' and not live)
+    assert len(sent) == int(policy != 'off' and not live)
     signals.start_turn(3)
     signals.tool_progress({'execution_id': 'e', 'phase': 'start'})
-    assert len(sent) == int(policy == 'joint-kv')
+    assert len(sent) == int(policy != 'off')
     monkeypatch.setattr('time.time', lambda: 101.)
     for _ in range(2):
         signals.clawtune_signal({
@@ -97,6 +97,15 @@ def test_tool_forecast_timing_identity_and_teardown(policy, live, monkeypatch):
         assert [e['remaining_s'] for e in sent[:3]] == [7.5, 5., 5.]
         assert all((e['turn_id'], e['tool_call_id'], e['tool_names']) == (2, 1, ['bash'])
                    for e in sent[:-1])
+
+
+@pytest.mark.parametrize('policy', ['joint-kv', 'cpu-kv'])
+def test_worker_live_tool_bridge_selection(policy):
+    from clawbox.experiments.scheduler_signals import live_tool_bridge_enabled
+    assert live_tool_bridge_enabled(requested=True, backend='serving_sim', collaboration=policy)
+    assert not live_tool_bridge_enabled(requested=False, backend='serving_sim', collaboration=policy)
+    assert not live_tool_bridge_enabled(requested=True, backend='replay', collaboration=policy)
+    assert not live_tool_bridge_enabled(requested=True, backend='serving_sim', collaboration='off')
 
 
 @pytest.mark.parametrize('cancelled', [True, False])

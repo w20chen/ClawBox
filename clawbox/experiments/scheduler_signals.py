@@ -8,6 +8,11 @@ from threading import Lock
 from typing import Any
 
 
+def live_tool_bridge_enabled(*, requested: bool, backend: str, collaboration: str) -> bool:
+    """Select the authoritative Tool progress path for supported GPU policies."""
+    return requested and backend == 'serving_sim' and collaboration in {'joint-kv', 'cpu-kv'}
+
+
 def _clawtune_tool_progress_update(
     message: dict[str, Any], *, received_at: float, finishing_lead_s: float,
 ) -> dict[str, Any] | None:

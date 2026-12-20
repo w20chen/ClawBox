@@ -33,7 +33,7 @@ from clawbox.cube import (
     OwnedSandboxJournal, Ownership,
 )
 from .arrivals import session_case_for, session_offer_offsets, session_worker_count
-from .scheduler_signals import SchedulerSignals
+from .scheduler_signals import SchedulerSignals, live_tool_bridge_enabled
 from .tool_completion import ToolReservations, bind_tool_completion
 from .measurements import (
     ArmActivityTracker, CgroupCpuSampler, EventWriter, _record_time_span,
@@ -2132,10 +2132,10 @@ class ExperimentWorker:
         admission_eta = (arm.resources.prediction_mode == 'host-live'
                          and arm.execution.clawtune_signals.admission_eta)
         scheduler_launch = arm.inference.configuration.get('serving_sim_launch', {})
-        gpu_scheduler_bridge = bool(
-            arm.execution.clawtune_signals.gpu_scheduler_bridge
-            and arm.inference.backend.value == 'serving_sim'
-            and scheduler_launch.get('collaboration_policy', 'off') == 'joint-kv'
+        gpu_scheduler_bridge = live_tool_bridge_enabled(
+            requested=arm.execution.clawtune_signals.gpu_scheduler_bridge,
+            backend=arm.inference.backend.value,
+            collaboration=scheduler_launch.get('collaboration_policy', 'off'),
         )
         runtime_allow_out: list[str] = []
         tool_allow_out: list[str] = []

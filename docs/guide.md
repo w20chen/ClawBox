@@ -2472,6 +2472,10 @@ the native ThunderAgent control (`collaboration_policy: off`). Inspect
 `cpu_kv.counts.changed_allocations`, actual prefix hits, transferred KV and model
 latency; received signal counts alone do not establish benefit. See the option
 reference for `cpu_kv` timing and search bounds. This does not require new templates.
+The bridge must use the Tool VM's live progress path for `cpu-kv` as well as
+`joint-kv`. Verify numerical `tool.progress` events actually arrive in
+`scheduler-signals.jsonl` before interpreting a progress ablation. Initial
+`handoff.forecast` events alone do not establish progress coverage.
 
 To isolate CPU-informed ThunderAgent pause choices, set `cpu_kv.reorder_kv: false`
 and `cpu_kv.rank_native_pauses: true`. Rebuild the bundled Dynamo shim, then use

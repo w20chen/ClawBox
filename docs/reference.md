@@ -1639,6 +1639,9 @@ setting and record it with a new run ID.
 
 `inference.configuration.serving_sim_launch.collaboration_policy: cpu-kv` requires
 `scheduling_policy: thunderagent`, the CPU scheduler bridge and existing live Tool signals.
+The live bridge anchors initial duration at actual Tool start and forwards
+available execution-progress updates. `runtime_session_signals` independently
+controls aggregate Runtime forecasts; it need not be enabled for Tool progress.
 It changes native evictable KV replacement order without adding reference-count
 reservations, Continuum retention, or an extra DRAM partition. Optional `cpu_kv`:
 
