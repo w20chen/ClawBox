@@ -38,6 +38,7 @@ pub(crate) struct Program {
     marked_for_pause: bool,
     acting_since: Option<Instant>,
     deferred_since: Option<Instant>,
+    cpu_lent_until: Option<Instant>,
 }
 
 impl Program {
@@ -52,6 +53,7 @@ impl Program {
             marked_for_pause: false,
             acting_since: None,
             deferred_since: None,
+            cpu_lent_until: None,
         }
     }
 }
@@ -320,7 +322,10 @@ impl State {
             return None;
         }
         let worker = program.assigned_worker?;
-        let tokens = if program.status == ProgramStatus::Acting {
+        let tokens = if program.status == ProgramStatus::Acting
+            && program.cpu_lent_until.is_some_and(|until| until > Instant::now()) {
+            0 // Logical retention charge only; native vLLM still owns physical capacity.
+        } else if program.status == ProgramStatus::Acting {
             scale_tokens(
                 current_token_total(program),
                 self.config.acting_token_weight,
@@ -541,7 +546,7 @@ impl State {
             changed = true;
         }
 
-        if was_new && !self.paused_programs.is_empty() {
+        if was_new && self.paused_programs.iter().any(|id| self.cpu_pause_class(id, now) != 0) {
             return self.defer_program(&session_id, now) || changed;
         }
 
@@ -1049,10 +1054,13 @@ impl State {
     }
 
     pub(super) fn cpu_return(&mut self, session: String, remaining: Duration,
-                            valid_for: Duration, horizon: Duration, now: Instant) -> bool {
+                            valid_for: Duration, horizon: Duration, lend: bool, now: Instant) -> bool {
         if !self.programs.get(&session).is_some_and(|p| p.status == ProgramStatus::Acting) {
             return false;
         }
+        let lent_until = (lend && remaining > horizon)
+            .then(|| now + valid_for.min(remaining - horizon));
+        self.update_program(&session, |p| p.cpu_lent_until = lent_until);
         self.cpu_returns.insert(session, (now + remaining, now + valid_for, horizon));
         true
     }
@@ -1143,6 +1151,7 @@ impl State {
             let pause = self
                 .update_program(&request.session_id, |program| {
                     program.status = ProgramStatus::Acting;
+                    program.cpu_lent_until = None;
                     program.token_total =
                         context_tokens.unwrap_or_else(|| request.progress.context_tokens());
                     program.request_progress = None;
@@ -1327,6 +1336,9 @@ impl State {
         if program.status != ProgramStatus::Acting {
             return token_total;
         }
+        if program.cpu_lent_until.is_some_and(|until| until > now) {
+            return 0;
+        }
         let weight = if decayed {
             let idle = program
                 .acting_since
@@ -1441,6 +1453,7 @@ mod tests {
             marked_for_pause: false,
             acting_since: Some(now),
             deferred_since: Some(now),
+            cpu_lent_until: None,
         }
     }
 
@@ -1459,11 +1472,11 @@ mod tests {
         }
         let horizon = Duration::from_secs(5);
         assert!(state.cpu_return("near".into(), Duration::from_secs(1),
-                                 Duration::from_secs(2), horizon, now));
+                                 Duration::from_secs(2), horizon, false, now));
         assert!(state.cpu_return("far".into(), Duration::from_secs(30),
-                                 Duration::from_secs(2), horizon, now));
+                                 Duration::from_secs(2), horizon, false, now));
         assert!(!state.cpu_return("running".into(), Duration::from_secs(30),
-                                  Duration::from_secs(2), horizon, now));
+                                  Duration::from_secs(2), horizon, false, now));
         let capacity = capacities(&[(0, 1000)]);
         let mut usage = state.worker_usage(now);
         assert!(state.pause_until_safe(&capacity, &mut usage, now));
@@ -1479,11 +1492,30 @@ mod tests {
         let mut state = state(ThunderAgentConfig { buffer_per_program: 0, ..Default::default() });
         state.insert_program("far".into(), paused_program(100, now));
         state.cpu_return("far".into(), Duration::from_secs(30), Duration::from_secs(20),
-                         Duration::from_secs(5), now);
+                         Duration::from_secs(5), false, now);
         let capacity = capacities(&[(0, 1000)]);
         let mut usage = state.worker_usage(now);
         assert!(!state.greedy_resume(&capacity, &mut usage, now));
         assert!(state.greedy_resume(&capacity, &mut usage, now + Duration::from_secs(21)));
+    }
+
+    #[test]
+    fn lending_restores_charge_for_an_actual_gpu_request_and_keeps_capacity_buffer() {
+        let now = Instant::now();
+        let worker = WorkerWithDpRank::new(0, 0);
+        let mut state = state(ThunderAgentConfig { buffer_per_program: 10, ..Default::default() });
+        let mut program = Program::new(500);
+        program.status = ProgramStatus::Acting;
+        program.assigned_worker = Some(worker);
+        state.insert_program("cpu".into(), program);
+        state.cpu_return("cpu".into(), Duration::from_secs(30), Duration::from_secs(20),
+                         Duration::from_secs(5), true, now);
+        assert_eq!(state.normal_usage[&worker], 10);
+        assert_eq!(state.program_tokens(&state.programs["cpu"], false,
+                                       now + Duration::from_secs(21)), 500);
+        state.update_program("cpu", |p| p.status = ProgramStatus::Reasoning);
+        assert_eq!(state.normal_usage[&worker], 510);
+        assert_eq!(state.programs["cpu"].assigned_worker, Some(worker));
     }
 
     #[test]

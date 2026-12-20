@@ -886,8 +886,9 @@ impl Router {
     }
 
     /// Online CPU return forecast; affects only Acting pause/resume ordering.
+    #[pyo3(signature = (t, session, remaining_s, valid_for_s, horizon_s, lend_reservation=false))]
     fn set_cpu_return(&mut self, t: f64, session: String, remaining_s: f64,
-                      valid_for_s: f64, horizon_s: f64) -> PyResult<bool> {
+                      valid_for_s: f64, horizon_s: f64, lend_reservation: bool) -> PyResult<bool> {
         if ![t, remaining_s, valid_for_s, horizon_s].iter().all(|x| x.is_finite() && *x >= 0.)
             || valid_for_s == 0. || horizon_s == 0. {
             return Err(pyo3::exceptions::PyValueError::new_err("invalid CPU forecast timing"));
@@ -896,7 +897,7 @@ impl Router {
         let _guard = self.rt.enter();
         Ok(self.probe.as_ref().is_some_and(|p| p.cpu_return(session,
             Duration::from_secs_f64(remaining_s), Duration::from_secs_f64(valid_for_s),
-            Duration::from_secs_f64(horizon_s))))
+            Duration::from_secs_f64(horizon_s), lend_reservation)))
     }
 
     /// One msgpack KVEventBatch from `worker` (vLLM's ZmqEventPublisher payload) through the worker's publisher

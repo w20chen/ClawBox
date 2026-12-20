@@ -1,5 +1,5 @@
 """Configuration of CPU-informed native KV replacement."""
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class CpuKVSpec(BaseModel):
@@ -9,4 +9,11 @@ class CpuKVSpec(BaseModel):
     scan_blocks: int = Field(default=256, ge=1)
     reorder_kv: bool = True
     rank_native_pauses: bool = False
+    lend_native_reservations: bool = False
     pause_horizon_s: float = Field(default=5., gt=0)
+
+    @model_validator(mode='after')
+    def lending_requires_native_signals(self):
+        if self.lend_native_reservations and not self.rank_native_pauses:
+            raise ValueError('lend_native_reservations requires rank_native_pauses')
+        return self

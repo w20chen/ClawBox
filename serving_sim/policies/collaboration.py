@@ -116,8 +116,9 @@ class CollaborationPolicy:
                 if forecast is not None:
                     due, expires = forecast
                     applied = front.agg.set_cpu_return(
-                        self.sim.t, event['program_id'], max(0., due-self.sim.t),
-                        expires-self.sim.t, self.config['cpu_kv']['pause_horizon_s'])
+                        front._now(), event['program_id'], max(0., due-self.sim.t),
+                        expires-self.sim.t, self.config['cpu_kv']['pause_horizon_s'],
+                        self.config['cpu_kv']['lend_native_reservations'])
                     self.counts['native_cpu_forecasts'] += int(applied)
         self.counts["applied"] += 1
         return True

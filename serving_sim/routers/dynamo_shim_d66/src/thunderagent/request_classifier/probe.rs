@@ -29,8 +29,8 @@ pub(crate) struct Probe(Arc<Inner>);
 
 impl Probe {
     pub(crate) fn cpu_return(&self, session: String, remaining: std::time::Duration,
-                            valid_for: std::time::Duration, horizon: std::time::Duration) -> bool {
-        self.0.state.lock().cpu_return(session, remaining, valid_for, horizon, Instant::now())
+                            valid_for: std::time::Duration, horizon: std::time::Duration, lend: bool) -> bool {
+        self.0.state.lock().cpu_return(session, remaining, valid_for, horizon, lend, Instant::now())
     }
 
     pub(crate) fn release_program(&self, session_id: &str) -> bool {
