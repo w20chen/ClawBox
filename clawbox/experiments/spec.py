@@ -16,6 +16,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from pydantic_core import PydanticUndefined
 
 from clawbox.integrations.return_cache import ReturnCacheSpec
+from clawbox.integrations.cpu_kv import CpuKVSpec
+from clawbox.integrations.cpu_kv import CpuKVSpec
 
 from .spec_types import (
     AdmissionPolicy, AgentDriver, ArrivalSchedule, EvictionPolicy, InferenceBackend,
@@ -111,8 +113,9 @@ class ServingSimLaunchSpec(StrictFrozenModel):
     forecast_validity_seconds: float = Field(default=2., gt=0, allow_inf_nan=False, strict=True)
     cluster_count: int = Field(default=1, ge=1, strict=True)
     scheduling_policy: Literal['native', 'continuum', 'thunderagent'] = 'native'
-    collaboration_policy: Literal['off', 'retention-only', 'joint-kv'] = 'off'
+    collaboration_policy: Literal['off', 'retention-only', 'joint-kv', 'cpu-kv'] = 'off'
     return_cache: ReturnCacheSpec | None = None
+    cpu_kv: CpuKVSpec | None = None
     collaboration_forecast_horizon_seconds: float = Field(default=120., gt=0, allow_inf_nan=False, strict=True)
     collaboration_event_grace_seconds: float = Field(default=5., gt=0, allow_inf_nan=False, strict=True)
     collaboration_late_grace_seconds: float = Field(default=2., gt=0, allow_inf_nan=False, strict=True)
@@ -126,6 +129,13 @@ class ServingSimLaunchSpec(StrictFrozenModel):
     hf_hub_cache: str | None = None
     @model_validator(mode='after')
     def launch_contract(self):
+        if self.cpu_kv is not None and self.collaboration_policy != "cpu-kv":
+            raise ValueError("cpu_kv options require cpu-kv policy")
+        if self.collaboration_policy == "cpu-kv":
+            if self.scheduling_policy != "thunderagent":
+                raise ValueError("cpu-kv requires thunderagent")
+            if self.cpu_kv is None:
+                self.cpu_kv = CpuKVSpec()
         if self.return_cache is not None and self.collaboration_policy != 'joint-kv':
             raise ValueError('return_cache requires collaboration_policy=joint-kv')
         if self.collaboration_policy == 'retention-only' and self.scheduling_policy != 'thunderagent':
@@ -1107,7 +1117,7 @@ class ExperimentSpec(StrictFrozenModel):
             launch = ServingSimLaunchSpec.model_validate(
                 self.inference.configuration.get('serving_sim_launch', {})
             )
-            if launch.collaboration_policy != 'joint-kv':
+            if launch.collaboration_policy not in {'joint-kv', 'cpu-kv'}:
                 raise ValueError(
                     'clawtune_signals.gpu_scheduler_bridge requires an enabled collaboration_policy'
                 )
@@ -1192,7 +1202,7 @@ class ExperimentSpec(StrictFrozenModel):
             rollouts = self.workload.rollouts_per_case
             required = len(cases) * rollouts
             if self.execution.concurrency_levels != (required,):
-                raise ValueError(f'grouped assignment requires one concurrency level equal to cases × rollouts_per_case ({required})')
+                raise ValueError(f'grouped assignment requires one concurrency level equal to cases 脳 rollouts_per_case ({required})')
             offsets = self.execution.session_arrival_offsets_seconds
             if offsets is not None and any(len(set(offsets[i:i+rollouts])) != 1
                                            for i in range(0, required, rollouts)):

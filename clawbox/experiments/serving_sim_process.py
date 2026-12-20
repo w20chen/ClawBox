@@ -120,6 +120,8 @@ class ServingSimProcess:
             '--host', '127.0.0.1', '--port', str(layout['port']), '--k', '1',
             '--api-key-env', self.configuration.get('api_key_env', 'OPENCLAW_API_KEY'),
         ]
+        if self.spec.cpu_kv is not None:
+            command += ["--cpu-kv", self.spec.cpu_kv.model_dump_json()]
         if self.spec.return_cache is not None:
             command += ['--return-cache', self.spec.return_cache.model_dump_json()]
         if self.spec.tokenizer_dir:

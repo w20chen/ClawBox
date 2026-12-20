@@ -43,7 +43,7 @@ def _scheduler_signal_required(collaboration_policy: str, event: str) -> bool:
     """Every router needs actual session teardown, even without coordination."""
     if event in {'program.finished', 'program.cancelled'}:
         return True
-    return collaboration_policy == 'joint-kv' and event not in {'turn.started', 'tool.started'}
+    return collaboration_policy in {'joint-kv', 'cpu-kv'} and event not in {'turn.started', 'tool.started'}
 
 
 class SchedulerSignals:
@@ -62,7 +62,7 @@ class SchedulerSignals:
         self.session_id = session_id
         self.events = events
         self.collaboration = collaboration
-        self.coordinated = client is not None and collaboration == 'joint-kv'
+        self.coordinated = client is not None and collaboration in {'joint-kv', 'cpu-kv'}
         self.settings = settings
         self.live_bridge = live_bridge
         self.progress_event = progress_event

@@ -355,5 +355,7 @@ class SchedulerAdapter:
 
 
 from serving_sim.policies.continuum import Continuum, ContinuumRetention
+from serving_sim.policies.cpu_kv import CpuKV
+OVERLAYS["cpu-kv"] = CpuKV
 OVERLAYS["continuum"] = Continuum
 OVERLAYS["continuum-retention"] = ContinuumRetention

@@ -1633,3 +1633,22 @@ before running the 3 GiB Full1280 profile. A live sysctl adjustment requires
 host privileges and takes effect immediately without host apply, image rebuild
 or retraining. Preserve higher existing limits. Requalify under the selected
 setting and record it with a new run ID.
+
+
+### CPU-informed GPU KV replacement (research)
+
+`inference.configuration.serving_sim_launch.collaboration_policy: cpu-kv` requires
+`scheduling_policy: thunderagent`, the CPU scheduler bridge and existing live Tool signals.
+It changes native evictable KV replacement order without adding reference-count
+reservations, Continuum retention, or an extra DRAM partition. Optional `cpu_kv`:
+
+| Field | Default | Meaning |
+|---|---:|---|
+| `horizon_s` | 2 | Protect a prefix preferentially if all required tools are predicted to return within this many seconds. |
+| `ready_grace_s` | 1 | Seconds of preference after predicted/observed readiness. Fresh forecasts still obey their validity. |
+| `scan_blocks` | 256 | Maximum additional free blocks inspected per allocation. All free capacity remains reclaimable. |
+
+Unknown/expired forecasts follow native order. Parallel tools must all be accounted
+for; runtime readiness alone is not tool completion. Changes require a new run ID
+and qualification, but no host apply, predictor retraining or Tool Template rebuild.
+This mode is under evaluation; enabling it is not a claim of performance benefit.

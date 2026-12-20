@@ -2460,3 +2460,15 @@ above this limit (default 130 seconds). This is a deadline, not a delay or a ret
 If preparation fails, inspect `snapshot_preparation_failed` for the session,
 request and original exception chain. The run still fails; preparation errors
 are not treated as successful cache misses.
+
+
+### Evaluate CPU-informed GPU replacement
+
+Use the same baseline and workload preparation and `clawbox experiment qualify`,
+`preflight`, and `run` sequence above. Select ThunderAgent and `cpu-kv` in the
+launch configuration, enable `mechanisms.coordination.clawtune_signals.gpu_scheduler_bridge`,
+and use a fresh run ID. Keep the CPU policy and resource budgets identical to
+the native ThunderAgent control (`collaboration_policy: off`). Inspect
+`cpu_kv.counts.changed_allocations`, actual prefix hits, transferred KV and model
+latency; received signal counts alone do not establish benefit. See the option
+reference for `cpu_kv` timing and search bounds. This does not require new templates.

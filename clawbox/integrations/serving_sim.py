@@ -81,11 +81,12 @@ def main(argv=None):
     parser.add_argument('--topology', default='8A')
     parser.add_argument('--scheduling-policy', choices=['native', 'continuum', 'thunderagent'],
                         default='native', help='GPU scheduling arm (default: native)')
-    parser.add_argument('--collaboration-policy', choices=['off', 'retention-only', 'joint-kv'],
+    parser.add_argument('--collaboration-policy', choices=['off', 'retention-only', 'joint-kv', 'cpu-kv'],
                         default='off', help='CPU-to-GPU collaboration overlay (default: off)')
     parser.add_argument('--collaboration-forecast-horizon-seconds', type=float, default=120.)
     parser.add_argument('--collaboration-event-grace-seconds', type=float, default=5.)
     parser.add_argument('--collaboration-late-grace-seconds', type=float, default=2.)
+    parser.add_argument('--cpu-kv', help='JSON configuration for CPU-informed native KV replacement')
     parser.add_argument('--return-cache', help='JSON configuration for joint-kv DRAM protection and prefetch')
     speed = parser.add_mutually_exclusive_group()
     speed.add_argument('--decode-time-scale', type=float,
@@ -124,6 +125,12 @@ def main(argv=None):
                 raise ValueError('retention-only requires --scheduling-policy thunderagent')
             if args.scheduling_policy == 'native':
                 raise ValueError('joint-kv requires --scheduling-policy thunderagent or continuum')
+        cpu_kv = None
+        if args.cpu_kv is not None:
+            from .cpu_kv import CpuKVSpec
+            if args.collaboration_policy != "cpu-kv":
+                raise ValueError("--cpu-kv requires --collaboration-policy cpu-kv")
+            cpu_kv = CpuKVSpec.model_validate_json(args.cpu_kv).model_dump()
         return_cache = None
         if args.return_cache is not None:
             from .return_cache import ReturnCacheSpec
@@ -205,7 +212,7 @@ def main(argv=None):
                              decode_time_scale=args.decode_time_scale, tpot_ms=args.tpot_ms,
                              scheduling_policy=args.scheduling_policy,
                              collaboration_policy=args.collaboration_policy,
-                             return_cache=return_cache,
+                             return_cache=return_cache, cpu_kv=cpu_kv,
                              collaboration_forecast_horizon_s=args.collaboration_forecast_horizon_seconds,
                              collaboration_event_grace_s=args.collaboration_event_grace_seconds,
                              collaboration_late_grace_s=args.collaboration_late_grace_seconds,
