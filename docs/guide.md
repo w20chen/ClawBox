@@ -2473,6 +2473,14 @@ the native ThunderAgent control (`collaboration_policy: off`). Inspect
 latency; received signal counts alone do not establish benefit. See the option
 reference for `cpu_kv` timing and search bounds. This does not require new templates.
 
+To isolate CPU-informed ThunderAgent pause choices, set `cpu_kv.reorder_kv: false`
+and `cpu_kv.rank_native_pauses: true`. Rebuild the bundled Dynamo shim, then use
+the ordinary qualification and experiment commands. This changes only native
+Acting-program pause order and speculative resume eligibility; an actual GPU
+request remains eligible regardless of an earlier CPU forecast. Keep the original
+KV capacity for the primary comparison. This candidate also requires measured
+benefit before drawing a performance conclusion.
+
 For a GPU memory sensitivity study, save an explicit topology file and set
 `serving_sim_launch.topology` to its absolute host path. Start from the expanded
 standard topology and change card `hbm_bytes` (KV capacity in bytes) in both arms.

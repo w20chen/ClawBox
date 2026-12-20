@@ -1647,6 +1647,9 @@ reservations, Continuum retention, or an extra DRAM partition. Optional `cpu_kv`
 | `horizon_s` | 2 | Protect a prefix preferentially if all required tools are predicted to return within this many seconds. |
 | `ready_grace_s` | 1 | Seconds of preference after predicted/observed readiness. Fresh forecasts still obey their validity. |
 | `scan_blocks` | 256 | Maximum additional free blocks inspected per allocation. All free capacity remains reclaimable. |
+| `reorder_kv` | true | Enable the soft free-block replacement preference. Set false to test native classifier changes alone. |
+| `rank_native_pauses` | false | Use fresh CPU return forecasts to pause far-returning Acting programs before unknown and near-returning programs. Do not resume idle far-returning programs solely to reserve capacity. Actual GPU requests override forecasts; expired information restores native behavior. Requires rebuilding the bundled Dynamo shim with `bash serving_sim/routers/dynamo_shim_d66/build.sh`. |
+| `pause_horizon_s` | 5 | Seconds separating near and far return forecasts for native classifier decisions. |
 
 Unknown/expired forecasts follow native order. Parallel tools must all be accounted
 for; runtime readiness alone is not tool completion. Changes require a new run ID

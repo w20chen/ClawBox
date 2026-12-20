@@ -95,24 +95,30 @@ class CpuKVState:
         self.counts['accepted_' + kind] += 1
         return True
 
-    def imminent(self, entry, now):
-        horizon = self.config['horizon_s']
+    def forecast(self, entry, now):
         grace = self.config['ready_grace_s']
         if entry.handoff and entry.handoff[2] > now:
-            _, due, _ = entry.handoff
-            return now - grace <= due <= now + horizon
+            _, due, expires = entry.handoff
+            return (due, expires) if due >= now - grace else None
         if Counter(value[0] for value in entry.tools.values()) != entry.expected:
-            return False  # no early-ready inference from just one parallel tool.
+            return None  # no early-ready inference from just one parallel tool.
         deadlines = []
+        expiries = []
         for _, observed, due, expires in entry.tools.values():
             if due is None:
                 deadlines.append(observed)
             elif expires > now:
                 deadlines.append(due)
+                expiries.append(expires)
             else:
-                return False
+                return None
         due = max(deadlines)
-        return now - grace <= due <= now + horizon
+        expires = min(expiries) if expiries else due + grace
+        return (due, expires) if expires > now and due >= now - grace else None
+
+    def imminent(self, entry, now):
+        value = self.forecast(entry, now)
+        return value is not None and value[0] <= now + self.config['horizon_s']
 
     def protect(self, block, now, ready):
         if block.block_hash is None:
@@ -127,6 +133,8 @@ class CpuKVState:
         return False
 
     def before_allocate(self, n):
+        if not self.config['reorder_kv']:
+            return
         q = self.pool.free_block_queue
         if not n or not self.owners or n > q.num_free_blocks:
             return

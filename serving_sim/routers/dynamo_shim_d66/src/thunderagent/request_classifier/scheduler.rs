@@ -177,6 +177,8 @@ impl WorkerUsage {
 
 pub(crate) struct State {
     config: ThunderAgentConfig,
+    // Opt-in online CPU evidence: due, expiry, near-return horizon. No trace lookahead.
+    cpu_returns: HashMap<String, (Instant, Instant, Duration)>,
     pub(crate) programs: HashMap<String, Program>,
     paused_programs: HashSet<String>,
     marked_for_pause: usize,
@@ -193,6 +195,7 @@ impl State {
     pub(crate) fn new(config: ThunderAgentConfig) -> Self {
         Self {
             config,
+            cpu_returns: HashMap::new(),
             programs: HashMap::new(),
             paused_programs: HashSet::new(),
             marked_for_pause: 0,
@@ -402,6 +405,7 @@ impl State {
     }
 
     pub(super) fn remove_program(&mut self, session_id: &str) -> Option<Program> {
+        self.cpu_returns.remove(session_id);
         let program = self.programs.remove(session_id)?;
         self.marked_for_pause -= usize::from(program.marked_for_pause);
         let charge = self.program_charge(&program);
@@ -713,6 +717,7 @@ impl State {
             .paused_programs
             .iter()
             .filter(|session_id| self.programs.contains_key(*session_id))
+            .filter(|session_id| self.cpu_pause_class(session_id, now) != 0)
             .cloned()
             .collect();
         debug_assert!(
@@ -989,7 +994,7 @@ impl State {
                 continue;
             };
             let target = scale_tokens(capacity, self.config.pause_target);
-            acting.sort_by_key(|(tokens, _)| *tokens);
+            acting.sort_by_key(|(tokens, session)| (self.cpu_pause_class(session, now), *tokens));
             reasoning.sort_by_key(|(tokens, _)| *tokens);
 
             for (_, session_id) in acting {
@@ -1041,6 +1046,27 @@ impl State {
             program.assigned_worker = None;
         });
         true
+    }
+
+    pub(super) fn cpu_return(&mut self, session: String, remaining: Duration,
+                            valid_for: Duration, horizon: Duration, now: Instant) -> bool {
+        if !self.programs.get(&session).is_some_and(|p| p.status == ProgramStatus::Acting) {
+            return false;
+        }
+        self.cpu_returns.insert(session, (now + remaining, now + valid_for, horizon));
+        true
+    }
+
+    fn cpu_pause_class(&self, session: &str, now: Instant) -> u8 {
+        if !self.programs.get(session).is_some_and(|p| p.status == ProgramStatus::Acting) {
+            return 1; // An actual GPU request always takes precedence over a forecast.
+        }
+        match self.cpu_returns.get(session) {
+            Some((due, expires, horizon)) if *expires > now => {
+                if *due > now + *horizon { 0 } else { 2 }
+            }
+            _ => 1, // Without fresh evidence, preserve upstream ordering.
+        }
     }
 
     pub(crate) fn on_event(
@@ -1113,6 +1139,7 @@ impl State {
         if request.session_final && request.began_program {
             self.remove_program(&request.session_id);
         } else if completed && request.phase == RequestPhase::Released {
+            self.cpu_returns.remove(&request.session_id);
             let pause = self
                 .update_program(&request.session_id, |program| {
                     program.status = ProgramStatus::Acting;
@@ -1415,6 +1442,48 @@ mod tests {
             acting_since: Some(now),
             deferred_since: Some(now),
         }
+    }
+
+    #[test]
+    fn online_cpu_forecast_pauses_far_return_before_small_near_return() {
+        let now = Instant::now();
+        let worker = WorkerWithDpRank::new(0, 0);
+        let mut state = state(ThunderAgentConfig { buffer_per_program: 0, ..Default::default() });
+        for (id, tokens, status) in [("near", 200, ProgramStatus::Acting),
+                                    ("far", 300, ProgramStatus::Acting),
+                                    ("running", 500, ProgramStatus::Reasoning)] {
+            let mut program = Program::new(tokens);
+            program.status = status;
+            program.assigned_worker = Some(worker);
+            state.insert_program(id.into(), program);
+        }
+        let horizon = Duration::from_secs(5);
+        assert!(state.cpu_return("near".into(), Duration::from_secs(1),
+                                 Duration::from_secs(2), horizon, now));
+        assert!(state.cpu_return("far".into(), Duration::from_secs(30),
+                                 Duration::from_secs(2), horizon, now));
+        assert!(!state.cpu_return("running".into(), Duration::from_secs(30),
+                                  Duration::from_secs(2), horizon, now));
+        let capacity = capacities(&[(0, 1000)]);
+        let mut usage = state.worker_usage(now);
+        assert!(state.pause_until_safe(&capacity, &mut usage, now));
+        assert_eq!(state.paused_programs, HashSet::from(["far".into()]));
+        assert_eq!(state.cpu_pause_class("far", now + Duration::from_secs(3)), 1);
+        state.update_program("far", |p| p.status = ProgramStatus::Reasoning);
+        assert_eq!(state.cpu_pause_class("far", now), 1);
+    }
+
+    #[test]
+    fn far_cpu_forecast_does_not_reserve_capacity_by_resuming_idle_program() {
+        let now = Instant::now();
+        let mut state = state(ThunderAgentConfig { buffer_per_program: 0, ..Default::default() });
+        state.insert_program("far".into(), paused_program(100, now));
+        state.cpu_return("far".into(), Duration::from_secs(30), Duration::from_secs(20),
+                         Duration::from_secs(5), now);
+        let capacity = capacities(&[(0, 1000)]);
+        let mut usage = state.worker_usage(now);
+        assert!(!state.greedy_resume(&capacity, &mut usage, now));
+        assert!(state.greedy_resume(&capacity, &mut usage, now + Duration::from_secs(21)));
     }
 
     #[test]

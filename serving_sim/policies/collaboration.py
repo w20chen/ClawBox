@@ -109,6 +109,16 @@ class CollaborationPolicy:
         else:
             self.counts["overlay_targeted"] += 1
             self.counts["overlay_dispatches"] += int(engine.collaboration_signal(event, self.config))
+            if self.mode == 'cpu-kv' and self.config['cpu_kv']['rank_native_pauses']:
+                state = engine.v.sched._cpu_kv
+                entry = state.programs.get(event['program_id'])
+                forecast = state.forecast(entry, self.sim.t) if entry is not None else None
+                if forecast is not None:
+                    due, expires = forecast
+                    applied = front.agg.set_cpu_return(
+                        self.sim.t, event['program_id'], max(0., due-self.sim.t),
+                        expires-self.sim.t, self.config['cpu_kv']['pause_horizon_s'])
+                    self.counts['native_cpu_forecasts'] += int(applied)
         self.counts["applied"] += 1
         return True
 
