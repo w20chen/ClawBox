@@ -2466,9 +2466,18 @@ are not treated as successful cache misses.
 
 Use the same baseline and workload preparation and `clawbox experiment qualify`,
 `preflight`, and `run` sequence above. Select ThunderAgent and `cpu-kv` in the
-launch configuration, enable `mechanisms.coordination.clawtune_signals.gpu_scheduler_bridge`,
+launch configuration, enable `execution.clawtune_signals.gpu_scheduler_bridge`,
 and use a fresh run ID. Keep the CPU policy and resource budgets identical to
 the native ThunderAgent control (`collaboration_policy: off`). Inspect
 `cpu_kv.counts.changed_allocations`, actual prefix hits, transferred KV and model
 latency; received signal counts alone do not establish benefit. See the option
 reference for `cpu_kv` timing and search bounds. This does not require new templates.
+
+For a GPU memory sensitivity study, save an explicit topology file and set
+`serving_sim_launch.topology` to its absolute host path. Start from the expanded
+standard topology and change card `hbm_bytes` (KV capacity in bytes) in both arms.
+If a smaller KV budget cannot fit 512 Mamba states, lower `max_num_seqs` equally
+in both arms (MTP k=2 supports limits up to 512). Native vLLM still checks that the
+configured context length fits. Keep native step timing, record the topology file
+with the run inputs, then qualify and run under new IDs. Report these settings as
+a capacity sensitivity simulation, not a measurement of a different GPU model.

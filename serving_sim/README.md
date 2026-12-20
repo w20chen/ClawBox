@@ -199,6 +199,11 @@ bandwidth and latency), `router` (`arm`: agg, load, prefix or local; `local_pref
 one router share one block size and are either all A or both P and D. Link cost is latency + bytes / bandwidth with
 FIFO ingress and egress per card. The expanded spec is printed and stored in `config.json`.
 
+For MTP k=2, `max_num_seqs` can be reduced from the measured default 512 to an
+integer in 1..512 when studying a smaller KV budget. This changes scheduler
+admission only; the measured step model is retained. Capacity and limit overrides
+are labeled in validity metadata and do not constitute a measurement of new hardware.
+
 Best-effort rules, each recorded in `validity.json`:
 
 | Situation | Rule |

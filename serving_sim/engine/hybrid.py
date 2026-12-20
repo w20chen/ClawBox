@@ -96,8 +96,9 @@ def build_scheduler(ecfg: dict, role: str, async_scheduling: bool, engine_id: st
     if ecfg["tier_blocks"]:
         raise ValueError("hybrid CPU tier capacity is cpu_tier_bytes, not token-sized tier_blocks")
     mtp_k = ecfg.get("mtp_k")
-    if mtp_k is not None and (mtp_k not in MTP_DRAFTER_BYTES or ecfg["max_num_seqs"] != MTP_MAX_NUM_SEQS):
-        raise ValueError(f"MTP is measured for k in {sorted(MTP_DRAFTER_BYTES)} with max_num_seqs {MTP_MAX_NUM_SEQS}")
+    if mtp_k is not None and (mtp_k not in MTP_DRAFTER_BYTES
+            or not 0 < ecfg["max_num_seqs"] <= MTP_MAX_NUM_SEQS):
+        raise ValueError(f"MTP requires k in {sorted(MTP_DRAFTER_BYTES)} and max_num_seqs in 1..{MTP_MAX_NUM_SEQS}")
     parts = []
     if role in ("P", "D"):
         parts.append(dict(kv_connector="NixlConnector", kv_role="kv_both"))
