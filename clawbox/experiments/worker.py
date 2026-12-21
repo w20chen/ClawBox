@@ -33,7 +33,7 @@ from clawbox.cube import (
     OwnedSandboxJournal, Ownership,
 )
 from .arrivals import session_case_for, session_offer_offsets, session_worker_count
-from .scheduler_signals import SchedulerSignals
+from .scheduler_signals import SchedulerSignals, live_tool_bridge_enabled
 from .tool_completion import ToolReservations, bind_tool_completion
 from .measurements import (
     ArmActivityTracker, CgroupCpuSampler, EventWriter, _record_time_span,
@@ -747,6 +747,8 @@ class ExperimentWorker:
                 cyclic_gc_enabled=arm.execution.worker_cyclic_gc_enabled,
                 thread_switch_interval_seconds=arm.execution.worker_thread_switch_interval_seconds,
                 mpam_prediction=arm.execution.mpam_class_policy is not None,
+                conditional_exec_eta=arm.execution.clawtune_signals.exec_eta_policy(
+                    arm.inference.configuration.get('serving_sim_launch', {})).conditional,
                 metadata=AdmissionMetadata(str(arm.resources.prediction_artifact),
                     {repo: provider.evaluation_sandbox_identity for repo, provider in by_repo.items()},
                     require_memory=prediction_requires_memory(arm)))
@@ -2128,10 +2130,10 @@ class ExperimentWorker:
         admission_eta = (arm.resources.prediction_mode == 'host-live'
                          and arm.execution.clawtune_signals.admission_eta)
         scheduler_launch = arm.inference.configuration.get('serving_sim_launch', {})
-        gpu_scheduler_bridge = bool(
-            arm.execution.clawtune_signals.gpu_scheduler_bridge
-            and arm.inference.backend.value == 'serving_sim'
-            and scheduler_launch.get('collaboration_policy', 'off') == 'joint-kv'
+        gpu_scheduler_bridge = live_tool_bridge_enabled(
+            requested=arm.execution.clawtune_signals.gpu_scheduler_bridge,
+            backend=arm.inference.backend.value,
+            collaboration=scheduler_launch.get('collaboration_policy', 'off'),
         )
         runtime_allow_out: list[str] = []
         tool_allow_out: list[str] = []
@@ -2360,6 +2362,7 @@ class ExperimentWorker:
                 binding=simulator_binding, session_id=session_id, events=events,
                 collaboration=scheduler_launch.get('collaboration_policy', 'off'),
                 settings=arm.execution.clawtune_signals, live_bridge=gpu_scheduler_bridge,
+                exec_eta=arm.execution.clawtune_signals.exec_eta_policy(scheduler_launch),
                 progress_event=progress_event,
             )
             runtime_executor = CubeCommandExecutor(

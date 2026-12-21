@@ -559,7 +559,7 @@ For a CPU-to-GPU collaboration experiment, leave `endpoint: null` and set
 `gpu_scheduler_bridge: true`. This enables command-native Tool progress only for supported
 `curl`, `wget`, `pytest`, `ninja`/`cmake --build`, `rsync --info=progress2`, and
 restricted `ffmpeg` commands. The bridge requires host-live prediction,
-`serving_sim`, and `collaboration_policy: joint-kv` with ThunderAgent or Continuum. It is mutually exclusive
+`serving_sim`, and either `joint-kv` with ThunderAgent or Continuum or `cpu-kv` with ThunderAgent. It is mutually exclusive
 with an external signal receiver. `finishing_lead_seconds` controls the positive
 remaining-time crossing that emits `tool.finishing`; progress is forwarded when
 its due time changes by `progress_min_delta_seconds` or the minimum interval has
@@ -584,6 +584,22 @@ estimate and the last forwarded estimate for that execution. Both
 their remaining seconds with the matching `tool.finished` time. The raw
 deadline still controls forwarding frequency and the original validity
 window still applies.
+
+For `cpu-kv` runs with the GPU bridge, all scheduler information and
+historical duration predictions, two one-time updates are enabled by default
+for agent `exec` commands without a progress adapter. With native pause
+ranking, long forecasts can be revised at the predicted median using P90.
+With reservation lending, a public ToolKB fallback can be revised after
+10 seconds using the mean remaining duration of longer public samples.
+The conditions are disjoint. The tool must still be running in the same
+turn with no live progress and more than the pause horizon predicted to
+remain. Each update expires five seconds after its scheduled time.
+
+To reproduce the earlier behavior in a control run, set
+`conditional_exec_eta`, `p90_exec_eta` and `pytest_eta_smoothing` to `false`
+under `execution.clawtune_signals`. Validate, qualify and use a fresh run ID.
+No host apply, image rebuild or training is needed. Check the
+`conditional_exec_eta` and `p90_exec_eta` events for emitted revisions.
 
 The trusted supervisor is transparent to clause learning. Whole-call cgroup and
 PMU totals still include the supervisor, while exact clause mapping selects the
@@ -2029,6 +2045,16 @@ adds live Tool progress to `joint-kv`. To disable CPU feedback completely,
 select `"off"` and disable the bridge together. Run `clawbox experiment validate
 --baseline FILE --workload WORKLOAD` before qualification.
 
+For CPU-to-GPU comparisons, keep `gpu_scheduler_bridge: true`,
+`collaboration_policy: joint-kv`, the Tool overlay and Return Cache settings
+identical. Compare `gpu_scheduler_information: completion`, `duration`, and
+`all`. These expose completion/readiness, then initial duration/restore ETA,
+then live progress/finishing information respectively. All three still collect
+Tool progress. Inspect `gpu_scheduler_information_filtered` and the actual
+scheduler signal and KV deadline logs for the selected information level.
+Validate each baseline with the command above, qualify it, and run a new ID.
+Changing the information level requires no host apply, image rebuild or retraining.
+
 Scheduler collaboration delivery is ordered per program in the background.
 Tool start/completion callbacks enqueue the observation and do not wait for the
 GPU HTTP acknowledgement. The terminal program event is the delivery barrier;
@@ -2445,3 +2471,63 @@ above this limit (default 130 seconds). This is a deadline, not a delay or a ret
 If preparation fails, inspect `snapshot_preparation_failed` for the session,
 request and original exception chain. The run still fails; preparation errors
 are not treated as successful cache misses.
+
+
+### Use tool forecasts in ThunderAgent
+
+While a tool runs, the GPU can keep the conversation's attention keys and
+values (KV) for the next request. The `cpu-kv` policy uses tool forecasts to
+estimate when each conversation will need that cache again. It leaves the
+GPU's physical cache capacity unchanged.
+
+For the two one-time exec updates, use the following settings under
+`inference.configuration.serving_sim_launch`. Omit `return_cache`, which
+belongs to `joint-kv`. Keep `execution.clawtune_signals.gpu_scheduler_bridge`
+enabled and `gpu_scheduler_information` at its default of `all`.
+
+```yaml
+scheduling_policy: thunderagent
+collaboration_policy: cpu-kv
+cpu_kv:
+  reorder_kv: false
+  rank_native_pauses: true
+  lend_native_reservations: true
+  pause_horizon_s: 5
+```
+
+Use the same baseline and workload preparation and `clawbox experiment qualify`,
+`preflight`, and `run` sequence above. Select ThunderAgent and `cpu-kv` in the
+launch configuration, enable `execution.clawtune_signals.gpu_scheduler_bridge`,
+and use a fresh run ID. Keep the CPU policy and resource budgets identical to
+the native ThunderAgent control (`collaboration_policy: off`). Inspect
+`cpu_kv.counts.changed_allocations`, actual prefix hits, transferred KV and model
+latency; received signal counts alone do not establish benefit. See the option
+reference for `cpu_kv` timing and search bounds. This does not require new templates.
+The bridge must use the Tool VM's live progress path for `cpu-kv` as well as
+`joint-kv`. Verify numerical `tool.progress` events actually arrive in
+`scheduler-signals.jsonl` before interpreting a progress ablation. Initial
+`handoff.forecast` events alone do not establish progress coverage.
+
+To isolate CPU-informed ThunderAgent pause choices, set `cpu_kv.reorder_kv: false`
+and `cpu_kv.rank_native_pauses: true`. Rebuild the bundled Dynamo shim, then use
+the ordinary qualification and experiment commands. This changes only native
+Acting-program pause order and speculative resume eligibility; an actual GPU
+request remains eligible regardless of an earlier CPU forecast. Keep the original
+KV capacity for the primary comparison. This candidate also requires measured
+benefit before drawing a performance conclusion.
+
+The optional `cpu_kv.lend_native_reservations` lets an actual waiting GPU request
+reclaim the native classifier's retention allowance from a freshly predicted
+far-returning CPU program. It pauses only enough eligible programs to fit the
+waiting request within the native resume threshold. Without waiting GPU demand,
+it leaves their charges intact. It does not increase physical GPU capacity. Keep
+it explicit in the run configuration and compare at the same KV budget.
+
+For a GPU memory sensitivity study, save an explicit topology file and set
+`serving_sim_launch.topology` to its absolute host path. Start from the expanded
+standard topology and change card `hbm_bytes` (KV capacity in bytes) in both arms.
+If a smaller KV budget cannot fit 512 Mamba states, lower `max_num_seqs` equally
+in both arms (MTP k=2 supports limits up to 512). Native vLLM still checks that the
+configured context length fits. Keep native step timing, record the topology file
+with the run inputs, then qualify and run under new IDs. Report these settings as
+a capacity sensitivity simulation, not a measurement of a different GPU model.

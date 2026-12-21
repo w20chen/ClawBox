@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from pydantic_core import PydanticUndefined
 
 from clawbox.integrations.return_cache import ReturnCacheSpec
+from clawbox.integrations.cpu_kv import CpuKVSpec
 
 from .spec_types import (
     AdmissionPolicy, AgentDriver, ArrivalSchedule, EvictionPolicy, InferenceBackend,
@@ -111,8 +112,9 @@ class ServingSimLaunchSpec(StrictFrozenModel):
     forecast_validity_seconds: float = Field(default=2., gt=0, allow_inf_nan=False, strict=True)
     cluster_count: int = Field(default=1, ge=1, strict=True)
     scheduling_policy: Literal['native', 'continuum', 'thunderagent'] = 'native'
-    collaboration_policy: Literal['off', 'retention-only', 'joint-kv'] = 'off'
+    collaboration_policy: Literal['off', 'retention-only', 'joint-kv', 'cpu-kv'] = 'off'
     return_cache: ReturnCacheSpec | None = None
+    cpu_kv: CpuKVSpec | None = None
     collaboration_forecast_horizon_seconds: float = Field(default=120., gt=0, allow_inf_nan=False, strict=True)
     collaboration_event_grace_seconds: float = Field(default=5., gt=0, allow_inf_nan=False, strict=True)
     collaboration_late_grace_seconds: float = Field(default=2., gt=0, allow_inf_nan=False, strict=True)
@@ -126,6 +128,13 @@ class ServingSimLaunchSpec(StrictFrozenModel):
     hf_hub_cache: str | None = None
     @model_validator(mode='after')
     def launch_contract(self):
+        if self.cpu_kv is not None and self.collaboration_policy != "cpu-kv":
+            raise ValueError("cpu_kv options require cpu-kv policy")
+        if self.collaboration_policy == "cpu-kv":
+            if self.scheduling_policy != "thunderagent":
+                raise ValueError("cpu-kv requires thunderagent")
+            if self.cpu_kv is None:
+                object.__setattr__(self, "cpu_kv", CpuKVSpec())
         if self.return_cache is not None and self.collaboration_policy != 'joint-kv':
             raise ValueError('return_cache requires collaboration_policy=joint-kv')
         if self.collaboration_policy == 'retention-only' and self.scheduling_policy != 'thunderagent':
@@ -437,10 +446,24 @@ class ClawTuneSignalsSpec(StrictFrozenModel):
     gpu_scheduler_bridge: bool = False
     gpu_response_forecasts: bool = True
     runtime_session_signals: bool = False
+    gpu_scheduler_information: Literal['completion', 'duration', 'all'] = 'all'
     finishing_lead_seconds: float = Field(default=5., gt=0, allow_inf_nan=False)
     progress_min_interval_seconds: float = Field(default=1., gt=0, allow_inf_nan=False)
     progress_min_delta_seconds: float = Field(default=.5, gt=0, allow_inf_nan=False)
     pytest_eta_smoothing: bool = False
+    conditional_exec_eta: bool = True
+    p90_exec_eta: bool = True
+
+    def exec_eta_policy(self, launch):
+        from .exec_eta import ExecEtaPolicy
+
+        cpu = launch.get('cpu_kv')
+        if (not self.gpu_scheduler_bridge or self.gpu_scheduler_information != 'all'
+                or launch.get('collaboration_policy') != 'cpu-kv' or cpu is None):
+            return ExecEtaPolicy()
+        return ExecEtaPolicy(self.conditional_exec_eta and cpu.lend_native_reservations,
+                             self.p90_exec_eta and cpu.rank_native_pauses,
+                             cpu.pause_horizon_s)
 
     @model_validator(mode='before')
     @classmethod
@@ -461,6 +484,8 @@ class ClawTuneSignalsSpec(StrictFrozenModel):
 
     @model_validator(mode='after')
     def one_signal_destination(self):
+        if self.gpu_scheduler_information != 'all' and not self.gpu_scheduler_bridge:
+            raise ValueError('restricted GPU information requires gpu_scheduler_bridge')
         if self.gpu_scheduler_bridge and self.endpoint is not None:
             raise ValueError(
                 'clawtune_signals.gpu_scheduler_bridge and endpoint are mutually exclusive'
@@ -1106,7 +1131,7 @@ class ExperimentSpec(StrictFrozenModel):
             launch = ServingSimLaunchSpec.model_validate(
                 self.inference.configuration.get('serving_sim_launch', {})
             )
-            if launch.collaboration_policy != 'joint-kv':
+            if launch.collaboration_policy not in {'joint-kv', 'cpu-kv'}:
                 raise ValueError(
                     'clawtune_signals.gpu_scheduler_bridge requires an enabled collaboration_policy'
                 )

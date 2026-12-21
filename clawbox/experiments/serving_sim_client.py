@@ -147,6 +147,9 @@ class ServingSimClient(ModelHTTPTransport):
                 raise ValueError(
                     f'serving_sim cluster {cluster_id} collaboration policy differs from experiment'
                 )
+            cpu_kv = (info.get('collaboration_stats') or {}).get('config', {}).get('cpu_kv')
+            if cpu_kv != launch.model_dump()['cpu_kv']:
+                raise ValueError(f'serving_sim cluster {cluster_id} cpu_kv differs from experiment')
             effective = (info.get('collaboration_stats') or {}).get('config', {}).get('return_cache')
             if effective != launch.model_dump()['return_cache']:
                 raise ValueError(f'serving_sim cluster {cluster_id} return_cache differs from experiment')

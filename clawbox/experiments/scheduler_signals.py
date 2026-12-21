@@ -4,8 +4,16 @@ from __future__ import annotations
 import concurrent.futures
 import math
 import time
+import weakref
 from threading import Lock
 from typing import Any
+
+from .exec_eta import CHECK_SECONDS, ExecEtaPolicy, remaining_at_p50, revision
+
+
+def live_tool_bridge_enabled(*, requested: bool, backend: str, collaboration: str) -> bool:
+    """Select the authoritative Tool progress path for supported GPU policies."""
+    return requested and backend == 'serving_sim' and collaboration in {'joint-kv', 'cpu-kv'}
 
 
 def _clawtune_tool_progress_update(
@@ -43,7 +51,7 @@ def _scheduler_signal_required(collaboration_policy: str, event: str) -> bool:
     """Every router needs actual session teardown, even without coordination."""
     if event in {'program.finished', 'program.cancelled'}:
         return True
-    return collaboration_policy == 'joint-kv' and event not in {'turn.started', 'tool.started'}
+    return collaboration_policy in {'joint-kv', 'cpu-kv'} and event not in {'turn.started', 'tool.started'}
 
 
 class SchedulerSignals:
@@ -53,16 +61,17 @@ class SchedulerSignals:
         'client', 'binding', 'session_id', 'events', 'collaboration', 'settings',
         'coordinated', 'live_bridge', 'progress_event', 'lock', 'turn', 'sequence', 'tools',
         'forecasts', 'sent', 'progress_updates', 'handoff_update', 'terminal',
+        'exec_eta', 'exec_pending', '__weakref__',
     )
 
     def __init__(self, *, client, binding, session_id, events, collaboration,
-                 settings, live_bridge, progress_event):
+                 settings, live_bridge, progress_event, exec_eta=ExecEtaPolicy()):
         self.client = client
         self.binding = binding
         self.session_id = session_id
         self.events = events
         self.collaboration = collaboration
-        self.coordinated = client is not None and collaboration == 'joint-kv'
+        self.coordinated = client is not None and collaboration in {'joint-kv', 'cpu-kv'}
         self.settings = settings
         self.live_bridge = live_bridge
         self.progress_event = progress_event
@@ -71,6 +80,8 @@ class SchedulerSignals:
         self.sequence = 0
         self.tools: dict[str, tuple[int, int, str]] = {}
         self.forecasts: dict[str, float] = {}
+        self.exec_eta = exec_eta
+        self.exec_pending = {} if exec_eta.p90 or exec_eta.conditional else None
         self.sent: set[tuple[str, str]] = set()
         # Last forwarded observation, raw deadline for throttling, and optional pytest ETA.
         self.progress_updates: dict[str, tuple[float, float, float | None]] = {}
@@ -89,6 +100,17 @@ class SchedulerSignals:
         if self.client is None:
             return None
         if not _scheduler_signal_required(self.collaboration, event):
+            return None
+        information = self.settings.gpu_scheduler_information
+        forecasts = {'handoff.forecast', 'runtime.restore_eta'}
+        progress = {'tool.progress', 'tool.finishing'}
+        if ((information == 'completion' and event in forecasts | progress)
+                or (information == 'duration' and event in progress)):
+            self.events.write({
+                'event': 'gpu_scheduler_information_filtered',
+                'session_id': self.session_id, 'signal': event,
+                'information': information,
+            })
             return None
         # A late SSH completion can arrive after the simulator acknowledged
         # cancellation. Preserve local accounting without reopening the program.
@@ -150,11 +172,19 @@ class SchedulerSignals:
             return identity
 
     def forecast_tool(self, execution_id: str, identity: tuple[int, int, str],
-                      duration: float) -> None:
+                      duration: float, *, p90_ms: float | None = None,
+                      public_tail: float | None = None) -> None:
         # With live progress, anchor the historical estimate at actual start.
         # Admission can precede execution by seconds under load.
         if self.live_bridge:
             self.forecasts[execution_id] = duration
+            if self.exec_eta.conditional and duration <= CHECK_SECONDS and public_tail is not None:
+                if public_tail > self.exec_eta.horizon:
+                    self.exec_pending[execution_id] = (CHECK_SECONDS, public_tail, 'conditional_exec_eta')
+            elif self.exec_eta.p90 and p90_ms is not None:
+                tail = remaining_at_p50(duration, p90_ms, self.exec_eta.horizon)
+                if tail is not None:
+                    self.exec_pending[execution_id] = (duration, tail, 'p90_exec_eta')
         else:
             self._publish_forecast(identity, duration)
 
@@ -164,6 +194,25 @@ class SchedulerSignals:
             'handoff.forecast', turn_id=turn_id, tool_call_id=tool_call_id,
             tool_names=[tool_name], remaining_s=remaining, valid_for_s=max(1., remaining),
         )
+
+    @staticmethod
+    def _revise_exec(owner, execution_id, tail, deadline, event):
+        # Long timers must not keep a terminated session and its VM resources alive.
+        self = owner()
+        if self is None:
+            return
+        with self.lock:
+            turn, call, name = self.tools[execution_id]
+            if (self.terminal or turn != self.turn or execution_id in self.progress_updates
+                    or (execution_id, 'tool.finished') in self.sent):
+                return
+            update = revision(tail, max(0., self.client.loop.time() - deadline), self.exec_eta.horizon)
+            if update:
+                self._publish_locked('handoff.forecast', turn_id=turn, tool_call_id=call,
+                                     tool_names=[name], **update)
+                self.events.write(dict(event=event, session_id=self.session_id,
+                                       execution_id=execution_id, turn_id=turn, tool_call_id=call,
+                                       **update))
 
     def tool_event(
         self, execution_id: str, event: str, *, remaining_s: float | None = None,
@@ -304,4 +353,12 @@ class SchedulerSignals:
                 remaining = self.forecasts.get(execution_id)
                 if remaining is not None:
                     self._publish_forecast(self.tools[execution_id], remaining)
+                    pending = self.exec_pending.pop(execution_id, None) if self.exec_pending else None
+                    if pending is not None:
+                        delay, tail, event = pending
+                        # Use the existing client loop, separate from terminal delivery.
+                        loop = self.client.loop
+                        deadline = loop.time() + delay
+                        loop.call_soon_threadsafe(loop.call_at, deadline, self._revise_exec,
+                                                  weakref.ref(self), execution_id, tail, deadline, event)
         self.progress_event('complete' if phase == 'end' else 'start', execution_id)

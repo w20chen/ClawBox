@@ -8,7 +8,7 @@ from pathlib import Path
 from serving_sim.signals.scheduler_signals import TERMINAL
 
 
-MODES = ("off", "retention-only", "joint-kv")
+MODES = ("off", "retention-only", "joint-kv", "cpu-kv")
 
 
 def configure_collaboration(
@@ -19,6 +19,7 @@ def configure_collaboration(
     event_grace_s: float = 5.0,
     late_grace_s: float = 2.0,
     return_cache: dict | None = None,
+    cpu_kv: dict | None = None,
 ) -> None:
     if mode not in MODES:
         raise ValueError(f"collaboration_policy must be one of {MODES}")
@@ -52,7 +53,18 @@ def configure_collaboration(
     if return_cache is not None:
         cfg['collaboration']['return_cache'] = return_cache
     cfg["validity"]["collaboration_policy"] = mode
-    if mode != "off" and cfg["scheduling_policy"] == "thunderagent":
+    if cpu_kv is not None and mode != "cpu-kv":
+        raise ValueError("cpu_kv options require cpu-kv policy")
+    if mode == "cpu-kv":
+        if cfg["scheduling_policy"] != "thunderagent":
+            raise ValueError("cpu-kv requires thunderagent")
+        from clawbox.integrations.cpu_kv import CpuKVSpec
+        options = CpuKVSpec.model_validate(cpu_kv or {}).model_dump()
+        cfg["collaboration"]["cpu_kv"] = options
+        for card in cfg["layout"]:
+            card["overlays"] = [*card["overlays"], "cpu-kv"]
+            card["cpu_kv"] = options
+    if mode in {"retention-only", "joint-kv"} and cfg["scheduling_policy"] == "thunderagent":
         from serving_sim.policies.config import install_continuum_overlay
         profile = (Path(__file__).resolve().parents[1] / "params" / "continuum"
                    / "qwen36-r2-sim-prefill.json")
@@ -80,7 +92,7 @@ class CollaborationPolicy:
         if kind in TERMINAL:
             self.counts["terminal"] += 1
             return False
-        if self.mode != "joint-kv" or kind in {"turn.started", "tool.started"}:
+        if self.mode not in {"joint-kv", "cpu-kv"} or kind in {"turn.started", "tool.started"}:
             self.counts["ignored_by_mode"] += 1
             return False
 
@@ -97,6 +109,17 @@ class CollaborationPolicy:
         else:
             self.counts["overlay_targeted"] += 1
             self.counts["overlay_dispatches"] += int(engine.collaboration_signal(event, self.config))
+            if self.mode == 'cpu-kv' and self.config['cpu_kv']['rank_native_pauses']:
+                state = engine.v.sched._cpu_kv
+                entry = state.programs.get(event['program_id'])
+                forecast = state.forecast(entry, self.sim.t) if entry is not None else None
+                if forecast is not None:
+                    due, expires = forecast
+                    applied = front.agg.set_cpu_return(
+                        front._now(), event['program_id'], max(0., due-self.sim.t),
+                        expires-self.sim.t, self.config['cpu_kv']['pause_horizon_s'],
+                        self.config['cpu_kv']['lend_native_reservations'])
+                    self.counts['native_cpu_forecasts'] += int(applied)
         self.counts["applied"] += 1
         return True
 

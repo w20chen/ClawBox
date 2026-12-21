@@ -3,7 +3,7 @@ from pathlib import Path
 
 
 # Git tree of the bundled package (git rev-parse HEAD:serving_sim).
-SERVING_SIM_REVISION = 'e38039ea618727b65e180aaf2fc05aa357b6f420'
+SERVING_SIM_REVISION = '2d224c463c543e5daa854f49969d3ce4a0f0dc30'
 SERVING_SIM_UPSTREAM_REVISION = 'ab16142d9835052d5966f3c19679ce6d22789004'
 
 

@@ -296,7 +296,8 @@ def bind_tool_admission(
         cpu_placement_acquired = False
         if admission_eta or identity is not None:
             try:
-                duration = tool_duration_prediction(prediction, source='lattice')['predicted_duration_seconds']
+                estimate = tool_duration_prediction(prediction, source='lattice')
+                duration = estimate['predicted_duration_seconds']
             except ValueError:
                 duration = None
             if admission_eta:
@@ -304,7 +305,18 @@ def bind_tool_admission(
                     session_id, execution_id, duration=duration, memory=amount,
                 )
             if identity is not None and duration is not None:
-                signals.forecast_tool(execution_id, identity, duration)
+                p90_ms = public_tail = None
+                if (gpu_scheduler_bridge and signals.exec_pending is not None
+                        and managed_command and request.get('operation') == 'exec'
+                        and isinstance(command, str) and live_progress_adapter is None):
+                    # Use the same selected receipt as P50, without another KB query.
+                    model = estimate['duration_prediction_model']
+                    if signals.exec_eta.conditional:
+                        public_tail = prediction.get('exec_tail_seconds')
+                    if signals.exec_eta.p90 and model in ('tool', 'lattice'):
+                        p90_ms = prediction['models'][model]['targets']['duration_ms'].get('p90')
+                signals.forecast_tool(execution_id, identity, duration, p90_ms=p90_ms,
+                                      public_tail=public_tail)
         with reservation_lock:
             pending_admissions.add(execution_id)
         events.write({'event': 'tool_admission_queued',

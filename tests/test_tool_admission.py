@@ -13,7 +13,7 @@ from clawbox.experiments.tool_completion import ToolReservations
 
 
 @pytest.fixture
-def admission(monkeypatch):
+def admission(monkeypatch, request):
     arm = SimpleNamespace(
         policy=SimpleNamespace(admission=AdmissionPolicy.FIXED),
         execution=SimpleNamespace(tool_call_cpu_policy='c2', mpam_class_policy=None,
@@ -36,6 +36,8 @@ def admission(monkeypatch):
     executor.execute.return_value = SimpleNamespace(exit_code=0, stdout='s')
     reservations = ToolReservations()
     events = Mock()
+    bridge = getattr(request, 'param', False)
+    signals = Mock(coordinated=bridge, exec_pending={} if bridge else None)
     resolve = Mock(return_value=new)
     admit = tool_admission.bind_tool_admission(
         session_id='s', index=0, resources=resources, reservations=reservations,
@@ -46,14 +48,56 @@ def admission(monkeypatch):
         restore=lambda *args: setattr(vm, 'resident', True),
         wait_lock=Lock(), tool_prewarm_gate=Lock(), events=events, priority_domain=priority,
         access_tracker=None, prediction_provider=None, prediction_buffer=[],
-        progress_control=None, progress_event=Mock(), signals=SimpleNamespace(coordinated=False),
-        policy_control=None, admission_eta=False, gpu_scheduler_bridge=False,
+        progress_control=None, progress_event=Mock(), signals=signals,
+        policy_control=None, admission_eta=False, gpu_scheduler_bridge=bridge,
     )
     return SimpleNamespace(
+        admit=admit, signals=signals,
         run=lambda key: admit(dict(execution_id=key, command_sha256='digest', operation='exec')),
         vm=vm, resources=resources, reservations=reservations, executor=executor,
         priority=priority, sampler=sampler, resolve=resolve, events=events,
     )
+
+
+@pytest.mark.parametrize('admission', [True], indirect=True)
+@pytest.mark.parametrize('command, lattice, expected', [
+    ('python -m pytest -q', True, None),
+    ('python script.py', True, 32000.),
+    ('python script.py', False, 44000.),
+])
+def test_p90_uses_initial_model_and_skips_progress_adapters(
+        admission, monkeypatch, command, lattice, expected):
+    def model(p90):
+        return dict(targets=dict(duration_ms=dict(
+            status='available', p50=12000., p90=p90, unit='ms',
+            metric_definition='retained_workload_elapsed')))
+
+    prediction = dict(models={'lattice': model(32000.) if lattice else {}, 'tool': model(44000.)})
+    monkeypatch.setattr('clawbox.experiments.prediction.resolve_command_prediction',
+                        lambda *args: prediction)
+    result = admission.admit(dict(execution_id='e', command_sha256='digest', operation='exec',
+                                  command=command))
+    assert result['progress_adapter'] == ('PytestProgress' if 'pytest' in command else None)
+    call = admission.signals.forecast_tool.call_args
+    assert call.args[2] == 12.
+    assert call.kwargs['p90_ms'] == expected
+
+
+@pytest.mark.parametrize('admission', [True], indirect=True)
+@pytest.mark.parametrize('command, adapter', [('python -m pytest -q', 'PytestProgress'),
+                                              ('python script.py', None)])
+def test_real_adapter_takes_precedence_over_exec_tail(admission, monkeypatch, command, adapter):
+    admission.signals.coordinated = True
+    prediction = dict(exec_tail_seconds=30., models={'tool': {'targets': {'duration_ms': dict(
+        status='available', p50=96., unit='ms', metric_definition='retained_workload_elapsed')}}})
+    monkeypatch.setattr('clawbox.experiments.prediction.resolve_command_prediction',
+                        lambda *args: prediction)
+    result = admission.admit(dict(execution_id='e', command_sha256='digest', operation='exec',
+                                  command=command))
+    assert result['progress_adapter'] == adapter
+    call = admission.signals.forecast_tool.call_args
+    assert call.args[2] == .096
+    assert call.kwargs['public_tail'] == (None if adapter else 30.)
 
 
 def test_restore_rechecks_endpoint_once_even_if_sandbox_id_did_not_change(admission, monkeypatch):
