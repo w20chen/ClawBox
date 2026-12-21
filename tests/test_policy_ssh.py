@@ -661,6 +661,49 @@ def test_real_ssh_timeout_is_reported_as_124_and_sends_cancel(monkeypatch) -> No
     assert cancellations == [["ssh", "target", policy_ssh.CANCEL_PREFIX + "exec-timeout"]]
 
 
+@pytest.mark.parametrize("cancel_error", [
+    subprocess.TimeoutExpired("cancel-ssh", 10), OSError("transport unavailable"),
+])
+def test_cancel_transport_failure_still_kills_and_reaps_original_ssh(monkeypatch, cancel_error, tmp_path):
+    class Child:
+        killed = False
+        reaped = False
+
+        def wait(self, timeout=None):
+            if timeout is not None:
+                raise subprocess.TimeoutExpired("ssh", timeout)
+            assert self.killed
+            self.reaped = True
+            return -9
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            self.killed = True
+
+    child = Child()
+    cancellations = []
+
+    def cancel(argv, **kwargs):
+        cancellations.append(argv)
+        raise cancel_error
+
+    audit = tmp_path / "policy-ssh.jsonl"
+    monkeypatch.setenv("CLAWBOX_POLICY_AUDIT_FILE", str(audit))
+    monkeypatch.setattr(policy_ssh, "_wait_for_exit", lambda child, timeout: child.wait(timeout))
+    monkeypatch.setattr(policy_ssh.subprocess, "Popen", lambda *args, **kwargs: child)
+    monkeypatch.setattr(policy_ssh.subprocess, "run", cancel)
+    assert policy_ssh._wait_for_ssh(["ssh", "target", "command"], "exec-timeout", 300) == 124
+    assert child.killed and child.reaped
+    assert len(cancellations) == 3
+    assert all(argv[-1] == policy_ssh.CANCEL_PREFIX + "exec-timeout" for argv in cancellations)
+    records = [json.loads(line) for line in audit.read_text().splitlines()]
+    assert [(r["stage"], r["execution_id"], r["error_type"]) for r in records] == [
+        ("cancel_transport_failed", "exec-timeout", type(cancel_error).__name__)
+    ] * 3
+
+
 def test_policy_rejects_cross_tool_endpoint_before_spawning_ssh(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

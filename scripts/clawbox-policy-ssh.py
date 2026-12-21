@@ -400,9 +400,16 @@ def _wait_for_ssh(argv: list[str], execution_id: str,
             # the process group and saved its cgroup and clause artifacts.
             cancel_argv = [*argv[:-1], CANCEL_PREFIX + execution_id]
             for _ in range(3):
-                result = subprocess.run(cancel_argv, stdin=subprocess.DEVNULL,
-                                        stdout=subprocess.DEVNULL, timeout=10,
-                                        start_new_session=True)
+                try:
+                    result = subprocess.run(cancel_argv, stdin=subprocess.DEVNULL,
+                                            stdout=subprocess.DEVNULL, timeout=10,
+                                            start_new_session=True)
+                except (subprocess.TimeoutExpired, OSError) as exc:
+                    _audit("cancel_transport_failed", execution_id=execution_id,
+                           error_type=type(exc).__name__)
+                    if child.poll() is not None:
+                        break
+                    continue
                 if result.returncode == 0 or child.poll() is not None:
                     break
                 time.sleep(0.2)
