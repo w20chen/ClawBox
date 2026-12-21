@@ -1410,6 +1410,7 @@ def _tool_capabilities(spec: ExperimentSpec) -> dict:
     return {
         "tool_runtime_overlay_sha256": digest,
         "gpu_scheduler_bridge": spec.execution.clawtune_signals.gpu_scheduler_bridge,
+        **({"pytest_eta_smoothing": True} if spec.execution.clawtune_signals.pytest_eta_smoothing else {}),
         "host_live": spec.resources.prediction_mode == "host-live",
         "kb_observation_mode": spec.execution.kb_observation_mode,
     }

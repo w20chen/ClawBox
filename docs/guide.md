@@ -573,6 +573,18 @@ without one high-rate Session stream per Runtime VM. Set it to `true` only when
 the experiment explicitly studies Runtime Session forecasts; that change needs
 a new run ID but no image rebuild.
 
+The GPU bridge enables pytest ETA smoothing by default. For a control run
+with the same workload, set `execution.clawtune_signals.pytest_eta_smoothing`
+to `false` in a copy of the bridge baseline. Validate and
+qualify the changed baseline and use a new run ID. This host-side change needs
+no host apply, image rebuild or retraining. The bridge forwards the first
+pytest estimate unchanged, then takes the geometric mean of the current
+estimate and the last forwarded estimate for that execution. Both
+`tool.progress` and the one-time `tool.finishing` use the result. Compare
+their remaining seconds with the matching `tool.finished` time. The raw
+deadline still controls forwarding frequency and the original validity
+window still applies.
+
 The trusted supervisor is transparent to clause learning. Whole-call cgroup and
 PMU totals still include the supervisor, while exact clause mapping selects the
 single `/bin/sh -c <payload>` subtree and excludes only the observer process.
