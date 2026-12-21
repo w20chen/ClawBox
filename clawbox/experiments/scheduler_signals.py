@@ -4,8 +4,11 @@ from __future__ import annotations
 import concurrent.futures
 import math
 import time
+import weakref
 from threading import Lock
 from typing import Any
+
+from .exec_eta import CHECK_SECONDS, ExecEtaPolicy, remaining_at_p50, revision
 
 
 def live_tool_bridge_enabled(*, requested: bool, backend: str, collaboration: str) -> bool:
@@ -58,10 +61,11 @@ class SchedulerSignals:
         'client', 'binding', 'session_id', 'events', 'collaboration', 'settings',
         'coordinated', 'live_bridge', 'progress_event', 'lock', 'turn', 'sequence', 'tools',
         'forecasts', 'sent', 'progress_updates', 'handoff_update', 'terminal',
+        'exec_eta', 'exec_pending', '__weakref__',
     )
 
     def __init__(self, *, client, binding, session_id, events, collaboration,
-                 settings, live_bridge, progress_event):
+                 settings, live_bridge, progress_event, exec_eta=ExecEtaPolicy()):
         self.client = client
         self.binding = binding
         self.session_id = session_id
@@ -76,8 +80,11 @@ class SchedulerSignals:
         self.sequence = 0
         self.tools: dict[str, tuple[int, int, str]] = {}
         self.forecasts: dict[str, float] = {}
+        self.exec_eta = exec_eta
+        self.exec_pending = {} if exec_eta.p90 or exec_eta.conditional else None
         self.sent: set[tuple[str, str]] = set()
-        self.progress_updates: dict[str, tuple[float, float]] = {}
+        # Last forwarded observation, raw deadline for throttling, and optional pytest ETA.
+        self.progress_updates: dict[str, tuple[float, float, float | None]] = {}
         self.handoff_update: tuple[float, float] | None = None
         self.terminal = False
 
@@ -165,11 +172,19 @@ class SchedulerSignals:
             return identity
 
     def forecast_tool(self, execution_id: str, identity: tuple[int, int, str],
-                      duration: float) -> None:
+                      duration: float, *, p90_ms: float | None = None,
+                      public_tail: float | None = None) -> None:
         # With live progress, anchor the historical estimate at actual start.
         # Admission can precede execution by seconds under load.
         if self.live_bridge:
             self.forecasts[execution_id] = duration
+            if self.exec_eta.conditional and duration <= CHECK_SECONDS and public_tail is not None:
+                if public_tail > self.exec_eta.horizon:
+                    self.exec_pending[execution_id] = (CHECK_SECONDS, public_tail, 'conditional_exec_eta')
+            elif self.exec_eta.p90 and p90_ms is not None:
+                tail = remaining_at_p50(duration, p90_ms, self.exec_eta.horizon)
+                if tail is not None:
+                    self.exec_pending[execution_id] = (duration, tail, 'p90_exec_eta')
         else:
             self._publish_forecast(identity, duration)
 
@@ -180,6 +195,25 @@ class SchedulerSignals:
             tool_names=[tool_name], remaining_s=remaining, valid_for_s=max(1., remaining),
         )
 
+    @staticmethod
+    def _revise_exec(owner, execution_id, tail, deadline, event):
+        # Long timers must not keep a terminated session and its VM resources alive.
+        self = owner()
+        if self is None:
+            return
+        with self.lock:
+            turn, call, name = self.tools[execution_id]
+            if (self.terminal or turn != self.turn or execution_id in self.progress_updates
+                    or (execution_id, 'tool.finished') in self.sent):
+                return
+            update = revision(tail, max(0., self.client.loop.time() - deadline), self.exec_eta.horizon)
+            if update:
+                self._publish_locked('handoff.forecast', turn_id=turn, tool_call_id=call,
+                                     tool_names=[name], **update)
+                self.events.write(dict(event=event, session_id=self.session_id,
+                                       execution_id=execution_id, turn_id=turn, tool_call_id=call,
+                                       **update))
+
     def tool_event(
         self, execution_id: str, event: str, *, remaining_s: float | None = None,
         valid_for_s: float | None = None,
@@ -187,28 +221,34 @@ class SchedulerSignals:
         if not self.coordinated:
             return
         with self.lock:
-            marker = (execution_id, event)
-            repeatable = event == 'tool.progress'
-            if not repeatable and marker in self.sent:
-                return
-            identity = self.tools.get(execution_id)
-            if identity is None:
-                self.sequence += 1
-                identity = (max(1, self.turn), self.sequence, 'exec')
-                self.tools[execution_id] = identity
-            turn_id, tool_call_id, tool_name = identity
-            fields: dict[str, Any] = dict(
-                turn_id=turn_id, tool_call_id=tool_call_id,
-                tool_names=[tool_name],
-            )
-            if remaining_s is not None:
-                fields.update(remaining_s=max(0., float(remaining_s)),
-                              valid_for_s=max(.05, float(
-                                  remaining_s if valid_for_s is None else valid_for_s
-                              )))
-            self._publish_locked(event, **fields)
-            if not repeatable:
-                self.sent.add(marker)
+            self._tool_event_locked(execution_id, event, remaining_s, valid_for_s)
+
+    def _tool_event_locked(self, execution_id: str, event: str,
+                           remaining_s: float | None, valid_for_s: float | None) -> None:
+        marker = (execution_id, event)
+        repeatable = event == 'tool.progress'
+        if not repeatable and marker in self.sent:
+            return
+        if event == 'tool.finished':
+            self.progress_updates.pop(execution_id, None)
+        identity = self.tools.get(execution_id)
+        if identity is None:
+            self.sequence += 1
+            identity = (max(1, self.turn), self.sequence, 'exec')
+            self.tools[execution_id] = identity
+        turn_id, tool_call_id, tool_name = identity
+        fields: dict[str, Any] = dict(
+            turn_id=turn_id, tool_call_id=tool_call_id,
+            tool_names=[tool_name],
+        )
+        if remaining_s is not None:
+            fields.update(remaining_s=max(0., float(remaining_s)),
+                          valid_for_s=max(.05, float(
+                              remaining_s if valid_for_s is None else valid_for_s
+                          )))
+        self._publish_locked(event, **fields)
+        if not repeatable:
+            self.sent.add(marker)
 
     def clawtune_signal(self, message: dict[str, Any]) -> None:
         """Translate fresh ClawTune evidence into scheduler protocol 1."""
@@ -249,7 +289,11 @@ class SchedulerSignals:
             if update is None:
                 return
             if self.coordinated:
-                self._publish_progress(update, received_at)
+                smooth = (payload.get('remaining_kind') == 'estimated'
+                          and payload.get('remaining_source') in (
+                              'pytest.completed_percent', 'pytest.completed_tests')
+                          and self.settings.pytest_eta_smoothing)
+                self._publish_progress(update, received_at, smooth=smooth)
         self.events.write({
             'event': 'clawtune_scheduler_signal', 'session_id': self.session_id,
             'signal_type': kind, 'observed_at': observed_at,
@@ -257,25 +301,32 @@ class SchedulerSignals:
                if kind and kind.startswith('execution.') else {}),
         })
 
-    def _publish_progress(self, update: dict[str, Any], received_at: float) -> None:
+    def _publish_progress(self, update: dict[str, Any], received_at: float, *, smooth: bool) -> None:
         execution_id = update['execution_id']
         observed_at = update['observed_at']
         remaining = update['remaining_s']
-        # remaining has already been aged to receipt time.
+        # Throttle on raw deadlines so smoothing cannot trigger extra revisions.
         due = received_at + remaining
         with self.lock:
+            if self.terminal or (execution_id, 'tool.finished') in self.sent:
+                return
             previous = self.progress_updates.get(execution_id)
+            if previous and observed_at < previous[0]:
+                return
             publish = (previous is None
                        or abs(due - previous[1]) >= self.settings.progress_min_delta_seconds
                        or observed_at - previous[0] >= self.settings.progress_min_interval_seconds)
+            finishing = update['finishing']
+            if smooth and previous and previous[2] is not None:
+                # Smooth successive ETA samples, not absolute deadlines. Each sample
+                # has already been aged once from the launcher to this bridge.
+                remaining = math.sqrt(previous[2] * remaining)
+                finishing = remaining <= self.settings.finishing_lead_seconds
             if publish:
-                self.progress_updates[execution_id] = (observed_at, due)
-        if publish:
-            self.tool_event(execution_id, 'tool.progress', remaining_s=remaining,
-                            valid_for_s=update['valid_for_s'])
-        if update['finishing']:
-            self.tool_event(execution_id, 'tool.finishing', remaining_s=remaining,
-                            valid_for_s=update['valid_for_s'])
+                self.progress_updates[execution_id] = (observed_at, due, remaining if smooth else None)
+                self._tool_event_locked(execution_id, 'tool.progress', remaining, update['valid_for_s'])
+            if finishing:
+                self._tool_event_locked(execution_id, 'tool.finishing', remaining, update['valid_for_s'])
 
     def finish(self, cancelled: bool, *, completed: bool) -> None:
         with self.lock:
@@ -289,6 +340,7 @@ class SchedulerSignals:
                 wait=True, **fields,
             )
             self.terminal = True
+            self.progress_updates.clear()
 
     def tool_progress(self, request):
         phase = request.get('phase')
@@ -297,9 +349,16 @@ class SchedulerSignals:
             if phase == 'end':
                 self.tool_event(execution_id, 'tool.finished')
                 self.forecasts.pop(execution_id, None)
-                self.progress_updates.pop(execution_id, None)
             elif self.live_bridge:
                 remaining = self.forecasts.get(execution_id)
                 if remaining is not None:
                     self._publish_forecast(self.tools[execution_id], remaining)
+                    pending = self.exec_pending.pop(execution_id, None) if self.exec_pending else None
+                    if pending is not None:
+                        delay, tail, event = pending
+                        # Use the existing client loop, separate from terminal delivery.
+                        loop = self.client.loop
+                        deadline = loop.time() + delay
+                        loop.call_soon_threadsafe(loop.call_at, deadline, self._revise_exec,
+                                                  weakref.ref(self), execution_id, tail, deadline, event)
         self.progress_event('complete' if phase == 'end' else 'start', execution_id)

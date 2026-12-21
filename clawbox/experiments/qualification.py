@@ -1407,9 +1407,13 @@ def _tool_capabilities(spec: ExperimentSpec) -> dict:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         if digest != overlay.sha256:
             raise ValueError(f"Tool runtime overlay SHA256 mismatch: {path}")
+    eta = spec.execution.clawtune_signals.exec_eta_policy(
+        spec.inference.configuration.get('serving_sim_launch', {}))
     return {
+        **({"exec_eta": eta._asdict()} if eta.conditional or eta.p90 else {}),
         "tool_runtime_overlay_sha256": digest,
         "gpu_scheduler_bridge": spec.execution.clawtune_signals.gpu_scheduler_bridge,
+        **({"pytest_eta_smoothing": True} if spec.execution.clawtune_signals.pytest_eta_smoothing else {}),
         "host_live": spec.resources.prediction_mode == "host-live",
         "kb_observation_mode": spec.execution.kb_observation_mode,
     }

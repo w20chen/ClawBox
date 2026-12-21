@@ -453,6 +453,27 @@ class ClawTuneSignalsSpec(StrictFrozenModel):
     finishing_lead_seconds: float = Field(default=5., gt=0, allow_inf_nan=False)
     progress_min_interval_seconds: float = Field(default=1., gt=0, allow_inf_nan=False)
     progress_min_delta_seconds: float = Field(default=.5, gt=0, allow_inf_nan=False)
+    pytest_eta_smoothing: bool = False
+    conditional_exec_eta: bool = True
+    p90_exec_eta: bool = True
+
+    def exec_eta_policy(self, launch):
+        from .exec_eta import ExecEtaPolicy
+
+        cpu = launch.get('cpu_kv')
+        if (not self.gpu_scheduler_bridge or self.gpu_scheduler_information != 'all'
+                or launch.get('collaboration_policy') != 'cpu-kv' or cpu is None):
+            return ExecEtaPolicy()
+        return ExecEtaPolicy(self.conditional_exec_eta and cpu.lend_native_reservations,
+                             self.p90_exec_eta and cpu.rank_native_pauses,
+                             cpu.pause_horizon_s)
+
+    @model_validator(mode='before')
+    @classmethod
+    def default_pytest_smoothing(cls, values):
+        if isinstance(values, dict) and 'pytest_eta_smoothing' not in values:
+            return {**values, 'pytest_eta_smoothing': values.get('gpu_scheduler_bridge', False)}
+        return values
 
     @field_validator('endpoint')
     @classmethod
@@ -477,6 +498,8 @@ class ClawTuneSignalsSpec(StrictFrozenModel):
             raise ValueError(
                 'clawtune_signals.gpu_scheduler_bridge and endpoint are mutually exclusive'
             )
+        if self.pytest_eta_smoothing and not self.gpu_scheduler_bridge:
+            raise ValueError('pytest_eta_smoothing requires gpu_scheduler_bridge')
         if self.runtime_session_signals and not self.gpu_scheduler_bridge:
             raise ValueError(
                 'clawtune_signals.runtime_session_signals requires gpu_scheduler_bridge'

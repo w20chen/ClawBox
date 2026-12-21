@@ -108,10 +108,14 @@ def _transactional(operation):
 class HostKnowledgeManager:
     def __init__(self, seed_path, root, *, run_id, attempt_id, arm_id,
                  clawtune_revision, metadata, memory_measurement='cgroup_v2_environment_union_v1',
-                 prepared_seed=None, mpam_prediction=False):
+                 prepared_seed=None, mpam_prediction=False, conditional_exec_eta=False):
         self.mpam_prediction = mpam_prediction
         self.metrics = []
         self.seed = prepared_seed if prepared_seed is not None else SharedSeed(Path(seed_path))
+        self.exec_tail = None
+        if conditional_exec_eta:
+            from .exec_eta import public_exec_tail
+            self.exec_tail = public_exec_tail(self.seed.tool)
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.metadata = metadata
@@ -275,6 +279,11 @@ class HostKnowledgeManager:
                 view_revision=revision, prediction_receipt=receipt, prediction=prediction,
                 admission_prediction={k: v for k, v in selected.items() if k != 'models'})
             validate_message(response, 'prediction')
+            if self.exec_tail is not None and query.tool_name == 'exec':
+                from .exec_eta import eligible
+                if eligible(models):
+                    # Host-only receipt data. Never send samples to the guest.
+                    selected = {**selected, 'exec_tail_seconds': self.exec_tail}
             if self.mpam_prediction:
                 # Bind native ToolKB estimates to the same private claim as duration.
                 # The guest-facing admission and the native call_load schema are unchanged.

@@ -559,7 +559,7 @@ For a CPU-to-GPU collaboration experiment, leave `endpoint: null` and set
 `gpu_scheduler_bridge: true`. This enables command-native Tool progress only for supported
 `curl`, `wget`, `pytest`, `ninja`/`cmake --build`, `rsync --info=progress2`, and
 restricted `ffmpeg` commands. The bridge requires host-live prediction,
-`serving_sim`, and `collaboration_policy: joint-kv` with ThunderAgent or Continuum. It is mutually exclusive
+`serving_sim`, and either `joint-kv` with ThunderAgent or Continuum or `cpu-kv` with ThunderAgent. It is mutually exclusive
 with an external signal receiver. `finishing_lead_seconds` controls the positive
 remaining-time crossing that emits `tool.finishing`; progress is forwarded when
 its due time changes by `progress_min_delta_seconds` or the minimum interval has
@@ -572,6 +572,34 @@ prediction plus exact start/end and supported Tool progress remain enabled,
 without one high-rate Session stream per Runtime VM. Set it to `true` only when
 the experiment explicitly studies Runtime Session forecasts; that change needs
 a new run ID but no image rebuild.
+
+The GPU bridge enables pytest ETA smoothing by default. For a control run
+with the same workload, set `execution.clawtune_signals.pytest_eta_smoothing`
+to `false` in a copy of the bridge baseline. Validate and
+qualify the changed baseline and use a new run ID. This host-side change needs
+no host apply, image rebuild or retraining. The bridge forwards the first
+pytest estimate unchanged, then takes the geometric mean of the current
+estimate and the last forwarded estimate for that execution. Both
+`tool.progress` and the one-time `tool.finishing` use the result. Compare
+their remaining seconds with the matching `tool.finished` time. The raw
+deadline still controls forwarding frequency and the original validity
+window still applies.
+
+For `cpu-kv` runs with the GPU bridge, all scheduler information and
+historical duration predictions, two one-time updates are enabled by default
+for agent `exec` commands without a progress adapter. With native pause
+ranking, long forecasts can be revised at the predicted median using P90.
+With reservation lending, a public ToolKB fallback can be revised after
+10 seconds using the mean remaining duration of longer public samples.
+The conditions are disjoint. The tool must still be running in the same
+turn with no live progress and more than the pause horizon predicted to
+remain. Each update expires five seconds after its scheduled time.
+
+To reproduce the earlier behavior in a control run, set
+`conditional_exec_eta`, `p90_exec_eta` and `pytest_eta_smoothing` to `false`
+under `execution.clawtune_signals`. Validate, qualify and use a fresh run ID.
+No host apply, image rebuild or training is needed. Check the
+`conditional_exec_eta` and `p90_exec_eta` events for emitted revisions.
 
 The trusted supervisor is transparent to clause learning. Whole-call cgroup and
 PMU totals still include the supervisor, while exact clause mapping selects the

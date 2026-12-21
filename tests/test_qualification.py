@@ -522,6 +522,8 @@ def test_receipt_binds_guest_capabilities_and_actual_archive(tmp_path: Path) -> 
     signals = spec.execution.clawtune_signals
     for other in (spec, changed(tool_runtime_overlay=overlay, kb_observation_mode="async"),
                   changed(tool_runtime_overlay=overlay, clawtune_signals=signals.model_copy(
+                      update={"pytest_eta_smoothing": not signals.pytest_eta_smoothing})),
+                  changed(tool_runtime_overlay=overlay, clawtune_signals=signals.model_copy(
                       update={"gpu_scheduler_bridge": not signals.gpu_scheduler_bridge}))):
         with pytest.raises(ValueError, match="tool_capabilities"):
             validate_receipt(other, path)

@@ -108,6 +108,103 @@ def test_worker_live_tool_bridge_selection(policy):
     assert not live_tool_bridge_enabled(requested=True, backend='serving_sim', collaboration='off')
 
 
+def test_pytest_smoothing_requires_live_bridge():
+    from clawbox.experiments.spec import ClawTuneSignalsSpec
+
+    assert not ClawTuneSignalsSpec().pytest_eta_smoothing
+    default = ClawTuneSignalsSpec(gpu_scheduler_bridge=True)
+    assert default.pytest_eta_smoothing
+    assert ClawTuneSignalsSpec.model_validate(default.model_dump()) == default
+    assert not ClawTuneSignalsSpec(gpu_scheduler_bridge=True, pytest_eta_smoothing=False).pytest_eta_smoothing
+    with pytest.raises(ValueError, match='pytest_eta_smoothing requires gpu_scheduler_bridge'):
+        ClawTuneSignalsSpec(pytest_eta_smoothing=True)
+
+
+@pytest.fixture
+def progress_bridge(monkeypatch):
+    from clawbox.experiments.scheduler_signals import SchedulerSignals
+    from clawbox.experiments.spec import ClawTuneSignalsSpec
+
+    def create(enabled=None):
+        sent = []
+
+        def send(**fields):
+            sent.append(fields)
+            return {'accepted': True, 'revision': len(sent)}
+
+        def submit(**fields):
+            future = Future()
+            future.set_result(send(**fields))
+            return future
+
+        signals = SchedulerSignals(
+            client=SimpleNamespace(scheduler_signal=send, submit_scheduler_signal=submit),
+            binding={'trace_id': 'trace'}, session_id='s', collaboration='joint-kv',
+            settings=ClawTuneSignalsSpec(gpu_scheduler_bridge=True, **(
+                {} if enabled is None else {'pytest_eta_smoothing': enabled})),
+            live_bridge=True, events=SimpleNamespace(write=lambda row: None),
+            progress_event=lambda *args: None,
+        )
+
+        def update(t, seconds, execution='a', source='pytest.completed_percent', kind='estimated'):
+            monkeypatch.setattr('time.time', lambda: t + .125)
+            signals.clawtune_signal(dict(
+                type='execution.progress', observed_at=t, expires_at=t + 1.,
+                identity=dict(execution_id=execution),
+                payload=dict(remaining_duration_ms=seconds * 1000,
+                             remaining_source=source, remaining_kind=kind),
+            ))
+
+        return signals, sent, update
+    return create
+
+
+@pytest.mark.parametrize('source', ['pytest.completed_percent', 'pytest.completed_tests'])
+def test_pytest_smoothing_is_per_execution_and_drives_finishing(progress_bridge, source):
+    signals, sent, update = progress_bridge()
+    update(10, 100.125, source=source)
+    update(12, 1.125, source=source)
+    update(13, 25.125, execution='b', source=source)
+    assert [row['remaining_s'] for row in sent] == [100., 10., 25.]
+    assert all(row['event'] == 'tool.progress' for row in sent)
+    update(14, 2.625, source=source)
+    assert [row['event'] for row in sent[-2:]] == ['tool.progress', 'tool.finishing']
+    assert all(row['remaining_s'] == 5. for row in sent[-2:])
+    assert all(row['valid_for_s'] == .875 for row in sent)
+    update(16, 1.125, source=source)
+    assert sum(row['event'] == 'tool.finishing' for row in sent) == 1
+    signals.tool_event('a', 'tool.finished')
+    update(17, 10., source=source)
+    assert sent[-1]['event'] == 'tool.finished'
+    assert set(signals.progress_updates) == {'b'}
+    signals.finish(True, completed=False)
+    update(18, 10., execution='b', source=source)
+    assert not signals.progress_updates and sent[-1]['event'] == 'program.cancelled'
+
+
+def test_pytest_smoothing_preserves_raw_throttle_and_skips_suppressed_samples(progress_bridge):
+    for enabled in (False, True):
+        _, sent, update = progress_bridge(enabled)
+        update(10, 100.125)
+        update(12, 9.125)
+        update(12.25, 8.875)  # Same raw deadline, far from smoothed deadline.
+        update(11, 900.)  # Late callback.
+        update(13, 30.125)
+        assert [row['remaining_s'] for row in sent] == [100., 30. if enabled else 9., 30.]
+
+
+@pytest.mark.parametrize('source,kind', [
+    ('pytest.completed_percent', 'exact'), ('curl.time_left', 'estimated'),
+    ('pytest.unknown', 'estimated'),
+])
+def test_pytest_smoothing_excludes_exact_and_other_sources(progress_bridge, source, kind):
+    _, sent, update = progress_bridge()
+    update(10, 100.125)
+    update(11, 1.125, source=source, kind=kind)
+    assert [row['event'] for row in sent] == ['tool.progress', 'tool.progress', 'tool.finishing']
+    assert [row['remaining_s'] for row in sent] == [100., 1., 1.]
+
+
 @pytest.mark.parametrize('cancelled', [True, False])
 def test_late_ssh_completion_after_terminal_stays_local(cancelled):
     from clawbox.experiments.scheduler_signals import SchedulerSignals

@@ -749,6 +749,8 @@ class ExperimentWorker:
                 cyclic_gc_enabled=arm.execution.worker_cyclic_gc_enabled,
                 thread_switch_interval_seconds=arm.execution.worker_thread_switch_interval_seconds,
                 mpam_prediction=arm.execution.mpam_class_policy is not None,
+                conditional_exec_eta=arm.execution.clawtune_signals.exec_eta_policy(
+                    arm.inference.configuration.get('serving_sim_launch', {})).conditional,
                 metadata=AdmissionMetadata(str(arm.resources.prediction_artifact),
                     {repo: provider.evaluation_sandbox_identity for repo, provider in by_repo.items()},
                     require_memory=prediction_requires_memory(arm)))
@@ -2364,6 +2366,7 @@ class ExperimentWorker:
                 binding=simulator_binding, session_id=session_id, events=events,
                 collaboration=scheduler_launch.get('collaboration_policy', 'off'),
                 settings=arm.execution.clawtune_signals, live_bridge=gpu_scheduler_bridge,
+                exec_eta=arm.execution.clawtune_signals.exec_eta_policy(scheduler_launch),
                 progress_event=progress_event,
             )
             runtime_executor = CubeCommandExecutor(
