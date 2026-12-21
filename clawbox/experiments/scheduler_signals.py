@@ -8,7 +8,7 @@ import weakref
 from threading import Lock
 from typing import Any
 
-from .exec_eta import CHECK_SECONDS, ExecEtaPolicy, remaining_at_p50, revision
+from .exec_eta import CHECK_SECONDS, SILENT_REMAINING, ExecEtaPolicy, remaining_at_p50, revision
 
 
 def live_tool_bridge_enabled(*, requested: bool, backend: str, collaboration: str) -> bool:
@@ -34,10 +34,11 @@ def _clawtune_tool_progress_update(
     source_age = max(0., received_at - float(observed_at))
     remaining = max(.001, float(remaining_ms) / 1000. - source_age)
     expires_at = message.get('expires_at')
-    valid_for = (max(.05, float(expires_at) - received_at)
-                 if isinstance(expires_at, (int, float))
-                 and not isinstance(expires_at, bool) and math.isfinite(float(expires_at))
-                 else 2.)
+    if expires_at is not None and (not isinstance(expires_at, (int, float))
+                                   or isinstance(expires_at, bool) or not math.isfinite(expires_at)
+                                   or expires_at <= received_at):
+        return None
+    valid_for = max(.05, expires_at - received_at) if expires_at is not None else 2.
     return {
         'execution_id': execution_id,
         'observed_at': float(observed_at),
@@ -81,10 +82,10 @@ class SchedulerSignals:
         self.tools: dict[str, tuple[int, int, str]] = {}
         self.forecasts: dict[str, float] = {}
         self.exec_eta = exec_eta
-        self.exec_pending = {} if exec_eta.p90 or exec_eta.conditional else None
+        self.exec_pending = {} if exec_eta.enabled else None
         self.sent: set[tuple[str, str]] = set()
-        # Last forwarded observation, raw deadline for throttling, and optional pytest ETA.
-        self.progress_updates: dict[str, tuple[float, float, float | None]] = {}
+        # Last observation, raw deadline, smoothed pytest ETA and first forwarding time.
+        self.progress_updates: dict[str, tuple[float, float, float | None, float]] = {}
         self.handoff_update: tuple[float, float] | None = None
         self.terminal = False
 
@@ -140,7 +141,7 @@ class SchedulerSignals:
                 **({'reason': delivery.get('reason')} if not accepted else {}),
                 **{name: value for name, value in fields.items()
                    if name in {'turn_id', 'tool_call_id', 'tool_names',
-                               'remaining_s', 'valid_for_s', 'completed'}},
+                               'remaining_s', 'valid_for_s', 'max_delivery_s', 'completed'}},
             })
         if wait:
             record(result)
@@ -173,12 +174,16 @@ class SchedulerSignals:
 
     def forecast_tool(self, execution_id: str, identity: tuple[int, int, str],
                       duration: float, *, p90_ms: float | None = None,
-                      public_tail: float | None = None) -> None:
+                      public_tail: float | None = None, has_adapter: bool = False) -> None:
         # With live progress, anchor the historical estimate at actual start.
         # Admission can precede execution by seconds under load.
         if self.live_bridge:
             self.forecasts[execution_id] = duration
-            if self.exec_eta.conditional and duration <= CHECK_SECONDS and public_tail is not None:
+            if has_adapter:
+                if self.exec_eta.silent and SILENT_REMAINING > self.exec_eta.horizon:
+                    self.exec_pending[execution_id] = (
+                        max(CHECK_SECONDS, duration), SILENT_REMAINING, 'silent_exec_eta')
+            elif self.exec_eta.conditional and duration <= CHECK_SECONDS and public_tail is not None:
                 if public_tail > self.exec_eta.horizon:
                     self.exec_pending[execution_id] = (CHECK_SECONDS, public_tail, 'conditional_exec_eta')
             elif self.exec_eta.p90 and p90_ms is not None:
@@ -206,7 +211,8 @@ class SchedulerSignals:
             if (self.terminal or turn != self.turn or execution_id in self.progress_updates
                     or (execution_id, 'tool.finished') in self.sent):
                 return
-            update = revision(tail, max(0., self.client.loop.time() - deadline), self.exec_eta.horizon)
+            update = revision(tail, max(0., self.client.loop.time() - deadline), self.exec_eta.horizon,
+                              extend=self.settings.extend_exec_eta and event != 'silent_exec_eta')
             if update:
                 self._publish_locked('handoff.forecast', turn_id=turn, tool_call_id=call,
                                      tool_names=[name], **update)
@@ -224,13 +230,16 @@ class SchedulerSignals:
             self._tool_event_locked(execution_id, event, remaining_s, valid_for_s)
 
     def _tool_event_locked(self, execution_id: str, event: str,
-                           remaining_s: float | None, valid_for_s: float | None) -> None:
+                           remaining_s: float | None, valid_for_s: float | None,
+                           *, max_delivery_s: float | None = None) -> None:
         marker = (execution_id, event)
         repeatable = event == 'tool.progress'
         if not repeatable and marker in self.sent:
             return
         if event == 'tool.finished':
             self.progress_updates.pop(execution_id, None)
+            if self.exec_pending:
+                self.exec_pending.pop(execution_id, None)
         identity = self.tools.get(execution_id)
         if identity is None:
             self.sequence += 1
@@ -246,6 +255,8 @@ class SchedulerSignals:
                           valid_for_s=max(.05, float(
                               remaining_s if valid_for_s is None else valid_for_s
                           )))
+        if max_delivery_s is not None:
+            fields['max_delivery_s'] = max_delivery_s
         self._publish_locked(event, **fields)
         if not repeatable:
             self.sent.add(marker)
@@ -293,7 +304,7 @@ class SchedulerSignals:
                           and payload.get('remaining_source') in (
                               'pytest.completed_percent', 'pytest.completed_tests')
                           and self.settings.pytest_eta_smoothing)
-                self._publish_progress(update, received_at, smooth=smooth)
+                self._publish_progress(update, received_at, smooth=smooth, expires_at=expires_at)
         self.events.write({
             'event': 'clawtune_scheduler_signal', 'session_id': self.session_id,
             'signal_type': kind, 'observed_at': observed_at,
@@ -301,7 +312,8 @@ class SchedulerSignals:
                if kind and kind.startswith('execution.') else {}),
         })
 
-    def _publish_progress(self, update: dict[str, Any], received_at: float, *, smooth: bool) -> None:
+    def _publish_progress(self, update: dict[str, Any], received_at: float, *, smooth: bool,
+                          expires_at: float | None) -> None:
         execution_id = update['execution_id']
         observed_at = update['observed_at']
         remaining = update['remaining_s']
@@ -323,8 +335,22 @@ class SchedulerSignals:
                 remaining = math.sqrt(previous[2] * remaining)
                 finishing = remaining <= self.settings.finishing_lead_seconds
             if publish:
-                self.progress_updates[execution_id] = (observed_at, due, remaining if smooth else None)
-                self._tool_event_locked(execution_id, 'tool.progress', remaining, update['valid_for_s'])
+                first = previous[3] if previous else received_at
+                self.progress_updates[execution_id] = (observed_at, due, remaining if smooth else None, first)
+                validity = update['valid_for_s']
+                delivery = None
+                if (smooth and self.settings.extend_pytest_eta and not finishing
+                        and expires_at is not None
+                        and min(remaining, update['remaining_s']) >= max(
+                            15., 10. + self.exec_eta.horizon, received_at - first)):
+                    # Only a fresh sample can support a longer downstream estimate.
+                    # Keep the original delivery deadline and charge launcher latency.
+                    fresh = expires_at - received_at
+                    extended = min(fresh + 8., 10. - max(0., received_at - observed_at))
+                    if extended > validity:
+                        delivery, validity = fresh, extended
+                self._tool_event_locked(execution_id, 'tool.progress', remaining, validity,
+                                        max_delivery_s=delivery)
             if finishing:
                 self._tool_event_locked(execution_id, 'tool.finishing', remaining, update['valid_for_s'])
 

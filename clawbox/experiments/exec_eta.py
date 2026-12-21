@@ -7,10 +7,16 @@ class ExecEtaPolicy(NamedTuple):
     conditional: bool = False
     p90: bool = False
     horizon: float = 5.
+    silent: bool = False
+
+    @property
+    def enabled(self):
+        return self.conditional or self.p90 or self.silent
 
 
 CHECK_SECONDS = 10.0
 VALID_SECONDS = 5.0
+SILENT_REMAINING = 10.0
 
 
 def public_exec_tail(tool_kb):
@@ -44,8 +50,11 @@ def remaining_at_p50(p50: float, p90_ms: float | None, horizon: float) -> float 
     return remaining if remaining > horizon else None
 
 
-def revision(remaining: float, delay: float, horizon: float) -> dict | None:
-    # Delayed callbacks cannot extend the original five-second window.
+def revision(remaining: float, delay: float, horizon: float, *, extend: bool = False) -> dict | None:
+    # Preserve the callback deadline. A longer lease never moves the predicted return.
     if delay >= VALID_SECONDS or remaining - delay <= horizon:
         return None
-    return dict(remaining_s=remaining - delay, valid_for_s=VALID_SECONDS - delay)
+    validity = VALID_SECONDS
+    if extend:
+        validity = max(validity, min(10., remaining - horizon))
+    return dict(remaining_s=remaining - delay, valid_for_s=validity - delay)

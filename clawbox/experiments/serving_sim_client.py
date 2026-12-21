@@ -468,6 +468,7 @@ class ServingSimClient(ModelHTTPTransport):
         turn_id: int | None = None, tool_call_id: int | None = None,
         tool_names: list[str] | None = None, remaining_s: float | None = None,
         valid_for_s: float | None = None, completed: bool | None = None,
+        max_delivery_s: float | None = None,
         timeout_s: float = 10.,
         fatal: bool = True,
     ) -> concurrent.futures.Future:
@@ -497,11 +498,12 @@ class ServingSimClient(ModelHTTPTransport):
                 current = self.clock_virtual_lower_bounds_s[cluster_id] + max(
                     0., time.monotonic()-self.clock_monotonic_anchors_s[cluster_id],
                 ) * float(clock['k'])
-                if (remaining_s is not None and valid_for_s is not None
-                        and current >= observed_at + valid_for_s):
+                delivery = valid_for_s if max_delivery_s is None else max_delivery_s
+                if (remaining_s is not None and delivery is not None
+                        and current >= observed_at + delivery):
                     return dict(accepted=False, program_id=program_id, revision=None,
                                 reason='expired_before_send', observed_at=observed_at,
-                                expired_at=observed_at + valid_for_s,
+                                expired_at=observed_at + delivery,
                                 client_timing=client_timing)
                 revision = self.scheduler_revisions.get(key, 0) + 1
                 body: dict[str, Any] = dict(
@@ -512,6 +514,7 @@ class ServingSimClient(ModelHTTPTransport):
                     ('turn_id', turn_id), ('tool_call_id', tool_call_id),
                     ('tool_names', tool_names), ('remaining_s', remaining_s),
                     ('valid_for_s', valid_for_s), ('completed', completed),
+                    ('max_delivery_s', max_delivery_s),
                 ):
                     if value is not None:
                         body[name] = value

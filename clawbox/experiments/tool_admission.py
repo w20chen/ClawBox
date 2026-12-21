@@ -316,7 +316,9 @@ def bind_tool_admission(
                     if signals.exec_eta.p90 and model in ('tool', 'lattice'):
                         p90_ms = prediction['models'][model]['targets']['duration_ms'].get('p90')
                 signals.forecast_tool(execution_id, identity, duration, p90_ms=p90_ms,
-                                      public_tail=public_tail)
+                                      public_tail=public_tail,
+                                      has_adapter=(live_progress_adapter is not None
+                                                   and request.get('operation') == 'exec'))
         with reservation_lock:
             pending_admissions.add(execution_id)
         events.write({'event': 'tool_admission_queued',

@@ -347,6 +347,8 @@ class Service:
         result = self.scheduler_signals.observe(body, now)
         if not result['duplicate']:
             event = dict(body)
+            if 'max_delivery_s' in event:
+                event['valid_for_s'] = self.scheduler_signals.latest[event['program_id']]['valid_for_s']
             self.sim.push(now, 'call', lambda: self.collaboration.observe(event))
             self.wake.set()
         if result.get('terminal') and not result['duplicate']:

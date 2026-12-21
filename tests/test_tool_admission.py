@@ -81,6 +81,7 @@ def test_p90_uses_initial_model_and_skips_progress_adapters(
     call = admission.signals.forecast_tool.call_args
     assert call.args[2] == 12.
     assert call.kwargs['p90_ms'] == expected
+    assert call.kwargs['has_adapter'] == ('pytest' in command)
 
 
 @pytest.mark.parametrize('admission', [True], indirect=True)
@@ -98,6 +99,7 @@ def test_real_adapter_takes_precedence_over_exec_tail(admission, monkeypatch, co
     call = admission.signals.forecast_tool.call_args
     assert call.args[2] == .096
     assert call.kwargs['public_tail'] == (None if adapter else 30.)
+    assert call.kwargs['has_adapter'] == bool(adapter)
 
 
 def test_restore_rechecks_endpoint_once_even_if_sandbox_id_did_not_change(admission, monkeypatch):

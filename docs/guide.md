@@ -582,24 +582,43 @@ pytest estimate unchanged, then takes the geometric mean of the current
 estimate and the last forwarded estimate for that execution. Both
 `tool.progress` and the one-time `tool.finishing` use the result. Compare
 their remaining seconds with the matching `tool.finished` time. The raw
-deadline still controls forwarding frequency and the original validity
-window still applies.
+deadline still controls forwarding frequency.
+
+With smoothing enabled, `extend_pytest_eta` allows up to 10 seconds of
+validity for early, long-running pytest estimates. The raw and smoothed
+remaining times must both reach 15 seconds, cover 10 seconds plus the pause
+horizon, and equal or exceed the time since the first forwarded progress.
+The original delivery deadline still applies. A new progress report or
+completion supersedes the forecast. Compare `max_delivery_s` and
+`valid_for_s` in the GPU signal log to check which estimates were extended.
 
 For `cpu-kv` runs with the GPU bridge, all scheduler information and
-historical duration predictions, two one-time updates are enabled by default
-for agent `exec` commands without a progress adapter. With native pause
-ranking, long forecasts can be revised at the predicted median using P90.
-With reservation lending, a public ToolKB fallback can be revised after
-10 seconds using the mean remaining duration of longer public samples.
-The conditions are disjoint. The tool must still be running in the same
-turn with no live progress and more than the pause horizon predicted to
-remain. Each update expires five seconds after its scheduled time.
+historical duration predictions, an agent `exec` can get one extra
+`handoff.forecast`. With native pause ranking, commands with a progress
+adapter get a single check at the later of 10 seconds and the predicted
+median, measured from execution start. If no progress has arrived, the
+bridge signals a provisional 10 seconds remaining for up to 5 seconds.
+The first actual progress report replaces it.
 
-To reproduce the earlier behavior in a control run, set
-`conditional_exec_eta`, `p90_exec_eta` and `pytest_eta_smoothing` to `false`
-under `execution.clawtune_signals`. Validate, qualify and use a fresh run ID.
-No host apply, image rebuild or training is needed. Check the
-`conditional_exec_eta` and `p90_exec_eta` events for emitted revisions.
+Without an adapter, native pause ranking allows long forecasts to be
+revised at the median using P90. Reservation lending allows a public
+ToolKB fallback to be revised after 10 seconds using the mean remaining
+duration of longer public samples. These revisions normally last 5 seconds.
+With `extend_exec_eta`, they can last up to 10 seconds when the expected
+return is sufficiently far away. No second message is sent.
+
+All three checks require the tool to be running in the same turn, no
+previous progress and a remaining estimate above the pause horizon.
+Check the `silent_exec_eta`, `conditional_exec_eta` and `p90_exec_eta`
+events. Late callbacks consume the elapsed part of the validity window.
+
+To compare against the previous bridge, set `silent_exec_eta`,
+`extend_exec_eta` and `extend_pytest_eta` to `false` under
+`execution.clawtune_signals`. To also disable the older revisions and
+smoothing, set `conditional_exec_eta`, `p90_exec_eta` and
+`pytest_eta_smoothing` to `false`. Use the matching bundled simulator.
+Validate, qualify and use a fresh run ID. No host apply, image rebuild
+or retraining is needed.
 
 The trusted supervisor is transparent to clause learning. Whole-call cgroup and
 PMU totals still include the supervisor, while exact clause mapping selects the

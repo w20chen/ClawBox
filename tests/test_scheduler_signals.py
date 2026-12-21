@@ -125,7 +125,7 @@ def progress_bridge(monkeypatch):
     from clawbox.experiments.scheduler_signals import SchedulerSignals
     from clawbox.experiments.spec import ClawTuneSignalsSpec
 
-    def create(enabled=None):
+    def create(enabled=None, extend=True):
         sent = []
 
         def send(**fields):
@@ -140,16 +140,16 @@ def progress_bridge(monkeypatch):
         signals = SchedulerSignals(
             client=SimpleNamespace(scheduler_signal=send, submit_scheduler_signal=submit),
             binding={'trace_id': 'trace'}, session_id='s', collaboration='joint-kv',
-            settings=ClawTuneSignalsSpec(gpu_scheduler_bridge=True, **(
+            settings=ClawTuneSignalsSpec(gpu_scheduler_bridge=True, extend_pytest_eta=extend, **(
                 {} if enabled is None else {'pytest_eta_smoothing': enabled})),
             live_bridge=True, events=SimpleNamespace(write=lambda row: None),
             progress_event=lambda *args: None,
         )
 
-        def update(t, seconds, execution='a', source='pytest.completed_percent', kind='estimated'):
+        def update(t, seconds, execution='a', source='pytest.completed_percent', kind='estimated', ttl=2.):
             monkeypatch.setattr('time.time', lambda: t + .125)
             signals.clawtune_signal(dict(
-                type='execution.progress', observed_at=t, expires_at=t + 1.,
+                type='execution.progress', observed_at=t, expires_at=t + ttl,
                 identity=dict(execution_id=execution),
                 payload=dict(remaining_duration_ms=seconds * 1000,
                              remaining_source=source, remaining_kind=kind),
@@ -170,7 +170,7 @@ def test_pytest_smoothing_is_per_execution_and_drives_finishing(progress_bridge,
     update(14, 2.625, source=source)
     assert [row['event'] for row in sent[-2:]] == ['tool.progress', 'tool.finishing']
     assert all(row['remaining_s'] == 5. for row in sent[-2:])
-    assert all(row['valid_for_s'] == .875 for row in sent)
+    assert [row['valid_for_s'] for row in sent] == [9.875, 1.875, 9.875, 1.875, 1.875]
     update(16, 1.125, source=source)
     assert sum(row['event'] == 'tool.finishing' for row in sent) == 1
     signals.tool_event('a', 'tool.finished')
@@ -180,6 +180,26 @@ def test_pytest_smoothing_is_per_execution_and_drives_finishing(progress_bridge,
     signals.finish(True, completed=False)
     update(18, 10., execution='b', source=source)
     assert not signals.progress_updates and sent[-1]['event'] == 'program.cancelled'
+
+
+def test_long_pytest_validity_requires_both_estimates_and_early_progress(progress_bridge):
+    signals, sent, update = progress_bridge()
+    update(1, 60., ttl=.125)
+    assert not sent and not signals.progress_updates
+    update(10, 15.125)
+    update(12, 14.125)  # Raw below threshold.
+    update(14, 15.125)  # Smoothed below threshold.
+    update(30, 21.125)  # More elapsed than the smoothed residual.
+    update(31, 21.125, execution='b')
+    assert [s['valid_for_s'] for s in sent] == [9.875, 1.875, 1.875, 1.875, 9.875]
+    assert [s.get('max_delivery_s') for s in sent] == [1.875, None, None, None, 1.875]
+
+
+@pytest.mark.parametrize('smooth,extend', [(False, True), (True, False)])
+def test_long_pytest_validity_opt_out(progress_bridge, smooth, extend):
+    _, sent, update = progress_bridge(smooth, extend)
+    update(10, 100.)
+    assert sent[0]['valid_for_s'] == 1.875 and 'max_delivery_s' not in sent[0]
 
 
 def test_pytest_smoothing_preserves_raw_throttle_and_skips_suppressed_samples(progress_bridge):
@@ -200,9 +220,11 @@ def test_pytest_smoothing_preserves_raw_throttle_and_skips_suppressed_samples(pr
 def test_pytest_smoothing_excludes_exact_and_other_sources(progress_bridge, source, kind):
     _, sent, update = progress_bridge()
     update(10, 100.125)
-    update(11, 1.125, source=source, kind=kind)
-    assert [row['event'] for row in sent] == ['tool.progress', 'tool.progress', 'tool.finishing']
-    assert [row['remaining_s'] for row in sent] == [100., 1., 1.]
+    update(11, 30.125, source=source, kind=kind)
+    assert sent[-1]['valid_for_s'] == 1.875 and 'max_delivery_s' not in sent[-1]
+    update(12, 1.125, source=source, kind=kind)
+    assert [row['event'] for row in sent] == ['tool.progress'] * 3 + ['tool.finishing']
+    assert [row['remaining_s'] for row in sent] == [100., 30., 1., 1.]
 
 
 @pytest.mark.parametrize('cancelled', [True, False])
@@ -297,6 +319,22 @@ def test_forecast_expires_without_erasing_audit():
     assert expired['forecast_expired'] is True
     assert 'remaining_s' not in expired
     assert 'remaining_s' in store.audit[0]
+
+
+@pytest.mark.parametrize('arrival,expiry', [(11.99, 20.), (12., 12.), (14., 12.)])
+def test_delivery_deadline_is_distinct_from_progress_validity(arrival, expiry):
+    store = SchedulerSignalStore()
+    message = signal(remaining_s=30., valid_for_s=10., max_delivery_s=2.)
+    store.observe(message, arrival)
+    assert store.audit[0]['expires_at'] == expiry
+    assert store.observe(message, 15.)['duplicate']
+    assert ('remaining_s' in store.snapshot('p0', 15.)) == (arrival < 12.)
+    assert store.snapshot('p0', 20.)['forecast_expired']
+    for bad in (0, 11, float('nan'), True):
+        with pytest.raises(SchedulerSignalError, match='max_delivery_s'):
+            store.observe(dict(message, max_delivery_s=bad), 15.)
+    with pytest.raises(SchedulerSignalError, match='max_delivery_s'):
+        store.observe(dict(message, event='tool.finishing'), 15.)
 
 
 def test_terminal_is_final_and_future_observation_is_rejected():

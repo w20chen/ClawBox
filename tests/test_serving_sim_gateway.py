@@ -271,6 +271,17 @@ def test_scheduler_collaboration_signals_are_ordered_and_routed(client_factory):
     assert all(row['observed_at'] >= 0 for row in server.scheduler_signals)
 
 
+def test_progress_preserves_both_deadlines_on_wire(client_factory):
+    with simulator() as server, client_factory(server) as client:
+        client.scheduler_signal(
+            trace_id='trace', program_id='session', event='tool.progress',
+            turn_id=1, tool_call_id=2, tool_names=['exec'],
+            remaining_s=30., valid_for_s=10., max_delivery_s=2.,
+        )
+    message, = server.scheduler_signals
+    assert message['valid_for_s'] == 10. and message['max_delivery_s'] == 2.
+
+
 def test_scheduler_signal_submission_does_not_block_producer(client_factory):
     with simulator(mode='scheduler_delay') as server, client_factory(server) as client:
         started = time.monotonic()
@@ -366,7 +377,8 @@ def test_policy_callback_failure_cancels_pending_gpu_work(client_factory):
             server.finish.set()
 
 
-def test_expired_queued_forecast_is_not_retimestamped(client_factory):
+@pytest.mark.parametrize('ttl,limit', [(.05, None), (10., .05)])
+def test_expired_queued_forecast_is_not_retimestamped(client_factory, ttl, limit):
     with simulator(mode='scheduler_delay') as server, client_factory(server) as client:
         first = client.submit_scheduler_signal(
             trace_id='trace', program_id='session', event='tool.finished',
@@ -374,7 +386,7 @@ def test_expired_queued_forecast_is_not_retimestamped(client_factory):
         )
         stale = client.submit_scheduler_signal(
             trace_id='trace', program_id='session', event='tool.progress',
-            turn_id=1, tool_call_id=2, remaining_s=.1, valid_for_s=.05,
+            turn_id=1, tool_call_id=2, remaining_s=20., valid_for_s=ttl, max_delivery_s=limit,
         )
         assert first.result(2)['accepted'] is True
         result = stale.result(2)

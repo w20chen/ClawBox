@@ -453,6 +453,9 @@ class ClawTuneSignalsSpec(StrictFrozenModel):
     pytest_eta_smoothing: bool = False
     conditional_exec_eta: bool = True
     p90_exec_eta: bool = True
+    silent_exec_eta: bool = True
+    extend_exec_eta: bool = True
+    extend_pytest_eta: bool = True
 
     def exec_eta_policy(self, launch):
         from .exec_eta import ExecEtaPolicy
@@ -461,9 +464,12 @@ class ClawTuneSignalsSpec(StrictFrozenModel):
         if (not self.gpu_scheduler_bridge or self.gpu_scheduler_information != 'all'
                 or launch.get('collaboration_policy') != 'cpu-kv' or cpu is None):
             return ExecEtaPolicy()
-        return ExecEtaPolicy(self.conditional_exec_eta and cpu.lend_native_reservations,
-                             self.p90_exec_eta and cpu.rank_native_pauses,
-                             cpu.pause_horizon_s)
+        return ExecEtaPolicy(
+            conditional=self.conditional_exec_eta and cpu.lend_native_reservations,
+            p90=self.p90_exec_eta and cpu.rank_native_pauses,
+            horizon=cpu.pause_horizon_s,
+            silent=self.silent_exec_eta and cpu.rank_native_pauses,
+        )
 
     @model_validator(mode='before')
     @classmethod

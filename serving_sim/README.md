@@ -279,7 +279,11 @@ Supported events are `turn.started`, `tool.started`, `tool.progress`, `tool.fini
 `runtime.restore_eta`, `runtime.ready`, `handoff.forecast`,
 `program.finished` and `program.cancelled`. Revisions are monotonic per program; an identical latest revision is
 idempotent, conflicting or stale revisions return 409. `remaining_s` and `valid_for_s` are seconds on the service's
-virtual clock and must appear together; an expired forecast is unavailable rather than silently reused. Terminal
+virtual clock and must appear together. A `tool.progress` forecast can also set
+`max_delivery_s` in seconds, positive and at most `valid_for_s`. Only arrival before
+`observed_at + max_delivery_s` permits the longer validity. A late arrival is recorded
+with the shorter validity and is already expired. Omitting the field uses the ordinary
+validity for both delivery and use. Terminal
 events release Continuum state and ThunderAgent's retained program charge. Send one terminal event when the
 program actually ends, including when collaboration is off. All model calls use ordinary admission.
 The example TraceLab driver publishes start/tool/terminal lifecycle events but deliberately does not publish

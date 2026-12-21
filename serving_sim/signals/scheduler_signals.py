@@ -16,7 +16,7 @@ EVENTS = {
 TERMINAL = {"program.finished", "program.cancelled"}
 FIELDS = {
     "protocol", "event", "program_id", "turn_id", "tool_call_id", "revision",
-    "observed_at", "remaining_s", "valid_for_s", "tool_names", "completed",
+    "observed_at", "remaining_s", "valid_for_s", "max_delivery_s", "tool_names", "completed",
 }
 
 
@@ -96,6 +96,10 @@ class SchedulerSignalStore:
                 event[name] = _finite(body[name], name)
         if ("remaining_s" in event) != ("valid_for_s" in event):
             raise SchedulerSignalError(400, "remaining_s and valid_for_s must be supplied together")
+        if "max_delivery_s" in event:
+            limit = _finite(event["max_delivery_s"], "max_delivery_s")
+            if event["event"] != "tool.progress" or not 0 < limit <= event.get("valid_for_s", 0):
+                raise SchedulerSignalError(400, "max_delivery_s requires tool.progress and 0 < limit <= valid_for_s")
         for name in ("turn_id", "tool_call_id"):
             if name in event and (type(event[name]) is not int or event[name] < 1):
                 raise SchedulerSignalError(400, f"{name} must be a positive integer")
@@ -146,7 +150,10 @@ class SchedulerSignalStore:
             raise SchedulerSignalError(409, "program is already terminal")
         record = dict(event, received_at=received_at)
         if "valid_for_s" in event:
-            record["expires_at"] = event["observed_at"] + event["valid_for_s"]
+            # A late progress sample cannot acquire a longer forecast lifetime.
+            if "max_delivery_s" in event and received_at >= event["observed_at"] + event["max_delivery_s"]:
+                record["valid_for_s"] = event["max_delivery_s"]
+            record["expires_at"] = event["observed_at"] + record["valid_for_s"]
         terminal = event["event"] in TERMINAL
         self.programs[pid] = _Program(revision, digest, terminal)
         self.latest[pid] = record
@@ -161,6 +168,7 @@ class SchedulerSignalStore:
         if out.get("expires_at", math.inf) <= now:
             out.pop("remaining_s", None)
             out.pop("valid_for_s", None)
+            out.pop("max_delivery_s", None)
             out["forecast_expired"] = True
         elif "remaining_s" in out:
             out["effective_remaining_s"] = max(0., out["remaining_s"] - (now - out["observed_at"]))

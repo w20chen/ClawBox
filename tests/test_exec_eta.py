@@ -49,25 +49,69 @@ def test_long_exec_with_usable_p90_only():
     assert revision(22., 5., 5.) is None
 
 
+def test_extended_revision_charges_delay_and_respects_horizon():
+    for remaining, horizon, expected in [(10., 5., 5.), (12., 5., 7.), (30., 5., 10.), (14., 8., 6.)]:
+        assert revision(remaining, .25, horizon, extend=True) == dict(
+            remaining_s=remaining - .25, valid_for_s=expected - .25)
+    assert revision(30., 5., 5., extend=True) is None
+    assert revision(30., .25, 5., extend=False)['valid_for_s'] == 4.75
+
+
 def test_default_exec_eta_policy_and_opt_out():
     from clawbox.integrations.cpu_kv import CpuKVSpec
     launch = dict(collaboration_policy='cpu-kv', cpu_kv=CpuKVSpec(
         rank_native_pauses=True, lend_native_reservations=True, pause_horizon_s=7.))
     settings = ClawTuneSignalsSpec(gpu_scheduler_bridge=True)
-    assert settings.exec_eta_policy(launch) == (True, True, 7.)
+    assert settings.exec_eta_policy(launch) == ExecEtaPolicy(True, True, 7., True)
     assert settings.exec_eta_policy(dict(collaboration_policy='joint-kv')) == ExecEtaPolicy()
     assert ClawTuneSignalsSpec().exec_eta_policy(launch) == ExecEtaPolicy()
     for info in ('duration', 'completion'):
         reduced = ClawTuneSignalsSpec(gpu_scheduler_bridge=True, gpu_scheduler_information=info)
         assert reduced.exec_eta_policy(launch) == ExecEtaPolicy()
-    assert settings.model_copy(update={'conditional_exec_eta': False}).exec_eta_policy(launch) == (False, True, 7.)
-    assert settings.model_copy(update={'p90_exec_eta': False}).exec_eta_policy(launch) == (True, False, 7.)
+    for flag, field in [('conditional_exec_eta', 'conditional'), ('p90_exec_eta', 'p90'),
+                        ('silent_exec_eta', 'silent')]:
+        assert settings.model_copy(update={flag: False}).exec_eta_policy(launch) == (
+            settings.exec_eta_policy(launch)._replace(**{field: False}))
     launch['cpu_kv'] = CpuKVSpec(rank_native_pauses=True)
-    assert settings.exec_eta_policy(launch) == (False, True, 5.)
+    assert settings.exec_eta_policy(launch) == ExecEtaPolicy(False, True, 5., True)
+    launch['cpu_kv'] = CpuKVSpec()
+    assert not settings.exec_eta_policy(launch).enabled
 
 
-@pytest.mark.parametrize('duration,event', [(.096, 'conditional_exec_eta'), (12., 'p90_exec_eta')])
-@pytest.mark.parametrize('case', ['revise', 'disabled', 'end', 'progress', 'turn', 'cancel', 'late'])
+def test_qualification_binds_each_active_change():
+    from clawbox.experiments.qualification import _tool_capabilities
+    from clawbox.integrations.cpu_kv import CpuKVSpec
+
+    def capabilities(**kwargs):
+        settings = ClawTuneSignalsSpec(gpu_scheduler_bridge=True, **kwargs)
+        launch = dict(collaboration_policy='cpu-kv', cpu_kv=CpuKVSpec(rank_native_pauses=True))
+        return _tool_capabilities(SimpleNamespace(
+            execution=SimpleNamespace(clawtune_signals=settings, tool_runtime_overlay=None,
+                                      kb_observation_mode='sync'),
+            inference=SimpleNamespace(configuration=dict(serving_sim_launch=launch)),
+            resources=SimpleNamespace(prediction_mode='host-live')))
+
+    default = capabilities()
+    for name in ('silent_exec_eta', 'extend_exec_eta', 'extend_pytest_eta'):
+        assert capabilities(**{name: False}) != default
+    assert 'extend_pytest_eta' not in capabilities(pytest_eta_smoothing=False)
+    assert 'extend_exec_eta' not in capabilities(p90_exec_eta=False)
+    assert 'exec_eta' not in capabilities(gpu_scheduler_information='duration')
+
+
+def test_short_lattice_and_disabled_adapter_do_not_schedule_revisions():
+    signals = SchedulerSignals(
+        client=SimpleNamespace(), binding={}, session_id='s', events=None,
+        collaboration='cpu-kv', settings=ClawTuneSignalsSpec(gpu_scheduler_bridge=True),
+        live_bridge=True, progress_event=None, exec_eta=ExecEtaPolicy(True, True, silent=False))
+    signals.forecast_tool('short', (1, 1, 'exec'), 2., p90_ms=60000.)
+    signals.forecast_tool('adapter', (1, 2, 'exec'), 12., p90_ms=60000., has_adapter=True)
+    assert not signals.exec_pending
+
+
+@pytest.mark.parametrize('duration,event', [(.096, 'conditional_exec_eta'), (12., 'p90_exec_eta'),
+                                            (2., 'silent_exec_eta'), (17., 'silent_exec_eta')])
+@pytest.mark.parametrize('case', ['revise', 'original_ttl', 'disabled', 'end', 'progress', 'turn', 'cancel', 'late'])
 def test_one_shot_timer_starts_at_execution_and_yields_to_real_events(monkeypatch, case, duration, event):
     sent, timers, audit = [], [], []
     now = [100.]
@@ -87,11 +131,14 @@ def test_one_shot_timer_starts_at_execution_and_yields_to_real_events(monkeypatc
     signals = SchedulerSignals(
         client=SimpleNamespace(loop=loop, scheduler_signal=send, submit_scheduler_signal=submit),
         binding={'trace_id': 't'}, session_id='s', events=SimpleNamespace(write=audit.append),
-        collaboration='cpu-kv', settings=ClawTuneSignalsSpec(gpu_scheduler_bridge=True),
+        collaboration='cpu-kv', settings=ClawTuneSignalsSpec(gpu_scheduler_bridge=True,
+                                                             extend_exec_eta=case != 'original_ttl'),
         live_bridge=True, progress_event=lambda *args: None,
-        exec_eta=ExecEtaPolicy() if case == 'disabled' else ExecEtaPolicy(True, True))
+        exec_eta=ExecEtaPolicy() if case == 'disabled' else ExecEtaPolicy(True, True, silent=True))
     signals.start_turn(2)
-    signals.forecast_tool('e', signals.tool_identity('e', 'exec'), duration, p90_ms=42000., public_tail=30.)
+    silent = event == 'silent_exec_eta'
+    signals.forecast_tool('e', signals.tool_identity('e', 'exec'), duration, p90_ms=42000.,
+                          public_tail=30., has_adapter=silent)
     assert not timers and not sent
     now[0] += 20
     signals.tool_progress(dict(execution_id='e', phase='start'))
@@ -113,9 +160,15 @@ def test_one_shot_timer_starts_at_execution_and_yields_to_real_events(monkeypatc
     now[0] = when + (5 if case == 'late' else .25)
     before = len(sent)
     callback(*args)
-    if case == 'revise':
-        assert sent[1] == dict(sent[0], remaining_s=29.75, valid_for_s=4.75)
+    if case in ('revise', 'original_ttl'):
+        assert sent[1] == dict(sent[0], remaining_s=9.75 if silent else 29.75,
+                               valid_for_s=4.75 if silent or case == 'original_ttl' else 9.75)
         assert audit[-1]['event'] == event
+        if silent:
+            signals.clawtune_signal(dict(type='execution.progress', observed_at=100.,
+                                         identity=dict(execution_id='e'), payload=dict(remaining_duration_ms=2000)))
+            assert [s['event'] for s in sent[2:]] == ['tool.progress', 'tool.finishing']
+            assert all(s['tool_call_id'] == sent[0]['tool_call_id'] for s in sent)
     else:
         assert len(sent) == before
 
