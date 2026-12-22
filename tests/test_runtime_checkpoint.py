@@ -160,8 +160,8 @@ def test_demand_restore_headroom_budget(enabled, speculative, used, allowed):
 def test_queued_prewarm_yields_then_reuses_demand_reserve_after_response():
     from clawbox.experiments.policy import MIB
     policy = setup('amortized').policy
-    timing = policy.snapshot_timing.model_copy(update={'demand_restore_headroom': True})
-    c = PolicyCoordinator(policy.model_copy(update={'snapshot_timing': timing}),
+    assert policy.snapshot_timing.demand_restore_headroom is True
+    c = PolicyCoordinator(policy,
         budget_mib=480, progress_budget_mib=500, emergency_free_mib=1,
         operation_headroom_mib=0, physical_sample=lambda: (480*MIB, 16*MIB))
     c.register('session', VM())
@@ -217,6 +217,40 @@ def test_restore_counts_pending_growth_before_crossing_normal_budget(other, expe
     assert details['pending_upper_bound'] == expected
     assert details['checked_charge_bytes'] == (472+other+4)*MIB
     assert details['effective_budget_bytes'] == 500*MIB
+
+
+def test_demand_can_use_reserve_behind_blocked_tool_without_spending_its_claim():
+    from clawbox.experiments.policy import AdmissionTimeout, MIB
+    policy = setup('amortized').policy
+    used = [450]
+    c = PolicyCoordinator(policy, budget_mib=480, progress_budget_mib=500,
+        emergency_free_mib=1, operation_headroom_mib=1,
+        physical_sample=lambda: (used[0]*MIB, (500-used[0])*MIB))
+    c.acquire('active', 2, .1)
+    used[0] = 494
+    with ThreadPoolExecutor(1) as pool:
+        tool = pool.submit(c.acquire, 'waiting', 5, 2)
+        try:
+            deadline = time.monotonic()+1
+            while not c.queue_snapshot()['admission_queue_last_blockers'].get('configured_memory_budget'):
+                assert time.monotonic() < deadline
+                time.sleep(.002)
+            assert c.restore_queue_observation('eta', 3)['blocked']
+            assert not c.restore_queue_observation('actual', 3, speculative=False)['blocked']
+            with pytest.raises(AdmissionTimeout):
+                c.restore('eta', 3, lambda: pytest.fail('unexpected prewarm'), .01, speculative=True)
+            with pytest.raises(AdmissionTimeout):
+                c.restore('large', 4, lambda: pytest.fail('exceeded HARD'), .01)
+            info = {}
+            assert c.restore('actual', 3, lambda: .1, .2, admission_info=info)[0] == .1
+            assert info['checked_charge_bytes'] == 500*MIB
+            assert not tool.done()
+        finally:
+            used[0] = 450
+            c.release('active', 2)
+        tool.result(timeout=1)
+    c.release('waiting', 5)
+    assert not c._waiters and not c.demand.claims
 
 
 def test_public_field_compiles_and_invalid_mode_fails():

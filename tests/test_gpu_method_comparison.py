@@ -38,6 +38,19 @@ def test_reactive_methods_retain_demand_headroom():
         assert timing == {'demand_restore_headroom': True}
 
 
+def test_comparison_inherits_headroom_default_and_explicit_opt_out():
+    source = baseline()
+    timing = {'initial_checkpoint_seconds': 2, 'initial_restore_seconds': 3,
+              'prewarm_memory_budget_mib': 4096}
+    source['mechanisms']['restore']['timing'] = timing
+    for name in methods.METHODS:
+        assert methods.method_baseline(source, name)['mechanisms']['restore']['timing'] == timing
+    timing['demand_restore_headroom'] = False
+    for name, (_, _, enhanced) in methods.METHODS.items():
+        restore = methods.method_baseline(source, name)['mechanisms']['restore']
+        assert restore.get('timing') == (timing if enhanced else None)
+
+
 def test_five_methods_change_only_declared_coordination_contract():
     source = baseline()
     overlay = '/data/tool-runtime-overlay.tar.gz'
@@ -121,6 +134,10 @@ def test_full1280_five_methods_and_one_way_controls_compile():
         else:
             assert not launch.get('return_cache')
         assert spec.policies[0].consumes_gpu_signals is enhanced
+        assert spec.policies[0].snapshot_timing.demand_restore_headroom is True
+        assert spec.policies[0].gpu_prewarm == ('eta' if enhanced else 'off')
+        if enhanced:
+            assert spec.policies[0].snapshot_timing.prewarm_forecast == 'pressure'
         assert spec.execution.clawtune_signals.gpu_scheduler_bridge is enhanced
 
     for control, mode, forecasts in [('t0', 'joint-kv', False), ('tplus', 'off', True)]:

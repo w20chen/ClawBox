@@ -39,7 +39,8 @@ The profile uses two 6A clusters, native GPU timing, unchanged session
 arrivals, ThunderAgent, bidirectional signals, C2 and raw incremental checkpoints.
 Several of these settings differ from the 16-engine default. For a prefetch
 comparison, keep both arms on this profile and vary only the prefetch settings.
-The CPU prepares swapped VMs using the earlier response estimate (`p25`).
+The CPU uses the median response estimate to prepare paused VMs and switches
+to the earlier estimate (`p25`) under pressure.
 It loads private SSD pages on demand using direct reads. Fault observation
 stays enabled with `hot_prefetch_mib: 0`. To compare page prediction, use
 64 MiB with `prefetch_profile: role` or `generic` while keeping VM preparation
@@ -490,19 +491,22 @@ settings defines a new custom version, not the retained C2/B/MPAM policy.
 For predicted memory admission set `mechanisms.admission.tool: predicted` and
 provide an independently validated prediction artifact. For fixed admission set
 `static_tool_memory_mib` in the same admission group to an explicitly calibrated
-MiB value. No implicit `auto` calibration changes the baseline. The reference
+MiB value above `small_tool_admission_bypass_mib`. To compare a fixed 4 MiB
+budget with predicted growth, set the bypass to 0 in both arms. Keep the
+same non-command budget in both. The reference
 contains [prediction options](reference.md#prediction-and-evidence); training
 uses `experiment train --help` and requires separate training evidence.
 
 Use `mechanisms.checkpoint.residency: next-use` and `storage: tiered`.
 For GPU forecasts use `inference.backend: serving_sim` and idle reclaim
 `wait` or `gpu`. The separate `idle_reclaim.order` selects victims.
-Both Tool-only and pair scope are supported. Prewarming is separately selected by
-`mechanisms.restore.prewarm: eta` with `prewarm_lead_seconds: 2.0`;
-the default `off` leaves restore reactive. The lead is an explicit restore-time
-budget including margin, not an automatically measured restore cost. Native snapshot, WARM budget and measured
-snapshot support prerequisites still apply; no borrow/checkpoint cost model is
-used. See [option relationships](option-relations.md).
+Both Tool-only and pair scope are supported. Set `mechanisms.restore.prewarm: eta`
+to enable predictive restore. The default `off` leaves restore reactive.
+Without `restore.timing`, set a fixed lead in `prewarm_lead_seconds` (default
+2 seconds). With timing enabled, the dispatcher uses the estimated queue,
+restore and readiness times plus the safety margin. Native snapshot, WARM
+budget and measured snapshot prerequisites still apply.
+See [option relationships](option-relations.md).
 
 Keep `mechanisms.coordination.action_selection: context-first`. Tool admission
 and active Tool progress first try to borrow shared memory for that Tool, then
@@ -1150,9 +1154,48 @@ over eligible Tools. Confirm a new pair actually starts during the pause.
 Requalify and use a new run ID.
 No host apply, rebuild or retraining is needed.
 
-To test whether demand restores stall at the ordinary LOCAL budget, set
-`mechanisms.restore.timing.demand_restore_headroom: true` in a copy of the
-baseline with restore timing enabled. Leave interleaving off for this comparison.
+The kunpeng Full1280 baseline uses 464/480/500 GiB per node for LOW, HIGH
+and capacity. The 256 MiB snapshot allowance leaves 463.75/479.75/499.75 GiB.
+HIGH triggers reclamation and pauses new creation until LOW. A real blocked
+request can trigger reclamation earlier. An empty queue at HIGH minus 1 GiB
+does not trigger a checkpoint just to reserve operation space. The 16 GiB
+gap controls when to reopen creation. The separate 20 GiB above HIGH helps
+restore existing sessions. These are experiment watermarks within the same
+host allocation. Leave the shared host plan and LLC inputs unchanged.
+
+With `mechanisms.restore.timing` configured, `demand_restore_headroom` defaults
+to `true`. Creation and speculative restores use the ordinary limit. An actual
+restore can use capacity above HIGH even behind a Tool blocked by its LOCAL
+budget. Outstanding claims, operation space, global checks and emergency
+floors still apply. The default Tool policy allows one progress claim above
+HIGH when no other incremental reservation exists. Omitting the timing block
+disables the restore allowance.
+
+Inspect `snapshot_preparation_dispatch.estimates` by role. For each node and
+VM size, Tool restores now share recent queue times across templates and
+storage tiers. The first observation replaces the 25 s prior. Compare
+`seconds.queue` against `sandbox_restored.materialization_reservation_wait_seconds`
+and check `snapshot_response_timing` for readiness before the response.
+Keep `runtime_respect_prewarm` off for pressure-driven Runtime checkpointing
+when a forecast expires during Tool checkpoint.
+
+For `prewarm: eta` with `mechanisms.restore.timing`, the defaults are
+`prewarm_forecast: pressure` and `admission_mode: queued`. Full1280 on kunpeng,
+Paper12 and all four LLC policies select both explicitly. Remove any fixed
+`median` or `p25` override from a custom baseline to inherit the new forecast.
+Under local pressure the dispatcher prepares a paused VM for the earlier P25 forecast.
+Otherwise it uses the median. Check `prewarm_quantile` and `prewarm_reason`
+in the dispatch event. For a controlled comparison copy the baseline and
+change only `prewarm_forecast` to `median` or `p25`. All three modes use the
+median for eviction protection and snapshot placement. Keep the same arrivals,
+checkpoint settings, headroom and preparation limits. Compare Runtime
+readiness at model response, exposed wait and speculative residency. Each
+variant needs qualification and a new run ID. No host apply, image rebuild
+or retraining is needed.
+
+To compare against the ordinary budget, set
+`mechanisms.restore.timing.demand_restore_headroom: false` in a copy of the
+Full1280 baseline. Leave interleaving off for this comparison.
 Keep the same node capacities, high watermarks, workload and snapshot policy.
 Requalify and run with a new ID. Compare queue time, Tool throughput and the
 `restore_admission` fields in `sandbox_restored` against the original baseline.
@@ -1957,10 +2000,10 @@ With `collaboration_policy: "off"`, ClawBox sends only terminal notices.
 For ThunderAgent use `retention-only` with `gpu_scheduler_bridge: false`
 to keep the same KV retention algorithm as `joint-kv` without CPU updates.
 Compare `kv-pins.jsonl` and completed requests' `kv` fields in `realized.json`.
-With ETA enabled, set `mechanisms.restore.timing.prewarm_forecast: p25`
-to prepare for an earlier return using the lower quartile of historical
-output lengths still possible at this prefix. The default is `median`.
-Both use the same observed decoding rate and queue estimate. Use fresh
+With ETA and restore timing enabled, the default `pressure` policy uses the
+CPU admission state and recent queue delays to choose the median or the lower
+quartile of historical output lengths still possible at this prefix.
+Both estimates use the same observed decoding rate and GPU queue estimate. Use fresh
 qualification and a new run ID. No host apply, image rebuild or training is needed.
 With `joint-kv`, the worker that most recently served the program receives
 forecasts and readiness events to adjust KV retention. The original scheduler
@@ -1999,7 +2042,8 @@ retraining. Keep the same explicit speed setting across compared arms.
 For the five-method CPU/GPU comparison, generate explicit reviewed inputs with
 `scripts/prepare_gpu_method_comparison.py`. Use a shared storage setting such
 as `raw`. The reactive controls cannot use `tool_warm`, which requires ETA.
-If enabled, `demand_restore_headroom` is retained across all methods.
+All methods inherit the same demand restore setting, including its default
+when the timing block omits the flag.
 `native`, `T0`, and `C0` disable both
 directions of the project coordination: they use wait-aware snapshot reclaim,
 response-pending Runtime checkpointing, LRU idle-victim selection and reactive
@@ -2413,12 +2457,12 @@ charged after early restore until the model response; a pair that cannot fit is
 restored on demand. Native phase signals alone never invent an ETA. Expired or
 unknown forecasts stop pending preparation until a fresh forecast arrives.
 
-To test whether restoration queueing can overlap model inference, set
-`mechanisms.restore.timing.admission_mode: queued` in a new baseline copy.
-The default `idle_only` waits for the compute domain's admission queue to empty
-before starting preparation. `queued` lets a due forecast join the existing
-restore admission queue while inference is still running; it does not grant
-memory or skip the ordinary admission checks. The prewarm concurrency and memory
+By default, `mechanisms.restore.timing.admission_mode: queued` lets a due
+forecast join the existing restore queue while inference is still running.
+To wait for an empty admission queue and enough ordinary memory for each
+missing VM, set `idle_only` in a baseline copy. The dispatcher checks again
+on the next poll while the forecast remains valid. Both modes retain the
+ordinary memory admission checks. The prewarm concurrency and memory
 bounds also cover these queued preparations. A response arriving during a
 committed preparation waits for that same work; session/arm shutdown cancels an
 uncommitted memory wait. Native restore already in progress is not interrupted.

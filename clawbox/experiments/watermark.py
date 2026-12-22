@@ -201,9 +201,9 @@ class WatermarkController:
                      exclude: str = "") -> bool:
         """Keep one timed-out Cube victim from killing the shared controller."""
         try:
-            if tier is None:
-                return self.coordinator.evict_one_for_watermark(exclude=exclude)
-            return self.coordinator.evict_one_for_watermark(tier=tier, exclude=exclude)
+            return self.coordinator.evict_one_for_watermark(
+                tier=tier, exclude=exclude, reason=reason,
+            )
         except Exception as exc:
             # Cube reports a server-side request timeout as ApiError(408).
             # The lifecycle has already reconciled the remote state and keeps

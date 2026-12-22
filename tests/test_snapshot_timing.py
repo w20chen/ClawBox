@@ -14,10 +14,10 @@ def timing(**kwargs):
                               prewarm_memory_budget_mib=4096, **kwargs)
 
 
-def coordinator(**kwargs):
+def coordinator(*, gpu_prewarm='eta', snapshot_timing=None, **kwargs):
     policy = PolicySpec(name='adaptive', admission='predicted', reclamation='snapshot_pause',
-                        eviction='gpu_aware_pressure', restore='reactive', gpu_prewarm='eta',
-                        snapshot_cost_aware_reclaim=True, snapshot_timing=timing(), **kwargs)
+                        eviction='gpu_aware_pressure', restore='reactive', gpu_prewarm=gpu_prewarm,
+                        snapshot_cost_aware_reclaim=True, snapshot_timing=snapshot_timing or timing(), **kwargs)
     return PolicyCoordinator(policy, budget_mib=8192, emergency_free_mib=0, operation_headroom_mib=0)
 
 
@@ -32,6 +32,20 @@ def test_observed_quantiles_replace_priors_and_do_not_cross_tiers():
         costs.observe(('tool', 'cold'), 'restore', float('nan'))
 
 
+def test_only_queue_wait_is_shared_across_templates_codecs_and_tiers():
+    spec = timing(initial_queue_seconds=25)
+    costs = SnapshotCostModel(spec)
+    first = ('tool', 'a', 3072, 'zstd', 'cold')
+    other = ('tool', 'b', 3072, 'raw', 'warm')
+    costs.observe(first, 'queue', 12.)
+    costs.observe(first, 'restore', 7.)
+    assert costs.estimate(other, 'queue') == (12., 1)
+    assert costs.estimate(other, 'restore') == (2., 0)
+    assert costs.estimate(('runtime', *other[1:]), 'queue') == (25., 0)
+    assert costs.estimate(('tool', 'b', 8192, 'raw', 'warm'), 'queue') == (25., 0)
+    assert SnapshotCostModel(spec).estimate(first, 'queue') == (25., 0)
+
+
 def test_early_return_only_advances_preparation_and_shares_expiry():
     c = coordinator()
     c.policy = c.policy.model_copy(update={'snapshot_timing': timing(prewarm_forecast='p25')})
@@ -44,7 +58,104 @@ def test_early_return_only_advances_preparation_and_shares_expiry():
     assert c.wait_for_gpu_prewarm('session', 'request', claim=False)
     assert not signal(c, remaining_s=10., remaining_p25_s=-1.)['should_prewarm']
     wait = c._sessions['session'].model_waits['request']
-    assert c._preparation_remaining(wait, time.monotonic()+3.) is None
+    assert c._gpu_response_remaining(wait, time.monotonic()+3.) is None
+
+
+@pytest.mark.parametrize('mode', ['median', 'p25', 'pressure'])
+def test_forecast_only_changes_dispatch_not_victim_or_storage(monkeypatch, mode):
+    monkeypatch.setattr('clawbox.experiments.policy.time.monotonic', lambda: 100.)
+    c = coordinator(snapshot_next_use_residency=True, snapshot_timing=timing(prewarm_forecast=mode))
+    waiting(c)
+    vm = c._sessions['session'].lifecycle
+    vm.uses_tool_warm = True
+    c.set_new_session_admission_blocked(True)
+    signal(c, remaining_s=15., remaining_p25_s=.2)
+    assert vm.next_use[-1][0] == 110.5
+    victim = c.victim_for_restore('other')
+    assert victim is not None
+    c.release_victim(victim)
+    vm.resident = False
+    assert c.wait_for_gpu_prewarm('session', 'request', claim=True) == (mode != 'median')
+
+
+def pressure_coordinator(**options):
+    c = coordinator(snapshot_timing=timing(**options))
+    waiting(c)
+    return c
+
+
+def test_pressure_only_advances_restore_and_rechecks_before_claim(monkeypatch):
+    now = [100.]
+    monkeypatch.setattr('clawbox.experiments.policy.time.monotonic', lambda: now[0])
+    c = pressure_coordinator()
+    c.set_new_session_admission_blocked(True)
+    d = signal(c, remaining_s=15., remaining_p25_s=.2)
+    assert d['prewarm_quantile'] == 'median' and not d['should_prewarm']
+    victim = c.victim_for_restore('other')
+    assert victim is not None  # A short P25 must not veto a profitable checkpoint.
+    c.release_victim(victim)
+    victim.lifecycle.resident = False
+    plan = c.prewarm_plan('session', 'request')
+    assert plan['prewarm_quantile'] == 'p25' and plan['prewarm_reason'] == 'high_watermark'
+    assert plan['remaining_seconds'] == .2 and plan['slack_seconds'] < 0
+    c.set_new_session_admission_blocked(False)
+    assert c.prewarm_plan('session', 'request')['slack_seconds'] > 0
+    assert not c.wait_for_gpu_prewarm('session', 'request', claim=True)
+    c.set_new_session_admission_blocked(True)
+    assert signal(c, remaining_s=15., remaining_p25_s=16.)['prewarm_quantile'] == 'median'
+    assert not signal(c, remaining_s=15.)['should_prewarm']
+    assert signal(c, remaining_s=15., remaining_p25_s=3., signal_age_seconds=1.)['should_prewarm']
+    now[0] += 1.
+    assert c.prewarm_plan('session', 'request') is None
+    assert not c.wait_for_gpu_prewarm('session', 'request', claim=True)
+
+
+def test_pressure_uses_measured_queue_median_not_prior_or_outlier():
+    c = pressure_coordinator(initial_queue_seconds=25., sample_window=3)
+    c._sessions['session'].lifecycle.resident = False
+    assert not signal(c, remaining_s=60., remaining_p25_s=1.)['should_prewarm']
+    key = c.snapshot_cost_key('session', 'tool')
+    for wait in (0., 1., 30.):
+        c.snapshot_costs.observe(key, 'queue', wait)
+    plan = c.prewarm_plan('session', 'request')
+    assert plan['queue_seconds'] == 30. and plan['queue_median_sum_seconds'] == 1.
+    assert plan['prewarm_quantile'] == 'median'
+    c.snapshot_costs.observe(key, 'queue', 3.)
+    plan = c.prewarm_plan('session', 'request')
+    assert plan['prewarm_reason'] == 'queue_dominates' and plan['slack_seconds'] < 0
+    assert c.wait_for_gpu_prewarm('session', 'request', claim=True)
+
+
+def test_default_timing_does_not_enable_prewarm_for_reclaim_only():
+    c = coordinator(gpu_prewarm='off')
+    waiting(c)
+    c._sessions['session'].lifecycle.resident = False
+    c.set_new_session_admission_blocked(True)
+    decision = signal(c, remaining_s=1., remaining_p25_s=.2)
+    assert decision['estimated_response_remaining_seconds'] is not None
+    assert decision['prewarm_reason'] == 'disabled' and not decision['should_prewarm']
+    assert c.prewarm_plan('session', 'request') is None
+    assert not c.wait_for_gpu_prewarm('session', 'request', claim=True)
+
+
+def test_pressure_follows_memory_blocked_creation_and_clears_on_timeout():
+    from concurrent.futures import ThreadPoolExecutor
+    from clawbox.experiments.policy import AdmissionTimeout
+
+    c = pressure_coordinator()
+    waiting_state = c._sessions['session']
+    waiting_state.lifecycle.resident = False
+    assert not signal(c, remaining_s=15., remaining_p25_s=1.)['should_prewarm']
+    blocked = Event()
+    c.pressure_relief = lambda *_: blocked.set() or False
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(c.acquire, 'new', 8193, .2, wait_class='create')
+        assert blocked.wait(1)
+        assert c.prewarm_plan('session', 'request')['prewarm_reason'] == 'admission_pressure'
+        with pytest.raises(AdmissionTimeout):
+            pending.result(timeout=1)
+    assert c.prewarm_plan('session', 'request')['prewarm_reason'] == 'no_pressure'
+    assert not c._prewarm_pressure_tickets
 
 
 def test_runtime_forecast_excludes_tool_and_pair_safety_margin():
@@ -131,8 +242,8 @@ def test_congestion_advances_restore_without_suppressing_idle_reclaim():
     assert plan['slack_seconds'] < 0
     c._waiters.append(object())
     assert plan['blocked'] is False
-    assert c.prewarm_plan('session', 'request')['blocked']
-    assert not c.wait_for_gpu_prewarm('session', 'request', claim=True)
+    assert not c.prewarm_plan('session', 'request')['blocked']
+    assert c.wait_for_gpu_prewarm('session', 'request', claim=True)
 
 
 def test_resident_forecast_does_not_dispatch_or_prevent_later_restore():
@@ -217,8 +328,8 @@ def test_timer_can_claim_without_new_signal_but_never_after_expiry(monkeypatch):
     assert not c.wait_for_gpu_prewarm('session', 'request', claim=True)
 
 
-def test_shared_runtime_is_excluded_and_real_demand_blocks_speculation():
-    c = coordinator()
+def test_shared_runtime_is_excluded_and_idle_only_blocks_speculation():
+    c = coordinator(snapshot_timing=timing(admission_mode='idle_only'))
     waiting(c)
     c.protect_shared_runtime('session')
     c._sessions['session'].lifecycle.resident = False
@@ -289,6 +400,7 @@ def test_queue_operation_failure_is_session_scoped_and_falls_back_to_demand():
         # The arm-wide health check stays healthy.  The request will retry the
         # restore on the synchronous response/admission path.
         q.check()
+        assert q.metrics()['reserved_mib'] == 0
         failures = [row for row in events if row['event'] == 'snapshot_preparation_failed']
         assert len(failures) == 1
         assert failures[0]['session_id'] == 's'
@@ -324,18 +436,24 @@ def test_queue_dispatch_failure_keeps_cause_when_diagnostics_fail(monkeypatch):
         q.close()
 
 
-@pytest.mark.parametrize('admission_mode', ['idle_only', 'queued'])
+@pytest.mark.parametrize('admission_mode', ['idle_only', 'queued', None])
 def test_public_configuration_round_trip_and_invalid_combination(admission_mode):
     from test_unified_configuration import documents, compile_pair
     from experiment_fixtures import simulator_configuration
     baseline, workload = documents()
     baseline['inference'] = {'backend': 'serving_sim', 'configuration': simulator_configuration()}
     baseline['mechanisms']['idle_reclaim'] = {'policy': 'gpu', 'cost_aware': True}
-    baseline['mechanisms']['restore'] = {'prewarm': 'eta', 'timing': timing(admission_mode=admission_mode).model_dump()}
+    options = timing().model_dump(exclude_unset=True)
+    if admission_mode:
+        options['admission_mode'] = admission_mode
+    baseline['mechanisms']['restore'] = {'prewarm': 'eta', 'timing': options}
     spec = compile_pair(baseline, workload)
     assert spec.policies[0].snapshot_cost_aware_reclaim
     assert spec.policies[0].snapshot_timing.initial_restore_seconds == 2
-    assert spec.policies[0].snapshot_timing.admission_mode == admission_mode
+    effective = spec.policies[0].snapshot_timing
+    assert effective.admission_mode == (admission_mode or 'queued')
+    assert effective.prewarm_forecast == 'pressure'
+    assert type(spec).model_validate_json(spec.model_dump_json()).policies[0].snapshot_timing == effective
     baseline['mechanisms']['idle_reclaim']['policy'] = 'wait'
     with pytest.raises(ValueError, match='cost_aware requires GPU'):
         compile_pair(baseline, workload)
@@ -358,8 +476,134 @@ def test_actual_worker_uses_dynamic_queue_and_preserves_runtime_then_tool():
         executor.close()
 
 
+def manual_prewarm(monkeypatch, mode='queued'):
+    from test_serving_sim_gateway import worker_prewarm_environment
+    from test_gpu_policy import forecast
+    monkeypatch.setattr(PreparationQueue, '_run', lambda self: None)
+    spec = timing(admission_mode=mode).model_copy(update={'prewarm_memory_budget_mib': 8})
+    env, restored, events, executor = worker_prewarm_environment(timing=spec)
+    for vm in (env.runtime_lifecycle, env.lifecycle):
+        vm.configured_memory_bytes = 4 * 1024**2
+    event = dict(forecast(), session_id='session', request_id='request')
+    return env, restored, events, executor, event
+
+
+def dispatch_and_drain(queue):
+    queue._dispatch()
+    with queue._condition:
+        assert queue._condition.wait_for(lambda: not queue.metrics()['active'], timeout=2)
+    assert queue.metrics()['failures'] == 0
+    assert queue.metrics()['reserved_mib'] == sum(item.reserved_mib for item in queue._items.values())
+
+
+def test_rejected_claim_reuses_slot_and_bytes_within_dispatch(monkeypatch):
+    monkeypatch.setattr(PreparationQueue, '_run', lambda self: None)
+    q = PreparationQueue(timing(max_concurrent_prewarms=1), emit=lambda e: None)
+    # Finish the first job before the clock examines the second candidate.
+    monkeypatch.setattr(q._pool, 'submit', lambda fn, *args: fn(*args))
+    ran = Event()
+    try:
+        q.submit(('first', 'r'), lambda: plan(-2, 4096), lambda: 0)
+        q.submit(('second', 'r'), lambda: plan(-1, 4096), ran.set)
+        dispatch_and_drain(q)
+        assert ran.is_set() and q.metrics()['reserved_mib'] == 4096
+        q.cancel(('second', 'r'))
+        assert q.metrics()['reserved_mib'] == 0
+    finally:
+        q.close()
+
+
+def test_pressure_clears_before_final_claim_refunds_budget(monkeypatch):
+    env, restored, events, executor, event = manual_prewarm(monkeypatch)
+    c, q = env.session.coordinator, executor.preparation
+    c.set_new_session_admission_blocked(True)
+    try:
+        env.on_model_signal(dict(event, remaining_s=30., remaining_p25_s=.2))
+        original = c.wait_for_gpu_prewarm
+        def recheck(*args, claim=False):
+            if claim:
+                assert q.metrics()['reserved_mib'] == 8
+                c.set_new_session_admission_blocked(False)
+            return original(*args, claim=claim)
+        monkeypatch.setattr(c, 'wait_for_gpu_prewarm', recheck)
+        dispatch_and_drain(q)
+        assert not restored and q.metrics()['reserved_mib'] == 0
+        assert not any(e['event'] == 'gpu_pair_prewarm_started' for e in events)
+        ran = Event()
+        q.submit(('other', 'request'), lambda: plan(memory=8), ran.set)
+        dispatch_and_drain(q)
+        assert ran.is_set() and q.metrics()['reserved_mib'] == 8
+    finally:
+        executor.close()
+
+
+def test_idle_only_checks_before_dispatch_and_retries_without_signal(monkeypatch):
+    env, restored, events, executor, event = manual_prewarm(monkeypatch, 'idle_only')
+    c, q = env.session.coordinator, executor.preparation
+    c.acquire('occupied', 32, 2, wait_class='restore')
+    try:
+        env.on_model_signal(event)
+        for _ in range(6):
+            dispatch_and_drain(q)
+        assert not restored and q.metrics()['reserved_mib'] == 0
+        assert not any(e['event'] == 'snapshot_preparation_dispatch' for e in events)
+        c.release('occupied', 32, wait_class='restore')
+        dispatch_and_drain(q)
+        assert restored == ['runtime', 'tool']
+        assert sum(e['event'] == 'snapshot_preparation_dispatch' for e in events) == 1
+        assert q.metrics()['reserved_mib'] == 8
+    finally:
+        executor.close()
+
+
+def test_idle_capacity_probe_shared_per_pass_but_inflight_is_per_session(monkeypatch):
+    c = coordinator(snapshot_timing=timing(admission_mode='idle_only'))
+    c.acquire('busy', 1, 1, wait_class='restore')
+    calls = []
+    check = c._pressure_reasons
+    def count(amount, **kwargs):
+        calls.append(amount)
+        return check(amount, **kwargs)
+    monkeypatch.setattr(c, '_pressure_reasons', count)
+    checks = {}
+    for i in range(1280):
+        assert not c.idle_restore_fits(str(i), 8192, checks)
+    assert len(calls) == 1
+    assert c.idle_restore_fits('free', 1, checks)
+    assert not c.idle_restore_fits('busy', 1, checks)
+    c.release('busy', 1, wait_class='restore')
+    assert c.idle_restore_fits('busy', 8192, {})
+    assert len(calls) == 3
+
+
+def test_partial_restore_retains_only_runtime_and_charges_tool_on_retry(monkeypatch):
+    env, restored, events, executor, event = manual_prewarm(monkeypatch, 'idle_only')
+    c, q = env.session.coordinator, executor.preparation
+    restore = env.restore
+    def reserve_after_runtime(*args, **kwargs):
+        assert q.metrics()['reserved_mib'] == 8
+        restore(*args, **kwargs)
+        if kwargs['role'] == 'runtime':
+            c.acquire('other', 32, 1, wait_class='restore')
+    env.restore = reserve_after_runtime
+    try:
+        env.on_model_signal(event)
+        dispatch_and_drain(q)
+        assert restored == ['runtime'] and q.metrics()['reserved_mib'] == 4
+        dispatch_and_drain(q)
+        assert sum(e['event'] == 'snapshot_preparation_dispatch' for e in events) == 1
+        c.release('other', 32, wait_class='restore')
+        dispatch_and_drain(q)
+        assert restored == ['runtime', 'tool'] and q.metrics()['reserved_mib'] == 8
+        q.cancel(('session', 'request'))
+        assert q.metrics()['reserved_mib'] == 0
+    finally:
+        executor.close()
+
+
 @pytest.mark.parametrize('stopping', [False, True])
-def test_queued_worker_waits_for_real_admission_before_native_restore(stopping):
+@pytest.mark.parametrize('mode', ['median', 'pressure'])
+def test_default_worker_queues_and_waits_for_real_admission_before_native_restore(stopping, mode):
     """A forecast joins the existing queue; it neither skips older restores nor
     allocates a VM before capacity is available. Exercise actual worker callbacks
     and the real admission ledger, with only the native VM boundary replaced.
@@ -368,8 +612,9 @@ def test_queued_worker_waits_for_real_admission_before_native_restore(stopping):
     from test_serving_sim_gateway import worker_prewarm_environment
     from test_gpu_policy import forecast
 
+    # Omit admission_mode to exercise the system default through the worker.
     env, restored, events, executor = worker_prewarm_environment(
-        timing=timing(admission_mode='queued', poll_interval_seconds=.01))
+        timing=timing(prewarm_forecast=mode, poll_interval_seconds=.01))
     c = env.session.coordinator
     for vm in (env.runtime_lifecycle, env.lifecycle):
         vm.configured_memory_bytes = 4 * 1024**2
@@ -408,8 +653,15 @@ def test_queued_worker_waits_for_real_admission_before_native_restore(stopping):
         prior = pool.submit(older_demand)
         try:
             assert older_joined.wait(2)
-            env.on_model_signal({'session_id': 'session', 'request_id': 'request', **forecast()})
+            event = forecast()
+            if mode == 'pressure':
+                event.update(remaining_s=30., remaining_p25_s=1.)
+            env.on_model_signal({'session_id': 'session', 'request_id': 'request', **event})
             assert prewarm_joined.wait(2)
+            if mode == 'pressure':
+                dispatch = next(e for e in events if e['event']=='snapshot_preparation_dispatch')
+                assert dispatch['prewarm_reason'] == 'admission_pressure'
+                assert dispatch['prewarm_quantile'] == 'p25'
             assert restored == []
             assert set(c.demand.claims) == {('occupied', 'restore')}
             assert executor.preparation.metrics()['reserved_mib'] == 8
@@ -437,6 +689,7 @@ def test_queued_worker_waits_for_real_admission_before_native_restore(stopping):
             executor.check()
             assert restored == ([] if stopping else ['runtime', 'tool'])
             assert not c.demand.claims and not c._waiters
+            assert not c._prewarm_pressure_tickets
             assert executor.preparation.metrics()['reserved_mib'] == 0
             assert any(e.get('admission_mode') == 'queued'
                        and e['event'] == 'snapshot_preparation_dispatch' for e in events)

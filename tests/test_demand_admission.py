@@ -274,7 +274,7 @@ def test_pressure_observers_release_the_lock_during_exact_reads(operation):
         if operation == 'exceeds':
             return c.local_commitment_exceeds(0, 10*MIB)
         if operation == 'feedback':
-            c._pressure_reasons = lambda *args, **kwargs: ('configured_memory_budget',)
+            # Feedback now derives the deficit from the real admission check.
             return c.resource_feedback()
         with c._condition:
             with c._condition:
@@ -655,6 +655,51 @@ def test_feedback_zero_deficit_uses_safe_nominal_bound(monkeypatch):
         c._waiter_requests[ticket]=AdmissionRequest('new',MIB,'create',True)
         monkeypatch.setattr(c.demand,'pending',lambda *args:pytest.fail('unneeded exact read'))
         assert c.resource_feedback()['deficit_bytes']==0
+
+
+def test_shared_only_request_is_visible_to_pressure_and_feedback():
+    ledger = DemandLedger(sample=lambda: (94*MIB, 50*MIB), capacity=100*MIB, margin=MIB)
+    c = PolicyCoordinator(fixture_policy('predicted-resident'), budget_mib=50,
+                          operation_headroom_mib=1, emergency_free_mib=1,
+                          demand_ledger=ledger)
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(c.acquire, 'shared', 0, 2, total_mib=5)
+        try:
+            deadline = time.monotonic()+1
+            while not c.queue_snapshot()['admission_queue_last_blockers']:
+                assert time.monotonic() < deadline
+                time.sleep(.002)
+            assert c.blocked_demand_pressure()
+            feedback = c.resource_feedback()
+            assert feedback['memory_blocked']
+            assert feedback['reasons'] == ['global_memory_budget']
+            assert feedback['deficit_bytes'] == 0
+        finally:
+            ledger.sample = lambda: (93*MIB, 50*MIB)
+            with c._condition:
+                c._signal_admission_waiters_locked()
+        pending.result(timeout=1)
+    c.release('shared', 0, total_mib=5)
+
+
+def test_idle_high_and_queued_create_price_different_headroom():
+    from types import SimpleNamespace
+    from clawbox.experiments.policy import AdmissionRequest
+    used = [99]
+    c = PolicyCoordinator(fixture_policy('predicted-resident'), budget_mib=100,
+                          operation_headroom_mib=4, emergency_free_mib=1,
+                          progress_budget_mib=120, startup_headroom_mib=2,
+                          physical_sample=lambda: (used[0]*MIB, 20*MIB))
+    assert not c.blocked_demand_pressure()
+    used[0] = 100
+    assert c.blocked_demand_pressure()
+    used[0] = 94
+    c._waiters.append('new')
+    c._waiter_requests['new'] = AdmissionRequest('new', MIB, 'create', False)
+    assert not c.blocked_demand_pressure()
+    c.register('older', SimpleNamespace(resident=True))
+    assert c.blocked_demand_pressure()
+    assert c.resource_feedback()['deficit_bytes'] == MIB
 
 
 def test_restore_base_is_not_mistaken_for_tool_execution_growth():

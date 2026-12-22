@@ -983,13 +983,13 @@ class SnapshotTimingSpec(StrictFrozenModel):
     initial_checkpoint_seconds: float = Field(gt=0, allow_inf_nan=False)
     initial_restore_seconds: float = Field(gt=0, allow_inf_nan=False)
     initial_queue_seconds: float = Field(default=0., ge=0, allow_inf_nan=False)
-    prewarm_forecast: Literal['median', 'p25'] = 'median'
-    admission_mode: Literal['idle_only', 'queued'] = 'idle_only'
+    prewarm_forecast: Literal['median', 'p25', 'pressure'] = 'pressure'
+    admission_mode: Literal['idle_only', 'queued'] = 'queued'
     safety_margin_seconds: float = Field(default=.5, ge=0, allow_inf_nan=False)
     minimum_released_seconds: float = Field(default=1., ge=0, allow_inf_nan=False)
     runtime_respect_prewarm: bool = False
     interleave_restores: bool = False
-    demand_restore_headroom: bool = False
+    demand_restore_headroom: bool = True
     sample_window: int = Field(default=32, ge=1, le=1024)
     quantile: float = Field(default=.9, gt=0, le=1, allow_inf_nan=False)
     max_concurrent_prewarms: int = Field(default=2, ge=1, le=64)
@@ -1358,8 +1358,13 @@ class ExperimentSpec(StrictFrozenModel):
                 raise ValueError("warm-only requires warm_snapshot_root and positive warm_memory_capacity_mib")
         if not self.resources.local_memory_cgroup:
             raise ValueError("experiments require resources.local_memory_cgroup for physical accounting")
-        if AdmissionPolicy.FIXED in admissions and self.resources.static_tool_memory_mib is None:
-            raise ValueError("fixed admission requires resources.static_tool_memory_mib")
+        if AdmissionPolicy.FIXED in admissions:
+            fixed = self.resources.static_tool_memory_mib
+            if fixed is None:
+                raise ValueError("fixed admission requires resources.static_tool_memory_mib")
+            if fixed <= self.resources.small_tool_admission_bypass_mib:
+                raise ValueError("fixed admission requires static_tool_memory_mib above "
+                                 "small_tool_admission_bypass_mib; lower the bypass or set it to 0")
         if (AdmissionPolicy.PREDICTED in admissions or self.execution.tool_call_cpu_policy == 'b'
                 or self.execution.mpam_class_policy is not None) and not self.resources.prediction_artifact:
             raise ValueError("predicted admission or B/MPAM duration placement requires a validated prediction_artifact")

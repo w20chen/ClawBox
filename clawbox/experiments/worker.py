@@ -1011,7 +1011,7 @@ class ExperimentWorker:
                         preferred_borrow=preferred,
                         context=context,
                         exclude=exclude,
-                        reason="memory_admission_or_model_wait",
+                        reason="memory_admission" if exclude else "model_wait",
                     ) != "wait"
                 coordinator.pressure_relief = context_first_relief
             domains[node.node_id if node else "local"] = SimpleNamespace(

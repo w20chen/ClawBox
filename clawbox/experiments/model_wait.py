@@ -163,46 +163,54 @@ class ModelWait:
                 self.pause_for_model_wait, event,
             )
 
-    def prewarm_pair_from_gpu(self, event: dict[str, Any]) -> None:
+    def _idle_prewarm_fits(self, plan: dict, checks: dict) -> bool:
+        # Runtime and Tool reserve in sequence. Checking the larger request
+        # against one observation covers both individual preflight checks.
+        arm = self.session.arm
+        amount = 0
+        for estimate in plan['estimates']:
+            if estimate['role'] == 'runtime':
+                vm, size = self.runtime_lifecycle, arm.runtime.memory_mib
+            else:
+                vm, size = self.lifecycle, arm.sandbox.memory_mib
+            amount = max(amount, arm.resources.lifecycle_reservation_mib(size, restoring=vm))
+        return self.session.coordinator.idle_restore_fits(self.session_id, amount, checks)
+
+    def prewarm_pair_from_gpu(self, event: dict[str, Any]) -> int | None:
+        """Report newly resident MiB on deferral, or None on full completion."""
         if self.prewarm_stopping.is_set() or (self.arm_cancel is not None and self.arm_cancel.is_set()):
-            return
+            return 0
         request_id = str(event["request_id"])
         trigger = str(event["event"])
         operation = f"gpu_{trigger}"
         arm = self.session.arm
         timing = arm.policy.snapshot_timing
         queued_admission = timing is not None and timing.admission_mode == 'queued'
-        if timing is not None and not queued_admission:
-            for vm, memory_mib in ((self.runtime_lifecycle, arm.runtime.memory_mib),
-                                   (self.lifecycle, arm.sandbox.memory_mib)):
-                if vm.resident:
-                    continue
-                amount = arm.resources.lifecycle_reservation_mib(memory_mib, restoring=vm)
-                if self.session.coordinator.restore_queue_observation(self.session_id, amount)['blocked']:
-                    return
         # Do not hold wait_lock while an already-claimed checkpoint finishes.
         if not self.session.coordinator.wait_for_gpu_prewarm(self.session_id, request_id):
-            return
+            return 0
         if self.arm_cancel is not None and self.arm_cancel.is_set():
-            return
+            return 0
         with self.tool_prewarm_gate, ExitStack() as runtime_phase, cancellable_admission(
                 (lambda: self.prewarm_stopping.is_set()
                  or (self.arm_cancel is not None and self.arm_cancel.is_set()))
                 if queued_admission else None):
             runtime_phase.enter_context(self.wait_lock)
             if self.prewarm_stopping.is_set():
-                return
+                return 0
             with self.generated_model_requests_lock:
                 if request_id not in self.wait_states or request_id in self.generated_model_requests:
-                    return
+                    return 0
             if not self.session.coordinator.wait_for_gpu_prewarm(self.session_id, request_id, claim=True):
-                return
+                return 0
             self.events.write({"event": "gpu_pair_prewarm_started", "session_id": self.session_id,
                           "request_id": request_id, "source": event.get("source"),
                           "trigger": trigger, "gpu_virtual_time": event.get("t"),
                           "admission_mode": "queued" if queued_admission else "idle_only"})
             # Runtime chooses the pair's resume placement first when
             # peer placement is enabled. Tool then uses that domain.
+            restoring_runtime = (not queued_admission and self.runtime_snapshot_enabled
+                                 and not self.runtime_lifecycle.resident)
             self.restore_runtime_locked(event, phase=operation, speculative=True)
             if not self.lifecycle.resident:
                 # Keep the Tool gate through bridge readiness. Once the
@@ -232,7 +240,8 @@ class ModelWait:
                         "tool_ready": False,
                         "admission": admission,
                     })
-                    return
+                    # Residency uses configured capacity, even for lazy restore.
+                    return arm.runtime.memory_mib if restoring_runtime else 0
                 started = time.time()
                 self.restore(
                     arm, self.session_id, self.lifecycle, self.session.coordinator, self.events,
@@ -273,10 +282,12 @@ class ModelWait:
             })
         should_prewarm = decision.get("should_prewarm")
         if self.policy_events.preparation is not None and decision.get('accepted'):
+            timing = self.session.arm.policy.snapshot_timing
             self.policy_events.preparation.submit(
                 (self.session_id, request_id),
                 lambda rid=request_id: self.session.coordinator.prewarm_plan(self.session_id, rid),
                 lambda ev=dict(event): self.prewarm_pair_from_gpu(ev),
+                idle_check=self._idle_prewarm_fits if timing.admission_mode == 'idle_only' else None,
             )
         elif should_prewarm:
             self.policy_events.submit_coalesced(

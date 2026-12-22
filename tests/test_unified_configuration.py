@@ -297,6 +297,16 @@ def test_removed_memory_action_cost_evidence_is_rejected():
         compile_pair(b, w)
 
 
+def test_fixed_command_budget_cannot_be_swallowed_by_small_tool_bypass():
+    b, w = documents()
+    admission = b['mechanisms']['admission']
+    admission.update(tool='fixed', static_tool_memory_mib=4, small_tool_admission_bypass_mib=4)
+    with pytest.raises(ValueError, match='above small_tool_admission_bypass_mib'):
+        compile_pair(b, w)
+    admission['small_tool_admission_bypass_mib'] = 0
+    assert compile_pair(b, w).resources.static_tool_memory_mib == 4
+
+
 def test_public_cli_pair_resolve_validate_repeat_and_missing_input(tmp_path, capsys):
     pair = ['--baseline', str(ROOT / 'examples/baselines/neutral.yaml'),
             '--workload', str(ROOT / 'examples/workloads/smoke.yaml')]

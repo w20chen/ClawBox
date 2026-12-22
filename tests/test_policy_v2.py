@@ -449,7 +449,7 @@ def test_deferred_tool_growth_obeys_pending_claims_and_hard_limit():
     assert not c.demand.claims
 
 
-def test_existing_tool_progress_uses_hard_budget_at_high_or_when_idle() -> None:
+def test_existing_tool_progress_uses_hard_budget_only_when_idle() -> None:
     gib = 1024 ** 3
     used = [31 * gib]
     policy = PolicySpec(
@@ -464,6 +464,10 @@ def test_existing_tool_progress_uses_hard_budget_at_high_or_when_idle() -> None:
     coordinator.acquire("holder", 1 * 1024, 0, wait_class="tool_admission")
     with pytest.raises(AdmissionTimeout):
         coordinator.acquire("existing", 2 * 1024, 0, wait_class="tool_admission")
+    used[0] = 32*gib
+    with pytest.raises(AdmissionTimeout):
+        coordinator.acquire("existing", 2 * 1024, 0, wait_class="tool_admission")
+    used[0] = 31*gib
     coordinator.release("holder", 1 * 1024)
     # No Tool is active, so allow one existing session to cross HIGH and make
     # progress rather than deadlocking just below the watermark.

@@ -202,7 +202,7 @@ mechanisms:
       max_concurrent_prewarms: 8
       prewarm_memory_budget_mib: 65536
       poll_interval_seconds: 0.1
-      prewarm_forecast: p25
+      prewarm_forecast: pressure
   deployment:
     mode: managed
     resident_capacity_accounting: false

@@ -464,7 +464,7 @@ def test_active_borrow_failure_falls_back_once_and_excludes_requester():
         preferred_borrow=lifecycle, context='active_progress',
         exclude='requester', reason='test_pressure',
     ) == 'reclaim'
-    assert reclaims == [{'exclude': 'requester'}]
+    assert reclaims == [{'exclude': 'requester', 'tier': None, 'reason': 'test_pressure'}]
     assert events[0]['event'] == 'shared_memory_borrow_rejected'
     decision = events[-1]
     assert decision['attempted_actions'] == ['borrow', 'reclaim']

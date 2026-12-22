@@ -163,12 +163,25 @@ def test_full1280_default_change_preserves_other_conditions_and_invalidates_rece
         old['mechanisms']['placement'].pop(field)
     assert old['mechanisms']['restore'].pop('promotion') == 'off'
     old['evidence'].pop('snapshot_residency_costs')
+    # The two compute nodes own the watermarks. Retire the aggregate copies.
+    resources = old['environment']['resources']
+    for node in resources['compute_nodes']:
+        assert node['low_watermark_mib'] == 448 * 1024
+        node['low_watermark_mib'] = 464 * 1024
+    for name, gib in [('low_watermark', 896), ('high_watermark', 960), ('capacity', 1000)]:
+        assert resources.pop(f'local_memory_{name}_mib') == gib * 1024
+    mechanisms = old['mechanisms']
+    assert mechanisms['admission'].pop('static_tool_memory_mib') == 4
+    assert mechanisms['idle_reclaim'].pop('gpu_reclaim_min_remaining_seconds') == 1
+    assert mechanisms['idle_reclaim'].pop('gpu_signal_max_age_seconds') == 5
+    assert mechanisms['restore'].pop('prewarm_lead_seconds') == 2
+    mechanisms['restore']['timing'].update(prewarm_forecast='pressure', demand_restore_headroom=True)
+    assert mechanisms['deployment'].pop('lifecycle_reservation_scale') == 1
     runtime_settings = old['mechanisms']['runtime']
     runtime_settings.pop('cpu_release_boost')
     runtime_settings['memory_protection'] = False
-    for field in ('idle_cpu_weight', 'release_history_samples', 'release_forecast_ttl_factor',
-                  'max_boosted_vms', 'boost_cpu_weight', 'min_release_mib'):
-        runtime_settings['pressure_control'].pop(field)
+    runtime_settings.pop('pressure_control')
+    assert runtime_settings.pop('runtime_poll_interval_seconds') == .5
     for retired in ('snapshot_branching', 'snapshot_page_profile', 'snapshot_checkpoint_gate',
                     'idle_page_reclaim', 'tool_placement', 'snapshot_page_management'):
         assert old['execution'].pop(retired) is None
@@ -182,6 +195,10 @@ def test_full1280_default_change_preserves_other_conditions_and_invalidates_rece
     overlay = current['execution'].pop('tool_runtime_overlay')
     for preset in (PRESET, full.parent / 'paper12'):
         shared = yaml.safe_load((preset / 'baseline.yaml').read_text())
+        restore = shared['mechanisms']['restore']
+        assert restore['prewarm'] == 'eta'
+        assert restore['timing']['prewarm_forecast'] == 'pressure'
+        assert restore['timing']['admission_mode'] == 'queued'
         assert overlay == shared['execution']['tool_runtime_overlay']
         for key in ('template_id', 'source_image_reference', 'image_digest'):
             assert shared['environment']['runtime'][key] == runtime[key]

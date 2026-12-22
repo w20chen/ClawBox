@@ -84,8 +84,9 @@ def method_baseline(source: dict[str, Any], method: str, *,
         restore['prewarm'] = 'off'
         # Keep demand headroom identical when turning off speculation.
         timing = restore.get('timing')
-        if timing and timing.get('demand_restore_headroom'):
+        if timing is not None and timing.get('demand_restore_headroom', True):
             timing.pop('runtime_respect_prewarm', None)
+            timing.pop('prewarm_forecast', None)
         else:
             restore.pop('timing', None)
     return result

@@ -31,24 +31,21 @@ environment:
       numa_node: 0
       cpus: 0-79
       memory_capacity_mib: 512000
-      low_watermark_mib: 458752
+      low_watermark_mib: 475136
       high_watermark_mib: 491520
     - node_id: node1
       numa_node: 1
       cpus: 80-159
       memory_capacity_mib: 512000
-      low_watermark_mib: 458752
+      low_watermark_mib: 475136
       high_watermark_mib: 491520
     snapshot_scheduling_storage: null
     target_node: 193.124.7.2
     pool_memory_budget_mib: 983040
     cubelet_storage_root: /data/cubelet/storage
     cube_cow_headroom_per_vm_mib: 144
-    local_memory_low_watermark_mib: 917504
-    local_memory_high_watermark_mib: 983040
     shared_memory_borrow_limit_mib: 102400
     emergency_free_memory_mib: 1024
-    local_memory_capacity_mib: 1024000
     warm_memory_capacity_mib: 102400
     snapshot_compression: block-zstd
     managed_snapshot:
@@ -122,19 +119,12 @@ mechanisms:
   admission:
     startup_headroom_mib: 256
     admission_margin_mib: 256
-    static_tool_memory_mib: 4
+    # Non-command operations use the same small-request fast path.
     non_command_tool_memory_mib: 4
     small_tool_admission_bypass_mib: 4
     prediction_reservation_scale: 1.0
     tool: predicted
   runtime:
-    pressure_control:
-      psi_ratio: 0.1
-      exit_hysteresis_seconds: 1.0
-      cooldown_seconds: 5.0
-      action_window_seconds: 2.0
-      protection_budget_mib: 4096
-    runtime_poll_interval_seconds: 0.5
     proactive_memory_reclaim: true
     memory_protection: false
   placement:
@@ -161,8 +151,6 @@ mechanisms:
   idle_reclaim:
     checkpoint_restore_headroom_mib: 1024
     policy: gpu
-    gpu_reclaim_min_remaining_seconds: 1.0
-    gpu_signal_max_age_seconds: 5.0
     scope: agent_and_tool
     cost_aware: true
     runtime_checkpoint: amortized
@@ -181,14 +169,15 @@ mechanisms:
     residency: next-use
   restore:
     prewarm: eta
-    prewarm_lead_seconds: 2.0
     timing:
       initial_checkpoint_seconds: 2.0
       initial_restore_seconds: 3.0
       initial_queue_seconds: 25.0
+      prewarm_forecast: pressure
       admission_mode: queued
       safety_margin_seconds: 0.5
       minimum_released_seconds: 1.0
+      demand_restore_headroom: true
       sample_window: 32
       quantile: 0.9
       max_concurrent_prewarms: 8
@@ -197,7 +186,6 @@ mechanisms:
   deployment:
     mode: managed
     resident_capacity_accounting: false
-    lifecycle_reservation_scale: 1.0
   coordination:
     action_selection: context-first
 conditions:

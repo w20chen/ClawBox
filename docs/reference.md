@@ -277,6 +277,9 @@ together; preserve the old bundle. No recorded responses or timing need changing
 capacity/LOW/HIGH values, and shared/WARM capacities and NUMA paths. Use the
 applied profile to populate them. Node entries use `node_id`, `numa_node`,
 `cpus`, `memory_capacity_mib`, `low_watermark_mib`, and `high_watermark_mib`.
+With compute nodes, omit the three aggregate LOCAL capacity and watermark
+values to derive them from node sums. If supplied they must match. With
+shared borrowing, set the pool budget to the sum of HIGH values.
 Without `compute_nodes`, use `local_numa_node` and the aggregate LOCAL fields.
 For NUMA-bound admission and LOW/HIGH decisions, effective usage is the larger
 of charged LOCAL VM memory and `capacity - actual LOCAL MemFree`. Thus HIGH
@@ -285,6 +288,14 @@ node, even when tmpfs, kernel memory or other processes occupy it. Remote free
 memory cannot satisfy a LOCAL allocation. This uses existing MiB capacity and
 watermark fields; reported VM charges remain separate from `admission_used_bytes`
 and `local_free_bytes` in watermark events. Missing NUMA counters fail the run.
+At HIGH, reclamation continues until LOW. A waiting request includes its
+operation allowance in the pressure check. With no runnable request the
+model-wait callback checks observed HIGH and free-memory floors directly.
+Admission and pressure feedback count the full global request even when
+shared placement reduces its LOCAL increment to zero. The feedback deficit
+reports only the LOCAL shortfall. Check `sandbox_paused.reason` for
+`memory_admission`, `model_wait`, `predicted_local_high_guard` or the
+watermark controller's trigger. One decision may pause two VMs.
 `warm_memory_capacity_mib` defaults to 0; `local_memory_cgroup` defaults to
 `/sys/fs/cgroup/cube_sandbox/sandbox`.
 
@@ -336,7 +347,17 @@ with minimum zero. `static_tool_memory_mib` sets fixed admission;
 `non_command_tool_memory_mib` sets filesystem/maintenance admission and falls
 back to the static budget. These explicit fixed budgets are not scaled by the
 prediction multiplier. A positive bypass threshold skips ledger accounting for
-reservations at or below it; zero disables bypass. It does not cap actual memory.
+reservations at or below it. Zero disables bypass. Fixed command admission
+requires a static budget greater than this threshold. A separate non-command
+budget at or below the threshold intentionally uses the fast path. Restoring
+the VM and measuring its resident memory still apply.
+
+With ordinary Tool admission, crossing HIGH alone never raises the limit.
+When no incremental reservation remains, one Tool may use LOCAL capacity to
+make progress. A demand restore behind a Tool blocked on its LOCAL budget
+can be checked independently against capacity if demand headroom is enabled.
+Only committed reservations count in that check. Earlier demand restores
+retain precedence. The waiting Tool keeps its ticket.
 
 `mechanisms.admission.defer_tool_reclaim` defaults to false. With predicted
 Tool admission and pressure borrowing, true keeps the borrow
@@ -1319,13 +1340,14 @@ with either `scope: tool` or `agent_and_tool`. Its editable options are:
 
 | Field under `mechanisms.idle_reclaim` | Default | Meaning |
 | --- | --- | --- |
-| `gpu_reclaim_min_remaining_seconds` | 1.0 seconds | Minimum fresh predicted response remaining time for pressure-driven checkpoint selection; nonnegative. |
-| `gpu_signal_max_age_seconds` | 5.0 seconds | Maximum age of a usable GPU estimate; strictly positive. Missing, expired or unmodelled estimates cannot authorize GPU-aware reclaim. |
+| `gpu_reclaim_min_remaining_seconds` | 1.0 seconds | Nonnegative minimum remaining time. Cost-aware selection takes the larger of this floor and checkpoint + restore + readiness + safety margin + minimum released time. |
+| `gpu_signal_max_age_seconds` | 5.0 seconds | Positive upper bound on forecast age. The earlier of this limit and the forecast's own expiry applies (2 seconds with the default simulator). Missing or expired forecasts cannot authorize initial GPU-aware selection. |
 
 `mechanisms.restore.prewarm` is independent of reclaim policy and scope:
 `off` (default) or `eta`. ETA mode requires snapshot reclaim and serving_sim.
-`prewarm_lead_seconds` defaults to 2.0 positive seconds, an explicit budget for
-restore plus margin, not a measured cost. When fresh remaining time is at most
+Without `restore.timing`, `prewarm_lead_seconds` sets the fixed lead including
+margin (default 2.0 seconds, positive). Timing replaces this lead with the
+rolling estimate below. When fresh remaining time is at most
 this lead, restore Runtime first (including its model relay), then Tool and its
 bridge using ordinary memory admission. Resident VMs are skipped. Pending work
 revalidates ETA before starting; already committed restore is protected from
@@ -1361,6 +1383,10 @@ Set it to the following object to learn per-arm rolling costs. It requires snaps
 pause and at least one of cost-aware GPU reclaim, amortized Runtime checkpointing,
 `restore.prewarm: eta` or `demand_restore_headroom: true`. The last option
 allows identical demand limits in a reactive control with GPU forecasts off.
+The default applies within a timing block. Without that block, restores use
+the ordinary budget. The extra capacity is shared with eligible Tool growth.
+It is separate from `checkpoint_restore_headroom_mib`, which adds a workspace
+charge to admission checks.
 
 `mechanisms.idle_reclaim.runtime_checkpoint` defaults to `always`. With
 `response_pending`, after Tool checkpoint completes, retain Runtime if a model
@@ -1382,11 +1408,11 @@ one already in progress.
 | `initial_checkpoint_seconds` | required, positive seconds | Per-VM bootstrap checkpoint budget; not a measured value. |
 | `initial_restore_seconds` | required, positive seconds | Per-VM bootstrap restore budget; include expected readiness work until samples are available. |
 | `initial_queue_seconds` | 0 seconds | Per-VM bootstrap admission wait; nonnegative. |
-| `prewarm_forecast` | `median` | With ETA, `p25` advances preparation using the conditional lower quartile of remaining tokens if available. Reclaim scoring still uses the median. Requalify with a new run ID. |
+| `prewarm_forecast` | `pressure` | With ETA prewarm, select P25 under local pressure and P50 otherwise. Explicit `median` and `p25` select fixed forecasts for comparisons. Requalify with a new run ID. |
 | `runtime_respect_prewarm` | `false` | Requires `amortized` and ETA prewarm. After Tool pause, retain Runtime unless a fresh forecast exceeds Runtime checkpoint time plus the pair's restore lead (queue, restore, readiness, margin) plus minimum released seconds. Requalify and use a new run ID. No host apply, image rebuild or retraining. |
-| `demand_restore_headroom` | `false` | With restore timing, demand restores may use LOCAL node capacity (MiB) above the normal budget, including when pending reservations fill the budget before observed usage reaches it. Creation and speculative restores retain the ordinary budget. When enabled, a prewarm blocked at that budget yields to actual progress. Once a response is ready for the pair, the same restore ticket can use demand admission after a fresh budget check. The event then reports `promoted_on_response: true` and `speculative: false`. Keeps the selected restore reservation, global limits and the emergency floor. The restore event reports speculative status and byte counts for observed usage, checked request and charge (possibly including earlier requests), operation headroom, ordinary and effective budgets. When `pending_upper_bound` is true the check used nominal pending reservations, which can exceed actual growth. Requalify with a new run ID. No host apply, rebuild or retraining. |
+| `demand_restore_headroom` | `true` | With restore timing, demand restores may use LOCAL node capacity (MiB) above the normal budget, including when pending reservations fill the budget before observed usage reaches it. Creation and speculative restores retain the ordinary budget. A prewarm blocked at that budget yields to actual progress. Once a response is ready for the pair, the same restore ticket can use demand admission after a fresh budget check. The event then reports `promoted_on_response: true` and `speculative: false`. Set `false` to keep demand restores at the ordinary limit. Both modes keep the selected restore reservation, global limits and the emergency floor. The restore event reports speculative status and byte counts for observed usage, checked request and charge (possibly including earlier requests), operation headroom, ordinary and effective budgets. When `pending_upper_bound` is true the check used nominal pending reservations, which can exceed actual growth. Requalify with a new run ID. No host apply, rebuild or retraining. |
 | `interleave_restores` | `false` | For timed snapshots, insert a restore after earlier restores and the next pending Tool request when available. Applies to demand and speculative restores alike. Uses existing admission checks. This can delay Tools. Requalify with a new run ID. No host apply, rebuild or retraining. |
-| `admission_mode` | `idle_only` | `idle_only` defers preparation while the compute domain has admission waiters. `queued` allows due forecasts to enter the ordinary restore queue before model demand; memory is charged only at admission, while prewarm concurrency and speculative memory budgets cover the queued preparation. Admission order follows the configured demand headroom and interleaving rules. Pressure relief and memory checks still apply. Earlier speculation can delay later demand; this is an experimental scheduling choice, not a demonstrated throughput benefit. A response reuses committed work; session/arm shutdown cancels a pending memory admission. Requires a new run ID and qualification; no host apply, image rebuild or retraining. |
+| `admission_mode` | `queued` | `idle_only` defers preparation while the compute domain has admission waiters. `queued` allows due forecasts to enter the ordinary restore queue before model demand; memory is charged only at admission, while prewarm concurrency and speculative memory budgets cover the queued preparation. Admission order follows the configured demand headroom and interleaving rules. Pressure relief and memory checks still apply. Earlier speculation can delay later demand; this is an experimental scheduling choice, not a demonstrated throughput benefit. A response reuses committed work; session/arm shutdown cancels a pending memory admission. Requires a new run ID and qualification; no host apply, image rebuild or retraining. |
 | `safety_margin_seconds` | 0.5 seconds | Nonnegative pair-level prediction margin. |
 | `minimum_released_seconds` | 1 second | Minimum estimated interval after subtracting checkpoint, restore/readiness and margin. Admission queue time affects the restore lead separately. |
 | `sample_window`, `quantile` | 32, 0.9 | Latest 1–1024 successful observations per cost bucket; nearest-rank quantile in `(0,1]`. |
@@ -1394,9 +1420,41 @@ one already in progress.
 | `prewarm_memory_budget_mib` | required, positive MiB | Per-arm sum of configured capacities of speculatively restored VMs. Held until response demand or session cleanup, including after preparation completes. This is an additional bound, not a replacement for physical memory admission. |
 | `poll_interval_seconds` | 0.1 seconds | Recheck pending work every 0.01–5 seconds, including between fresh forecasts. |
 
-Buckets distinguish role, template, configured capacity, compression and snapshot
-tier. Successful checkpoint paths (including pause fencing), restore service, restore admission wait and
-Runtime relay/Tool bridge readiness are sampled separately. No old-run costs are
+The Full1280 kunpeng, Paper12 and LLC presets all use the timed ETA defaults
+`pressure` and `queued`. Setting `prewarm: off` disables prediction-based
+restore and pressure tracking even when timing is present for demand headroom.
+With `idle_only`, dispatch waits for an empty queue and checks that each
+missing VM would fit individually in the ordinary memory budget. Requests
+on the same node with the same memory requirement share that check for one
+poll. Actual admission rechecks capacity. The default
+forecast selects P25 for pending restores when any of the following conditions
+holds in their compute domain.
+
+- HIGH is latched until LOW.
+- A restore is queued or an admission ticket is blocked on memory. A FIFO
+  predecessor alone does not flag a waiting Tool or creation.
+- For the missing VMs, the sum of observed queue medians exceeds the
+  estimated restore service and readiness time. An empty window contributes
+  zero to this pressure test. Its bootstrap delay still applies to the lead.
+
+Otherwise the policy uses the median. The queue medians come from the same
+`sample_window` as the lead estimate. The lead still uses `quantile`.
+The dispatcher and the final claim each recheck pressure and forecast age.
+Missing or invalid P25 falls back to a fresh median. Expired forecasts
+cannot trigger preparation. All three modes use the median for checkpoint
+scoring, eviction protection and storage placement. A preparation that
+fails its final eligibility check releases the new reservation. If only
+Runtime has been restored, it stays charged until response or cleanup.
+The next attempt reserves only the missing Tool.
+`gpu_policy_observation.decision` and `snapshot_preparation_dispatch` report
+`prewarm_quantile` and `prewarm_reason`. The budget reports
+`queue_median_sum_seconds` and `restore_seconds` in seconds. No host apply,
+image rebuild or retraining is needed.
+
+Each compute domain estimates restore admission wait by VM role and configured
+capacity. Checkpoint (including pause fencing), restore service and Runtime
+relay/Tool bridge readiness each additionally distinguish template, compression
+and snapshot tier. No old-run costs are
 silently imported. Current restore preparation is the sum of missing roles'
 restore, readiness and queue estimates plus margin. The queue dispatches due
 pairs by smallest remaining-time-minus-preparation-budget, revalidates ETA before

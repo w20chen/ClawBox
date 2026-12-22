@@ -208,6 +208,7 @@ mechanisms:
       initial_checkpoint_seconds: 2.0
       initial_restore_seconds: 3.0
       initial_queue_seconds: 25.0
+      prewarm_forecast: pressure
       admission_mode: queued
       safety_margin_seconds: 0.5
       minimum_released_seconds: 1.0

@@ -20,30 +20,57 @@ class SnapshotCostModel:
         self._samples: dict[tuple, deque] = {}
         self._lock = Lock()
 
+    @staticmethod
+    def _sample_key(key: tuple, operation: str) -> tuple:
+        # Each coordinator owns one NUMA domain. Restore admission competes
+        # there across templates, codecs and tiers. Keep service costs separate.
+        if operation == 'queue':
+            role, _, capacity, _, _ = key
+            return role, capacity, operation
+        return (*key, operation)
+
     def observe(self, key: tuple, operation: str, seconds: float) -> None:
         if not math.isfinite(seconds) or seconds < 0:
             raise ValueError('snapshot timing sample must be finite and nonnegative')
         with self._lock:
-            self._samples.setdefault((*key, operation), deque(maxlen=self.spec.sample_window)).append(seconds)
+            self._samples.setdefault(self._sample_key(key, operation),
+                                     deque(maxlen=self.spec.sample_window)).append(seconds)
+
+    def _quantile(self, values: list[float]) -> float:
+        return values[math.ceil(len(values) * self.spec.quantile) - 1]
+
+    def queue_estimate(self, key: tuple) -> tuple[float, int, float]:
+        """Return lead estimate, sample count and observed median in one read."""
+        with self._lock:
+            values = sorted(self._samples.get(self._sample_key(key, 'queue'), ()))
+        n = len(values)
+        if not n:
+            # The bootstrap lead is not evidence of current queue pressure.
+            return self.spec.initial_queue_seconds, 0, 0.
+        return self._quantile(values), n, (values[(n-1)//2] + values[n//2]) / 2
 
     def estimate(self, key: tuple, operation: str) -> tuple[float, int]:
+        if operation == 'queue':
+            return self.queue_estimate(key)[:2]
         with self._lock:
-            values = sorted(self._samples.get((*key, operation), ()))
+            values = sorted(self._samples.get(self._sample_key(key, operation), ()))
         if values:
-            return values[max(0, math.ceil(len(values) * self.spec.quantile) - 1)], len(values)
+            return self._quantile(values), len(values)
         return {
             'checkpoint': self.spec.initial_checkpoint_seconds,
             'restore': self.spec.initial_restore_seconds,
             'ready': 0.,
-            'queue': self.spec.initial_queue_seconds,
         }[operation], 0
 
 
 @dataclass
 class _Preparation:
     probe: Callable[[], dict | None]
-    operation: Callable[[], None]
+    # None means fully prepared. An early return reports only the MiB
+    # newly restored by this attempt (zero if the final claim was rejected).
+    operation: Callable[[], int | None]
     submitted: float
+    idle_check: Callable[[dict, dict], bool] | None = None
     reserved_mib: int = 0
     active: bool = False
     cancelled: bool = False
@@ -61,6 +88,8 @@ class PreparationQueue:
         self.spec, self.emit = spec, emit
         self._condition = Condition()
         self._items: dict[tuple, _Preparation] = {}
+        self._active = 0
+        self._reserved_mib = 0
         # A preparation operation belongs to one session/request.  Its failure
         # must not poison the arm-wide clock: ordinary response delivery or the
         # next Tool admission can retry the restore on demand, and an
@@ -74,15 +103,16 @@ class PreparationQueue:
         self._thread = Thread(target=self._run, name='snapshot-prewarm-clock', daemon=True)
         self._thread.start()
 
-    def submit(self, key: tuple, probe: Callable[[], dict | None], operation: Callable[[], None]):
+    def submit(self, key: tuple, probe: Callable[[], dict | None], operation: Callable[[], int | None],
+               *, idle_check: Callable[[dict, dict], bool] | None = None):
         with self._condition:
             if self._closed:
                 return
             item = self._items.get(key)
             if item is None:
-                self._items[key] = _Preparation(probe, operation, time.monotonic())
+                self._items[key] = _Preparation(probe, operation, time.monotonic(), idle_check)
             elif not item.cancelled:
-                item.probe, item.operation = probe, operation
+                item.probe, item.operation, item.idle_check = probe, operation, idle_check
             self._condition.notify_all()
 
     def cancel(self, key: tuple):
@@ -91,6 +121,7 @@ class PreparationQueue:
             if item is not None:
                 item.cancelled = True
                 if not item.active:
+                    self._reserved_mib -= item.reserved_mib
                     del self._items[key]
             self._condition.notify_all()
 
@@ -116,27 +147,41 @@ class PreparationQueue:
             plan = item.probe()
             if plan is not None and not plan['complete'] and not plan['blocked'] and plan['slack_seconds'] <= 0:
                 ranked.append((plan['slack_seconds'], item.submitted, key, item, plan))
+        checks = {}
         for _, _, key, item, plan in sorted(ranked, key=lambda row: row[:3]):
+            # The plan includes only missing VMs. A previously restored
+            # Runtime remains charged separately while Tool is deferred.
+            additional = plan['reservation_mib']
+            if item.idle_check is not None:
+                # Skip unnecessary probes. Only the locked checks below
+                # authorize a reservation.
+                if self._active >= self.spec.max_concurrent_prewarms:
+                    break
+                if (self._reserved_mib + additional > self.spec.prewarm_memory_budget_mib
+                        or not item.idle_check(plan, checks)):
+                    continue
             with self._condition:
                 if self._closed:
                     return
                 if self._items.get(key) is not item or item.cancelled or item.active:
                     continue
-                if sum(x.active for x in self._items.values()) >= self.spec.max_concurrent_prewarms:
+                if self._active >= self.spec.max_concurrent_prewarms:
                     break
-                additional = max(0, plan['reservation_mib'] - item.reserved_mib)
-                if sum(x.reserved_mib for x in self._items.values()) + additional > self.spec.prewarm_memory_budget_mib:
+                if self._reserved_mib + additional > self.spec.prewarm_memory_budget_mib:
                     continue
+                self._active += 1
+                self._reserved_mib += additional
                 item.reserved_mib += additional
                 item.active = True
             self.emit({'event': 'snapshot_preparation_dispatch', 'session_id': key[0],
                        'request_id': key[1], 'pending_seconds': time.monotonic() - item.submitted,
                        **plan})
-            self._pool.submit(self._execute, key, item)
+            self._pool.submit(self._execute, key, item, additional)
 
-    def _execute(self, key, item):
+    def _execute(self, key, item, additional):
+        retained = None
         try:
-            item.operation()
+            retained = item.operation()
         except AdmissionCancelled:
             with self._condition:
                 item.cancelled = True
@@ -153,9 +198,15 @@ class PreparationQueue:
             )
         finally:
             with self._condition:
+                self._active -= 1
                 item.active = False
                 if item.cancelled:
+                    self._reserved_mib -= item.reserved_mib
                     self._items.pop(key, None)
+                elif retained is not None:
+                    refund = additional - retained
+                    item.reserved_mib -= refund
+                    self._reserved_mib -= refund
                 self._condition.notify_all()
 
     def _run(self):
@@ -205,8 +256,8 @@ class PreparationQueue:
 
     def metrics(self):
         with self._condition:
-            return {'pending': len(self._items), 'active': sum(x.active for x in self._items.values()),
-                    'reserved_mib': sum(x.reserved_mib for x in self._items.values()),
+            return {'pending': len(self._items), 'active': self._active,
+                    'reserved_mib': self._reserved_mib,
                     'operation_failures': self._operation_failures,
                     'fatal_failures': len(self._failures),
                     'failures': self._operation_failures + len(self._failures)}
