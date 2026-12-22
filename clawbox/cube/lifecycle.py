@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import errno
+import logging
 import random
 import time
 from contextlib import contextmanager, nullcontext
@@ -1464,6 +1466,21 @@ class CubeSandboxLifecycle:
             self.network_allow_out = desired
             return True
 
+    def _retire_snapshot_directories(self) -> None:
+        # Cubelet walks both roots under its publication locks on each sweep.
+        # Remove only this closed sandbox's empty leaf. A pending publisher,
+        # retained generation or any other entry makes rmdir fail atomically.
+        name = self.sandbox_id
+        if not self._generation or not name or name == '..' or Path(name).name != name:
+            return
+        for root in (self.cold_snapshot_root, self.warm_snapshot_root):
+            if root:
+                try:
+                    (Path(root) / name).rmdir()
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+                        logging.getLogger(__name__).warning("Snapshot directory retained: %s", exc)
+
     def close(self) -> float:
         with self._snapshot_access():
             if self._state is SandboxState.CLOSED:
@@ -1504,6 +1521,7 @@ class CubeSandboxLifecycle:
                     if hasattr(self.managed_snapshot_store, 'tracker'):
                         self.managed_snapshot_store.tracker.cancel(self)
                     self.managed_snapshot_store.release_owner((self.ownership.session_id, self.role))
+                self._retire_snapshot_directories()
                 self.sandbox = None
                 self.sandbox_id = None
                 self._state = SandboxState.CLOSED

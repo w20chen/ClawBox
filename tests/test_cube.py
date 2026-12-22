@@ -921,6 +921,39 @@ def test_direct_tool_placement(tmp_path, role, remaining, ttl, capacity, expecte
     assert pool.reserved_bytes == pool.committed_bytes == 0
 
 
+def test_close_removes_only_own_empty_snapshot_directory(tmp_path):
+    _Sandbox.items = {}
+    cold, warm = tmp_path / "cold", tmp_path / "warm"
+    client = CubeSandboxClient(sandbox_class=_Sandbox)
+    vm = CubeSandboxLifecycle(client, template="tpl", node_name="node-a", ownership=_owner(),
+                               cold_snapshot_root=str(cold), warm_snapshot_root=str(warm))
+    vm.start()
+    vm.checkpoint_and_evict(tier=SnapshotTier.COLD)
+    vm.restore()
+    owned = cold / vm.sandbox_id
+    other = cold / "another-vm"
+    other.mkdir()
+    pending = warm / vm.sandbox_id / "pending"
+    pending.parent.mkdir(parents=True)
+    pending.write_bytes(b"retained")
+    kill = client.kill_sandbox
+
+    def retire(sandbox_id):
+        assert owned.is_dir()
+        kill(sandbox_id)
+        # Simulate Cube removing its generation files after a successful kill.
+        for entry in owned.iterdir():
+            if entry.is_dir():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+
+    client.kill_sandbox = retire
+    vm.close()
+    assert not owned.exists() and other.is_dir()
+    assert pending.read_bytes() == b"retained"
+
+
 def test_tool_return_history_replaces_only_missing_or_expired_deadlines():
     from clawbox.cube.managed_snapshot import SnapshotStore
     store = SimpleNamespace(tool_gaps=[1, 2, 3], tool_warm_seconds=30,

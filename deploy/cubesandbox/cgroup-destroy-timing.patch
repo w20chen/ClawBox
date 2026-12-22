@@ -1,0 +1,127 @@
+--- a/Cubelet/plugins/cube/internals/cgroup/local.go
++++ b/Cubelet/plugins/cube/internals/cgroup/local.go
+@@ -447,7 +447,9 @@
+ 	if opts == nil {
+ 		return ret.Err(errorcode.ErrorCode_InvalidParamFormat, "workflow.DestroyContext nil")
+ 	}
++	done := workflow.BeginDestroyStage(ctx, "cgroup.db_get")
+ 	cgIDStr, err := l.db.Get(bucket, opts.SandboxID)
++	done(err)
+ 
+ 	if errors.Is(err, utils.ErrorKeyNotFound) || errors.Is(err, utils.ErrorBucketNotFound) {
+ 		return nil
+@@ -459,7 +461,9 @@
+ 	}
+ 
+ 	l.pool.Put(ctx, uint32(fullcgID))
++	done = workflow.BeginDestroyStage(ctx, "cgroup.db_delete")
+ 	err = l.db.Delete(bucket, opts.SandboxID)
++	done(err)
+ 	if err != nil {
+ 		if errors.Is(err, utils.ErrorKeyNotFound) || errors.Is(err, utils.ErrorBucketNotFound) {
+ 			return nil
+--- a/Cubelet/plugins/cube/internals/cgroup/handle/v2/manager.go
++++ b/Cubelet/plugins/cube/internals/cgroup/handle/v2/manager.go
+@@ -25,6 +25,7 @@
+ 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
+ 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
+ 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/cgroup/handle"
++	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
+ 	cubelog "github.com/tencentcloud/CubeSandbox/cubelog"
+ )
+ 
+@@ -376,15 +377,21 @@
+ 		}
+ 		return nil
+ 	}
++	done := workflow.BeginDestroyStage(ctx, "cgroup.clean_proc")
+ 	err := h.cleanProc(ctx, group)
+-	if err != nil {
+-		return err
+-	}
++	done(err)
++	if err != nil {
++		return err
++	}
++	done = workflow.BeginDestroyStage(ctx, "cgroup.reclaim_file_cache")
+ 	err = h.reclaimFileCache(group)
+-	if err != nil {
+-		return err
+-	}
++	done(err)
++	if err != nil {
++		return err
++	}
++	done = workflow.BeginDestroyStage(ctx, "cgroup.reset_limits")
+ 	err = h.RemoveLimit(ctx, group)
++	done(err)
+ 	if err != nil {
+ 		return err
+ 	}
+--- a/Cubelet/plugins/cube/internals/cgroup/pool.go
++++ b/Cubelet/plugins/cube/internals/cgroup/pool.go
+@@ -20,6 +20,7 @@
+ 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/numa"
+ 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
+ 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/cgroup/handle"
++	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
+ 	"github.com/tencentcloud/CubeSandbox/cubelog"
+ )
+ 
+@@ -262,7 +263,9 @@
+ 	} else {
+ 		err = p.poolV1Handle.CleanForReuse(ctx, group)
+ 	}
++	done := workflow.BeginDestroyStage(ctx, "cgroup.pool_lock")
+ 	p.mutex.Lock()
++	done(nil)
+ 	defer p.mutex.Unlock()
+ 
+ 	if err == nil {
+diff --git a/Cubelet/plugins/cube/internals/cgroup/handle/v2/cleanup_timing_test.go b/Cubelet/plugins/cube/internals/cgroup/handle/v2/cleanup_timing_test.go
+new file mode 100644
+index 0000000..d3aa320
+--- /dev/null
++++ b/Cubelet/plugins/cube/internals/cgroup/handle/v2/cleanup_timing_test.go
+@@ -0,0 +1,41 @@
++package v2
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
++)
++
++func TestCleanupTiming(t *testing.T) {
++	h := &handler{root: t.TempDir()}
++	dir := filepath.Join(h.root, "retired")
++	if err := os.Mkdir(dir, 0700); err != nil {
++		t.Fatal(err)
++	}
++	for file, data := range map[string]string{"cgroup.procs": "", "memory.stat": "file 12288\nshmem 4096\n", "memory.reclaim": ""} {
++		if err := os.WriteFile(filepath.Join(dir, file), []byte(data), 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	var stages []string
++	ctx := workflow.WithDestroyStageRecorder(context.Background(), func(stage string, start time.Time, err error) {
++		if err != nil || time.Since(start) < 0 {
++			t.Fatal(stage, err)
++		}
++		stages = append(stages, stage)
++	})
++	if err := h.CleanForReuse(ctx, "/retired"); err != nil {
++		t.Fatal(err)
++	}
++	if strings.Join(stages, ",") != "cgroup.clean_proc,cgroup.reclaim_file_cache,cgroup.reset_limits" {
++		t.Fatal(stages)
++	}
++	if data, err := os.ReadFile(filepath.Join(dir, "memory.reclaim")); err != nil || string(data) != "8192" {
++		t.Fatal(string(data), err)
++	}
++}

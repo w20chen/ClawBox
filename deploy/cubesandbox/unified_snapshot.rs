@@ -1,7 +1,7 @@
 //! Private incremental restore. Original templates use the existing mapping path.
 use std::ffi::{CStr,CString};
 use std::fs::{self,File};
-use std::io;
+use std::io::{self, BufWriter, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path,PathBuf};
@@ -12,6 +12,14 @@ struct Config { library: PathBuf, registry: PathBuf }
 struct Descriptor { container: PathBuf, logical_bytes: u64 }
 #[derive(Serialize)]
 struct Mapping { source: PathBuf, hva: u64, offset: u64, length: u64 }
+
+fn write_mappings(file: impl Write, mappings: &[Mapping]) -> io::Result<()> {
+    // serde_json emits many short writes per mapping. Flush explicitly so
+    // even an error in the last buffer prevents publication and pager start.
+    let mut writer = BufWriter::new(file);
+    serde_json::to_writer(&mut writer, mappings).map_err(|e| invalid(e.to_string()))?;
+    writer.flush()
+}
 type Handle=*mut libc::c_void;
 type Open=unsafe extern "C" fn(*const libc::c_char)->Handle;
 type Close=unsafe extern "C" fn(Handle);
@@ -121,7 +129,7 @@ impl Restore {
         // guesses addresses from unrelated process mappings.
         let path=self.registry.join(format!("vm-{}.json",std::process::id()));
         let temporary=path.with_extension("pending");
-        serde_json::to_writer(File::create(&temporary)?,&self.mappings).map_err(|e|invalid(e.to_string()))?;
+        write_mappings(File::create(&temporary)?, &self.mappings)?;
         fs::rename(temporary,path)?;
         if unsafe{(self.start)(self.pager)}!=0{return Err(self.last_error());}Ok(())
     }
@@ -133,4 +141,24 @@ impl Drop for Restore {
         for (object,_,_) in &self.objects{(self.close)(*object);}
         libc::dlclose(self.library);
     }}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_retains_every_mapping_and_reports_final_write_failure() {
+        let mappings: Vec<_> = (0..2048).map(|i| Mapping {
+            source: PathBuf::from(format!("g{}.mem", i % 3)),
+            hva: 4096 * i, offset: 4096 * (2048 - i), length: 4096,
+        }).collect();
+        let mut bytes = Vec::new();
+        write_mappings(&mut bytes, &mappings).unwrap();
+        assert_eq!(bytes, serde_json::to_vec(&mappings).unwrap());
+        // One mapping fits in the buffer, but the destination is too small.
+        let mut short = [0u8; 1];
+        assert_eq!(write_mappings(&mut short[..], &mappings[..1]).unwrap_err().kind(),
+                   io::ErrorKind::WriteZero);
+    }
 }

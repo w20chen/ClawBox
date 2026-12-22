@@ -1,0 +1,35 @@
+--- a/hypervisor/vmm/src/memory_manager.rs
++++ b/hypervisor/vmm/src/memory_manager.rs
+@@ -121,6 +121,8 @@
+     path: PathBuf,
+     external: bool,
+ }
++
++const COLD_BATCH: u64 = 16 * 1024 * 1024;
+ 
+ // Common study protocol for SSD snapshots (including block-backed snapshots).
+ // WARM regular files on tmpfs must retain their pages. This deliberately does
+@@ -2835,7 +2837,6 @@
+         // with resident guests for an entire second copy in the page cache.
+         // WARM/tmpfs must retain its pages; small incremental ranges continue
+         // to use the final snapshot-wide flush below.
+-        const COLD_BATCH: u64 = 16 * 1024 * 1024;
+         let stream_cold = range.length > COLD_BATCH
+             && !crate::snapshot_lineage::volatile(memory_file)
+                 .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+@@ -3589,8 +3590,14 @@
+         for r in &ranges {
+             self.save_range_to_file(&file, &MemoryRange { gpa: r.gpa, length: r.length }, r.offset)?;
+             if !target_volatile {
++                // The streaming writer already synced and discarded the whole
++                // file after its last write, including preceding small ranges.
++                if r.length > COLD_BATCH {
++                    cold_bytes_since_discard = 0;
++                    continue;
++                }
+                 cold_bytes_since_discard += r.length;
+-                if cold_bytes_since_discard >= 16 * 1024 * 1024 {
++                if cold_bytes_since_discard >= COLD_BATCH {
+                     discard_cold_snapshot_cache(&file).map_err(io_error)?;
+                     cold_bytes_since_discard = 0;
+                 }

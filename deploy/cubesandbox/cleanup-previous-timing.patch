@@ -1,0 +1,341 @@
+--- a/Cubelet/services/cubebox/incremental_memory_reclaim.go
++++ b/Cubelet/services/cubebox/incremental_memory_reclaim.go
+@@ -9,6 +9,7 @@
+ 	"path/filepath"
+ 	"sort"
+ 	"strings"
++	"time"
+ 
+ 	"golang.org/x/sys/unix"
+ )
+@@ -41,11 +42,13 @@
+ }
+ 
+ type memoryReclaimStats struct {
+-	AllocatedBefore uint64
+-	AllocatedAfter  uint64
+-	ReclaimedBytes  uint64
+-	SkippedBytes    uint64
+-	PunchedRanges   int
++	AllocatedBefore                     uint64
++	AllocatedAfter                      uint64
++	ReclaimedBytes                      uint64
++	SkippedBytes                        uint64
++	PunchedRanges                       int
++	Layers, Ranges                      int
++	DecodeNS, PunchNS, SyncNS, CommitNS int64
+ }
+ 
+ func reclaimHoles(ranges []reclaimMemoryRange, logical uint64) ([]reclaimMemoryRange, error) {
+@@ -74,6 +77,7 @@
+ // layer must also have exactly one link; otherwise it is left untouched.
+ func reclaimSupersededMemory(memoryPath string) (memoryReclaimStats, error) {
+ 	var stats memoryReclaimStats
++	started := time.Now()
+ 	sidecar := memoryPath + ".lineage.json"
+ 	raw, err := os.ReadFile(sidecar)
+ 	if err != nil {
+@@ -88,6 +92,8 @@
+ 		return stats, fmt.Errorf("invalid RAM lineage schema or layout")
+ 	}
+ 
++	stats.DecodeNS = time.Since(started).Nanoseconds()
++	stats.Layers = len(lineage.Layers)
+ 	var current unix.Stat_t
+ 	if err := unix.Stat(memoryPath, &current); err != nil {
+ 		return stats, fmt.Errorf("stat current RAM snapshot: %w", err)
+@@ -99,6 +105,7 @@
+ 		if layer.Name != fmt.Sprintf("%06d.mem", index) || strings.ContainsAny(layer.Name, `/\\`) {
+ 			return stats, fmt.Errorf("invalid RAM layer name %q", layer.Name)
+ 		}
++		stats.Ranges += len(layer.Ranges)
+ 		if layer.ExternalPath != nil {
+ 			continue
+ 		}
+@@ -124,6 +131,7 @@
+ 		}
+ 		isCurrentWriteFile := before.Dev == current.Dev && before.Ino == current.Ino
+ 		if !isCurrentWriteFile && before.Nlink == 1 {
++			t := time.Now()
+ 			for _, hole := range holes {
+ 				if hole.Offset > uint64(^uint64(0)>>1) || hole.Length > uint64(^uint64(0)>>1) {
+ 					file.Close()
+@@ -137,10 +145,13 @@
+ 				}
+ 				stats.PunchedRanges++
+ 			}
++			stats.PunchNS += time.Since(t).Nanoseconds()
++			t = time.Now()
+ 			if err := file.Sync(); err != nil {
+ 				file.Close()
+ 				return stats, fmt.Errorf("sync reclaimed RAM layer %s: %w", layer.Name, err)
+ 			}
++			stats.SyncNS += time.Since(t).Nanoseconds()
+ 		} else if !isCurrentWriteFile && len(holes) != 0 {
+ 			for _, hole := range holes {
+ 				lineage.ReclaimSkippedBytes += hole.Length
+@@ -164,6 +175,7 @@
+ 	lineage.ReclaimedBytes += stats.ReclaimedBytes
+ 	stats.SkippedBytes = lineage.ReclaimSkippedBytes
+ 
++	started = time.Now()
+ 	updated, err := json.Marshal(&lineage)
+ 	if err != nil {
+ 		return stats, err
+@@ -198,5 +210,6 @@
+ 			return stats, fmt.Errorf("sync reclaimed RAM accounting: %w", err)
+ 		}
+ 	}
++	stats.CommitNS = time.Since(started).Nanoseconds()
+ 	return stats, nil
+ }
+--- a/Cubelet/services/cubebox/managed_memory_layers.go
++++ b/Cubelet/services/cubebox/managed_memory_layers.go
+@@ -27,12 +27,15 @@
+ )
+ 
+ type managedMemoryLayerGCStats struct {
+-	Scanned        int
+-	Deleted        int
+-	UnlinkedBytes  uint64
+-	Retained       int
+-	ReclaimedBytes uint64
+-	PunchedRanges  int
++	WaitNS, HoldNS, RootLockNS, ReferencesNS, ResolveNS, SweepNS int64
++	Directories, Sidecars, Parsed, Paths, Inodes, Ranges         int
++	Reused                                                       bool
++	Scanned                                                      int
++	Deleted                                                      int
++	UnlinkedBytes                                                uint64
++	Retained                                                     int
++	ReclaimedBytes                                               uint64
++	PunchedRanges                                                int
+ }
+ 
+ func managedMemoryLayerRoots() []string {
+@@ -176,6 +179,10 @@
+ }
+ 
+ func managedMemoryLayerReferences(roots []string) (map[string]memoryPageReference, error) {
++	return scanManagedReferences(roots, &managedMemoryLayerGCStats{})
++}
++
++func scanManagedReferences(roots []string, stats *managedMemoryLayerGCStats) (map[string]memoryPageReference, error) {
+ 	managedReferenceCache.Lock()
+ 	defer managedReferenceCache.Unlock()
+ 	references := map[string]memoryPageReference{}
+@@ -193,6 +200,7 @@
+ 			current[path] = record
+ 		}
+ 		for target, ref := range record.pages {
++			stats.Ranges += len(ref.ranges)
+ 			mergeMemoryReference(references, target, ref)
+ 		}
+ 	}
+@@ -204,7 +212,11 @@
+ 				}
+ 				return walkErr
+ 			}
+-			if entry.IsDir() || (!strings.HasSuffix(entry.Name(), ".lineage.json") && !strings.HasSuffix(entry.Name(), ".crash-rollback.json")) {
++			if entry.IsDir() {
++				stats.Directories++
++				return nil
++			}
++			if !strings.HasSuffix(entry.Name(), ".lineage.json") && !strings.HasSuffix(entry.Name(), ".crash-rollback.json") {
+ 				return nil
+ 			}
+ 			if strings.HasSuffix(entry.Name(), ".copying.lineage.json") {
+@@ -218,6 +230,7 @@
+ 			if err != nil {
+ 				return err
+ 			}
++			stats.Sidecars++
+ 			stat := info.Sys().(*syscall.Stat_t)
+ 			stamp := managedReferenceStamp{stat.Dev, stat.Ino, stat.Size, stat.Mtim, stat.Ctim}
+ 			stable := time.Since(time.Unix(stat.Ctim.Sec, stat.Ctim.Nsec)) >= time.Second
+@@ -234,6 +247,7 @@
+ 	}
+ 	// Bound first-scan JSON work; normal sweeps only parse changed sidecars.
+ 	// Workers do no deletion and never mutate the shared reference/cache maps.
++	stats.Parsed = len(pending)
+ 	if len(pending) > 0 {
+ 		jobs := make(chan *pendingRead)
+ 		var workers sync.WaitGroup
+@@ -377,15 +391,17 @@
+ func (batch *managedMemoryGCBatch) run(requested time.Time, key string,
+ 	collect func(time.Time) (managedMemoryLayerGCStats, error)) (managedMemoryLayerGCStats, error) {
+ 	batch.Lock()
++	started := time.Now()
+ 	defer batch.Unlock()
+ 	// Cleanup unlinks its references before requesting GC. A successful sweep
+ 	// begun after this request already covered it, including under concurrency.
+ 	// A request arriving during that sweep still requires a subsequent sweep.
+ 	if batch.key == key && batch.completedStart.After(requested) {
+-		return managedMemoryLayerGCStats{}, nil
+-	}
+-	started := time.Now()
++		return managedMemoryLayerGCStats{WaitNS: started.Sub(requested).Nanoseconds(), Reused: true}, nil
++	}
+ 	stats, err := collect(started)
++	stats.WaitNS = started.Sub(requested).Nanoseconds()
++	stats.HoldNS = time.Since(started).Nanoseconds()
+ 	if err == nil {
+ 		batch.completedStart, batch.key = started, key
+ 	}
+@@ -408,6 +424,7 @@
+ // lock used by takeover, then delete only unreferenced, non-pending layers.
+ func gcManagedMemoryLayersAt(now time.Time, grace time.Duration) (managedMemoryLayerGCStats, error) {
+ 	var stats managedMemoryLayerGCStats
++	nowStart := time.Now()
+ 	roots := managedMemoryLayerRoots()
+ 	sort.Strings(roots)
+ 	locks := make([]*os.File, 0, len(roots))
+@@ -432,10 +449,15 @@
+ 		locks = append(locks, lock)
+ 		layerRoots = append(layerRoots, layerRoot)
+ 	}
+-	references, err := managedMemoryLayerReferences(roots)
++	stats.RootLockNS = time.Since(nowStart).Nanoseconds()
++	t := time.Now()
++	references, err := scanManagedReferences(roots, &stats)
++	stats.ReferencesNS = time.Since(t).Nanoseconds()
++	stats.Paths = len(references)
+ 	if err != nil {
+ 		return stats, err
+ 	}
++	t = time.Now()
+ 	pages, err := resolveMemoryPageReferences(references)
+ 	if err != nil {
+ 		return stats, err
+@@ -443,6 +465,9 @@
+ 	if err := protectPendingMemoryPages(layerRoots, pages); err != nil {
+ 		return stats, err
+ 	}
++	stats.ResolveNS = time.Since(t).Nanoseconds()
++	stats.Inodes = len(pages)
++	t = time.Now()
+ 	for _, layerRoot := range layerRoots {
+ 		entries, readErr := os.ReadDir(layerRoot)
+ 		if readErr != nil {
+@@ -518,5 +543,6 @@
+ 			return stats, err
+ 		}
+ 	}
++	stats.SweepNS = time.Since(t).Nanoseconds()
+ 	return stats, nil
+ }
+--- a/Cubelet/services/cubebox/pause_cow.go
++++ b/Cubelet/services/cubebox/pause_cow.go
+@@ -677,6 +677,7 @@
+ 	extInfo, err := s.destroyLiveAfterPause(destroyCtx, req, sb)
+ 	writeCheckpointPhase(swapOutPhaseStarted, "cubelet.destroy_runtime", req.SandboxID, req.RequestID, snapID, err == nil, checkpointDestroyDetails(destroyStages, err))
+ 	cleanupPhaseStarted := time.Now()
++	var cleanupDetails map[string]interface{}
+ 	swapOutStatus := "ok"
+ 	if err != nil {
+ 		swapOutStatus = "error"
+@@ -721,9 +722,17 @@
+ 			)
+ 		} else {
+ 			stepLog.Infof("pause replaced live snap %s with %s; CleanupTemplate previous", prev, snapID)
+-			if s.bestEffortCleanupPauseSnapshot(workCtx, req.RequestID, prev, prevBackend) &&
++			timing := &previousCleanupTiming{}
++			cleanupDetails = map[string]interface{}{"previous": prev, "cleanup": timing}
++			cleanupCtx := context.WithValue(workCtx, previousCleanupKey{}, timing)
++			timing.Cleaned = s.bestEffortCleanupPauseSnapshot(cleanupCtx, req.RequestID, prev, prevBackend)
++			if timing.Cleaned &&
+ 				snapshotMechanism == "incremental-cow" && directMemory {
++				started := time.Now()
+ 				stats, reclaimErr := reclaimSupersededMemory(directMemoryPath)
++				timing.PrivateNS = time.Since(started).Nanoseconds()
++				timing.Private = stats
++				cleanupDetails["reclaim_ok"] = reclaimErr == nil
+ 				if reclaimErr != nil {
+ 					stepLog.Warnf("incremental RAM reclaim deferred path=%s: %v", directMemoryPath, reclaimErr)
+ 				} else {
+@@ -734,7 +743,7 @@
+ 			}
+ 		}
+ 	}
+-	writeCheckpointPhase(cleanupPhaseStarted, "cubelet.cleanup_previous", req.SandboxID, req.RequestID, snapID, true)
++	writeCheckpointPhase(cleanupPhaseStarted, "cubelet.cleanup_previous", req.SandboxID, req.RequestID, snapID, true, cleanupDetails)
+ 	return rsp, nil
+ }
+ 
+--- a/Cubelet/services/cubebox/template_ops.go
++++ b/Cubelet/services/cubebox/template_ops.go
+@@ -471,6 +471,17 @@
+ 	return nil
+ }
+ 
++// The previous-snapshot cleanup is synchronous. Carry its phase breakdown
++// back to the one existing checkpoint log entry, including coalesced sweeps.
++type previousCleanupKey struct{}
++type previousCleanupTiming struct {
++	CatalogNS, ObjectsNS, PackageNS, GCNS, PrivateNS int64
++	Objects                                          int
++	Cleaned                                          bool
++	GC                                               managedMemoryLayerGCStats
++	Private                                          memoryReclaimStats
++}
++
+ func (s *service) CleanupTemplate(ctx context.Context, req *cubebox.CleanupTemplateRequest) (*cubebox.CleanupTemplateResponse, error) {
+ 	rsp := &cubebox.CleanupTemplateResponse{
+ 		RequestID:  req.GetRequestID(),
+@@ -521,6 +532,8 @@
+ 			)
+ 		}
+ 	}
++	timing, _ := ctx.Value(previousCleanupKey{}).(*previousCleanupTiming)
++	started := time.Now()
+ 	if _, catErr := storage.GetLocalSnapshotFor(ctx, backend, rsp.TemplateID); errors.Is(catErr, storage.ErrSnapshotCatalogNotFound) && !strings.Contains(backend, "@") {
+ 		if other := otherCowBackend(backend); other != backend {
+ 			if _, altErr := storage.GetLocalSnapshotFor(ctx, other, rsp.TemplateID); altErr == nil {
+@@ -534,6 +547,11 @@
+ 		rsp.Ret.RetMsg = err.Error()
+ 		return rsp, nil
+ 	}
++	if timing != nil {
++		timing.CatalogNS = time.Since(started).Nanoseconds()
++		timing.Objects = len(refs)
++	}
++	started = time.Now()
+ 	// The on-disk package (S3 pause-snapshots/snapshots home) and its catalog
+ 	// are the only record of which cubecow objects are still out there, so
+ 	// they outlive a failed object sweep and a retry can pick up where this
+@@ -551,6 +569,10 @@
+ 			return rsp, nil
+ 		}
+ 	}
++	if timing != nil {
++		timing.ObjectsNS = time.Since(started).Nanoseconds()
++	}
++	started = time.Now()
+ 	if err := storage.CleanupTemplateLocalData(ctx, rsp.TemplateID, snapshotPath); err != nil {
+ 		rerr, _ := ret.FromError(err)
+ 		if rerr == nil || rerr.Code() == 0 {
+@@ -562,6 +584,9 @@
+ 		rsp.Ret.RetMsg = rerr.Message()
+ 	}
+ 	storage.DeleteSnapshotCatalogFor(backend, rsp.TemplateID)
++	if timing != nil {
++		timing.PackageNS = time.Since(started).Nanoseconds()
++	}
+ 	if memoryPath := strings.TrimSpace(req.GetAnnotations()[crashRollbackReclaimMemoryAnnotation]); memoryPath != "" {
+ 		if !safeManagedMemoryReclaimPath(memoryPath) {
+ 			log.G(ctx).Warnf(
+@@ -579,7 +604,13 @@
+ 			)
+ 		}
+ 	}
+-	if stats, gcErr := gcManagedMemoryLayers(); gcErr != nil {
++	started = time.Now()
++	stats, gcErr := gcManagedMemoryLayers()
++	if timing != nil {
++		timing.GCNS = time.Since(started).Nanoseconds()
++		timing.GC = stats
++	}
++	if gcErr != nil {
+ 		log.G(ctx).Warnf("managed RAM layer GC after %s: %v", rsp.TemplateID, gcErr)
+ 		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
+ 		rsp.Ret.RetMsg = fmt.Sprintf("RAM page reclamation failed: %v; correct the reported dependency or storage error and retry snapshot cleanup", gcErr)

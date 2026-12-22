@@ -54,7 +54,7 @@ struct pager {
     pthread_t thread;
     struct mapping *maps;
     size_t count, capacity;
-    int sorted;
+    int registered;
     struct object *decoded_object;
     uint64_t decoded_offset;
     unsigned char *decoded;
@@ -414,27 +414,50 @@ error:cb_pager_close(p);return NULL;
 }
 int cb_pager_map(void *pager,void *object,void *address,uint64_t offset,uint64_t length) {
     struct pager *p=pager;struct object *o=object;
-    if(p->running||!length||(uintptr_t)address%4096||offset%4096||length%4096
+    if(p->registered||p->fd<0||!length||length>UINTPTR_MAX-(uintptr_t)address
+        ||(uintptr_t)address%4096||offset%4096||length%4096
         ||offset>o->size||length>o->size-offset)return fail("invalid pager mapping");
     if(p->count==p->capacity){size_t n=p->capacity?p->capacity*2:32;void *maps=realloc(p->maps,n*sizeof(*p->maps));
         if(!maps)return fail("pager map allocation failed");
         p->maps=maps;p->capacity=n;}
-    struct uffdio_register r={.range={.start=(uintptr_t)address,.len=length},.mode=UFFDIO_REGISTER_MODE_MISSING};
-    if(ioctl(p->fd,UFFDIO_REGISTER,&r))return fail("UFFD register anonymous memory: %s",strerror(errno));
-    p->sorted=0;
     p->maps[p->count++]=(struct mapping){.object=o,.address=(uintptr_t)address,.offset=offset,.length=length};return 0;
 }
 static int by_address(const void *a,const void *b) {
     uintptr_t x=((const struct mapping *)a)->address,y=((const struct mapping *)b)->address;
     return (x>y)-(x<y);
 }
+/* Restore::map installs only private RW anonymous ranges on this UFFD.
+ * Base mappings and gaps have no entries. Seal before the first prefetch
+ * (or start if none), while the guest is still stopped. Only kernel coverage
+ * is coalesced: populate and first_mapping still use the original sources. */
+static int register_mappings(struct pager *p) {
+    if(p->fd<0)return fail("pager registration failed");
+    if(p->registered)return 0;
+    if(p->count>1)qsort(p->maps,p->count,sizeof(*p->maps),by_address);
+    for(size_t i=1;i<p->count;i++){
+        if(p->maps[i-1].address+p->maps[i-1].length>p->maps[i].address)
+            return fail("overlapping pager mappings");
+    }
+    for(size_t i=0;i<p->count;){
+        uintptr_t start=p->maps[i].address,end=start;
+        do {
+            end+=p->maps[i++].length;
+        } while(i<p->count && p->maps[i].address==end);
+        struct uffdio_register r={.range={.start=start,.len=end-start},.mode=UFFDIO_REGISTER_MODE_MISSING};
+        if(ioctl(p->fd,UFFDIO_REGISTER,&r)){
+            int error=errno;
+            /* This pager owns the only descriptor. Closing it unregisters
+             * earlier runs and prevents a retry with partial coverage. */
+            close(p->fd);p->fd=-1;
+            return fail("UFFD register anonymous memory: %s",strerror(error));
+        }
+    }
+    p->registered=1;
+    return 0;
+}
 /* Effective private mappings are disjoint. Find the first range ending
  * after address, including when the submitted prefetch starts in a gap. */
 static size_t first_mapping(struct pager *p,uintptr_t address) {
-    if(!p->sorted){
-        if(p->count>1)qsort(p->maps,p->count,sizeof(*p->maps),by_address);
-        p->sorted=1;
-    }
     size_t lo=0,hi=p->count;
     while(lo<hi){
         size_t mid=lo+(hi-lo)/2;
@@ -491,6 +514,7 @@ int cb_pager_prefetch(void *handle,void *address,uint64_t length) {
     struct pager *p=handle;uintptr_t start=(uintptr_t)address;
     if(p->running||start%4096||length%4096||length>UINTPTR_MAX-start)
         return fail("invalid prefetch range or pager already started");
+    if(register_mappings(p))return -1;
     for(size_t i=first_mapping(p,start);i<p->count&&p->maps[i].address<start+length;i++) {
         struct mapping *m=&p->maps[i];
         uintptr_t first=start>m->address?start:m->address;
@@ -529,6 +553,7 @@ fatal:
 }
 int cb_pager_start(void *handle) {
     struct pager *p=handle;if(p->running)return fail("pager already running");
+    if(register_mappings(p))return -1;
     int code=pthread_create(&p->thread,NULL,pager_main,p);if(code)return fail("pager thread: %s",strerror(code));
     p->running=1;return 0;
 }

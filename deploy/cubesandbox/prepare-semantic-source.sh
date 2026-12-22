@@ -15,6 +15,9 @@ PROVENANCE_PATCH_FILE=${CUBE_PROVENANCE_PATCH:-$SCRIPT_DIR/template-image-proven
 TIER_API_PATCH_FILE=$SCRIPT_DIR/tiered-memory-api.patch
 TIER_ISOLATION_PATCH_FILE=$SCRIPT_DIR/tiered-memory-isolation.patch
 TIMING_PATCH_FILE=$SCRIPT_DIR/checkpoint-phase-timing.patch
+CLEANUP_TIMING_PATCH_FILE=$SCRIPT_DIR/cleanup-previous-timing.patch
+STREAM_SYNC_PATCH_FILE=$SCRIPT_DIR/snapshot-stream-sync.patch
+CGROUP_TIMING_PATCH_FILE=$SCRIPT_DIR/cgroup-destroy-timing.patch
 INCREMENTAL_PATCH_FILE=$SCRIPT_DIR/incremental-cow-snapshot.patch
 PAGEMAP_FIX_REVISION_FILE=$SCRIPT_DIR/upstream-pagemap-bit61.revision
 TEMPLATE_BASE_PATCH_FILE=$SCRIPT_DIR/template-base-lineage.patch
@@ -137,6 +140,7 @@ PATCH_FILES=(
   "$GUEST_HANDSHAKE_PATCH_FILE"
   "$GUEST_RESTORE_DEADLINE_PATCH_FILE"
   "$UNIFIED_PATCH_FILE" "$UNIFIED_RAW_DIRECT_PATCH_FILE" "$UNIFIED_SOURCE_FILE"
+  "$CLEANUP_TIMING_PATCH_FILE" "$STREAM_SYNC_PATCH_FILE" "$CGROUP_TIMING_PATCH_FILE"
 )
 for patch_file in "${PATCH_FILES[@]}"; do
   [[ -f "$patch_file" ]] || { echo "missing CubeSandbox patch: $patch_file" >&2; exit 1; }
@@ -148,16 +152,43 @@ PATCHSET_DIGEST=$(
 )
 PATCHSET_ID="$CUBE_SOURCE_TAG $PATCHSET_DIGEST"
 
-# Only the immediately preceding, fully recorded patch set can be upgraded
-# in place. Its source edits and unrelated host patches remain intact.
-PRE_RESTORE_DEADLINE_PATCHSET_ID="$CUBE_SOURCE_TAG $(
-  for patch_file in "${PATCH_FILES[@]}"; do
-    [[ "$patch_file" == "$GUEST_RESTORE_DEADLINE_PATCH_FILE" ]] && continue
-    sha256sum "$patch_file" | awk '{print $1}'
-  done | sha256sum | awk '{print $1}'
-)"
+# Upgrade the baseline or the cleanup-only build only if the installed
+# restore source still matches its recorded digest. Keep unrelated edits.
+previous_snapshot_patchset() {
+  local installed="$SOURCE_DIR/hypervisor/vmm/src/unified_snapshot.rs" patch_file digest
+  [[ -f "$installed" ]] || return 1
+  digest=$(
+    for patch_file in "${PATCH_FILES[@]}"; do
+      [[ "$patch_file" == "$STREAM_SYNC_PATCH_FILE" || "$patch_file" == "$CGROUP_TIMING_PATCH_FILE" ]] && continue
+      [[ "$1" == baseline && "$patch_file" == "$CLEANUP_TIMING_PATCH_FILE" ]] && continue
+      [[ "$patch_file" == "$UNIFIED_SOURCE_FILE" ]] && patch_file="$installed"
+      sha256sum "$patch_file" | awk '{print $1}'
+    done | sha256sum | awk '{print $1}'
+  )
+  [[ "$(cat "$PATCHSET_STAMP")" == "$CUBE_SOURCE_TAG $digest" ]]
+}
+
+# In a complete checkout the two unified restore patches overlap the warm
+# cache patch. Check the stack in reverse order without touching user files.
+check_restore_stack() (
+  local scratch
+  scratch=$(mktemp -d)
+  trap 'rm -f "$scratch/index" "$scratch/index.lock"; rmdir "$scratch"' EXIT
+  export GIT_INDEX_FILE="$scratch/index"
+  git -C "$SOURCE_DIR" add -- hypervisor/vmm/src/{memory_manager,lib,warm_blocks,seccomp_filters}.rs
+  git -C "$SOURCE_DIR" apply --cached --reverse "$UNIFIED_RAW_DIRECT_PATCH_FILE"
+  git -C "$SOURCE_DIR" apply --cached --reverse "$UNIFIED_PATCH_FILE"
+  git -C "$SOURCE_DIR" apply --cached --reverse --check "$WARM_BLOCKS_PATCH_FILE"
+)
 
 finish_patchset() {
+  local patch_file
+  for patch_file in "$STREAM_SYNC_PATCH_FILE" "$CGROUP_TIMING_PATCH_FILE" "$CLEANUP_TIMING_PATCH_FILE"; do
+    if ! git -C "$SOURCE_DIR" apply --reverse --check "$patch_file" >/dev/null 2>&1; then
+      git -C "$SOURCE_DIR" apply --check "$patch_file"
+      git -C "$SOURCE_DIR" apply "$patch_file"
+    fi
+  done
   if ! git -C "$SOURCE_DIR" apply --reverse --check "$GUEST_HANDSHAKE_PATCH_FILE" >/dev/null 2>&1; then
     git -C "$SOURCE_DIR" apply --check "$GUEST_HANDSHAKE_PATCH_FILE"
     git -C "$SOURCE_DIR" apply "$GUEST_HANDSHAKE_PATCH_FILE"
@@ -166,7 +197,7 @@ finish_patchset() {
     git -C "$SOURCE_DIR" apply --check "$GUEST_RESTORE_DEADLINE_PATCH_FILE"
     git -C "$SOURCE_DIR" apply "$GUEST_RESTORE_DEADLINE_PATCH_FILE"
   fi
-  if ! git -C "$SOURCE_DIR" apply --reverse --check "$UNIFIED_PATCH_FILE" >/dev/null 2>&1; then
+  if [[ ${1:-} != restore-checked ]] && ! git -C "$SOURCE_DIR" apply --reverse --check "$UNIFIED_PATCH_FILE" >/dev/null 2>&1; then
     git -C "$SOURCE_DIR" apply --check "$UNIFIED_PATCH_FILE"
     git -C "$SOURCE_DIR" apply "$UNIFIED_PATCH_FILE"
   fi
@@ -200,18 +231,18 @@ require_current_patchset() {
 if [[ -d "$SOURCE_DIR/.git" ]]; then
   if [[ -f "$PATCHSET_STAMP" ]] && {
     [[ "$(cat "$PATCHSET_STAMP")" == "$PATCHSET_ID" ]] ||
-    [[ "$(cat "$PATCHSET_STAMP")" == "$PRE_RESTORE_DEADLINE_PATCHSET_ID" ]];
+    previous_snapshot_patchset baseline || previous_snapshot_patchset cleanup;
   }; then
     # The final compression patch overlaps cross-tier/bidirectional relocation.
     # The matching complete stamp plus final reverse check owns that sequence.
     git -C "$SOURCE_DIR" apply --reverse --check "$COMPRESSED_RELOCATION_PATCH_FILE"
-    git -C "$SOURCE_DIR" apply --reverse --check "$WARM_BLOCKS_PATCH_FILE"
+    check_restore_stack
     git -C "$SOURCE_DIR" apply --reverse --check "$RESTORE_RPC_PATCH_FILE"
     git -C "$SOURCE_DIR" apply --reverse --check "$PRIVATE_PAGES_PATCH_FILE"
     git -C "$SOURCE_DIR" apply --reverse --check "$LIFECYCLE_IDENTITY_PATCH_FILE"
     git -C "$SOURCE_DIR" apply --reverse --check "$PAUSED_DISPATCH_PATCH_FILE"
     git -C "$SOURCE_DIR" diff --check
-    finish_patchset
+    finish_patchset restore-checked
     echo "standalone patch set already prepared: $SOURCE_DIR"
     exit 0
   fi

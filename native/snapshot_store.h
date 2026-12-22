@@ -25,6 +25,9 @@ int cb_store_read(void *, uint64_t, uint64_t, void *);
 uint64_t cb_store_size(void *);
 void cb_store_close(void *);
 void *cb_pager_create(void);
+/* Submit disjoint, page-aligned private RW anonymous mappings only. Finish
+   all mappings before prefetch/start and do not access guest RAM until
+   start succeeds. On registration failure discard the pager. */
 int cb_pager_map(void *, void *, void *, uint64_t, uint64_t);
 int cb_pager_prefetch(void *, void *, uint64_t);
 int cb_pager_start(void *);

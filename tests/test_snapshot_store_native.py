@@ -251,6 +251,48 @@ def test_raw_fault_window_skips_gaps_and_prefetched_pages(library, root):
     assert ns > 0 and pre_ns > 0
 
 
+def test_adjacent_generations_prefetch_fault_and_recheckpoint(library, root):
+    lib = library
+    page = 4096
+    objects = []
+    try:
+        def publish(name, data):
+            path = pack(lib, root, data, name=name)
+            obj = lib.cb_store_open(os.fsencode(path))
+            assert obj, lib.cb_store_error()
+            objects.append(obj)
+
+        for g in range(3):
+            publish(f'g{g+1}', b''.join(bytes([16*g+i])*page for i in range(16)))
+        sources = [(0, 7), (2, 1), (1, 3), (0, 0)]
+        expected = [bytes([i])*page for i in (7, 33, 19, 0)]
+        for generation in (3, 4):
+            pager = lib.cb_pager_create()
+            assert pager, lib.cb_store_error()
+            view = mmap.mmap(-1, 4*page, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+            try:
+                addr = C.addressof(C.c_char.from_buffer(view))
+                for i in (2, 0, 3, 1):
+                    obj, offset = sources[i]
+                    assert lib.cb_pager_map(pager, objects[obj], addr+i*page, offset*page, page) == 0
+                assert lib.cb_pager_prefetch(pager, addr+page, 2*page) == 0
+                assert lib.cb_pager_start(pager) == 0
+                # The two outer pages require real missing-page faults.
+                for i in (1, 2, 3, 0):
+                    assert view[i*page:(i+1)*page] == expected[i]
+                if generation == 3:
+                    expected[2] = b'Z'*page
+                    view[2*page:3*page] = expected[2]
+                    publish('g4', view[2*page:3*page])
+                    sources[2] = (3, 0)
+            finally:
+                lib.cb_pager_close(pager)
+                view.close()
+    finally:
+        for obj in objects:
+            lib.cb_store_close(obj)
+
+
 def test_disjoint_incremental_ranges_preserve_newer_dirty_pages(library,root):
     lib=library
     old=lib.cb_store_open(os.fsencode(pack(lib,root,b'A'*65536,name='old')))
