@@ -37,8 +37,15 @@ def stats(values):
 
 def analyze(rows, owners=None):
     cube = defaultdict(list)
-    vmm = [r for r in rows if r['component'] == 'vmm']
+    by_pid = defaultdict(list)
+    by_snapshot = defaultdict(list)
     for row in rows:
+        if row['component'] == 'vmm':
+            by_pid[row['pid']].append(row)
+            if row['phase'] == 'vm.snapshot_total':
+                # The VM writes to <snapshot_id>.tmp before atomic publication.
+                for name in set(PurePosixPath(row['target']).parts):
+                    by_snapshot[name.removesuffix('.tmp')].append(row)
         if row['component'] == 'cubelet' and (owners is None or row['sandbox_id'] in owners):
             cube[row['sandbox_id'], row['request_id']].append(row)
     complete, incomplete = [], []
@@ -55,11 +62,10 @@ def analyze(rows, owners=None):
                 return found[0]
             call = one(outer, 'cubelet.vm_snapshot_call')
             snapshot_id = call['snapshot_id']
-            snapshots = [r for r in vmm if r['phase'] == 'vm.snapshot_total'
-                         and snapshot_id in PurePosixPath(r['target']).parts and contains(call, r)]
+            snapshots = [r for r in by_snapshot[snapshot_id] if contains(call, r)]
             snapshot = one(snapshots, 'vm.snapshot_total')
-            inner = [r for r in vmm if r['pid'] == snapshot['pid']
-                     and call['started_unix_s'] - 0.0001 <= r['started_unix_s']
+            inner = [r for r in by_pid[snapshot['pid']]
+                     if call['started_unix_s'] - 0.0001 <= r['started_unix_s']
                      <= call['started_unix_s'] + call['duration_seconds'] + 0.0001]
             if any(r['status'] != 'ok' for r in inner):
                 raise ValueError('failed VMM phase')
@@ -72,14 +78,22 @@ def analyze(rows, owners=None):
             def outer_duration(phase):
                 return one(outer, phase)['duration_seconds']
             writes = [r for r in inner if r['phase'] == 'memory.write_range']
-            if not writes:
+            lineage = ('memory.lineage_inherit', 'memory.lineage_publish')
+            aggregate = any(r['phase'] in lineage for r in inner)
+            if not writes and not aggregate:
                 raise ValueError('missing memory.write_range')
             syncs = [r for r in inner if r['phase'] == 'memory.sync_all']
             drops = [r for r in inner if r['phase'] == 'memory.drop_cache']
             if len(syncs) != len(drops):
                 raise ValueError('incomplete storage synchronization phases')
             parts = {p: sum(r['duration_seconds'] for r in inner if r['phase'] == p)
-                     for p in ('memory.write_range', 'memory.sync_all', 'memory.drop_cache')}
+                     for p in ('memory.sync_all', 'memory.drop_cache')}
+            if aggregate:
+                parts.update({p: duration(p) for p in lineage})
+            # Normal runs suppress per-range logging. Keep unobserved writes
+            # in memory.other, with no invented write time or byte count.
+            if writes:
+                parts['memory.write_range'] = sum(r['duration_seconds'] for r in writes)
             parts['memory.other'] = duration('memory.send_total') - sum(parts.values())
             parts['vm.freeze'] = duration('vm.freeze')
             parts['vm.capture_state'] = duration('vm.capture_state')
@@ -97,8 +111,9 @@ def analyze(rows, owners=None):
                 raise ValueError('nested timings are inconsistent')
             complete.append(dict(sandbox_id=sandbox, request_id=request, snapshot_id=snapshot_id,
                 role=(owners or {}).get(sandbox, 'unknown'), total_seconds=total,
-                bytes_written=sum(r['bytes_requested'] for r in writes),
-                memory_targets=sorted(set(r['target'] for r in writes)),
+                bytes_written=sum(r['bytes_requested'] for r in writes) if writes else None,
+                memory_targets=sorted({r['target'] for r in inner
+                                       if r['phase'] in (*lineage, 'memory.write_range')}),
                 exclusive_seconds=parts, inclusive_memory_send_seconds=duration('memory.send_total')))
         except ValueError as error:
             incomplete.append(dict(sandbox_id=sandbox, request_id=request, reason=str(error)))
@@ -107,11 +122,13 @@ def analyze(rows, owners=None):
         selected = [r for r in complete if role == 'all' or r['role'] == role]
         if not selected:
             continue
+        measured = [r['bytes_written'] for r in selected if r['bytes_written'] is not None]
+        phases = sorted({p for r in selected for p in r['exclusive_seconds']})
         summaries[role] = dict(checkpoints=len(selected),
             total_seconds=stats([r['total_seconds'] for r in selected]),
-            bytes_written=stats([r['bytes_written'] for r in selected]),
-            exclusive_seconds={p: stats([r['exclusive_seconds'][p] for r in selected])
-                               for p in selected[0]['exclusive_seconds']})
+            bytes_written=stats(measured) if measured else None,
+            exclusive_seconds={p: stats([r['exclusive_seconds'][p] for r in selected
+                                         if p in r['exclusive_seconds']]) for p in phases})
     return dict(schema_version=1, phase_record_counts=dict(Counter(r['phase'] for r in rows)),
                 summaries=summaries, complete=complete, incomplete=incomplete)
 
@@ -133,8 +150,9 @@ def main():
         mean = summary['total_seconds']['mean']
         print(f'\n{role}: n={summary["checkpoints"]}, mean total={mean:.6f} s')
         for phase, values in summary['exclusive_seconds'].items():
-            percent = 100 * values['mean'] / mean if mean else 0.0
-            print(f'  {phase:32s} {values["mean"]:10.6f} s  {percent:6.2f}%')
+            total = summary['total_seconds']['total']
+            percent = 100 * values['total'] / total if total else 0.0
+            print(f'  {phase:32s} {values["mean"]:10.6f} s  {percent:6.2f}%  n={values["count"]}')
     if not result['complete'] or result['incomplete']:
         raise SystemExit(1)
 

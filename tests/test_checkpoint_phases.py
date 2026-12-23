@@ -48,6 +48,27 @@ def test_missing_memory_data_is_not_zero():
     assert 'missing memory.write_range' in result['incomplete'][0]['reason']
 
 
+def test_staged_lineage_phases_without_individual_write_logging():
+    rows = sample()
+    for row in rows:
+        if row['component'] == 'vmm':
+            row['target'] = '/pause/snap-1.tmp/metadata/snapshot'
+    first, last = [r for r in rows if r['phase'] == 'memory.write_range']
+    first.update(phase='memory.lineage_inherit', duration_seconds=.1)
+    last.update(phase='memory.lineage_publish', duration_seconds=.2)
+    result = report.analyze(rows)
+    row, = result['complete']
+    parts = row['exclusive_seconds']
+    assert row['bytes_written'] is None
+    assert result['summaries']['all']['bytes_written'] is None
+    assert 'memory.write_range' not in parts
+    assert parts['memory.lineage_inherit'] == .1
+    assert parts['memory.lineage_publish'] == .2
+    assert abs(sum(parts.values()) - 10) < 1e-9
+    rows.remove(last)
+    assert 'memory.lineage_publish' in report.analyze(rows)['incomplete'][0]['reason']
+
+
 def test_tmpfs_can_omit_sync_and_cache_drop():
     result = report.analyze([r for r in sample() if r['phase'] not in
                             {'memory.sync_all', 'memory.drop_cache'}])
