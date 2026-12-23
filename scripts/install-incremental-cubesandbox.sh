@@ -137,6 +137,11 @@ PY
     install -m 755 "${builds[$key]}" "${targets[$key]}.clawbox-new"
     mv -f "${targets[$key]}.clawbox-new" "${targets[$key]}"
   done
+  # Compare each installed copy with its own build before starting services.
+  # A mismatch triggers the existing lifecycle rollback trap.
+  for key in cubelet shim runtime component-shim component-runtime; do
+    cmp -- "${builds[$key]}" "${targets[$key]}"
+  done
   install -D -m 644 "$backup/proposed.conf" "$config"
   systemctl daemon-reload
   systemctl start cube-sandbox-cubelet.service
@@ -175,6 +180,14 @@ PY
   cp -p "$target_shim" "$backup_dir/containerd-shim-cube-rs"
   install -m 755 "$source_shim" "$target_shim.clawbox-new"
   mv -f "$target_shim.clawbox-new" "$target_shim"
+  # Only this template's Shim is being changed. The service copy may differ.
+  if ! cmp -- "$source_shim" "$target_shim"; then
+    echo "Shim verification failed; restoring $backup_dir/containerd-shim-cube-rs" >&2
+    install -m 755 "$backup_dir/containerd-shim-cube-rs" "$target_shim.clawbox-restore"
+    mv -f "$target_shim.clawbox-restore" "$target_shim"
+    cmp -- "$backup_dir/containerd-shim-cube-rs" "$target_shim"
+    exit 1
+  fi
   sha256sum "$backup_dir/containerd-shim-cube-rs" "$target_shim"
   printf 'Installed Shim only; existing templates and other components preserved.\nBackup: %s\n' "$backup_dir/containerd-shim-cube-rs"
   printf 'Rollback on an idle, cache-disabled host: sudo bash scripts/install-incremental-cubesandbox.sh --shim-only %q %q\n' "$backup_dir/containerd-shim-cube-rs" "$target_shim"
