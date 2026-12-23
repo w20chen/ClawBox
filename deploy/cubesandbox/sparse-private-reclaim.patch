@@ -1,0 +1,169 @@
+diff --git a/Cubelet/services/cubebox/incremental_memory_reclaim.go b/Cubelet/services/cubebox/incremental_memory_reclaim.go
+index f047fdcb5050439c3f93df2684eee4b365691eb4..a1e66a22915b96ba951331874d28975c045e3609 100644
+--- a/Cubelet/services/cubebox/incremental_memory_reclaim.go
++++ b/Cubelet/services/cubebox/incremental_memory_reclaim.go
+@@ -52,8 +52,12 @@ type memoryReclaimStats struct {
+ }
+ 
+ func reclaimHoles(ranges []reclaimMemoryRange, logical uint64) ([]reclaimMemoryRange, error) {
+-	ordered := append([]reclaimMemoryRange(nil), ranges...)
+-	sort.Slice(ordered, func(i, j int) bool { return ordered[i].Offset < ordered[j].Offset })
++	ordered := ranges
++	less := func(i, j int) bool { return ordered[i].Offset < ordered[j].Offset }
++	if !sort.SliceIsSorted(ordered, less) {
++		ordered = append([]reclaimMemoryRange(nil), ranges...)
++		sort.Slice(ordered, less)
++	}
+ 	var holes []reclaimMemoryRange
+ 	var cursor uint64
+ 	for _, current := range ordered {
+@@ -76,6 +80,10 @@ func reclaimHoles(ranges []reclaimMemoryRange, logical uint64) ([]reclaimMemoryR
+ // been successfully removed and the resumed VM has been destroyed. An owned
+ // layer must also have exactly one link; otherwise it is left untouched.
+ func reclaimSupersededMemory(memoryPath string) (memoryReclaimStats, error) {
++	return reclaimSupersededMemoryWithIO(memoryPath, unix.Seek, (*os.File).Sync)
++}
++
++func reclaimSupersededMemoryWithIO(memoryPath string, seek func(int, int64, int) (int64, error), syncLayer func(*os.File) error) (memoryReclaimStats, error) {
+ 	var stats memoryReclaimStats
+ 	started := time.Now()
+ 	sidecar := memoryPath + ".lineage.json"
+@@ -98,6 +106,7 @@ func reclaimSupersededMemory(memoryPath string) (memoryReclaimStats, error) {
+ 	if err := unix.Stat(memoryPath, &current); err != nil {
+ 		return stats, fmt.Errorf("stat current RAM snapshot: %w", err)
+ 	}
++	oldAllocated, oldEffective, oldSkipped := lineage.AllocatedBytes, lineage.EffectivePrivateBytes, lineage.ReclaimSkippedBytes
+ 	lineage.AllocatedBytes = 0
+ 	lineage.EffectivePrivateBytes = 0
+ 	lineage.ReclaimSkippedBytes = 0
+@@ -132,11 +141,32 @@ func reclaimSupersededMemory(memoryPath string) (memoryReclaimStats, error) {
+ 		isCurrentWriteFile := before.Dev == current.Dev && before.Ino == current.Ino
+ 		if !isCurrentWriteFile && before.Nlink == 1 {
+ 			t := time.Now()
++			// The inherited file is sparse. Older generations and the
++			// shared sweep may already have reclaimed most of these gaps.
++			// SEEK_DATA can also skip many gaps in a fully encoded layer.
++			sparseSeek := true
++			data := int64(-1)
+ 			for _, hole := range holes {
+ 				if hole.Offset > uint64(^uint64(0)>>1) || hole.Length > uint64(^uint64(0)>>1) {
+ 					file.Close()
+ 					return stats, fmt.Errorf("RAM reclaim range exceeds int64")
+ 				}
++				if sparseSeek && data < int64(hole.Offset) {
++					data, err = seek(int(file.Fd()), int64(hole.Offset), unix.SEEK_DATA)
++					if err == unix.ENXIO {
++						break
++					}
++					if err == unix.EINVAL || err == unix.EOPNOTSUPP || err == unix.ENOSYS {
++						// Unsupported SEEK_DATA. Punch all remaining gaps as before.
++						sparseSeek = false
++					} else if err != nil {
++						file.Close()
++						return stats, fmt.Errorf("seek RAM data in %s: %w", layer.Name, err)
++					}
++				}
++				if sparseSeek && uint64(data) >= hole.Offset+hole.Length {
++					continue
++				}
+ 				if err := unix.Fallocate(int(file.Fd()), unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE,
+ 					int64(hole.Offset), int64(hole.Length)); err != nil {
+ 					file.Close()
+@@ -146,8 +176,10 @@ func reclaimSupersededMemory(memoryPath string) (memoryReclaimStats, error) {
+ 				stats.PunchedRanges++
+ 			}
+ 			stats.PunchNS += time.Since(t).Nanoseconds()
++			// A previous attempt may have punched a hole but failed to sync.
++			// A sparse extent alone is not proof of a durable write.
+ 			t = time.Now()
+-			if err := file.Sync(); err != nil {
++			if err := syncLayer(file); err != nil {
+ 				file.Close()
+ 				return stats, fmt.Errorf("sync reclaimed RAM layer %s: %w", layer.Name, err)
+ 			}
+@@ -175,6 +207,10 @@ func reclaimSupersededMemory(memoryPath string) (memoryReclaimStats, error) {
+ 	lineage.ReclaimedBytes += stats.ReclaimedBytes
+ 	stats.SkippedBytes = lineage.ReclaimSkippedBytes
+ 
++	if stats.ReclaimedBytes == 0 && oldAllocated == lineage.AllocatedBytes &&
++		oldEffective == lineage.EffectivePrivateBytes && oldSkipped == lineage.ReclaimSkippedBytes {
++		return stats, nil
++	}
+ 	started = time.Now()
+ 	updated, err := json.Marshal(&lineage)
+ 	if err != nil {
+diff --git a/Cubelet/services/cubebox/incremental_memory_reclaim_test.go b/Cubelet/services/cubebox/incremental_memory_reclaim_test.go
+index 1cac5ce8c7fd17e26085051d2e94b23f444654d9..1240536f3580fd7743b182d85c5eeb4977bbced0 100644
+--- a/Cubelet/services/cubebox/incremental_memory_reclaim_test.go
++++ b/Cubelet/services/cubebox/incremental_memory_reclaim_test.go
+@@ -159,3 +159,25 @@ func TestReclaimSupersededMemoryPreservesManagedExternalLayers(t *testing.T) {
+ func ptrString(value string) *string {
+ 	return &value
+ }
++
++func TestReclaimAlreadySparseSkipsPunchAndCommit(t *testing.T) {
++	path, _, _ := writeReclaimFixture(t, false)
++	if _, err := reclaimSupersededMemory(path); err != nil {
++		t.Fatal(err)
++	}
++	before, err := os.Stat(path + ".lineage.json")
++	if err != nil {
++		t.Fatal(err)
++	}
++	stats, err := reclaimSupersededMemory(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	after, err := os.Stat(path + ".lineage.json")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !os.SameFile(before, after) || stats.PunchedRanges != 0 || stats.CommitNS != 0 {
++		t.Fatalf("repeated sparse reclaim punched or rewrote metadata: %+v", stats)
++	}
++}
+diff --git a/Cubelet/services/cubebox/reclaim_io_test.go b/Cubelet/services/cubebox/reclaim_io_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..13620fc2b620dac67f8f6d53851752d88743c418
+--- /dev/null
++++ b/Cubelet/services/cubebox/reclaim_io_test.go
+@@ -0,0 +1,39 @@
++// SPDX-License-Identifier: Apache-2.0
++package cubebox
++
++import (
++	"golang.org/x/sys/unix"
++	"os"
++	"testing"
++)
++
++func TestReclaimSeekFallbackAndError(t *testing.T) {
++	for _, errno := range []unix.Errno{unix.EOPNOTSUPP, unix.EINVAL, unix.ENOSYS, unix.EIO} {
++		path, old, page := writeReclaimFixture(t, false)
++		stats, err := reclaimSupersededMemoryWithIO(path, func(int, int64, int) (int64, error) { return -1, errno }, (*os.File).Sync)
++		data, readErr := os.ReadFile(old)
++		if readErr != nil || data[0] != 0x5a || data[page*2] != 0x5a {
++			t.Fatal("retained pages changed")
++		}
++		if errno == unix.EIO {
++			if err == nil || stats.PunchedRanges != 0 || data[page] != 0x5a {
++				t.Fatal("I/O error ignored")
++			}
++		} else if err != nil || stats.PunchedRanges != 1 || data[page] != 0 {
++			t.Fatalf("fallback %v: %v, %+v", errno, err, stats)
++		}
++	}
++}
++
++func TestReclaimRetryAfterSyncFailure(t *testing.T) {
++	path, _, _ := writeReclaimFixture(t, false)
++	stats, err := reclaimSupersededMemoryWithIO(path, unix.Seek, func(*os.File) error { return unix.EIO })
++	if err == nil || stats.PunchedRanges != 1 || stats.CommitNS != 0 {
++		t.Fatalf("first attempt: %v %+v", err, stats)
++	}
++	syncs := 0
++	_, err = reclaimSupersededMemoryWithIO(path, unix.Seek, func(f *os.File) error { syncs++; return f.Sync() })
++	if err != nil || syncs != 1 {
++		t.Fatalf("missed retry: %v %d", err, syncs)
++	}
++}

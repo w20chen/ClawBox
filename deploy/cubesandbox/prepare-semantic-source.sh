@@ -18,6 +18,8 @@ TIMING_PATCH_FILE=$SCRIPT_DIR/checkpoint-phase-timing.patch
 CLEANUP_TIMING_PATCH_FILE=$SCRIPT_DIR/cleanup-previous-timing.patch
 LINEAGE_METRICS_PATCH_FILE=$SCRIPT_DIR/lineage-phase-timing.patch
 LINEAR_LINEAGE_PATCH_FILE=$SCRIPT_DIR/linear-lineage.patch
+SPARSE_RECLAIM_PATCH_FILE=$SCRIPT_DIR/sparse-private-reclaim.patch
+LOCAL_RETIRE_PATCH_FILE=$SCRIPT_DIR/private-layer-retirement.patch
 STREAM_SYNC_PATCH_FILE=$SCRIPT_DIR/snapshot-stream-sync.patch
 CGROUP_TIMING_PATCH_FILE=$SCRIPT_DIR/cgroup-destroy-timing.patch
 CGROUP_DRAIN_PATCH_FILE=$SCRIPT_DIR/cgroup-drain-before-reuse.patch
@@ -147,6 +149,7 @@ PATCH_FILES=(
   "$LINEAGE_METRICS_PATCH_FILE"
   "$CGROUP_DRAIN_PATCH_FILE"
   "$LINEAR_LINEAGE_PATCH_FILE"
+  "$SPARSE_RECLAIM_PATCH_FILE" "$LOCAL_RETIRE_PATCH_FILE"
 )
 for patch_file in "${PATCH_FILES[@]}"; do
   [[ -f "$patch_file" ]] || { echo "missing CubeSandbox patch: $patch_file" >&2; exit 1; }
@@ -165,9 +168,10 @@ previous_snapshot_patchset() {
   [[ -f "$installed" ]] || return 1
   digest=$(
     for patch_file in "${PATCH_FILES[@]}"; do
-      [[ "$patch_file" == "$LINEAR_LINEAGE_PATCH_FILE" ]] && continue
-      [[ "$1" != drain && "$patch_file" == "$CGROUP_DRAIN_PATCH_FILE" ]] && continue
-      if [[ "$1" != drain && "$1" != lineage ]]; then
+      [[ "$patch_file" == "$SPARSE_RECLAIM_PATCH_FILE" || "$patch_file" == "$LOCAL_RETIRE_PATCH_FILE" ]] && continue
+      [[ "$1" != linear && "$patch_file" == "$LINEAR_LINEAGE_PATCH_FILE" ]] && continue
+      [[ "$1" != linear && "$1" != drain && "$patch_file" == "$CGROUP_DRAIN_PATCH_FILE" ]] && continue
+      if [[ "$1" != linear && "$1" != drain && "$1" != lineage ]]; then
         [[ "$patch_file" == "$LINEAGE_METRICS_PATCH_FILE" ]] && continue
         [[ "$1" != timing ]] && [[ "$patch_file" == "$STREAM_SYNC_PATCH_FILE" || "$patch_file" == "$CGROUP_TIMING_PATCH_FILE" ]] && continue
         [[ "$1" == baseline && "$patch_file" == "$CLEANUP_TIMING_PATCH_FILE" ]] && continue
@@ -194,7 +198,12 @@ check_restore_stack() (
 
 finish_patchset() {
   local patch_file
-  for patch_file in "$STREAM_SYNC_PATCH_FILE" "$CGROUP_TIMING_PATCH_FILE" "$CGROUP_DRAIN_PATCH_FILE" "$CLEANUP_TIMING_PATCH_FILE" "$LINEAGE_METRICS_PATCH_FILE" "$LINEAR_LINEAGE_PATCH_FILE"; do
+  for patch_file in "$STREAM_SYNC_PATCH_FILE" "$CGROUP_TIMING_PATCH_FILE" "$CGROUP_DRAIN_PATCH_FILE" "$CLEANUP_TIMING_PATCH_FILE" "$LINEAGE_METRICS_PATCH_FILE" "$LINEAR_LINEAGE_PATCH_FILE" "$SPARSE_RECLAIM_PATCH_FILE" "$LOCAL_RETIRE_PATCH_FILE"; do
+    # Private retirement extends the cleanup timing hunks in template_ops.go.
+    if [[ "$patch_file" == "$CLEANUP_TIMING_PATCH_FILE" ]] &&
+       git -C "$SOURCE_DIR" apply --reverse --check "$LOCAL_RETIRE_PATCH_FILE" >/dev/null 2>&1; then
+      continue
+    fi
     # Waiting for exit extends the cgroup timing code and its test fixture.
     if [[ "$patch_file" == "$CGROUP_TIMING_PATCH_FILE" ]] &&
        git -C "$SOURCE_DIR" apply --reverse --check "$CGROUP_DRAIN_PATCH_FILE" >/dev/null 2>&1; then
@@ -247,7 +256,7 @@ require_current_patchset() {
 if [[ -d "$SOURCE_DIR/.git" ]]; then
   if [[ -f "$PATCHSET_STAMP" ]] && {
     [[ "$(cat "$PATCHSET_STAMP")" == "$PATCHSET_ID" ]] ||
-    previous_snapshot_patchset drain ||
+    previous_snapshot_patchset linear || previous_snapshot_patchset drain ||
     previous_snapshot_patchset lineage || previous_snapshot_patchset timing ||
     previous_snapshot_patchset baseline || previous_snapshot_patchset cleanup;
   }; then
