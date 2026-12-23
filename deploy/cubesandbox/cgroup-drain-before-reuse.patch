@@ -1,0 +1,165 @@
+--- a/Cubelet/plugins/cube/internals/cgroup/handle/v2/manager.go
++++ b/Cubelet/plugins/cube/internals/cgroup/handle/v2/manager.go
+@@ -368,6 +368,43 @@
+ 	return nil
+ }
+ 
++// Delivery of SIGKILL does not imply the last task has left. The pool
++// must keep ownership until the kernel reports an empty subtree.
++func waitForDrain(ctx context.Context, groupPath string, timeout time.Duration) error {
++	events := path.Join(groupPath, "cgroup.events")
++	deadline := time.Now().Add(timeout)
++	for delay := time.Millisecond; ; delay = min(delay*2, 10*time.Millisecond) {
++		data, err := os.ReadFile(events)
++		if err != nil {
++			return err
++		}
++		populated := ""
++		for _, line := range strings.Split(string(data), "\n") {
++			if fields := strings.Fields(line); len(fields) == 2 && fields[0] == "populated" {
++				populated = fields[1]
++				break
++			}
++		}
++		switch populated {
++		case "0":
++			return nil
++		case "1":
++			// Retry only a valid populated group. The pool quarantines failures.
++		default:
++			return fmt.Errorf("invalid populated value %q in %s", populated, events)
++		}
++		left := time.Until(deadline)
++		if left <= 0 {
++			return fmt.Errorf("waiting for %s to drain: %w", groupPath, context.DeadlineExceeded)
++		}
++		select {
++		case <-ctx.Done():
++			return ctx.Err()
++		case <-time.After(min(delay, left)):
++		}
++	}
++}
++
+ func (h *handler) CleanForReuse(ctx context.Context, group string) error {
+ 	exists := h.IsExist(ctx, group)
+ 	if !exists {
+@@ -379,6 +416,12 @@
+ 	}
+ 	done := workflow.BeginDestroyStage(ctx, "cgroup.clean_proc")
+ 	err := h.cleanProc(ctx, group)
++	done(err)
++	if err != nil {
++		return err
++	}
++	done = workflow.BeginDestroyStage(ctx, "cgroup.wait_empty")
++	err = waitForDrain(ctx, path.Join(h.root, group), time.Second)
+ 	done(err)
+ 	if err != nil {
+ 		return err
+--- a/Cubelet/plugins/cube/internals/cgroup/handle/v2/cleanup_timing_test.go
++++ b/Cubelet/plugins/cube/internals/cgroup/handle/v2/cleanup_timing_test.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"os"
+ 	"path/filepath"
+ 	"strings"
+@@ -17,7 +18,7 @@
+ 	if err := os.Mkdir(dir, 0700); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	for file, data := range map[string]string{"cgroup.procs": "", "memory.stat": "file 12288\nshmem 4096\n", "memory.reclaim": ""} {
++	for file, data := range map[string]string{"cgroup.procs": "", "cgroup.events": "populated 0\n", "memory.stat": "file 12288\nshmem 4096\n", "memory.reclaim": ""} {
+ 		if err := os.WriteFile(filepath.Join(dir, file), []byte(data), 0600); err != nil {
+ 			t.Fatal(err)
+ 		}
+@@ -32,10 +33,85 @@
+ 	if err := h.CleanForReuse(ctx, "/retired"); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if strings.Join(stages, ",") != "cgroup.clean_proc,cgroup.reclaim_file_cache,cgroup.reset_limits" {
++	if strings.Join(stages, ",") != "cgroup.clean_proc,cgroup.wait_empty,cgroup.reclaim_file_cache,cgroup.reset_limits" {
+ 		t.Fatal(stages)
+ 	}
+ 	if data, err := os.ReadFile(filepath.Join(dir, "memory.reclaim")); err != nil || string(data) != "8192" {
+ 		t.Fatal(string(data), err)
+ 	}
+ }
++
++func TestDrainBeforeReuse(t *testing.T) {
++	dir := t.TempDir()
++	events := filepath.Join(dir, "cgroup.events")
++	write := func(value string) {
++		t.Helper()
++		if err := os.WriteFile(events, []byte(value), 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	ctx := context.Background()
++	if err := waitForDrain(ctx, dir, 0); !errors.Is(err, os.ErrNotExist) {
++		t.Fatal(err)
++	}
++	for _, value := range []string{"frozen 0\n", "populated unknown\n", "populated 0 extra\n"} {
++		write(value)
++		if err := waitForDrain(ctx, dir, 0); err == nil || errors.Is(err, context.DeadlineExceeded) {
++			t.Fatal(value, err)
++		}
++	}
++	write("populated 1\nfrozen 0\n")
++	if err := waitForDrain(ctx, dir, 0); !errors.Is(err, context.DeadlineExceeded) {
++		t.Fatal(err)
++	}
++	canceled, cancel := context.WithCancel(ctx)
++	cancel()
++	if err := waitForDrain(canceled, dir, time.Second); !errors.Is(err, context.Canceled) {
++		t.Fatal(err)
++	}
++	// Atomic replacement keeps a partially written fixture out of the read path.
++	if err := os.WriteFile(events+".next", []byte("frozen 0\npopulated 0\n"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	changed := make(chan error, 1)
++	go func() {
++		time.Sleep(5 * time.Millisecond)
++		changed <- os.Rename(events+".next", events)
++	}()
++	err := waitForDrain(ctx, dir, time.Second)
++	if changeErr := <-changed; changeErr != nil || err != nil {
++		t.Fatal(changeErr, err)
++	}
++}
++
++func TestDrainFailureStopsCleanup(t *testing.T) {
++	h := &handler{root: t.TempDir()}
++	dir := filepath.Join(h.root, "retired")
++	if err := os.Mkdir(dir, 0700); err != nil {
++		t.Fatal(err)
++	}
++	for file, data := range map[string]string{"cgroup.procs": "", "cgroup.events": "populated 1\n", "memory.reclaim": "", "memory.stat": "file 12288\nshmem 0\n", "cpu.weight": "500"} {
++		if err := os.WriteFile(filepath.Join(dir, file), []byte(data), 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	var failed string
++	ctx = workflow.WithDestroyStageRecorder(ctx, func(stage string, start time.Time, err error) {
++		if stage == "cgroup.clean_proc" {
++			cancel()
++		}
++		if err != nil {
++			failed = stage
++		}
++	})
++	if err := h.CleanForReuse(ctx, "/retired"); !errors.Is(err, context.Canceled) || failed != "cgroup.wait_empty" {
++		t.Fatal(failed, err)
++	}
++	for file, want := range map[string]string{"memory.reclaim": "", "cpu.weight": "500"} {
++		if got, err := os.ReadFile(filepath.Join(dir, file)); err != nil || string(got) != want {
++			t.Fatal(file, string(got), err)
++		}
++	}
++}

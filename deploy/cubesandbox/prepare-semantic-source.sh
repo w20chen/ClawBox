@@ -19,6 +19,7 @@ CLEANUP_TIMING_PATCH_FILE=$SCRIPT_DIR/cleanup-previous-timing.patch
 LINEAGE_METRICS_PATCH_FILE=$SCRIPT_DIR/lineage-phase-timing.patch
 STREAM_SYNC_PATCH_FILE=$SCRIPT_DIR/snapshot-stream-sync.patch
 CGROUP_TIMING_PATCH_FILE=$SCRIPT_DIR/cgroup-destroy-timing.patch
+CGROUP_DRAIN_PATCH_FILE=$SCRIPT_DIR/cgroup-drain-before-reuse.patch
 INCREMENTAL_PATCH_FILE=$SCRIPT_DIR/incremental-cow-snapshot.patch
 PAGEMAP_FIX_REVISION_FILE=$SCRIPT_DIR/upstream-pagemap-bit61.revision
 TEMPLATE_BASE_PATCH_FILE=$SCRIPT_DIR/template-base-lineage.patch
@@ -143,6 +144,7 @@ PATCH_FILES=(
   "$UNIFIED_PATCH_FILE" "$UNIFIED_RAW_DIRECT_PATCH_FILE" "$UNIFIED_SOURCE_FILE"
   "$CLEANUP_TIMING_PATCH_FILE" "$STREAM_SYNC_PATCH_FILE" "$CGROUP_TIMING_PATCH_FILE"
   "$LINEAGE_METRICS_PATCH_FILE"
+  "$CGROUP_DRAIN_PATCH_FILE"
 )
 for patch_file in "${PATCH_FILES[@]}"; do
   [[ -f "$patch_file" ]] || { echo "missing CubeSandbox patch: $patch_file" >&2; exit 1; }
@@ -154,16 +156,19 @@ PATCHSET_DIGEST=$(
 )
 PATCHSET_ID="$CUBE_SOURCE_TAG $PATCHSET_DIGEST"
 
-# Upgrade the baseline or the cleanup-only build only if the installed
+# Upgrade earlier builds only if the installed
 # restore source still matches its recorded digest. Keep unrelated edits.
 previous_snapshot_patchset() {
   local installed="$SOURCE_DIR/hypervisor/vmm/src/unified_snapshot.rs" patch_file digest
   [[ -f "$installed" ]] || return 1
   digest=$(
     for patch_file in "${PATCH_FILES[@]}"; do
-      [[ "$patch_file" == "$LINEAGE_METRICS_PATCH_FILE" ]] && continue
-      [[ "$1" != timing ]] && [[ "$patch_file" == "$STREAM_SYNC_PATCH_FILE" || "$patch_file" == "$CGROUP_TIMING_PATCH_FILE" ]] && continue
-      [[ "$1" == baseline && "$patch_file" == "$CLEANUP_TIMING_PATCH_FILE" ]] && continue
+      [[ "$patch_file" == "$CGROUP_DRAIN_PATCH_FILE" ]] && continue
+      if [[ "$1" != lineage ]]; then
+        [[ "$patch_file" == "$LINEAGE_METRICS_PATCH_FILE" ]] && continue
+        [[ "$1" != timing ]] && [[ "$patch_file" == "$STREAM_SYNC_PATCH_FILE" || "$patch_file" == "$CGROUP_TIMING_PATCH_FILE" ]] && continue
+        [[ "$1" == baseline && "$patch_file" == "$CLEANUP_TIMING_PATCH_FILE" ]] && continue
+      fi
       [[ "$patch_file" == "$UNIFIED_SOURCE_FILE" ]] && patch_file="$installed"
       sha256sum "$patch_file" | awk '{print $1}'
     done | sha256sum | awk '{print $1}'
@@ -186,7 +191,12 @@ check_restore_stack() (
 
 finish_patchset() {
   local patch_file
-  for patch_file in "$STREAM_SYNC_PATCH_FILE" "$CGROUP_TIMING_PATCH_FILE" "$CLEANUP_TIMING_PATCH_FILE" "$LINEAGE_METRICS_PATCH_FILE"; do
+  for patch_file in "$STREAM_SYNC_PATCH_FILE" "$CGROUP_TIMING_PATCH_FILE" "$CGROUP_DRAIN_PATCH_FILE" "$CLEANUP_TIMING_PATCH_FILE" "$LINEAGE_METRICS_PATCH_FILE"; do
+    # Waiting for exit extends the cgroup timing code and its test fixture.
+    if [[ "$patch_file" == "$CGROUP_TIMING_PATCH_FILE" ]] &&
+       git -C "$SOURCE_DIR" apply --reverse --check "$CGROUP_DRAIN_PATCH_FILE" >/dev/null 2>&1; then
+      continue
+    fi
     if ! git -C "$SOURCE_DIR" apply --reverse --check "$patch_file" >/dev/null 2>&1; then
       git -C "$SOURCE_DIR" apply --check "$patch_file"
       git -C "$SOURCE_DIR" apply "$patch_file"
@@ -234,7 +244,8 @@ require_current_patchset() {
 if [[ -d "$SOURCE_DIR/.git" ]]; then
   if [[ -f "$PATCHSET_STAMP" ]] && {
     [[ "$(cat "$PATCHSET_STAMP")" == "$PATCHSET_ID" ]] ||
-    previous_snapshot_patchset timing || previous_snapshot_patchset baseline || previous_snapshot_patchset cleanup;
+    previous_snapshot_patchset lineage || previous_snapshot_patchset timing ||
+    previous_snapshot_patchset baseline || previous_snapshot_patchset cleanup;
   }; then
     # The final compression patch overlaps cross-tier/bidirectional relocation.
     # The matching complete stamp plus final reverse check owns that sequence.
