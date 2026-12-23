@@ -57,7 +57,7 @@ from .model_gateway import ManagedModelGateway, SessionGatewayState
 from .serving_sim_client import ServingSimClient
 from .serving_sim_inputs import serving_sim_case_binding
 from .native_artifacts import collect_and_validate_native_tool_artifacts
-from .numa_borrow import SandboxNumaBorrower
+from .numa_borrow import SandboxNumaBorrower, read_numa_anon_bytes
 from .openclaw_driver import (
     NativeSSHConfig, NativeSSHRoute, native_ssh_host_key_alias, native_ssh_route,
     native_tool_bridge_setup_command,
@@ -1230,8 +1230,14 @@ class ExperimentWorker:
         sampler.start()
         if topology_sampler is not None:
             topology_sampler.start()
+        # One inline pause per controller can always progress. Only additional
+        # pauses use these lazy workers. All domains still share the transfer gates.
+        slots = snapshot_pool.snapshot_transfer_concurrency
+        reclaim_pool = (ThreadPoolExecutor(max_workers=slots-1, thread_name_prefix="restore-reclaim")
+                        if slots > 1 and arm.resources.memory_scheduling == 'joint' else None)
         for domain in domains.values():
             if domain.controller is not None:
+                domain.controller.set_reclaim_executor(reclaim_pool)
                 domain.controller.start()
         sessions: list[dict[str, Any]] = []
         session_failures: list[dict[str, Any]] = []
@@ -1528,6 +1534,11 @@ class ExperimentWorker:
                     "event": "memory_sample_reporting",
                     **reporter_metrics,
                 })
+            for domain in domains.values():
+                if domain.controller is not None:
+                    domain.controller.set_reclaim_executor(None)
+            if reclaim_pool is not None:
+                reclaim_pool.shutdown(wait=not interrupted, cancel_futures=True)
             policy_events.close(wait=not interrupted)
             try:
                 policy_events.check()
@@ -2055,6 +2066,10 @@ class ExperimentWorker:
             if progress_control:
                 progress_control.event(session_id, kind, identifier)
         verified_creation_roles = set()
+        def current_local_node():
+            resources = session_binding.restore_domain.arm.resources if session_binding else arm.resources
+            return resources.local_numa_node
+
         def priority_options(role):
             if priority_domain is None:
                 return {}
@@ -2101,7 +2116,20 @@ class ExperimentWorker:
                 # Resolve on each read, including after a restore or NUMA handoff.
                 leaf = priority_domain.leaves[index, role]
                 return int((leaf / 'memory.current').read_text())
+            def victim_sample():
+                leaf = priority_domain.leaves[index, role]
+                node = current_local_node()
+                inode = leaf.stat().st_ino
+                anon = read_numa_anon_bytes(leaf)
+                charge = int((leaf / 'memory.current').read_text())
+                populated = dict(line.split() for line in (leaf / 'cgroup.events').read_text().splitlines())
+                if not anon or leaf.stat().st_ino != inode:
+                    raise ValueError('missing or replaced cgroup')
+                return dict(inode=inode, node=node, populated=int(populated['populated']),
+                            charge_bytes=charge, local_anon_bytes=anon.get(node, 0),
+                            anon_bytes=sum(anon.values()), sampled_monotonic_s=time.monotonic())
             return {'cgroup_token': priority_domain.token(index, role), 'verify_cgroup': verify,
+                    'victim_sample': victim_sample if arm.resources.local_numa_node is not None else None,
                     'charge_sample': (charge_sample if arm.resources.restore_growth_margin_mib is not None
                                       else None),
                     'prepare_cgroup': prepare}
@@ -2288,9 +2316,7 @@ class ExperimentWorker:
                     # sampling the last verified cgroup until verify publishes
                     # the new one; absence is not a zero-memory observation.
                     leaf = memory_leaves[role]
-                node = (session_binding.restore_domain.arm.resources.local_numa_node
-                        if session_binding else arm.resources.local_numa_node)
-                return str(leaf), node
+                return str(leaf), current_local_node()
             pair_charge = MemoryChargeSample(lambda: (
                 role_charge_plan('tool'), role_charge_plan('runtime')))
             return {'tool_admission': MemoryChargeSample(lambda: (role_charge_plan('tool'),)),

@@ -55,8 +55,10 @@ class ModelWait:
         try:
             # Recheck live pressure; the queued event may be stale.
             # Candidate selection/claim shares the Tool admission lock.
-            if self.session.coordinator.blocked_demand_pressure():
-                self.session.coordinator.relieve_pressure(context='idle_reclaim')
+            pressure = self.session.coordinator.blocked_demand_pressure()
+            if pressure:
+                self.session.coordinator.relieve_pressure(
+                    context='global_reclaim' if pressure == 'global' else 'idle_reclaim')
         except Exception as exc:
             self.events.write({"event": "policy_event_failed", "session_id": self.session_id,
                           "operation": "pause", "error": str(exc),
@@ -103,15 +105,17 @@ class ModelWait:
             role="runtime", operation="model_relay_reconnect",
             execution_id=str(event.get("request_id") or ""),
         )
+        pid_started = time.monotonic()
+        agent_pid_after = self.observe_openclaw_agent_pid(
+            f"after_runtime_restore_{phase}"
+        )
         self.events.write({
             "event": "model_relay_reconnected",
             "session_id": self.session_id,
             "request_id": event.get("request_id"),
             "service_seconds": max(0.0, relay_finished - relay_started),
+            "pid_check_seconds": time.monotonic() - pid_started,
         })
-        agent_pid_after = self.observe_openclaw_agent_pid(
-            f"after_runtime_restore_{phase}"
-        )
         if agent_pid_before is not None and agent_pid_before != agent_pid_after:
             raise RuntimeError(
                 "OpenClaw agent PID changed across Runtime pause/restore: "
@@ -321,9 +325,13 @@ class ModelWait:
         # Runtime after its model response already exists.
         with self.generated_model_requests_lock:
             self.generated_model_requests.add(request_id)
+        publish_started = time.monotonic()
         self.session.coordinator.complete_model_wait(self.session_id, request_id)
+        published = time.monotonic()
         self.events.write({
             "event": "model_response_ready",
+            "response_received_monotonic_s": response_ready_monotonic,
+            "complete_model_wait_seconds": published - publish_started,
             "session_id": self.session_id,
             "request_id": request_id,
             "model_step": step,
@@ -334,15 +342,12 @@ class ModelWait:
         # prewarmed by response ETA resumes on the next SSH invocation.
         with timed_lock(self.wait_lock, 'model_response.lifecycle'):
             for vm, prefix in ((self.lifecycle, ""), (self.runtime_lifecycle, "runtime_")):
-                timing = next((t for t in reversed(vm.timings)
-                               if t.get("operation") == "checkpoint"
-                               and t.get("status", "ok") != "error"
-                               and t.get("started_unix_s", 0) >= float(event["request_started_at"])), None)
+                timing = vm.checkpoint_since(float(event["request_started_at"]))
                 if timing is not None:
                     self.wait_states.setdefault(str(event["request_id"]), {}).update({
                         prefix + "pause_request_id": request_id,
-                        prefix + "pause_started_at": timing["started_unix_s"],
-                        prefix + "pause_completed_at": timing["completed_unix_s"],
+                        prefix + "pause_started_at": timing[0],
+                        prefix + "pause_completed_at": timing[1],
                     })
             self.restore_runtime_locked(
                 event, phase="response",

@@ -190,6 +190,35 @@ def test_numa_admission_keeps_host_occupancy_out_of_vm_measurement(tmp_path):
         sampler.admission_current()
 
 
+def test_numa_pressure_excludes_only_clean_inactive_file_and_preserves_floor(tmp_path):
+    from clawbox.experiments.memory import NumaCgroupMemorySampler
+    gib = 1024**3
+    sampler = NumaCgroupMemorySampler.__new__(NumaCgroupMemorySampler)
+    sampler.total = 500*gib
+    sampler.local_numa_nodes = (0,)
+    sampler.numa_allocation_root = tmp_path
+    node = tmp_path / 'node0'
+    node.mkdir()
+    info = node / 'meminfo'
+    def write(**changes):
+        counters = {'MemTotal': 504, 'MemFree': 18, 'Active(file)': 203, 'Inactive(file)': 67,
+                    'FilePages': 456, 'Shmem': 186, 'Dirty': 2, 'Writeback': 1}
+        counters.update(changes)
+        info.write_text(''.join(f'Node 0 {k}: {v*1024**2} kB\n'
+                                for k,v in counters.items() if v is not None))
+    write()
+    assert sampler.pressure_usage(0) == (418*gib, 18*gib)
+    assert sampler.pressure_usage(460*gib) == (460*gib, 18*gib)
+    write(FilePages=196)
+    assert sampler.pressure_usage(0) == (475*gib, 18*gib)
+    for changes in (dict(Writeback=None), dict(Dirty=70), dict(Shmem=456)):
+        write(**changes)
+        assert sampler.pressure_usage(0) == (482*gib, 18*gib)
+    write(MemFree=0)
+    sampler.current = lambda: (10*gib, 900*gib)
+    assert sampler.admission_current() == (436*gib, 0)
+
+
 def test_sandbox_rss_sampler_reports_execution_increment(tmp_path: Path) -> None:
     process = tmp_path / "123"
     process.mkdir()

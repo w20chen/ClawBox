@@ -253,6 +253,38 @@ def test_demand_can_use_reserve_behind_blocked_tool_without_spending_its_claim()
     assert not c._waiters and not c.demand.claims
 
 
+def test_smaller_demand_bypasses_memory_blocked_restore_with_a_bound():
+    from clawbox.experiments.policy import AdmissionTimeout, MIB
+    used = [497]
+    c = PolicyCoordinator(setup('amortized').policy, budget_mib=480, progress_budget_mib=500,
+        emergency_free_mib=1, operation_headroom_mib=1,
+        physical_sample=lambda: (used[0]*MIB, (500-used[0])*MIB))
+    with ThreadPoolExecutor(1) as pool:
+        large = pool.submit(c.restore, 'big', 3, lambda: .1, 3)
+        try:
+            deadline = time.monotonic()+1
+            while not c.queue_snapshot()['admission_queue_last_blockers'].get('configured_memory_budget'):
+                assert time.monotonic() < deadline
+                time.sleep(.002)
+            assert c.restore_queue_observation('eta', 1)['blocked']
+            assert c.restore_queue_observation('same-size', 3, speculative=False)['blocked']
+            for i in range(2):
+                assert not c.restore_queue_observation('small', 1, speculative=False)['blocked']
+                info = {}
+                c.restore('small', 1, lambda: .1, .3, admission_info=info)
+                assert info['bypassed_restore_bytes'] == 3*MIB
+                assert info['started_monotonic_s'] <= info['queued_monotonic_s'] <= info['granted_monotonic_s']
+            with pytest.raises(AdmissionTimeout):
+                c.restore('small', 1, lambda: pytest.fail('unbounded overtaking'), .03)
+            assert not large.done()
+        finally:
+            used[0] = 450
+            with c._condition:
+                c._signal_admission_waiters_locked()
+        assert large.result(timeout=1)[0] == .1
+    assert not c._waiters and not c.demand.claims
+
+
 def test_public_field_compiles_and_invalid_mode_fails():
     from test_unified_configuration import documents, compile_pair
     from experiment_fixtures import simulator_configuration
@@ -266,3 +298,64 @@ def test_public_field_compiles_and_invalid_mode_fails():
     baseline['mechanisms']['restore']['timing'] = None
     with pytest.raises(ValueError, match='requires restore.timing'):
         compile_pair(baseline, workload)
+
+
+@pytest.mark.parametrize("kind", ["create", "restore"])
+def test_demand_passes_ordinary_work_only_with_live_budget(kind):
+    from clawbox.experiments.policy import AdmissionRequest, AdmissionTimeout, MIB
+    used = [470]
+    c = PolicyCoordinator(setup('amortized').policy, budget_mib=480, progress_budget_mib=500,
+                          emergency_free_mib=1, operation_headroom_mib=1,
+                          physical_sample=lambda: (used[0]*MIB, 20*MIB))
+    ticket = object()
+    c._waiters.append(ticket)
+    c._waiter_events[ticket] = Event()
+    c._waiter_requests[ticket] = AdmissionRequest('old', 4*MIB, kind, False,
+                                                    speculative=kind == 'restore')
+    if kind == 'restore':
+        c._progress_waiters.add(ticket)
+    assert c.restore_queue_observation('eta', 3)['blocked']
+    assert not c.restore_queue_observation('actual', 3, speculative=False)['blocked']
+    for i in range(2):
+        details = {}
+        c.restore('actual', 3, lambda: .1, .1, admission_info=details)
+        assert details['bypassed_class'] == kind
+        assert c._waiter_requests[ticket].demand_bypasses == i + 1
+    with pytest.raises(AdmissionTimeout):
+        c.restore('actual', 3, lambda: pytest.fail('unbounded priority'), .02)
+    assert list(c._waiters) == [ticket] and not c.demand.claims
+
+
+def test_restore_wakes_controller_and_rechecks_before_borrow():
+    from clawbox.experiments.policy import MIB
+    from clawbox.experiments.admission import DemandLedger
+    used = [498]
+    c = PolicyCoordinator(setup('amortized').policy, budget_mib=480, progress_budget_mib=500,
+                          demand_ledger=DemandLedger(sample=lambda: (700*MIB, 200*MIB), capacity=1000*MIB),
+                          emergency_free_mib=1, operation_headroom_mib=1,
+                          physical_sample=lambda: (used[0]*MIB, 20*MIB))
+    c.restore_pressure_event = Event()
+    c.relieve_pressure = lambda **kw: pytest.fail('must not run rebind on waiter')
+    info = {}
+    with ThreadPoolExecutor(1) as pool:
+        result = pool.submit(c.restore, 'urgent', 3, lambda: .25, 2, admission_info=info)
+        assert c.restore_pressure_event.wait(1)
+        assert c.blocked_restore() == 'urgent'
+        assert not result.done()
+        used[0] = 492
+        assert c.blocked_restore() is None
+        assert result.result(timeout=1)[0] == .25
+    assert info['pressure_attempts'] == 0 and not c.demand.claims
+
+
+def test_tool_release_wakes_other_waiters_while_pair_is_still_fenced():
+    c = setup('always')
+    state = c._sessions['session']
+    notified = Event()
+    c.memory_released = notified.set
+    def runtime_checkpoint():
+        assert notified.is_set() and state.eviction_in_progress
+        assert not state.lifecycle.resident
+    state.runtime_lifecycle.action = runtime_checkpoint
+    assert c.evict_one_for_watermark()
+    assert not state.eviction_in_progress

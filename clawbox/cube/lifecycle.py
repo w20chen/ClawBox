@@ -62,6 +62,7 @@ class LifecycleTiming:
     create_attempts: list[dict[str, Any]] | None = None
     stage_spans: list[dict[str, Any]] | None = None
     storage_observations: dict[str, Any] | None = None
+    victim_memory: dict[str, Any] | None = None
 
 
 class _StageSeconds(dict):
@@ -91,6 +92,7 @@ class CubeSandboxLifecycle:
                  snapshot_storage: str = "tiered", numa_borrower: Any = None,
                  configured_memory_bytes: int | None = None,
                  charge_sample: Callable[[], int] | None = None,
+                 victim_sample: Callable[[], dict[str, Any]] | None = None,
                  cgroup_token: str | None = None,
                  verify_cgroup: Callable[[str], Any] | None = None,
                  prepare_cgroup: Callable[[], Any] | None = None,
@@ -144,6 +146,7 @@ class CubeSandboxLifecycle:
         self.numa_borrower = numa_borrower
         self.configured_memory_bytes = configured_memory_bytes
         self.charge_sample = charge_sample
+        self.victim_sample = victim_sample
         self.checkpoint_charge_bytes: int | None = None
         self.sandbox = None
         self.sandbox_id: str | None = None
@@ -264,6 +267,15 @@ class CubeSandboxLifecycle:
         with self._lock:
             return [asdict(item) for item in self._timings]
 
+    def checkpoint_since(self, since: float) -> tuple[float, float] | None:
+        """Read response timing without copying earlier snapshots and their manifests."""
+        with self._lock:
+            for item in reversed(self._timings):
+                if (item.operation == "checkpoint" and item.status != "error"
+                        and item.started_unix_s >= since):
+                    return item.started_unix_s, item.completed_unix_s
+        return None
+
     def _record(self, operation: str, before: SandboxState, after: SandboxState,
                 started_wall: float, started_mono: float, *,
                 status: str = "ok", error_type: str | None = None,
@@ -273,6 +285,7 @@ class CubeSandboxLifecycle:
                 snapshot_path: str | None = None,
                 snapshot_metrics: Mapping[str, Any] | None = None,
                 storage_observations: Mapping[str, Any] | None = None,
+                victim_memory: dict[str, Any] | None = None,
                 stage_seconds: Mapping[str, float] | None = None,
                 create_attempts: list[dict[str, Any]] | None = None) -> float:
         completed_wall = time.time()
@@ -334,6 +347,7 @@ class CubeSandboxLifecycle:
             create_attempts,
             getattr(stage_seconds, 'spans', None),
             dict(storage_observations) if storage_observations is not None else None,
+            victim_memory,
         ))
         return duration
 
@@ -572,6 +586,14 @@ class CubeSandboxLifecycle:
             and "already has pause snapshot" in str(exc).lower()
         )
 
+    def _victim_observation(self):
+        # A pooled leaf may vanish or already belong to another VM after pause.
+        # A failed observation must never be interpreted as zero resident bytes.
+        try:
+            return self.victim_sample()
+        except (OSError, KeyError, ValueError) as exc:
+            return {'error': type(exc).__name__}
+
     def checkpoint_and_evict(self, *, tier: SnapshotTier | None = None) -> float | None:
         """Ask CubeSandbox to snapshot the VM and destroy its live runtime.
 
@@ -612,6 +634,9 @@ class CubeSandboxLifecycle:
             self._state = SandboxState.CHECKPOINTING
             with self._measure_stage(stage_seconds, 'physical_observation_before_s'):
                 host_memory_before = self._observe_physical()
+            victim_memory = None
+            if self.victim_sample is not None:
+                victim_memory = {'before': self._victim_observation()}
             key = None
             lineage_parent = self._snapshot_key
             pause_attempted = False
@@ -700,6 +725,13 @@ class CubeSandboxLifecycle:
                                 memory_snapshot_path=path, generation=self._generation,
                             )
                         pause_completed = True
+                if victim_memory is not None:
+                    pre = victim_memory['before']
+                    post = victim_memory['after'] = self._victim_observation()
+                    if (pre.get('populated') == 1 and post.get('populated') == 0
+                            and pre['inode'] == post['inode'] and pre['node'] == post['node']):
+                        victim_memory['local_anon_drop_bytes'] = pre['local_anon_bytes'] - post['local_anon_bytes']
+                        victim_memory['charge_drop_bytes'] = pre['charge_bytes'] - post['charge_bytes']
                 manifest = self._annotate_snapshot_lineage(
                     manifest, key=key, parent=lineage_parent, tier=tier,
                 )
@@ -761,6 +793,7 @@ class CubeSandboxLifecycle:
                     self._tool_paused_at = time.monotonic()
                 return self._record("checkpoint", before, self._state,
                                     started_wall, started_mono,
+                                    victim_memory=victim_memory,
                                     host_memory_before=host_memory_before,
                                     tier_from=SnapshotTier.LOCAL.value,
                                     stage_seconds=stage_seconds,

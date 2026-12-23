@@ -318,6 +318,11 @@ class WarmSnapshotPool:
         with self._lock:
             return sum(self._borrow_reservations.values())
 
+    def borrow_reservations(self) -> dict[str, int]:
+        """Snapshot of live borrow charges for WARM victim selection."""
+        with self._lock:
+            return self._borrow_reservations.copy()
+
     @property
     def accounted_bytes(self) -> int:
         with self._lock:

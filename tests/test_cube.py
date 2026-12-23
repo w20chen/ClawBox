@@ -2732,6 +2732,26 @@ def test_lifecycle_records_host_physical_memory_reclamation(tmp_path) -> None:
     }
 
 
+@pytest.mark.parametrize("inode,populated,valid", [(42, 0, True), (42, 1, False), (43, 0, False)])
+def test_checkpoint_victim_memory_excludes_reused_leaves(tmp_path, inode, populated, valid):
+    _Sandbox.items = {}
+    rows = iter([dict(inode=42, populated=1, node=0, local_anon_bytes=500, charge_bytes=900),
+                 dict(inode=inode, populated=populated, node=0, local_anon_bytes=7, charge_bytes=100)])
+    lifecycle = CubeSandboxLifecycle(
+        CubeSandboxClient(sandbox_class=_Sandbox), template="tpl", node_name="node-a",
+        ownership=_owner(), cold_snapshot_root=str(tmp_path), victim_sample=lambda: next(rows))
+    lifecycle.start()
+    lifecycle.checkpoint_and_evict()
+    result = lifecycle.timings[-1]['victim_memory']
+    timing = lifecycle.timings[-1]
+    assert lifecycle.checkpoint_since(timing['started_unix_s']) == (
+        timing['started_unix_s'], timing['completed_unix_s'])
+    assert lifecycle.checkpoint_since(timing['completed_unix_s'] + 1) is None
+    assert result.get('local_anon_drop_bytes') == (493 if valid else None)
+    assert result.get('charge_drop_bytes') == (800 if valid else None)
+    assert result['before']['local_anon_bytes'] == 500
+
+
 def test_observed_command_preserves_execution_id_and_reads_cgroup_artifact() -> None:
     _Sandbox.items = {}
     client = CubeSandboxClient(sandbox_class=_Sandbox)

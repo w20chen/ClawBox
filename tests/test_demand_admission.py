@@ -669,7 +669,7 @@ def test_shared_only_request_is_visible_to_pressure_and_feedback():
             while not c.queue_snapshot()['admission_queue_last_blockers']:
                 assert time.monotonic() < deadline
                 time.sleep(.002)
-            assert c.blocked_demand_pressure()
+            assert c.blocked_demand_pressure() == 'global'
             feedback = c.resource_feedback()
             assert feedback['memory_blocked']
             assert feedback['reasons'] == ['global_memory_budget']

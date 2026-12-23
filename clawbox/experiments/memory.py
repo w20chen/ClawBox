@@ -74,15 +74,31 @@ def read_vmstat_counter(path: Path, key: str) -> int:
     return 0
 
 
-def read_numa_meminfo(path: Path) -> tuple[int, int]:
+def _numa_pages(path: Path) -> tuple[int, int, int]:
     values: dict[str, int] = {}
     for line in path.read_text(encoding="ascii").splitlines():
         fields = line.split()
-        if len(fields) >= 4 and fields[2] in {"MemTotal:", "MemFree:"}:
+        if len(fields) >= 4 and fields[2] in {
+            "MemTotal:", "MemFree:", "Inactive(file):", "Dirty:", "Writeback:",
+            "FilePages:", "Shmem:",
+        }:
             values[fields[2].removesuffix(":")] = int(fields[3]) * 1024
-    if set(values) != {"MemTotal", "MemFree"}:
+    if not {"MemTotal", "MemFree"} <= values.keys():
         raise ValueError(f"incomplete NUMA meminfo: {path}")
-    return values["MemTotal"], values["MemFree"]
+    # Estimate only cold file cache. Both dirty counters cover the whole node,
+    # so subtracting both here can understate reclaimable bytes. Missing
+    # evidence gives no credit. Never count tmpfs or anonymous memory.
+    cache = 0
+    if ({"Inactive(file)", "FilePages", "Shmem", "Dirty", "Writeback"} <= values.keys()
+            and min(values.values()) >= 0):
+        file_lru = min(values["Inactive(file)"], values["FilePages"] - values["Shmem"])
+        cache = max(0, file_lru - values["Dirty"] - values["Writeback"])
+    return values["MemTotal"], values["MemFree"], cache
+
+
+def read_numa_meminfo(path: Path) -> tuple[int, int]:
+    total, free, _ = _numa_pages(path)
+    return total, free
 
 
 def read_numa_allocation_counters(
@@ -618,9 +634,14 @@ class NumaCgroupMemorySampler(CgroupMemorySampler):
         root = self.numa_allocation_root
         if not root.exists():
             root = Path('/sys/devices/system/node')
-        free = sum(read_numa_meminfo(root / f'node{node}' / 'meminfo')[1]
-                   for node in self.local_numa_nodes)
-        return max(local_bytes, self.total - free), free
+        free = cache = 0
+        for node in self.local_numa_nodes:
+            _, raw, cold = _numa_pages(root / f'node{node}' / 'meminfo')
+            free += raw
+            cache += cold
+        # The estimate affects the host-pressure bound only. Keep the VM
+        # charge intact and use real free pages for the emergency floor.
+        return max(local_bytes, self.total - free - cache), free
 
     def admission_current(self) -> tuple[int, int]:
         local, host_available = self.current()

@@ -7,7 +7,7 @@ worker's normal VM creation path.
 from __future__ import annotations
 
 from pathlib import Path
-from threading import Semaphore
+from threading import Lock, Semaphore
 from .control_timing import operation, span, timed_lock
 import time
 
@@ -71,6 +71,7 @@ class SessionPlacement:
     def __init__(self, domains, *, cpu_overcommit, monitor, emit):
         self.domains = domains
         self.monitor = monitor
+        self._cpu_sample_lock = Lock()
         self.emit = emit
         self.condition = next(iter(domains.values())).coordinator.demand.condition
         self.capacity = {key: len(parse_cpu_list(d.cpus))*cpu_overcommit for key, d in domains.items()}
@@ -154,12 +155,14 @@ class SessionPlacement:
                    else 'increase the eligible compute-node HIGH watermark')
             )
         while True:
+            # CPU load is a ranking hint. Never hold the memory ledger while
+            # parsing /proc/stat and /proc/schedstat on a many-core host.
+            with span('placement.cpu_sample'), self._cpu_sample_lock:
+                cpu = self.monitor.sample()
             with timed_lock(self.condition, 'placement.condition'):
                 remaining = timeout-(time.monotonic()-started)
                 if remaining <= 0:
                     raise AdmissionTimeout(f'NUMA placement timed out for {session_id}')
-                with span('placement.cpu_sample'):
-                    cpu = self.monitor.sample()
                 candidates = []
                 for key in keys:
                     domain = self.domains[key]
@@ -228,13 +231,18 @@ class SessionPlacement:
 
     def sample(self, *, memory_by_domain=None, queue_by_domain=None,
                blocking=True):
+        if not self._cpu_sample_lock.acquire(blocking=blocking):
+            return {key: {"measurement": "unavailable_cpu_sample_busy"} for key in self.domains}
+        try:
+            cpu = self.monitor.sample()
+        finally:
+            self._cpu_sample_lock.release()
         if not self.condition.acquire(blocking=blocking):
             return {
                 key: {"measurement": "unavailable_admission_lock_busy"}
                 for key in self.domains
             }
         try:
-            cpu = self.monitor.sample()
             captured = time.monotonic()
             sessions = {key: tuple(d.coordinator._sessions.values()) for key,d in self.domains.items()}
             counters = {key: dict(

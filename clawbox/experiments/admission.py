@@ -79,6 +79,9 @@ class DemandLedger:
         self.previous = None
         self.check = lambda: None
         self.claims: dict[tuple[str, str], Claim] = {}
+        # Planning hints only. Never subtract these bytes from a VM charge or
+        # pending demand. Global and WARM pressure span both compute domains.
+        self.reclaiming: dict[tuple[str, str], dict[str, int]] = {}
         # Admission checks call the conservative bound for every Tool request.
         # Re-summing every live claim while holding the shared policy condition
         # turns that O(n) read into a lock convoy at high concurrency.  All

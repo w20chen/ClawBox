@@ -282,12 +282,13 @@ values to derive them from node sums. If supplied they must match. With
 shared borrowing, set the pool budget to the sum of HIGH values.
 Without `compute_nodes`, use `local_numa_node` and the aggregate LOCAL fields.
 For NUMA-bound admission and LOW/HIGH decisions, effective usage is the larger
-of charged LOCAL VM memory and `capacity - actual LOCAL MemFree`. Thus HIGH
-also preserves `capacity - HIGH` bytes of physical headroom on the selected
-node, even when tmpfs, kernel memory or other processes occupy it. Remote free
-memory cannot satisfy a LOCAL allocation. This uses existing MiB capacity and
-watermark fields; reported VM charges remain separate from `admission_used_bytes`
-and `local_free_bytes` in watermark events. Missing NUMA counters fail the run.
+of charged LOCAL VM memory and `capacity - MemFree - estimated cache` on
+the selected node. The estimate in bytes is
+`max(0, min(Inactive(file), FilePages - Shmem) - Dirty - Writeback)`.
+Missing cache counters give zero credit. Missing MemTotal or MemFree fails
+the run. Cache reclamation can take time. The emergency floor still uses
+raw free pages. VM charges, pending growth and global limits stay in effect.
+Watermark events report `admission_used_bytes` and raw `local_free_bytes`.
 At HIGH, reclamation continues until LOW. A waiting request includes its
 operation allowance in the pressure check. With no runnable request the
 model-wait callback checks observed HIGH and free-memory floors directly.
@@ -430,9 +431,25 @@ only the bounded sampled hot set and loads other blocks on demand.
 `coordination.action_selection: context-first` does not compare borrowing and
 checkpointing with a common cost score. For active Tool admission/progress it
 tries borrowing that Tool first and one safe idle checkpoint only as fallback.
-For idle/model-wait pressure it tries one safe checkpoint first and one live-VM
-borrow only as fallback. Each action is attempted at most once. The requester is
-explicitly excluded from checkpoint selection; active Tools remain ineligible.
+For idle/model-wait pressure it tries one safe checkpoint before borrowing.
+For confirmed LOCAL-only demand restore pressure, the controller can select a
+batch up to `snapshot_transfer_concurrency` (defaults to the pool transfer limit).
+GPU-aware selection keeps forecast eligibility and ranks measured Tools by
+estimated bytes released per Tool checkpoint second. LOCAL uses home-node
+anonymous bytes. Global pressure uses the Tool cgroup's `memory.current`
+and disables borrowing for that decision. If local reclaim fails and a live
+loan lacks capacity, an eligible borrower can be selected by its WARM loan
+reservation, with shared anonymous bytes breaking ties. Forecast slack
+breaks remaining ties. Sub-MiB estimates are skipped. Each planning pass
+rotates through at most `max(8, batch limit)` eligible Tool samples.
+
+For a LOCAL restore batch the numerator is capped at the remaining shortfall.
+In-flight estimates prevent duplicate selection within a LOCAL node or
+across nodes for shared limits. They never fund admission. Extra checkpoints
+run on dedicated workers under the existing transfer gates. The controller
+rechecks the waiting ticket and each victim before use. The requester and
+active Tools remain ineligible. Requalify with a new run ID.
+No host apply, image rebuild or retraining is needed.
 
 Resident-capacity accounting requires managed deployment, Tool admission off,
 and no shared-memory borrowing or proactive reclaim. Its scale must be greater
@@ -1355,13 +1372,14 @@ immediate re-eviction. Blocked Tool admission retries on later fresh forecasts.
 Actual response readiness remains authoritative; commands keep normal admission.
 
 `mechanisms.idle_reclaim.cost_aware` defaults to `false`. With `true`, GPU reclaim
-requires `mechanisms.restore.timing` and selects the largest usable interval:
+requires `mechanisms.restore.timing` and computes the usable interval as
 fresh response remaining time minus estimated checkpoint, restore/readiness,
 safety margin and minimum released interval. Admission queue estimates advance
 restore preparation but do not increase this reclaim threshold: congestion must
 not suppress the idle reclaim needed to relieve memory pressure. It excludes intervals below
 zero and retains the ordinary active-Tool/shared-Runtime safety rules. Memory
-pressure still triggers reclaim; this option does not checkpoint every wait.
+pressure still triggers reclaim. Without NUMA measurements, the largest
+usable interval wins, with LRU breaking ties.
 
 `mechanisms.idle_reclaim.order` defaults to `lru`. With `next_use` and
 `idle_reclaim.policy: wait`, choose the safe idle candidate with the longest fresh
@@ -1408,6 +1426,7 @@ one already in progress.
 | `initial_checkpoint_seconds` | required, positive seconds | Per-VM bootstrap checkpoint budget; not a measured value. |
 | `initial_restore_seconds` | required, positive seconds | Per-VM bootstrap restore budget; include expected readiness work until samples are available. |
 | `initial_queue_seconds` | 0 seconds | Per-VM bootstrap admission wait; nonnegative. |
+| Demand ordering under `demand_restore_headroom` | enabled with the allowance | With HARD above HIGH, the oldest runnable demand restore may pass a creation or speculative queue head up to twice per head. A demand restore blocked by the local budget can be overtaken twice by smaller demand restores within the existing wake batch. Each checks local and global memory again. Speculative work cannot use this path until promoted. In joint mode a confirmed LOCAL-only deficit wakes the controller to reclaim idle VMs before borrowing. See `restore_admission.bypassed_class` and the `demand_restore` decision context. |
 | `prewarm_forecast` | `pressure` | With ETA prewarm, select P25 under local pressure and P50 otherwise. Explicit `median` and `p25` select fixed forecasts for comparisons. Requalify with a new run ID. |
 | `runtime_respect_prewarm` | `false` | Requires `amortized` and ETA prewarm. After Tool pause, retain Runtime unless a fresh forecast exceeds Runtime checkpoint time plus the pair's restore lead (queue, restore, readiness, margin) plus minimum released seconds. Requalify and use a new run ID. No host apply, image rebuild or retraining. |
 | `demand_restore_headroom` | `true` | With restore timing, demand restores may use LOCAL node capacity (MiB) above the normal budget, including when pending reservations fill the budget before observed usage reaches it. Creation and speculative restores retain the ordinary budget. A prewarm blocked at that budget yields to actual progress. Once a response is ready for the pair, the same restore ticket can use demand admission after a fresh budget check. The event then reports `promoted_on_response: true` and `speculative: false`. Set `false` to keep demand restores at the ordinary limit. Both modes keep the selected restore reservation, global limits and the emergency floor. The restore event reports speculative status and byte counts for observed usage, checked request and charge (possibly including earlier requests), operation headroom, ordinary and effective budgets. When `pending_upper_bound` is true the check used nominal pending reservations, which can exceed actual growth. Requalify with a new run ID. No host apply, rebuild or retraining. |
@@ -1526,8 +1545,8 @@ These history limits are fixed estimator internals. Prefill admission clears tha
 is not implemented. KV-transfer waiting, preemption/recomputation, missing rate
 and observation expiry produce null estimates. `think_start`/`think_end` are
 not CPU scheduling inputs. First-token Tool metadata from trace replay is not
-treated as an early prediction of future Tool work. GPU reclaim selects the
-longest valid response ETA; next-use uses the same estimate and its expiry.
+treated as an early prediction of future Tool work. GPU reclaim checks
+eligibility using the same response estimate and expiry as next-use.
 Signal loss or epoch changes fail the arm without silently selecting another policy.
 
 Changing the bundle, simulator settings or GPU policy requires a new run ID and

@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import time
+from concurrent.futures import wait
 from dataclasses import asdict
-from threading import Event, Lock, RLock, Thread
+from threading import Event, Lock, RLock, Thread, local
 from typing import Any, Literal, TYPE_CHECKING
 
 from .control_timing import operation
 from .numa_borrow import NumaBorrowUnavailable, NumaRebindIncomplete
-from .policy import PressureReclaimRejected
+from .policy import PressureReclaimRejected, VICTIM_SAMPLE_BATCH
 from .snapshot_pool import WarmCapacityError
 from .spec import ReclamationPolicy
 
@@ -43,7 +44,10 @@ class WatermarkController:
         self._lifecycles: dict[str, tuple[CubeSandboxLifecycle, CubeSandboxLifecycle]] = {}
         self._lock = RLock()
         self._borrow_lock = Lock()
+        self._borrow_cursor = 0
+        self.reclaim_executor = None
         self._stop = Event()
+        self._wake = Event()
         self._thread: Thread | None = None
         self._error: Exception | None = None
         self.high_crossings = 0
@@ -70,8 +74,7 @@ class WatermarkController:
         self.return_cooldown = getattr(arm.resources, 'return_cooldown_seconds', 5.)
         self._last_borrow = float('-inf')
         self._last_return = float('-inf')
-        self._last_borrow_effect: dict[str, Any] | None = None
-        self._last_borrow_rejection: str | None = None
+        self._borrow_result = local()
 
     def register(self, session_id: str, tool: CubeSandboxLifecycle,
                  runtime: CubeSandboxLifecycle) -> None:
@@ -83,11 +86,15 @@ class WatermarkController:
             self._lifecycles.pop(session_id, None)
 
     def start(self) -> None:
+        if self.memory_scheduling == 'joint' and self.coordinator.restore_headroom('restore', False):
+            self.coordinator.restore_pressure_event = self._wake
         self._thread = Thread(target=self._run, name="memory-watermarks", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
+        self._wake.set()
+        self.coordinator.restore_pressure_event = None
         if self._thread is not None:
             self._thread.join(timeout=30)
             if self._thread.is_alive():
@@ -104,38 +111,38 @@ class WatermarkController:
         # Let those callers return to the ordinary admission wait, which
         # rechecks capacity after the in-flight rebind publishes its relief.
         if not self._borrow_lock.acquire(blocking=False):
-            self._last_borrow_rejection = 'borrow_in_progress'
+            self._borrow_result.rejection = 'borrow_in_progress'
             return False
         try:
-            self._last_borrow_rejection = None
+            self._borrow_result.rejection = None
             binding = getattr(lifecycle, '_session_binding', None)
             if binding is not None and binding.restore_domain.borrower is not self.borrower:
-                self._last_borrow_rejection = 'session_changed_domain'
+                self._borrow_result.rejection = 'session_changed_domain'
                 return False
             if self.borrower is None or self.memory_scheduling in {'local_only', 'snapshot_only'}:
-                self._last_borrow_rejection = 'borrowing_disabled'
+                self._borrow_result.rejection = 'borrowing_disabled'
                 return False
             if (lifecycle.sandbox_id in set(self.borrower.borrowed())
                     and self.borrower.allocates_shared(lifecycle.sandbox_id)):
                 return True
             if self.memory_scheduling == 'joint' and time.monotonic()-self._last_borrow < self.borrow_cooldown:
-                self._last_borrow_rejection = 'borrow_cooldown'
+                self._borrow_result.rejection = 'borrow_cooldown'
                 return False
             try:
                 record = lifecycle.borrow_shared()
                 if record is None:
-                    self._last_borrow_rejection = 'lifecycle_not_resident'
+                    self._borrow_result.rejection = 'lifecycle_not_resident'
                     return False
             except WarmCapacityError:
-                self._last_borrow_rejection = 'shared_capacity_unavailable'
+                self._borrow_result.rejection = 'shared_capacity_unavailable'
                 return False
             except NumaRebindIncomplete as exc:
-                self._last_borrow_rejection = 'borrow_rebind_incomplete'
+                self._borrow_result.rejection = 'borrow_rebind_incomplete'
                 quarantined = lifecycle.quarantine_incomplete_rebind()
                 self.events.write({
                     'event': 'shared_memory_borrow_rejected',
                     'role': lifecycle.role,
-                    'reason': self._last_borrow_rejection,
+                    'reason': self._borrow_result.rejection,
                     'sandbox_id': lifecycle.sandbox_id,
                     'error': str(exc),
                     'quarantined': quarantined,
@@ -143,11 +150,11 @@ class WatermarkController:
                 })
                 return False
             except NumaBorrowUnavailable as exc:
-                self._last_borrow_rejection = 'borrow_rebind_unavailable'
+                self._borrow_result.rejection = 'borrow_rebind_unavailable'
                 self.events.write({
                     'event': 'shared_memory_borrow_rejected',
                     'role': lifecycle.role,
-                    'reason': self._last_borrow_rejection,
+                    'reason': self._borrow_result.rejection,
                     'sandbox_id': lifecycle.sandbox_id,
                     'error': str(exc),
                 })
@@ -155,7 +162,9 @@ class WatermarkController:
             self.borrow_count += 1
             self._last_borrow = time.monotonic()
             self.borrow_service_seconds += record.service_seconds
-            self._last_borrow_effect = asdict(record)
+            self._borrow_result.effect = asdict(record)
+            if record.local_relief_bytes:
+                self.coordinator.memory_released()
             self.events.write({
                 "event": "shared_memory_borrowed",
                 "role": lifecycle.role,
@@ -168,12 +177,15 @@ class WatermarkController:
 
     def _decision(self, action: str, reason: str, *,
                   context: Literal[
-                      'active_progress', 'idle_reclaim', 'low_watermark_return',
+                      'active_progress', 'idle_reclaim', 'low_watermark_return', 'demand_restore',
+                      'global_reclaim',
                   ],
                   attempted_actions: tuple[str, ...],
                   effect: dict[str, Any] | None = None):
         primary_action = {
             'active_progress': 'borrow',
+            'demand_restore': 'reclaim',
+            'global_reclaim': 'reclaim',
             'idle_reclaim': 'reclaim',
             'low_watermark_return': 'return',
         }[context]
@@ -198,11 +210,11 @@ class WatermarkController:
 
     def _reclaim_one(self, *, reason: str,
                      tier: SnapshotTier | None = None,
-                     exclude: str = "") -> bool:
+                     exclude: str = "", **selection) -> bool:
         """Keep one timed-out Cube victim from killing the shared controller."""
         try:
             return self.coordinator.evict_one_for_watermark(
-                tier=tier, exclude=exclude, reason=reason,
+                tier=tier, exclude=exclude, reason=reason, **selection,
             )
         except Exception as exc:
             # Cube reports a server-side request timeout as ApiError(408).
@@ -236,8 +248,64 @@ class WatermarkController:
             })
             return False
 
-    def _next_borrow_candidate(self) -> CubeSandboxLifecycle | None:
-        if self.borrower is None:
+    def set_reclaim_executor(self, executor):
+        with self._lock:
+            self.reclaim_executor = executor
+
+    def _current_deficit(self, requester, deficit):
+        current = {}
+        if (not self._stop.is_set() and self.coordinator.blocked_restore(current) == requester
+                and current['ticket'] is deficit['ticket']):
+            return current
+        return None
+
+    def _reclaim_restore_gap(self, requester, reason, deficit):
+        """Only the watermark thread batches work. Never queue a claimed VM."""
+        gap = deficit['gap_bytes']
+        limit = self.shared_pool.snapshot_transfer_concurrency
+        plan = self.coordinator.victim_plan(requester, gap=gap, limit=limit)
+        if plan is None:
+            return (self._current_deficit(requester, deficit) is not None
+                    and self._reclaim_one(reason=reason, exclude=requester))
+        if not plan:
+            return False
+
+        def pause(candidate):
+            # A queued task may run after an earlier pause satisfied the ticket.
+            current = self._current_deficit(requester, deficit)
+            if current is None:
+                return False
+            return self._reclaim_one(reason=reason, exclude=requester, candidate=candidate,
+                                     gap=current['gap_bytes'], ticket=deficit['ticket'])
+
+        # Make progress even if all reclaim workers are busy. Cancel work that
+        # hasn't started when the inline attempt ends. Drain all active fences
+        # even if a checkpoint fails.
+        jobs = []
+        try:
+            with self._lock:
+                if self.reclaim_executor is not None:
+                    for item in plan[1:]:
+                        jobs.append(self.reclaim_executor.submit(pause, item))
+            reclaimed = pause(plan[0])
+        finally:
+            running = [job for job in jobs if not job.cancel()]
+            if running:
+                wait(running)
+        for job in running:
+            reclaimed |= job.result()
+        return reclaimed
+
+    def _migration_available(self) -> bool:
+        # Advisory only. The borrower rechecks under its per-VM lock.
+        slot = self.shared_pool.rebind_lock
+        if not slot.acquire(blocking=False):
+            return False
+        slot.release()
+        return True
+
+    def _next_borrow_candidate(self, *, exclude: str = '') -> CubeSandboxLifecycle | None:
+        if self.borrower is None or not self._migration_available():
             return None
         # Ranking reads every candidate's NUMA cgroup. Under pressure this can
         # consume seconds only to choose a VM that reserve_borrow must reject.
@@ -247,22 +315,30 @@ class WatermarkController:
         if self.shared_pool.managed_store_reclaim is not None:
             headroom = self.shared_pool.borrow_reclaim_headroom_bytes
         if headroom == 0:
-            self._last_borrow_rejection = 'shared_capacity_unavailable'
+            self._borrow_result.rejection = 'shared_capacity_unavailable'
             return None
-        borrowed = {sandbox_id for sandbox_id in self.borrower.borrowed()
-                    if self.borrower.allocates_shared(sandbox_id)}
+        borrowed = set(self.borrower.borrowed())
         with self._lock:
             candidates = [
                 lifecycle
-                for session in self._lifecycles.values()
+                for session_id, session in self._lifecycles.items() if session_id != exclude
                 for lifecycle in session
-                if lifecycle.resident and lifecycle.sandbox_id not in borrowed
+                if lifecycle.resident
                 and 0 < (lifecycle.configured_memory_bytes or 0) <= headroom
             ]
+            if candidates:
+                start = self._borrow_cursor % len(candidates)
+                width = min(len(candidates), max(
+                    VICTIM_SAMPLE_BATCH, self.shared_pool.snapshot_transfer_concurrency))
+                candidates = [candidates[(start+i) % len(candidates)] for i in range(width)]
+                self._borrow_cursor = start + width
         if not candidates:
-            self._last_borrow_rejection = 'no_capacity_eligible_borrow_candidate'
+            self._borrow_result.rejection = 'no_capacity_eligible_borrow_candidate'
         ranked = []
         for candidate in candidates:
+            if (candidate.sandbox_id in borrowed
+                    and self.borrower.allocates_shared(candidate.sandbox_id)):
+                continue
             observation = candidate.observe_borrow_candidate()
             if observation is not None:  # checkpoint/cleanup may have won the lifecycle lock
                 ranked.append((-observation.local_bytes, candidate.sandbox_id or "", candidate))
@@ -272,24 +348,29 @@ class WatermarkController:
     def _joint_relieve_pressure(self, *,
                                preferred_borrow: CubeSandboxLifecycle | None = None,
                                defer_reclaim: bool = False,
-                               context: Literal['active_progress', 'idle_reclaim'],
+                               context: Literal['active_progress', 'idle_reclaim', 'demand_restore',
+                                                'global_reclaim'],
                                exclude: str = "",
+                               deficit: dict | None = None,
                                reason: str) -> str:
         """Try each safe action once in the order required by its context."""
-        if context not in {'active_progress', 'idle_reclaim'}:
+        if context not in {'active_progress', 'idle_reclaim', 'demand_restore', 'global_reclaim'}:
             raise ValueError(f"unknown pressure-relief context: {context}")
-        self._last_borrow_rejection = None
-        borrowing_enabled = (self.borrower is not None
+        self._borrow_result.rejection = None
+        borrowing_enabled = (context != 'global_reclaim' and self.borrower is not None
                              and self.memory_scheduling not in {'local_only', 'snapshot_only'})
-        borrow_available = borrowing_enabled and not self._borrow_lock.locked()
+        # All domains share one physical migration slot. Avoid a full NUMA
+        # candidate scan and a predictably rejected rebind while it is busy.
+        borrow_available = (borrowing_enabled and not self._borrow_lock.locked()
+                            and self._migration_available())
         if borrowing_enabled and not borrow_available:
-            self._last_borrow_rejection = 'borrow_in_progress'
+            self._borrow_result.rejection = 'borrow_in_progress'
         # A borrow already in flight is the active request's primary relief.
         # Do not checkpoint an unrelated idle session while that action is
         # merely pending. The ordinary admission loop will recheck capacity.
         if context == 'active_progress' and borrowing_enabled and not borrow_available:
             self._decision(
-                'wait', self._last_borrow_rejection or reason,
+                'wait', self._borrow_result.rejection or reason,
                 context=context, attempted_actions=(),
             )
             return 'wait'
@@ -309,31 +390,63 @@ class WatermarkController:
                                    attempted_actions=tuple(attempted))
                     return 'defer'
                 attempted.append(action)
-                if self._reclaim_one(reason=reason, exclude=exclude):
+                if deficit is not None:
+                    reclaimed = self._reclaim_restore_gap(exclude, reason, deficit)
+                elif context == 'global_reclaim':
+                    reclaimed = self._reclaim_one(reason=reason, exclude=exclude, scope='global')
+                else:
+                    reclaimed = self._reclaim_one(reason=reason, exclude=exclude)
+                if reclaimed:
                     self._decision(
                         'reclaim', reason, context=context,
                         attempted_actions=tuple(attempted),
                     )
                     return 'reclaim'
+                if self.coordinator.reclaim_pending(
+                        'global' if context == 'global_reclaim' else 'local',
+                        deficit['gap_bytes'] if deficit else 0):
+                    self._decision('wait', 'reclaim_in_progress', context=context,
+                                   attempted_actions=tuple(attempted))
+                    return 'wait'
             if action == 'borrow':
                 if not borrow_available:
                     continue
                 if context == 'active_progress' and preferred_borrow is None:
                     continue
                 attempted.append(action)
-                borrowed = (
-                    self._record_borrow(preferred_borrow, reason=reason)
-                    if preferred_borrow is not None else self._borrow_one()
-                )
+                if context == 'demand_restore':
+                    if deficit is not None and self._current_deficit(exclude, deficit) is None:
+                        break
+                    candidate = self._next_borrow_candidate(exclude=exclude)
+                    borrowed = candidate is not None and self._record_borrow(candidate, reason=reason)
+                else:
+                    borrowed = (
+                        self._record_borrow(preferred_borrow, reason=reason)
+                        if preferred_borrow is not None else self._borrow_one()
+                    )
                 if borrowed:
                     self._decision(
                         'borrow', reason, context=context,
                         attempted_actions=tuple(attempted),
-                        effect=self._last_borrow_effect,
+                        effect=getattr(self._borrow_result, 'effect', None),
                     )
                     return 'borrow'
+        # An unfunded live loan can be enabled by retiring a borrower even
+        # when it has almost no LOCAL pages. Only act on a real blocked loan.
+        if (context in {'active_progress', 'demand_restore'}
+                and self._borrow_result.rejection in {'shared_capacity_unavailable',
+                                                    'no_capacity_eligible_borrow_candidate'}
+                and (deficit is None or self._current_deficit(exclude, deficit) is not None)):
+            reservations = self.shared_pool.borrow_reservations()
+            if reservations:
+                attempted.append('reclaim_warm')
+                if self._reclaim_one(reason='borrow_capacity', exclude=exclude,
+                                     scope='warm', reservations=reservations):
+                    self._decision('reclaim', 'borrow_capacity', context=context,
+                                   attempted_actions=tuple(attempted))
+                    return 'reclaim'
         self._decision(
-            'wait', self._last_borrow_rejection or reason,
+            'wait', self._borrow_result.rejection or reason,
             context=context, attempted_actions=tuple(attempted),
         )
         return 'wait'
@@ -490,7 +603,11 @@ class WatermarkController:
         previous = time.monotonic()
         above_high = False
         try:
-            while not self._stop.wait(self.sampler.interval_s):
+            while not self._stop.is_set():
+                self._wake.wait(self.sampler.interval_s)
+                self._wake.clear()
+                if self._stop.is_set():
+                    break
                 now = time.monotonic()
                 elapsed = max(0.0, now - previous)
                 previous = now
@@ -583,6 +700,13 @@ class WatermarkController:
                 "local_used_bytes": charged_local, "shared_live_used_bytes": shared,
                 "admission_used_bytes": local, "local_free_bytes": local_free,
             })
+        if self.memory_scheduling == 'joint' and self._thread is not None:
+            deficit = {}
+            requester = self.coordinator.blocked_restore(deficit)
+            if requester is not None:
+                self._joint_relieve_pressure(context='demand_restore', exclude=requester,
+                                             reason='restore_local_deficit', deficit=deficit)
+                return above_high
         blocked_demand = (
             self.coordinator.blocked_demand_pressure()
             if self.memory_scheduling == 'joint' else False
@@ -596,7 +720,7 @@ class WatermarkController:
             self._joint_relieve_pressure(reason=(
                 'local_high_or_blocked_demand' if above_high
                 else 'blocked_demand_below_high'
-            ), context='idle_reclaim')
+            ), context='global_reclaim' if blocked_demand == 'global' else 'idle_reclaim')
             return above_high
         if above_high and self.arm.policy.reclamation is ReclamationPolicy.SNAPSHOT_PAUSE:
             if self._joint_relieve_pressure(

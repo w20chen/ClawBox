@@ -125,6 +125,27 @@ def test_one_stalled_stream_does_not_extrapolate_a_slow_rate():
     assert records[-1]['rate_s_per_token'] == .1
 
 
+def test_recovered_decode_does_not_price_a_stall_into_every_token():
+    _, service, call, records, _ = setup()
+    for t, n in [(0., 1), (3., 2), (3.5, 7)]:
+        service.sim.t, call.n_out = t, n
+        service.sim.on_output_token(call, 1)
+    assert records[-2]['rate_s_per_token'] == 3.
+    assert records[-1]['rate_s_per_token'] == pytest.approx(.1)
+
+
+def test_length_group_crossing_16_does_not_replace_the_distribution():
+    history = LengthHistory()
+    for i in range(100):
+        history.complete(i, 4 if i < 17 else 100)
+        history.complete(i, 101+i if i < 2 else (1000 if i < 17 else 200))
+    history.complete('target', 4)
+    values = [history.quantiles('target', n) for n in (100, 101, 102)]
+    assert [n for _, n, _ in values] == [17, 16, 15]
+    assert all(0 < early <= mid for mid, _, early in values)
+    assert max(x[0] for x in values) - min(x[0] for x in values) <= 105
+
+
 def test_queue_estimate_combines_fresh_engine_rate_and_queue_age():
     observer, service, call, records, _ = setup()
     observer.rates['A0'].append((0., .5))

@@ -111,6 +111,238 @@ def test_reclaim_uses_longest_fresh_response_eta(monkeypatch):
     assert c.victim_for_restore("other") is None
 
 
+def _priced_tools(tmp_path, tools):
+    from types import SimpleNamespace
+    from clawbox.experiments.memory_charge import MemoryChargeSample
+    from clawbox.experiments.spec import SnapshotTimingSpec
+    c = coordinator(snapshot_timing=SnapshotTimingSpec(
+        initial_checkpoint_seconds=1, initial_restore_seconds=1, prewarm_memory_budget_mib=4096))
+    for sid, size, eta, cost in tools:
+        waiting(c, sid)
+        state = c._sessions[sid]
+        state.lifecycle.template = sid
+        state.lifecycle.sandbox_id = sid
+        state.lifecycle.numa_borrower = SimpleNamespace(shared_node=2)
+        state.lifecycle.checkpoint_and_evict = lambda: .1
+        state.runtime_lifecycle.resident = False
+        c.snapshot_costs.observe(c.snapshot_cost_key(sid, 'tool'), 'checkpoint', cost)
+        signal(c, sid=sid, remaining_s=eta)
+        leaf = tmp_path / sid
+        leaf.mkdir()
+        (leaf / 'memory.current').write_text(str(size + 3000*MIB))
+        (leaf / 'memory.numa_stat').write_text(
+            f'inactive_anon N0={size} N2={3000*MIB}\nactive_anon N0=0 N2=0\n'
+            f'inactive_file N0={4000*MIB} N2=0\n')
+        sample = MemoryChargeSample(lambda leaf=leaf: ((leaf, 0),))
+        c.register_memory(sid, tool=sample, lifecycle=sample)
+    return c
+
+
+def test_local_victim_prices_only_home_anonymous_bytes_and_rechecks(tmp_path):
+    c = _priced_tools(tmp_path, [
+        ('tiny', 8192, 200, .01), ('large', 400*MIB, 120, 4),
+        ('fast', 300*MIB, 100, 1), ('urgent', 500*MIB, 125, .1),
+        ('imminent', 600*MIB, .1, .1)])
+    plan = c.victim_plan('urgent', gap=450*MIB, limit=8)
+    assert [v.state.session_id for v in plan] == ['fast', 'large']
+    assert len(c.victim_plan('urgent', gap=299*MIB, limit=8)) == 1
+    assert len(c.victim_plan('urgent', gap=800*MIB, limit=1)) == 1
+    c.set_tool_active('fast', True)
+    assert not c.evict_one_for_watermark(exclude='urgent', candidate=plan[0])
+    assert c.evict_one_for_watermark(exclude='urgent')
+    assert c._sessions['large'].snapshot_victim_selection['local_bytes'] == 400*MIB
+
+
+def test_local_victim_sampling_outside_lock_and_stale_signal(tmp_path):
+    c = _priced_tools(tmp_path, [('tool', 100*MIB, 120, 1)])
+    reader = c._memory_samples['tool']['tool_admission']
+    def sample(*_):
+        assert not c._condition._is_owned()
+        signal(c, sid='tool', remaining_s=.1)
+        return {'local': 100*MIB, 'global': 100*MIB, 'shared_anon': 0}
+    reader.reclaim_bytes = sample
+    assert not c.evict_one_for_watermark()
+    assert not c._sessions['tool'].eviction_in_progress
+
+
+def test_local_victim_avoids_repeated_tiny_evictions(tmp_path):
+    c = _priced_tools(tmp_path, [('tiny', 12288, 200, 1)])
+    assert not c.evict_one_for_watermark()
+    assert not c.pause_count
+
+
+def test_missing_local_sample_does_not_hide_measured_victim(tmp_path):
+    c = _priced_tools(tmp_path, [('missing', 0, 200, 1), ('home', 200*MIB, 120, 1)])
+    (tmp_path / 'missing' / 'memory.numa_stat').write_text('inactive_file N0=1\n')
+    (tmp_path / 'missing' / 'memory.current').write_text(str(5000*MIB))
+    assert c.victim_plan('')[0].state.session_id == 'home'
+    assert c.victim_plan('', scope='global')[0].state.session_id == 'missing'
+    del c._memory_samples['missing']
+    assert c.victim_plan('')[0].state.session_id == 'home'
+
+
+def test_rejected_live_borrow_targets_existing_borrower(tmp_path):
+    from types import SimpleNamespace
+    from test_numa_joint import controller
+    from clawbox.experiments.snapshot_pool import WarmSnapshotPool
+    c = _priced_tools(tmp_path, [('borrowed', 8192, 100, 1), ('other', 4096, 200, 1)])
+    wm, _, events = controller('joint')
+    wm.coordinator = c
+    wm.shared_pool = WarmSnapshotPool(3*MIB, borrow_capacity_bytes=3*MIB)
+    wm.shared_pool.reserve_borrow('borrowed', 3*MIB)
+    wm.borrower.borrowed = lambda: ('borrowed',)
+    tool = SimpleNamespace(sandbox_id='active',
+                           borrow_shared=lambda: wm.shared_pool.reserve_borrow('active', MIB))
+    assert wm._joint_relieve_pressure(context='active_progress', preferred_borrow=tool,
+                                      exclude='active', reason='memory_admission') == 'reclaim'
+    assert events[-1]['reason'] == 'borrow_capacity'
+    assert c._sessions['borrowed'].snapshot_victim_selection['pressure_scope'] == 'warm'
+    assert c._sessions['other'].snapshot_victim_selection is None
+    # Only the lifecycle can release a loan, never the victim planner.
+    assert wm.shared_pool.borrow_reservations() == {'borrowed': 3*MIB}
+
+
+def test_requeued_restore_does_not_inherit_old_borrow_request(tmp_path):
+    from test_numa_joint import controller
+    c = _priced_tools(tmp_path, [('tiny', 4096, 120, 1)])
+    wm, _, _ = controller('joint')
+    wm.coordinator = c
+    def blocked(info):
+        info.update(gap_bytes=MIB, ticket=object())
+        return 'urgent'
+    c.blocked_restore = blocked
+    wm._next_borrow_candidate = lambda **_: pytest.fail('stale borrow')
+    assert wm._joint_relieve_pressure(context='demand_restore', exclude='urgent',
+                                      deficit=dict(gap_bytes=MIB, ticket=object()),
+                                      reason='restore_local_deficit') == 'wait'
+
+
+def test_reclaim_distinguishes_local_global_and_warm(tmp_path):
+    from test_numa_joint import controller
+    c = _priced_tools(tmp_path, [('home', 400*MIB, 150, 1),
+                                ('shared', 8192, 100, 1), ('borrowed', 8192, 110, 1)])
+    (tmp_path / 'shared' / 'memory.current').write_text(str(4096*MIB))
+    assert c.victim_plan('')[0].state.session_id == 'home'
+    assert c.victim_plan('', scope='global')[0].state.session_id == 'shared'
+    wm, calls, events = controller('joint')
+    wm.coordinator = c
+    assert wm._joint_relieve_pressure(context='global_reclaim', reason='memory_admission') == 'reclaim'
+    assert calls == []
+    assert c._sessions['shared'].snapshot_victim_selection['estimated_bytes'] == 4096*MIB
+    reservations = {'borrowed': 3*MIB}
+    assert c.victim_plan('borrowed', scope='warm', reservations=reservations) == []
+    assert c.evict_one_for_watermark(scope='warm', reservations=reservations)
+    selection = c._sessions['borrowed'].snapshot_victim_selection
+    assert selection['pressure_scope'] == 'warm'
+    assert selection['estimated_bytes'] == 3*MIB
+    assert selection['shared_anon_bytes'] == 3000*MIB
+    assert not c.demand.reclaiming
+
+
+def test_inflight_claim_covers_only_remaining_gap_without_funding_admission(tmp_path):
+    c = _priced_tools(tmp_path, [('first', 200*MIB, 160, 1), ('second', 150*MIB, 120, 1)])
+    peer = PolicyCoordinator(c.policy, budget_mib=32, emergency_free_mib=0,
+                             operation_headroom_mib=0, demand_scope='peer', demand_ledger=c.demand)
+    started, finish = Event(), Event()
+    first, second = c.victim_plan('', gap=300*MIB, limit=2)
+    def pause():
+        started.set()
+        assert finish.wait(3)
+        return .2
+    first.state.lifecycle.checkpoint_and_evict = pause
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(c.evict_one_for_watermark, candidate=first, gap=200*MIB)
+        try:
+            assert started.wait(1)
+            assert c.reclaim_pending('local', 200*MIB)
+            assert not peer.reclaim_pending('local')
+            assert peer.reclaim_pending('global', 200*MIB)
+            assert c.victim_plan('', gap=200*MIB) == []
+            assert not c.evict_one_for_watermark(candidate=second, gap=180*MIB)
+            assert not c.evict_one_for_watermark(reason='model_wait')
+            assert c.victim_plan('', gap=300*MIB)[0].state is second.state
+            c.physical_sample = lambda: (32*MIB, 500*MIB)
+            with pytest.raises(AdmissionTimeout):
+                c.restore('urgent', 1, lambda: pytest.fail('estimated credit'), .02)
+            assert not c.demand.claims
+        finally:
+            finish.set()
+        assert future.result(timeout=1)
+    assert not c.demand.reclaiming
+    assert c.evict_one_for_watermark(candidate=second, gap=150*MIB)
+
+
+def test_failed_pause_releases_reclaim_estimate_and_fence(tmp_path):
+    c = _priced_tools(tmp_path, [('tool', 200*MIB, 160, 1)])
+    state = c._sessions['tool']
+    def fail():
+        assert c.reclaim_pending('local')
+        raise RuntimeError('injected pause failure')
+    state.lifecycle.checkpoint_and_evict = fail
+    with pytest.raises(RuntimeError, match='injected pause'):
+        c.evict_one_for_watermark()
+    assert not c.demand.reclaiming and not state.eviction_in_progress
+
+
+def test_victim_reads_are_bounded_and_rotate(tmp_path):
+    c = _priced_tools(tmp_path, [(str(i), 2*MIB, 120, 1) for i in range(24)])
+    reads = set()
+    for sid, readers in c._memory_samples.items():
+        reader = readers['tool_admission']
+        original = reader.reclaim_bytes
+        def record(*args, sid=sid, original=original):
+            reads.add(sid)
+            return original(*args)
+        reader.reclaim_bytes = record
+    for i in range(1, 4):
+        assert c.victim_plan('')
+        assert len(reads) == 8*i
+
+
+@pytest.mark.parametrize('fail_first', [False, True])
+def test_parallel_restore_gap_is_bounded_and_rechecks_ticket(tmp_path, fail_first):
+    from threading import Barrier
+    from test_numa_joint import controller
+    from clawbox.experiments.policy import AdmissionRequest
+    c = _priced_tools(tmp_path, [('first', 256*MIB, 160, 1),
+                               ('second', 256*MIB, 140, 1), ('extra', 256*MIB, 120, 1)])
+    wm, _, _ = controller('joint')
+    wm.coordinator = c
+    wm.shared_pool.snapshot_transfer_concurrency = 2
+    ticket = object()
+    c._waiter_requests[ticket] = AdmissionRequest('urgent', 512*MIB, 'restore', False)
+    deficit = dict(gap_bytes=512*MIB, ticket=ticket)
+    def blocked(info):
+        info.update(deficit)
+        return 'urgent'
+    c.blocked_restore = blocked
+    barrier = Barrier(2, timeout=3)
+    def checkpoint():
+        barrier.wait()
+        return .1
+    for state in c._sessions.values():
+        state.lifecycle.checkpoint_and_evict = checkpoint
+    if fail_first:
+        def fail():
+            barrier.wait()
+            raise RuntimeError('parallel pause failed')
+        c._sessions['first'].lifecycle.checkpoint_and_evict = fail
+    with ThreadPoolExecutor(1) as pool:
+        wm.reclaim_executor = pool
+        if fail_first:
+            with pytest.raises(RuntimeError, match='parallel pause failed'):
+                wm._reclaim_restore_gap('urgent', 'restore_local_deficit', deficit)
+        else:
+            assert wm._reclaim_restore_gap('urgent', 'restore_local_deficit', deficit)
+        assert c.pause_count == (1 if fail_first else 2)
+        assert not c.demand.reclaiming
+        assert not c._sessions['extra'].snapshot_victim_selection
+        c.blocked_restore = lambda info: None
+        assert not wm._reclaim_restore_gap('urgent', 'restore_local_deficit', deficit)
+        assert c.pause_count == (1 if fail_first else 2)
+    assert not any(s.eviction_in_progress for s in c._sessions.values())
+
+
 def creation_pressure(*, release=True):
     policy = coordinator(runtime_snapshot=False, reuse_paused_capacity=True).policy
     used = [30 * MIB]

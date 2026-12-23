@@ -80,16 +80,15 @@ def test_sampling_failure_cannot_look_like_success(tmp_path):
 
 
 def test_borrow_candidate_uses_local_residency_not_configured_capacity():
-    from clawbox.experiments.watermark import WatermarkController
-    from threading import Lock
-    c = object.__new__(WatermarkController)
+    from clawbox.experiments.snapshot_pool import WarmSnapshotPool
+    from test_numa_joint import controller
+    c, _, _ = controller('joint')
     large = SimpleNamespace(resident=True, sandbox_id='large', configured_memory_bytes=1000)
     small = SimpleNamespace(resident=True, sandbox_id='small', configured_memory_bytes=500)
     large.observe_borrow_candidate = lambda: SimpleNamespace(local_bytes=10)
     small.observe_borrow_candidate = lambda: SimpleNamespace(local_bytes=400)
-    c._lock = Lock()
-    c._lifecycles = {'session': (large, small)}
-    c.shared_pool = SimpleNamespace(borrow_headroom_bytes=1000, managed_store_reclaim=None)
+    c.register('session', large, small)
+    c.shared_pool = WarmSnapshotPool(1000, borrow_capacity_bytes=1000)
     c.borrower = SimpleNamespace(borrowed=lambda: (), allocates_shared=lambda sid: True, observe_resident=lambda sid:
         SimpleNamespace(local_bytes={'large': 10, 'small': 400}[sid]))
     assert c._next_borrow_candidate() is small

@@ -31,7 +31,7 @@ def controller(mode, *, idle=False):
         return idle
     c = WatermarkController(arm, SimpleNamespace(
         set_new_session_admission_blocked=lambda _: None,
-        evict_one_for_watermark=evict, blocked_demand_pressure=lambda: True),
+        evict_one_for_watermark=evict, reclaim_pending=lambda *_: False, blocked_demand_pressure=lambda: True),
         SimpleNamespace(tier_usage=lambda: (33*1024**2, 0, 33*1024**2),
                         pressure_usage=lambda local: (local, 100*1024**2)),
         SimpleNamespace(node_id='n0', shared_pool=WarmSnapshotPool(100*1024**2)),
@@ -176,6 +176,29 @@ def test_joint_borrows_at_high_when_no_safe_idle_victim():
     assert events[-1]['action'] == 'borrow'
     assert events[-1]['selection_policy'] == 'context-first'
     assert events[-1]['context'] == 'idle_reclaim'
+
+
+def test_shared_migration_prevents_second_domain_scan_and_rebind():
+    from concurrent.futures import ThreadPoolExecutor
+    c, calls, _ = controller('joint')
+    with ThreadPoolExecutor(1) as pool, c.shared_pool.rebind_lock:
+        f = pool.submit(c._joint_relieve_pressure, context='active_progress',
+                        preferred_borrow=SimpleNamespace(), reason='pressure')
+        assert f.result(timeout=1) == 'wait'
+    assert calls == []
+
+
+@pytest.mark.parametrize('success', [True, False])
+def test_blocked_restore_reclaims_then_falls_back_to_borrow(success):
+    c, calls, events = controller('joint', idle=success)
+    c._next_borrow_candidate = lambda *, exclude: 'candidate' if exclude == 'urgent' else None
+    c._record_borrow = lambda vm, reason: calls.append(vm) or True
+    action = c._joint_relieve_pressure(context='demand_restore', exclude='urgent',
+                                       reason='restore_local_deficit')
+    assert action == ('reclaim' if success else 'borrow')
+    assert calls == (['reclaim'] if success else ['reclaim', 'candidate'])
+    assert events[-1]['primary_action'] == 'reclaim'
+    assert events[-1]['fallback_used'] is not success
 
 
 def test_checkpoint_http_timeout_rejects_one_victim_without_killing_controller():
@@ -906,7 +929,7 @@ def test_rebind_timeout_is_a_recoverable_borrow_rejection():
     )
 
     assert controller._record_borrow(lifecycle, reason='pressure') is False
-    assert controller._last_borrow_rejection == 'borrow_rebind_unavailable'
+    assert controller._borrow_result.rejection == 'borrow_rebind_unavailable'
     assert events == [{
         'event': 'shared_memory_borrow_rejected',
         'role': 'tool',
@@ -945,7 +968,7 @@ def test_incomplete_rebind_quarantines_one_vm_without_failing_controller():
 
     assert controller._record_borrow(lifecycle, reason='pressure') is False
     assert controller._error is None
-    assert controller._last_borrow_rejection == 'borrow_rebind_incomplete'
+    assert controller._borrow_result.rejection == 'borrow_rebind_incomplete'
     assert quarantined == [True]
     assert events == [{
         'event': 'shared_memory_borrow_rejected',

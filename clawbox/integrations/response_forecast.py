@@ -50,13 +50,27 @@ class LengthHistory:
 
     def quantiles(self, session, generated):
         # Only lengths that could still be decoding at this prefix contribute.
+        narrow = []
         for key in self._keys(session):
             values = self.lengths[key]
             start = bisect_right(values, generated)
             samples = len(values) - start
-            if samples >= (8 if key == 'all' else 16):
-                return (values[start + samples // 2] - generated, samples,
-                        values[start + samples // 4] - generated)
+            if samples < 8:
+                continue
+            mid = values[start + samples // 2] - generated
+            early = values[start + samples // 4] - generated
+            # Blend conditional quantiles around the old 16-sample cutoff.
+            # Broader groups include the narrower group, so do not add counts.
+            if key != 'all' and samples < 24:
+                if samples > 8:
+                    narrow.append((mid, samples, early))
+                continue
+            for local_mid, count, local_early in reversed(narrow):
+                weight = (count - 8) / 16
+                mid = round(mid + weight * (local_mid - mid))
+                early = round(early + weight * (local_early - early))
+                samples = count
+            return mid, samples, early
         return None, 0, None
 
 
@@ -131,6 +145,7 @@ class ResponseForecaster:
         st = self._state(rid)
         if phase in {'queued', 'prefill_start', 'generation_blocked'}:
             st['points'].clear()
+            st.pop('previous_output', None)
             if phase == 'queued' and event.get('layer') != 'kv_transfer' and event['role'] != 'D':
                 wait = self._queue_wait(event, st)
                 rate = self._engine_rate(event['engine_id'], event['t'])
@@ -164,8 +179,19 @@ class ResponseForecaster:
         if st['phase'] == 'decoding' and now - st['last_observation'] < self.interval:
             return
         rate = None
+        previous = st.get('previous_output')
+        st['previous_output'] = (now, call.n_out)
         if len(points) > 1 and now > points[0][0] and call.n_out > points[0][1]:
             rate = (now-points[0][0]) / (call.n_out-points[0][1])
+            # A long stall can dominate the whole engine's five-second window.
+            # Require a fresh interval of actual progress before pricing the
+            # remaining tokens at the recovered speed. Ignore single-token gaps.
+            if previous is not None:
+                elapsed, progress = now - previous[0], call.n_out - previous[1]
+                if self.interval <= elapsed <= self.validity and progress >= 4:
+                    recent = elapsed / progress
+                    if rate > 2 * recent:
+                        rate = recent
             # Avoid projecting one request's temporary stall across its entire tail.
             engine = call.engine.engine_id
             self.rates[engine].append((now, rate))

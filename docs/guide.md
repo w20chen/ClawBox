@@ -144,13 +144,12 @@ rechecks transient readiness and reuses a matching qualification receipt;
 otherwise it runs the existing real-VM qualification. Qualification finishes
 before `--detach` returns. Readiness does not prove Full1280 performance.
 
-On NUMA-bound hosts, LOW/HIGH watermarks protect actual free memory on the
-selected compute node as well as the VM cgroup budget. For example, capacity
-500 GiB and HIGH 480 GiB trigger relief when that node has less than 20 GiB free,
-even if VM charges alone are below HIGH. Existing tmpfs and kernel allocations
-therefore cannot silently consume the headroom. Check `local_free_bytes` and
-`admission_used_bytes` in watermark events; VM resource reports still contain
-only VM charges. Deploying this host-side correction needs a new qualification
+On NUMA-bound hosts, LOW/HIGH decisions include the selected node's free pages
+and an estimate of clean inactive file cache. With 500 GiB capacity, 18 GiB
+free and 64 GiB estimated reclaimable, the host contribution is 418 GiB.
+The VM cgroup charge sets a lower bound on usage. The emergency floor still
+checks raw free pages. Compare `local_free_bytes`, `local_used_bytes` and
+`admission_used_bytes` in watermark events. This change needs a new qualification
 and run ID, with no host apply, image rebuild or retraining. Use the unchanged
 baseline/workload in the launch command above.
 
@@ -511,8 +510,10 @@ See [option relationships](option-relations.md).
 Keep `mechanisms.coordination.action_selection: context-first`. Tool admission
 and active Tool progress first try to borrow shared memory for that Tool, then
 may checkpoint one safe idle model-wait Session. Periodic/model-wait pressure
-uses the reverse order. Each path tries each action at most once, and an active
-requester is excluded from checkpoint fallback. Changing either residency or
+uses the reverse order. Global memory pressure requires reclaim. Moving pages
+between nodes cannot reduce the global charge. A blocked live loan can trigger
+checkpoint of an eligible borrower if local reclaim cannot help. Active
+requesters are excluded from checkpoint fallback. Changing either residency or
 coordination policy requires a new run ID, but no image rebuild or retraining.
 
 Retain the verified kunpeng creation environment unless studying a component of
@@ -1170,6 +1171,37 @@ budget. Outstanding claims, operation space, global checks and emergency
 floors still apply. The default Tool policy allows one progress claim above
 HIGH when no other incremental reservation exists. Omitting the timing block
 disables the restore allowance.
+
+When HARD exceeds HIGH, inspect `restore_admission.bypassed_class` for
+demand restores passing creation or speculative work. The joint watermark
+controller rechecks LOCAL pressure on a wakeup. For a confirmed LOCAL-only
+restore deficit it tries eligible idle VMs first and uses WARM borrowing
+as fallback. GPU eligibility and the Runtime recheck still apply. For
+measured Tool VMs, compare `sandbox_paused.victim_selection` fields
+`pressure_scope`, `estimated_bytes`, `in_flight_bytes`, `gap_bytes` and
+`checkpoint_seconds` with the actual pause event. A single demand can
+trigger several checkpoints within the existing snapshot transfer limit.
+The controller accounts for work already in flight when choosing additional
+victims. Each admission still checks current memory and outstanding claims.
+Inspect `memory_scheduling_decision` and `shared_memory_borrowed` for the
+action and measured relief. A reservation alone never credits freed memory.
+
+For a successful pause inspect `sandbox_paused.lifecycle_timing.victim_memory`.
+The signed `local_anon_drop_bytes` and `charge_drop_bytes` measure changes
+in the VM cgroup from before pause to an empty leaf on the same inode.
+Missing or repopulated leaves have no delta. Report coverage separately.
+Concurrent activity can also affect node totals. To use the 64 MiB COLD
+write batches, rebuild and deploy CubeShim from the updated patch set
+using a fresh source directory, then requalify and use a new run ID.
+No guest image rebuild or retraining is required.
+
+With the allowance enabled, a smaller demand restore can also pass a larger
+demand restore blocked by the local budget. Inspect
+`sandbox_restored.restore_admission` for `bypassed_restore_bytes`,
+`sleep_s_by_reason`, `pressure_relief_s` and the monotonic timestamps of
+queue entry, promotion and grant. The original reservation wait includes
+these intervals. Match `snapshot_preparation_dispatch.forecast_sequence`
+to the request's simulator observation to inspect the forecast at dispatch.
 
 Inspect `snapshot_preparation_dispatch.estimates` by role. For each node and
 VM size, Tool restores now share recent queue times across templates and
@@ -2385,9 +2417,9 @@ still replays the recorded output length internally. The ETA targets native comp
 readiness, including the simulator's return delay, excluding HTTP delivery and CPU
 restore. It is not an ETA for the next Tool command.
 
-Fresh response ETA drives all three decisions: GPU reclaim chooses the idle
-pair with the longest remaining time above the threshold; next-use ranks snapshot
-residency; ETA prewarm starts Runtime then Tool when remaining time is at most
+Fresh response ETA determines which idle pairs are eligible for GPU reclaim.
+The next-use policy ranks snapshot residency with this estimate.
+ETA prewarm starts Runtime then Tool when remaining time is at most
 the configured lead. Ordinary memory admission and Tool bridge readiness still
 apply. A deferred Tool prewarm retries on subsequent fresh forecasts. Actual
 response delivery always waits for Runtime readiness; Tool commands retain their
@@ -2514,8 +2546,10 @@ exercise both VMs.
 It also uses `policy: gpu`, `cost_aware: true`, and `order: lru` in the same
 `idle_reclaim` block. Under memory pressure, only sessions with a fresh predicted
 idle interval long enough to repay measured checkpoint and restore work are
-eligible. Among them, the policy selects the largest remaining benefit window;
-LRU breaks ties. Missing or short forecasts do not trigger a checkpoint.
+eligible. On NUMA hosts the controller ranks sampled Tools by estimated
+bytes released per checkpoint second for the constrained resource. With
+no NUMA measurements it uses the remaining benefit window, then LRU.
+Missing or short forecasts do not trigger a checkpoint.
 Inspect checkpoint frequency, restore latency and full-window throughput together.
 
 Before guest RPCs, the native Shim gives snapshot-restored guests up to 30 seconds

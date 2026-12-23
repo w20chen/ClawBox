@@ -22,6 +22,7 @@ from .snapshot_pool import WarmCapacityError
 from .snapshot_timing import PreparationQueue, SnapshotCostModel
 
 MIB = 1024 * 1024
+VICTIM_SAMPLE_BATCH = 8
 _MEMORY_BLOCKERS = frozenset({
     'configured_memory_budget', 'global_memory_budget', 'emergency_free_memory',
     'host_free_floor', 'sustained_memory_congestion', 'resident_capacity_budget',
@@ -44,6 +45,9 @@ class ModelWait:
     gpu_response_early_s: float | None = None
     gpu_response_observed_monotonic_s: float | None = None
     gpu_response_valid_for_s: float = 0.0
+    forecast_sequence: int | None = None
+    forecast_rate: float | None = None
+    forecast_tokens: int | None = None
     gpu_prewarm_requested: bool = False
     gpu_prewarm_started: bool = False
     gpu_prewarm_complete: bool = False
@@ -74,6 +78,17 @@ class SessionState:
 
 
 @dataclass(frozen=True, slots=True)
+class ReclaimVictim:
+    state: SessionState
+    reader: object
+    request_ids: tuple[str, ...]
+    scope: str
+    estimates: dict[str, int]
+    checkpoint_s: float
+    slack_s: float
+
+
+@dataclass(frozen=True, slots=True)
 class AdmissionRequest:
     session_id: str
     amount_bytes: int
@@ -83,6 +98,7 @@ class AdmissionRequest:
     queued_monotonic_s: float = field(default_factory=time.monotonic)
     speculative: bool = False
     creation_gap_bytes: int | None = None
+    demand_bypasses: int = 0
 
 
 class AdmissionTimeout(RuntimeError):
@@ -275,6 +291,7 @@ class PolicyCoordinator:
             free_floor=self.emergency_free_bytes)
         self._condition = self.demand.condition
         self._memory_samples = {}
+        self._reclaim_cursor = Counter()
 
         # Incremental reservations cover memory not represented by the current
         # host sample yet (VM create/restore) or memory a Tool is predicted to
@@ -289,6 +306,7 @@ class PolicyCoordinator:
         # queue, sample cgroups or acquire another lock to choose a quantile.
         self._prewarm_pressure_tickets: set[object] = set()
         self._waiter_events: dict[object, Event] = {}
+        self.restore_pressure_event: Event | None = None
         self._progress_waiters: set[object] = set()
         self._sessions: dict[str, SessionState] = {}
         self.blocked_seconds = 0.0
@@ -426,6 +444,12 @@ class PolicyCoordinator:
                               if self.policy.snapshot_timing is not None else 'idle_only')
             remaining, quantile, reason = self._prewarm_forecast(wait, now, budget)
             return {**budget, 'remaining_seconds': remaining,
+                    'forecast_sequence': wait.forecast_sequence,
+                    'forecast_age_seconds': max(0., now - wait.gpu_response_observed_monotonic_s),
+                    'forecast_rate_s_per_token': wait.forecast_rate,
+                    'forecast_tokens_left': wait.forecast_tokens,
+                    'forecast_median_s': wait.gpu_response_estimate_s,
+                    'forecast_p25_s': wait.gpu_response_early_s,
                     'prewarm_quantile': quantile, 'prewarm_reason': reason,
                     'slack_seconds': remaining - budget['lead_seconds'],
                     'complete': wait.gpu_prewarm_complete,
@@ -567,6 +591,9 @@ class PolicyCoordinator:
                     and type(validity) in (int, float) and math.isfinite(validity) and validity > 0
                 )
                 wait.gpu_response_estimate_s = float(estimate) if valid else None
+                wait.forecast_sequence = sequence
+                wait.forecast_rate = event.get('rate_s_per_token')
+                wait.forecast_tokens = event.get('estimated_tokens_left')
                 early = event.get('remaining_p25_s')
                 wait.gpu_response_early_s = (float(early) if valid and type(early) in (float, int)
                     and 0 <= early <= estimate else None)
@@ -1208,7 +1235,7 @@ class PolicyCoordinator:
         # the lock whenever such a mixed queue exists so selection never starts
         # repeated sample/reacquire cycles under contention.
         queued_creation = bool(
-            self.demand.claims
+            not restore_headroom and self.demand.claims
             and any(
                 request.wait_class == "create"
                 for request in self._waiter_requests.values()
@@ -1302,8 +1329,13 @@ class PolicyCoordinator:
             pending_observation=pending, admission_info=info,
         )
 
-    def blocked_demand_pressure(self) -> bool:
-        """Include the next runnable blocked admission in pressure detection."""
+    @staticmethod
+    def _global_pressure(reasons):
+        return not {'global_memory_budget', 'host_free_floor',
+                    'sustained_memory_congestion'}.isdisjoint(reasons)
+
+    def blocked_demand_pressure(self) -> str | None:
+        """Identify which budget the next runnable admission needs to relieve."""
         physical, global_sample, pending = self._admission_snapshot(
             0, 0, existing_progress=True,
         )
@@ -1312,13 +1344,18 @@ class PolicyCoordinator:
             if head is None:
                 # No operation is waiting. Model events may still reclaim at
                 # HIGH or at the emergency floor, without pricing a fictitious VM.
-                return physical is not None and (
-                    physical[0] >= self.budget_bytes or physical[1] < self.emergency_free_bytes
-                    or global_sample[1] < self.demand.free_floor
-                )
-            return bool(self._queued_pressure_locked(
-                self._waiter_requests[head], physical, global_sample, pending,
-            ))
+                if physical is None:
+                    return None
+                if global_sample[1] < self.demand.free_floor:
+                    return 'global'
+                if physical[0] >= self.budget_bytes or physical[1] < self.emergency_free_bytes:
+                    return 'local'
+                return None
+            reasons = self._queued_pressure_locked(
+                self._waiter_requests[head], physical, global_sample, pending)
+            if self._global_pressure(reasons):
+                return 'global'
+            return 'local' if reasons else None
 
     def resource_feedback(self) -> dict:
         """Read the existing LOCAL admission ledger; never add a second queue."""
@@ -1572,9 +1609,34 @@ class PolicyCoordinator:
                             and not (prospective and ticket is prospective[0])):
             return None
         head_request = self._waiter_requests[head]
+        target = prospective[1] if prospective else self._waiter_requests[ticket]
+        if head_request.wait_class == 'restore':
+            # One smaller demand may try its own budget behind a confirmed
+            # blocked restore. Preserve the head's place and bound overtaking.
+            if (head_request.speculative or head_request.demand_bypasses >= 2
+                    or not self.restore_headroom(target.wait_class, target.speculative)
+                    or 'configured_memory_budget' not in self._waiter_blockers.get(head, ())
+                    or target.amount_bytes >= head_request.amount_bytes):
+                return None
+            queued = (self._with_prospective_restore(tuple(self._waiters), ticket)
+                      if prospective else self._waiters)
+            progress = 0
+            for other in queued:
+                if other is ticket:
+                    return self._request_charges(target) if progress < self._PROGRESS_WAKE_BATCH else None
+                if other not in self._progress_waiters:
+                    continue
+                request = self._waiter_requests[other]
+                if (request.session_id, request.wait_class) in self.demand.claims:
+                    continue
+                progress += 1
+                if (progress >= self._PROGRESS_WAKE_BATCH or
+                        (request.wait_class == 'restore' and not request.speculative
+                         and request.amount_bytes < head_request.amount_bytes)):
+                    return None
+            return None
         if head_request.wait_class != "tool_admission":
             return None
-        target = prospective[1] if prospective else self._waiter_requests[ticket]
         # A Tool waiting at HIGH owns no bytes. Let the first real restore
         # compete for the reserve without charging that queued Tool against
         # HARD. The Tool keeps its ticket and still drives pressure relief.
@@ -1627,6 +1689,34 @@ class PolicyCoordinator:
             # check live capacity again before committing any memory.
             return checks[key] and not self._waiters and (session_id, 'restore') not in self.demand.claims
 
+    def _reserve_predecessor_locked(self, ticket, target):
+        """Let the oldest demand pass creation or prewarming at most twice per head.
+
+        This only selects a candidate. The caller still checks both live budgets,
+        including all committed claims, and revalidates after unlocked sampling.
+        """
+        if (not self.restore_headroom(target.wait_class, target.speculative)
+                or self.progress_budget_bytes <= self.budget_bytes
+                or (target.session_id, 'restore') in self.demand.claims):
+            return None
+        first = None
+        for other in self._waiters:
+            if other is ticket:
+                break
+            prior = self._waiter_requests[other]
+            if (prior.wait_class != 'tool_admission'
+                    and (prior.session_id, prior.wait_class) in self.demand.claims):
+                continue
+            if prior.wait_class == 'restore' and not prior.speculative:
+                return None
+            if first is None:
+                if prior.wait_class != 'create' and not prior.speculative:
+                    return None
+                first = other
+            if prior.demand_bypasses >= 2:
+                return None
+        return first
+
     def restore_queue_observation(self, session_id: str, amount_mib: int, *,
                                   speculative: bool = True) -> dict:
         """Observe the existing admission rules for a restore submitted now.
@@ -1640,7 +1730,8 @@ class PolicyCoordinator:
         with self._condition:
             while True:
                 queued = tuple(self._waiters)
-                head = self._admission_head_locked(prospective=prospective)
+                reserve = self._reserve_predecessor_locked(*prospective)
+                head = ticket if reserve is not None else self._admission_head_locked(prospective=prospective)
                 inflight = (session_id, 'restore') in self.demand.claims
                 prefix = (None if head is ticket or inflight else
                           self._feasible_progress_prefix_locked(ticket, head, prospective=prospective))
@@ -1717,7 +1808,7 @@ class PolicyCoordinator:
             if self.physical_sample()[1] < self.emergency_free_bytes:
                 raise AdmissionTimeout("host emergency free-memory floor reached; reduce concurrency or free host memory")
             return 0.0
-        entrance = self.demand.progress_lock if progress_entrance else self._condition
+        entrance = self.demand.progress_lock if progress_entrance or restore_headroom else self._condition
         if amount == 0 and total == 0 and wait_class not in {"create", "restore"}:
             elapsed = time.monotonic() - started
             with timed_lock(entrance, 'admission.reservation_condition'):
@@ -1732,7 +1823,16 @@ class PolicyCoordinator:
         deadline = None if timeout_s is None else started + timeout_s
         blocked_head_since = None
         ticket = object()
+        timing = admission_info if wait_class == 'restore' else None
+        if timing is not None:
+            sampled = time.monotonic()
+            sleeps = Counter()
+            timing.update(started_monotonic_s=started, sample_s=sampled-started,
+                          pressure_relief_s=0., pressure_attempts=0)
         with timed_lock(entrance, 'admission.reservation_condition'):
+            if timing is not None:
+                timing['queued_monotonic_s'] = time.monotonic()
+                timing['lock_s'] = timing['queued_monotonic_s'] - sampled
             if wait_class == 'restore':
                 self._waiters.insert(self._restore_position(self._waiters), ticket)
             else:
@@ -1772,10 +1872,13 @@ class PolicyCoordinator:
                             self._waiter_requests[ticket] = replace(
                                 self._waiter_requests[ticket], speculative=False)
                             if admission_info is not None:
-                                admission_info.update(speculative=False, promoted_on_response=True)
+                                admission_info.update(speculative=False, promoted_on_response=True,
+                                                      promoted_monotonic_s=time.monotonic())
                     # Existing sessions must be able to finish and free memory
                     # while a new VM pair is waiting for capacity.
-                    head = self._admission_head_locked(
+                    reserve = self._reserve_predecessor_locked(
+                        ticket, self._waiter_requests[ticket]) if restore_headroom else None
+                    head = reserve if reserve is not None else self._admission_head_locked(
                         physical_observation, global_observation,
                         pending_observation,
                     )
@@ -1788,7 +1891,7 @@ class PolicyCoordinator:
                         if at_head or same_session_inflight
                         else self._feasible_progress_prefix_locked(ticket, head)
                     )
-                    can_attempt = at_head or progress_prefix is not None
+                    can_attempt = at_head or reserve is not None or progress_prefix is not None
                     checked_amount, checked_total = (amount, total)
                     if progress_prefix is not None:
                         checked_amount, checked_total = progress_prefix
@@ -1814,7 +1917,21 @@ class PolicyCoordinator:
                         and self.creation_watermark_blocked()
                     ):
                         safety_reasons = (*safety_reasons, "local_high_hysteresis")
+                    bypass = (progress_prefix is not None and head in self._waiter_requests
+                              and self._waiter_requests[head].wait_class == 'restore')
                     if can_attempt and not safety_reasons:
+                        if reserve is not None and self._reserve_predecessor_locked(
+                                ticket, self._waiter_requests[ticket]) is not reserve:
+                            physical_observation = global_observation = pending_observation = None
+                            continue
+                        # Sampling may have released the condition. Recheck
+                        # eligibility and the same-session fence before commit.
+                        if progress_prefix is not None and wait_class == 'restore' and (
+                                head not in self._waiter_requests
+                                or (session_id, wait_class) in self.demand.claims
+                                or self._feasible_progress_prefix_locked(ticket, head) != progress_prefix):
+                            physical_observation = global_observation = pending_observation = None
+                            continue
                         break
                     if self._target_creation and wait_class == 'create' and at_head:
                         # Only a LOCAL deficit (or the HIGH latch) can be addressed
@@ -1828,12 +1945,17 @@ class PolicyCoordinator:
                     self._waiter_blockers[ticket] = (
                         tuple(safety_reasons) if can_attempt else ('fifo_predecessor',)
                     )
+                    if timing is not None and not can_attempt and head in self._waiter_requests:
+                        prior = self._waiter_requests[head]
+                        timing.update(predecessor=prior.session_id, predecessor_class=prior.wait_class,
+                                      predecessor_bytes=prior.amount_bytes)
                     if track_pressure and wait_class != 'restore':
                         if not _MEMORY_BLOCKERS.isdisjoint(safety_reasons):
                             self._prewarm_pressure_tickets.add(ticket)
                         else:
                             self._prewarm_pressure_tickets.discard(ticket)
-                    if (at_head and existing_progress and self.restore_headroom('restore', False)
+                    if (at_head and (existing_progress or wait_class == 'restore')
+                            and self.restore_headroom('restore', False)
                             and 'configured_memory_budget' in safety_reasons
                             and 'configured_memory_budget' not in recorded_safety_reasons):
                         self._signal_admission_waiters_locked()
@@ -1875,6 +1997,7 @@ class PolicyCoordinator:
                         # to syscall completion; actual usage is sampled below.
                         Thread(target=self._reclaim_cache, name="local-cache-reclaim",
                                daemon=True).start()
+                    first_local_block = 'configured_memory_budget' not in recorded_safety_reasons
                     for reason in safety_reasons:
                         if reason not in recorded_safety_reasons:
                             recorded_safety_reasons.add(reason)
@@ -1882,18 +2005,29 @@ class PolicyCoordinator:
                             self.safety_interventions_by_reason[reason] = (
                                 self.safety_interventions_by_reason.get(reason, 0) + 1
                             )
-                    if (at_head and not self.resident_capacity_accounting
+                    background_relief = (restore_headroom and can_attempt
+                                         and self.restore_pressure_event is not None
+                                         and safety_reasons == ('configured_memory_budget',))
+                    if background_relief and first_local_block:
+                        self.restore_pressure_event.set()
+                    if (at_head and not background_relief and not self.resident_capacity_accounting
                             and 'execution_already_inflight' not in safety_reasons):
                         self._condition.release()
                         try:
+                            if timing is not None:
+                                relief_start = time.monotonic()
+                                timing['pressure_attempts'] += 1
                             relieved = self.relieve_pressure(
                                 context=(
+                                    "global_reclaim" if self._global_pressure(safety_reasons) else
                                     "active_progress"
                                     if wait_class == "tool_admission"
                                     else "idle_reclaim"
                                 ),
                                 exclude=session_id,
                             )
+                            if timing is not None:
+                                timing['pressure_relief_s'] += time.monotonic() - relief_start
                         finally:
                             self._condition.acquire()
                         if relieved:
@@ -1920,9 +2054,15 @@ class PolicyCoordinator:
                             reasons=list(self._waiter_blockers[ticket]),
                             wait_class=wait_class,
                         ):
+                            if timing is not None:
+                                sleep_start = time.monotonic()
                             event.wait(wait_seconds)
+                            if timing is not None:
+                                sleeps[self._waiter_blockers[ticket][0]] += time.monotonic() - sleep_start
                         # Refresh once while still outside admission, then
                         # carry the observation through the atomic recheck.
+                        if timing is not None:
+                            sample_start = time.monotonic()
                         (
                             physical_observation,
                             global_observation,
@@ -1931,11 +2071,25 @@ class PolicyCoordinator:
                             amount, total,
                             existing_progress=existing_progress, restore_headroom=restore_headroom,
                         )
+                        if timing is not None:
+                            sampled = time.monotonic()
+                            timing['sample_s'] += sampled - sample_start
                     finally:
                         self._condition._acquire_restore(lock_state)
+                        if timing is not None:
+                            timing['lock_s'] += time.monotonic() - sampled
                 if cancelled is not None and cancelled():
                     raise AdmissionCancelled(f"preparation stopped before memory commit for {session_id}")
                 with span('admission.commit', wait_class=wait_class):
+                    if timing is not None:
+                        timing.update(granted_monotonic_s=time.monotonic(), sleep_s_by_reason=dict(sleeps))
+                    if reserve is not None or bypass:
+                        prior = self._waiter_requests[head]
+                        self._waiter_requests[head] = replace(prior, demand_bypasses=prior.demand_bypasses + 1)
+                        if admission_info is not None:
+                            admission_info['bypassed_class'] = prior.wait_class
+                            if prior.wait_class == 'restore':
+                                admission_info['bypassed_restore_bytes'] = prior.amount_bytes
                     if wait_class == 'create' and self._paused_for_creation is not None:
                         if admission_info is not None:
                             admission_info['after_pause_session'] = self._paused_for_creation
@@ -1969,6 +2123,10 @@ class PolicyCoordinator:
                     )
                     self._signal_admission_waiters_locked()
                     self._condition.notify_all()
+                    if (restore_headroom and self.restore_pressure_event is not None
+                            and admission_info is not None
+                            and admission_info.get('checked_charge_bytes', 0) > self.budget_bytes):
+                        self.restore_pressure_event.set()
             except Exception:
                 if ticket in self._waiters:
                     self._waiters.remove(ticket)
@@ -1983,8 +2141,9 @@ class PolicyCoordinator:
                 waited = time.monotonic() - started
                 self._record_wait_locked(wait_class, waited)
                 raise
-        waited = time.monotonic() - started
-        with timed_lock(self._condition, 'admission.reservation_condition'):
+            # Still holding the commit lock. Do not queue again just to record
+            # the wait while an admitted VM is holding an unused reservation.
+            waited = time.monotonic() - started
             self._record_wait_locked(wait_class, waited)
         return waited
 
@@ -2160,8 +2319,40 @@ class PolicyCoordinator:
         with self._condition:
             return self._claim_victim_locked(exclude=session_id)
 
+    def blocked_restore(self, info: dict | None = None) -> str | None:
+        """Revalidate live LOCAL pressure before starting a background transfer."""
+        with self.demand.progress_lock:
+            ticket = next((t for t in self._waiters
+                           if self._waiter_blockers.get(t) == ('configured_memory_budget',)
+                           and self._waiter_requests[t].wait_class == 'restore'
+                           and not self._waiter_requests[t].speculative), None)
+            if ticket is None:
+                return None
+            request = self._waiter_requests[ticket]
+        local, total = self._request_charges(request)
+        sampled = self._admission_snapshot(local, total, existing_progress=False, restore_headroom=True)
+        with self.demand.progress_lock:
+            if self._waiter_requests.get(ticket) is not request:
+                return None
+            reasons = self._queued_pressure_locked(request, *sampled, info=info)
+            if self._waiter_requests.get(ticket) is not request:
+                return None
+            if reasons == ('configured_memory_budget',):
+                if info is not None:
+                    info['ticket'] = ticket
+                    info['gap_bytes'] = info['checked_charge_bytes'] - info['effective_budget_bytes']
+                return request.session_id
+            self._waiter_events[ticket].set()
+            return None
+
+    def memory_released(self) -> None:
+        """Wake budget waiters to remeasure. Never credit estimated victim bytes."""
+        with self.demand.progress_lock:
+            self._signal_admission_waiters_locked()
+
     def release_victim(self, victim: SessionState) -> None:
         with self._condition:
+            self.demand.reclaiming.pop((self.demand_scope, victim.session_id), None)
             victim.eviction_in_progress = False
             victim.eviction_eligible = False
             self._signal_admission_waiters_locked()
@@ -2208,6 +2399,7 @@ class PolicyCoordinator:
             return self.pressure_relief(context, exclude)
         return self.evict_one_for_watermark(
             exclude=exclude, reason="memory_admission" if exclude else "model_wait",
+            scope='global' if context == 'global_reclaim' else 'local',
         )
 
     def _claim_for_demand(self, exclude: str) -> SessionState | None:
@@ -2258,18 +2450,136 @@ class PolicyCoordinator:
             victim.eviction_in_progress = True
             return victim
 
+    def _pending_reclaim_locked(self, scope: str) -> int:
+        return sum(estimate[scope] for (domain, _), estimate in self.demand.reclaiming.items()
+                   if scope != 'local' or domain == self.demand_scope)
+
+    def reclaim_pending(self, scope: str, gap: int = 0) -> bool:
+        """Suppress duplicate work only. Admission always samples real usage."""
+        with self._condition:
+            return self._pending_reclaim_locked(scope) >= max(1, gap)
+
+    def victim_plan(self, exclude: str, *, scope: str = 'local', gap: int = 0,
+                    limit: int = 1, reservations=None) -> list[ReclaimVictim] | None:
+        """Choose measured GPU victims. None delegates to the original selector."""
+        if self.policy.reclamation is ReclamationPolicy.RESIDENT:
+            return []
+        if self.policy.eviction is not EvictionPolicy.GPU_AWARE_PRESSURE:
+            return None if scope != 'warm' else []
+        reservations = reservations or {}
+        with self._condition:
+            pending = self._pending_reclaim_locked(scope)
+            if pending >= max(1, gap):
+                return []
+            eligible = self._idle_candidates_locked(exclude)
+            if scope == 'warm':
+                eligible = [s for s in eligible if s.lifecycle.sandbox_id in reservations]
+            if not eligible:
+                return []
+            # Rotate a bounded window so repeated pressure cannot keep sampling
+            # the same shared-only Tools. No cgroup reads under the condition.
+            width = max(VICTIM_SAMPLE_BATCH, limit)
+            start = self._reclaim_cursor[scope] % len(eligible)
+            readers = []
+            rotated = eligible[start:] + eligible[:start]
+            for slack, state in self._gpu_candidates_locked(rotated):
+                reader = self._memory_samples.get(state.session_id, {}).get('tool_admission')
+                if not hasattr(reader, 'reclaim_bytes'):
+                    continue
+                cost = (self.snapshot_costs.estimate(
+                    self.snapshot_cost_key(state.session_id, 'tool'), 'checkpoint')[0]
+                    if self.snapshot_costs is not None else 1.)
+                readers.append((state, reader, tuple(state.model_waits), cost, slack))
+                if len(readers) == width:
+                    self._reclaim_cursor[scope] = eligible.index(state) + 1
+                    break
+
+        candidates = []
+        measured = False
+        for state, reader, requests, cost, slack in readers:
+            vm = state.lifecycle
+            borrower = getattr(vm, 'numa_borrower', None)
+            try:
+                estimates = reader.reclaim_bytes(scope, getattr(borrower, 'shared_node', None))
+            except (FileNotFoundError, KeyError):
+                measured = True  # Do not fall back to a disappearing VM.
+                continue  # Concurrent teardown or handoff.
+            if estimates is None:
+                continue
+            measured = True
+            estimates['warm'] = reservations.get(getattr(vm, 'sandbox_id', None), 0)
+            if estimates[scope] >= MIB:
+                candidates.append(ReclaimVictim(state, reader, requests, scope, estimates, cost, slack))
+        if not measured and scope != 'warm':
+            return None
+
+        # Tool pauses first. Runtime may stay live after its recheck.
+        plan = []
+        remaining = gap - pending
+        while candidates and len(plan) < limit:
+            def score(item):
+                value = item.estimates[scope]
+                useful = min(remaining, value) if gap else value
+                shared = item.estimates['shared_anon'] if scope == 'warm' else 0
+                return useful / max(item.checkpoint_s, 1e-6), shared, item.slack_s
+            best = max(candidates, key=score)
+            plan.append(best)
+            remaining -= best.estimates[scope]
+            if remaining <= 0:
+                break
+            candidates.remove(best)
+        return plan
+
+    def _claim_measured_victim_locked(self, item: ReclaimVictim, exclude: str,
+                                      gap: int, ticket: object | None):
+        state = item.state
+        sid = state.session_id
+        pending = self._pending_reclaim_locked(item.scope)
+        if (pending >= max(1, gap) or self._sessions.get(sid) is not state
+                or tuple(state.model_waits) != item.request_ids
+                or self._memory_samples.get(sid, {}).get('tool_admission') is not item.reader
+                or (ticket is not None and ticket not in self._waiter_requests)):
+            return None
+        eligible = self._idle_candidates_locked(exclude, states=(state,))
+        if not any(self._gpu_candidates_locked(eligible)):
+            return None
+        state.eviction_in_progress = True
+        self.demand.reclaiming[self.demand_scope, sid] = item.estimates
+        state.snapshot_victim_selection = dict(
+            order='bytes_per_second', pressure_scope=item.scope,
+            local_bytes=item.estimates['local'], estimated_bytes=item.estimates[item.scope],
+            shared_anon_bytes=item.estimates['shared_anon'], in_flight_bytes=pending,
+            gap_bytes=gap, checkpoint_seconds=item.checkpoint_s, slack_seconds=item.slack_s,
+            requester=exclude, claimed_monotonic_s=time.monotonic(),
+            request_ids=list(item.request_ids))
+        return state
+
     def evict_one_for_watermark(self, *, tier: SnapshotTier | None = None,
-                                exclude: str = "", reason: str = "local_high_watermark") -> bool:
+                                exclude: str = "", reason: str = "local_high_watermark",
+                                candidate: ReclaimVictim | None = None, gap: int = 0,
+                                ticket: object | None = None, scope: str = 'local',
+                                reservations=None) -> bool:
         """Atomically claim one actual idle session, then checkpoint its configured scope."""
         # Only the explicit Cube capacity retry bypasses demand targeting.
-        directed = self._target_creation and reason != 'cube_restore_capacity'
-        if directed:
+        directed = self._target_creation and scope == 'local' and reason != 'cube_restore_capacity'
+        if candidate is None and directed:
             victim = self._claim_for_demand(exclude)
+        elif candidate is None and reason != 'cube_restore_capacity':
+            plan = self.victim_plan(exclude, scope=scope, gap=gap, reservations=reservations)
+            if plan == []:
+                return False
+            candidate = plan[0] if plan else None
         with self._condition:
-            if not directed:
+            if candidate is not None:
+                victim = self._claim_measured_victim_locked(candidate, exclude, gap, ticket)
+            elif not directed:
                 victim = self._claim_victim_locked(exclude=exclude)
             if victim is None:
                 return False
+            if exclude and reason == 'memory_admission':
+                victim.snapshot_victim_selection = dict(victim.snapshot_victim_selection or {},
+                    requester=exclude, claimed_monotonic_s=time.monotonic(),
+                    request_ids=list(victim.model_waits))
             # Response delivery and Tool start remain fenced until release.
             # Optional Runtime revalidation may retain the resident Runtime;
             # it never publishes the response while Tool is checkpointing.
@@ -2293,6 +2603,12 @@ class PolicyCoordinator:
                 tool_elapsed = (victim.lifecycle.checkpoint_and_evict()
                                 if tier is None else victim.lifecycle.checkpoint_and_evict(tier=tier))
                 tool_checkpoint_cost = time.monotonic() - checkpoint_started
+                if tool_elapsed is not None and runtime is not None:
+                    # The Tool VM is already gone. Keep the pair fence until
+                    # Runtime finishes, but unrelated demand can use the space.
+                    with self._condition:
+                        self.demand.reclaiming.pop((self.demand_scope, victim.session_id), None)
+                    self.memory_released()
                 runtime_elapsed = None
                 runtime_checkpoint_started = time.monotonic()
                 if (runtime is not None
@@ -2424,8 +2740,10 @@ class PolicyCoordinator:
         finally:
             self.release(session_id, amount_mib, wait_class='restore')
 
-    def _idle_candidates_locked(self, exclude: str) -> list[SessionState]:
-        candidates = [state for state in self._sessions.values()
+    def _idle_candidates_locked(self, exclude: str, *, states=None) -> list[SessionState]:
+        if states is None:
+            states = self._sessions.values()
+        candidates = [state for state in states
                       if state.session_id != exclude and state.eviction_eligible
                       and not state.eviction_in_progress and not state.migration_in_progress
                       and not state.tool_active

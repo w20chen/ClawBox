@@ -31,6 +31,22 @@ class MemoryChargeSample:
     def __call__(self):
         return read_charge_plan(self.resolve())
 
+    def reclaim_bytes(self, scope: str, shared_node: int | None) -> dict[str, int] | None:
+        """Read only the counters needed to rank the current Tool."""
+        from .numa_borrow import read_numa_anon_bytes
+        (path, node), = self.resolve()
+        if node is None:
+            return None
+        pages = read_numa_anon_bytes(Path(path))
+        if not pages and scope == 'local':
+            return None
+        # LOCAL decisions need one NUMA read. Only a global decision needs
+        # the full charge, including memory outside the anonymous LRUs.
+        total = (int((Path(path) / 'memory.current').read_text())
+                 if scope == 'global' else sum(pages.values()))
+        return {'local': pages.get(node, 0), 'global': total,
+                'shared_anon': pages.get(shared_node, 0)}
+
 
 def read_charge_plan(plan):
     total = local = 0
