@@ -5,7 +5,7 @@
      external: bool,
  }
 +
-+const COLD_BATCH: u64 = 16 * 1024 * 1024;
++const COLD_BATCH: u64 = 64 * 1024 * 1024;
  
  // Common study protocol for SSD snapshots (including block-backed snapshots).
  // WARM regular files on tmpfs must retain their pages. This deliberately does
