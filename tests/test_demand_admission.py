@@ -380,6 +380,45 @@ def test_zero_tool_reservation_release_matches_zero_admission_fast_path():
     c.release('busy', 10)
 
 
+def test_queued_creation_prefetch_tracks_waiters():
+    used = [9 * MIB]
+    c = PolicyCoordinator(fixture_policy('predicted-resident'), budget_mib=10,
+                          emergency_free_mib=0, operation_headroom_mib=0,
+                          physical_sample=lambda: (used[0], 100 * MIB))
+    with c._condition:
+        c.demand.add(('active', 'tool_admission'), scope=c.demand_scope,
+                     amount=MIB, local_amount=MIB)
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(c.acquire, 'new', 4, 2., wait_class='create')
+        deadline = time.monotonic() + 1
+        while not c._waiter_requests.creation_count:
+            assert time.monotonic() < deadline
+            time.sleep(.002)
+        assert c._waiter_requests.creation_count == 1
+        # A mixed queue prefetches the exact observation without scanning.
+        assert c._admission_snapshot(4*MIB, 4*MIB, existing_progress=False)[2] is not None
+        used[0] = 0
+        with c._condition:
+            c._signal_admission_waiters_locked()
+        pending.result(timeout=2)
+    assert c._waiter_requests.creation_count == 0
+    c.release('new', 4, wait_class='create')
+    with c._condition:
+        c.demand.release(('active', 'tool_admission'))
+
+
+def test_zero_local_shared_tier_reservation_does_not_block_progress_budget():
+    c = PolicyCoordinator(fixture_policy('predicted-resident'), budget_mib=100,
+                          emergency_free_mib=0, operation_headroom_mib=0,
+                          progress_budget_mib=200)
+    c.acquire('shared', 0, .1, total_mib=10)
+    assert 'shared' not in c._reservations
+    assert c._local_budget(True, False) == c.progress_budget_bytes
+    assert c.demand.claims['shared', 'tool_admission'].local_amount == 0
+    c.release('shared', 0, total_mib=10)
+    assert ('shared', 'tool_admission') not in c.demand.claims
+
+
 def test_aggregate_tool_claim_keeps_first_memory_baseline():
     c = PolicyCoordinator(fixture_policy('fixed-resident'), budget_mib=100,
                           emergency_free_mib=0, operation_headroom_mib=0)

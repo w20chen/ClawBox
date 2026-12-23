@@ -101,6 +101,28 @@ class AdmissionRequest:
     demand_bypasses: int = 0
 
 
+class _WaiterRequests(dict):
+    """Waiter map that tracks queued create requests for unlocked prefetch."""
+
+    def __init__(self):
+        super().__init__()
+        self.creation_count = 0
+
+    def __setitem__(self, ticket, request):
+        prior = self.get(ticket)
+        if prior is not None and prior.wait_class == "create":
+            self.creation_count -= 1
+        super().__setitem__(ticket, request)
+        if request.wait_class == "create":
+            self.creation_count += 1
+
+    def pop(self, ticket, *default):
+        request = super().pop(ticket, *default)
+        if request is not None and request.wait_class == "create":
+            self.creation_count -= 1
+        return request
+
+
 class AdmissionTimeout(RuntimeError):
     pass
 
@@ -300,7 +322,7 @@ class PolicyCoordinator:
         self._reservations: dict[str, int] = {}
         self._capacity_claims: dict[str, int] = {}
         self._waiters: deque[object] = deque()
-        self._waiter_requests: dict[object, AdmissionRequest] = {}
+        self._waiter_requests = _WaiterRequests()
         self._waiter_blockers: dict[object, tuple[str, ...]] = {}
         # Index only queued work. A forecast/poll must not walk the admission
         # queue, sample cgroups or acquire another lock to choose a quantile.
@@ -869,6 +891,7 @@ class PolicyCoordinator:
             self._reservations.pop(session_id, None)
             self._capacity_claims.pop(session_id, None)
             self._resident_capacity_claims.pop(session_id, None)
+            self.demand.reclaiming.pop((self.demand_scope, session_id), None)
             self._signal_admission_waiters_locked()
             self._condition.notify_all()
 
@@ -1202,11 +1225,7 @@ class PolicyCoordinator:
             # the lock is entered. Prefetch once whenever queue selection may
             # need the same claim observation.
             return bool(
-                self.demand.claims
-                and any(
-                    request.wait_class == "create"
-                    for request in self._waiter_requests.values()
-                )
+                self.demand.claims and self._waiter_requests.creation_count
             )
         local_charge_upper = (
             used
@@ -1236,10 +1255,7 @@ class PolicyCoordinator:
         # repeated sample/reacquire cycles under contention.
         queued_creation = bool(
             not restore_headroom and self.demand.claims
-            and any(
-                request.wait_class == "create"
-                for request in self._waiter_requests.values()
-            )
+            and self._waiter_requests.creation_count
         )
         needs_exact = queued_creation or self._pending_observation_needed(
             additional_bytes, total_bytes,
@@ -2116,7 +2132,8 @@ class PolicyCoordinator:
                     if self.resident_capacity_accounting and wait_class == "create":
                         self._resident_capacity_claims[session_id] = amount
                     ledger = self._capacity_claims if capacity_claim else self._reservations
-                    ledger[session_id] = ledger.get(session_id, 0) + amount
+                    if amount:
+                        ledger[session_id] = ledger.get(session_id, 0) + amount
                     self.peak_commitment_bytes = max(
                         self.peak_commitment_bytes,
                         sum(self._capacity_claims.values()) + sum(self._reservations.values()),

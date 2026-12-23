@@ -284,6 +284,16 @@ def test_failed_pause_releases_reclaim_estimate_and_fence(tmp_path):
     assert not c.demand.reclaiming and not state.eviction_in_progress
 
 
+def test_unregister_drops_session_reclaim_estimate(tmp_path):
+    c = _priced_tools(tmp_path, [('tool', 200*MIB, 160, 1)])
+    c.demand.reclaiming[c.demand_scope, 'tool'] = {
+        'local': 200*MIB, 'global': 200*MIB, 'shared_anon': 0,
+    }
+    assert c.reclaim_pending('local', 200*MIB)
+    c.unregister('tool')
+    assert not c.reclaim_pending('local', 200*MIB)
+
+
 def test_victim_reads_are_bounded_and_rotate(tmp_path):
     c = _priced_tools(tmp_path, [(str(i), 2*MIB, 120, 1) for i in range(24)])
     reads = set()
