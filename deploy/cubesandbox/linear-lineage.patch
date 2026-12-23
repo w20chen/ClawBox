@@ -1,0 +1,96 @@
+diff --git a/hypervisor/vmm/src/snapshot_lineage.rs b/hypervisor/vmm/src/snapshot_lineage.rs
+index e9eb359..08a912c 100644
+--- a/hypervisor/vmm/src/snapshot_lineage.rs
++++ b/hypervisor/vmm/src/snapshot_lineage.rs
+@@ -238,6 +238,10 @@ fn range_end(range: &Range) -> io::Result<u64> {
+ fn normalize_ranges(mut ranges: Vec<Range>) -> io::Result<Vec<Range>> {
+     ranges.retain(|range| range.length != 0);
+     ranges.sort_by_key(|range| range.offset);
++    normalize_ordered(ranges)
++}
++
++fn normalize_ordered(ranges: impl IntoIterator<Item = Range>) -> io::Result<Vec<Range>> {
+     let mut normalized: Vec<Range> = Vec::new();
+     for range in ranges {
+         let end = range_end(&range)?;
+@@ -268,14 +272,18 @@ fn normalize_ranges(mut ranges: Vec<Range>) -> io::Result<Vec<Range>> {
+ }
+ 
+ fn subtract_ranges(source: &[Range], covered: &[Range]) -> io::Result<Vec<Range>> {
+-    let covered = normalize_ranges(covered.to_vec())?;
++    // load() validates each layer in offset order. Keep a replacement that
++    // extends past this source range for the next (possibly disjoint) range.
++    let mut next = 0;
+     let mut retained = Vec::new();
+     for range in source {
+         let end = range_end(range)?;
+         let mut cursor = range.offset;
+-        for replacement in &covered {
++        while next < covered.len() {
++            let replacement = &covered[next];
+             let replacement_end = range_end(replacement)?;
+             if replacement_end <= cursor {
++                next += 1;
+                 continue;
+             }
+             if replacement.offset >= end {
+@@ -292,6 +300,7 @@ fn subtract_ranges(source: &[Range], covered: &[Range]) -> io::Result<Vec<Range>
+             if cursor == end {
+                 break;
+             }
++            next += 1;
+         }
+         if cursor < end {
+             retained.push(Range {
+@@ -301,7 +310,19 @@ fn subtract_ranges(source: &[Range], covered: &[Range]) -> io::Result<Vec<Range>
+             });
+         }
+     }
+-    normalize_ranges(retained)
++    normalize_ordered(retained)
++}
++
++// Preserve newest-layer precedence without sorting the accumulated coverage
++// again. Each input cursor advances at most once per range.
++fn merge_coverage(covered: Vec<Range>, layer: &[Range]) -> io::Result<Vec<Range>> {
++    let mut left = covered.into_iter().peekable();
++    let mut right = layer.iter().cloned().peekable();
++    normalize_ordered(std::iter::from_fn(|| match (left.peek(), right.peek()) {
++        (Some(a), Some(b)) if a.offset <= b.offset => left.next(),
++        (_, Some(_)) => right.next(),
++        _ => left.next(),
++    }))
+ }
+ 
+ pub fn volatile(file: &File) -> io::Result<bool> {
+@@ -417,8 +438,7 @@ impl Lineage {
+             let mut retained = Vec::new();
+             for layer in parent.layers.iter().rev() {
+                 let ranges = subtract_ranges(&layer.ranges, &covered)?;
+-                covered.extend(layer.ranges.iter().cloned());
+-                covered = normalize_ranges(covered)?;
++                covered = merge_coverage(covered, &layer.ranges)?;
+                 if !ranges.is_empty() {
+                     retained.push((layer, ranges));
+                 }
+@@ -776,6 +796,20 @@ mod tests {
+         assert!(Lineage::load(&delta, &layout, page).is_err());
+     }
+ 
++    #[test]
++    fn differences_and_coverage_match_page_sets_including_spanning_ranges() {
++        let ranges = |mask: u32| normalize_ranges((0..6u64).filter(|&i| mask & (1u32 << i) != 0)
++            .map(|i| Range { offset: i * 4096, length: 4096, gpa: 0x8000 + i * 4096 })
++            .collect()).unwrap();
++        for a in 0..64 {
++            for b in 0..64 {
++                let (source, covered) = (ranges(a), ranges(b));
++                assert_eq!(subtract_ranges(&source, &covered).unwrap(), ranges(a & !b));
++                assert_eq!(merge_coverage(covered, &source).unwrap(), ranges(a | b));
++            }
++        }
++    }
++
+     #[test]
+     fn inherited_ranges_are_split_merged_and_renamed_without_overlap() {
+         let directory = Directory::new();
