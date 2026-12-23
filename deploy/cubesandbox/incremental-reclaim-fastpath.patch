@@ -1,0 +1,938 @@
+diff --git a/Cubelet/services/cubebox/incremental_memory_reclaim.go b/Cubelet/services/cubebox/incremental_memory_reclaim.go
+index f047fdc..069f389 100644
+--- a/Cubelet/services/cubebox/incremental_memory_reclaim.go
++++ b/Cubelet/services/cubebox/incremental_memory_reclaim.go
+@@ -3,6 +3,7 @@
+ package cubebox
+ 
+ import (
++	"context"
+ 	"encoding/json"
+ 	"fmt"
+ 	"os"
+@@ -21,14 +22,16 @@ type reclaimMemoryRange struct {
+ }
+ 
+ type reclaimMemoryLayer struct {
+-	Name         string               `json:"name"`
+-	Ranges       []reclaimMemoryRange `json:"ranges"`
+-	ExternalPath *string              `json:"external_path,omitempty"`
+-	LayerID      *string              `json:"layer_id,omitempty"`
+-	Managed      bool                 `json:"managed,omitempty"`
++	PendingReclaim []reclaimMemoryRange `json:"pending_reclaim,omitempty"`
++	Name           string               `json:"name"`
++	Ranges         []reclaimMemoryRange `json:"ranges"`
++	ExternalPath   *string              `json:"external_path,omitempty"`
++	LayerID        *string              `json:"layer_id,omitempty"`
++	Managed        bool                 `json:"managed,omitempty"`
+ }
+ 
+ type reclaimMemoryLineage struct {
++	ReclaimTracked        bool                 `json:"reclaim_tracked,omitempty"`
+ 	SchemaVersion         uint32               `json:"schema_version"`
+ 	LogicalBytes          uint64               `json:"logical_bytes"`
+ 	AllocatedBytes        uint64               `json:"allocated_bytes"`
+@@ -76,7 +79,14 @@ func reclaimHoles(ranges []reclaimMemoryRange, logical uint64) ([]reclaimMemoryR
+ // been successfully removed and the resumed VM has been destroyed. An owned
+ // layer must also have exactly one link; otherwise it is left untouched.
+ func reclaimSupersededMemory(memoryPath string) (memoryReclaimStats, error) {
++	return reclaimSupersededMemoryContext(context.Background(), memoryPath)
++}
++
++func reclaimSupersededMemoryContext(ctx context.Context, memoryPath string) (memoryReclaimStats, error) {
+ 	var stats memoryReclaimStats
++	if err := ctx.Err(); err != nil {
++		return stats, err
++	}
+ 	started := time.Now()
+ 	sidecar := memoryPath + ".lineage.json"
+ 	raw, err := os.ReadFile(sidecar)
+@@ -101,7 +111,11 @@ func reclaimSupersededMemory(memoryPath string) (memoryReclaimStats, error) {
+ 	lineage.AllocatedBytes = 0
+ 	lineage.EffectivePrivateBytes = 0
+ 	lineage.ReclaimSkippedBytes = 0
++	changed := false
+ 	for index, layer := range lineage.Layers {
++		if err := ctx.Err(); err != nil {
++			return stats, err
++		}
+ 		if layer.Name != fmt.Sprintf("%06d.mem", index) || strings.ContainsAny(layer.Name, `/\\`) {
+ 			return stats, fmt.Errorf("invalid RAM layer name %q", layer.Name)
+ 		}
+@@ -113,6 +127,34 @@ func reclaimSupersededMemory(memoryPath string) (memoryReclaimStats, error) {
+ 			lineage.EffectivePrivateBytes += retained.Length
+ 		}
+ 		layerPath := filepath.Join(memoryPath+".layers", layer.Name)
++		holes := layer.PendingReclaim
++		if lineage.ReclaimTracked {
++			var info unix.Stat_t
++			if err := unix.Stat(layerPath, &info); err != nil {
++				return stats, err
++			}
++			currentLayer := info.Dev == current.Dev && info.Ino == current.Ino
++			if len(holes) == 0 || currentLayer || info.Nlink != 1 {
++				if !currentLayer {
++					for _, hole := range holes {
++						lineage.ReclaimSkippedBytes += hole.Length
++					}
++				}
++				allocated := uint64(info.Blocks) * 512
++				stats.AllocatedBefore += allocated
++				stats.AllocatedAfter += allocated
++				lineage.AllocatedBytes += allocated
++				continue
++			}
++			if err := validatePendingReclaim(layer, lineage.LogicalBytes); err != nil {
++				return stats, err
++			}
++		} else {
++			holes, err = reclaimHoles(layer.Ranges, lineage.LogicalBytes)
++			if err != nil {
++				return stats, fmt.Errorf("RAM layer %s: %w", layer.Name, err)
++			}
++		}
+ 		file, err := os.OpenFile(layerPath, os.O_RDWR, 0)
+ 		if err != nil {
+ 			return stats, fmt.Errorf("open RAM layer %s: %w", layer.Name, err)
+@@ -124,15 +166,16 @@ func reclaimSupersededMemory(memoryPath string) (memoryReclaimStats, error) {
+ 		}
+ 		beforeBytes := uint64(before.Blocks) * 512
+ 		stats.AllocatedBefore += beforeBytes
+-		holes, err := reclaimHoles(layer.Ranges, lineage.LogicalBytes)
+-		if err != nil {
+-			file.Close()
+-			return stats, fmt.Errorf("RAM layer %s: %w", layer.Name, err)
+-		}
+ 		isCurrentWriteFile := before.Dev == current.Dev && before.Ino == current.Ino
+ 		if !isCurrentWriteFile && before.Nlink == 1 {
+ 			t := time.Now()
+-			for _, hole := range holes {
++			for index, hole := range holes {
++				if index%32 == 0 {
++					if err := ctx.Err(); err != nil {
++						file.Close()
++						return stats, err
++					}
++				}
+ 				if hole.Offset > uint64(^uint64(0)>>1) || hole.Length > uint64(^uint64(0)>>1) {
+ 					file.Close()
+ 					return stats, fmt.Errorf("RAM reclaim range exceeds int64")
+@@ -145,6 +188,10 @@ func reclaimSupersededMemory(memoryPath string) (memoryReclaimStats, error) {
+ 				}
+ 				stats.PunchedRanges++
+ 			}
++			if err := ctx.Err(); err != nil {
++				file.Close()
++				return stats, err
++			}
+ 			stats.PunchNS += time.Since(t).Nanoseconds()
+ 			t = time.Now()
+ 			if err := file.Sync(); err != nil {
+@@ -152,6 +199,10 @@ func reclaimSupersededMemory(memoryPath string) (memoryReclaimStats, error) {
+ 				return stats, fmt.Errorf("sync reclaimed RAM layer %s: %w", layer.Name, err)
+ 			}
+ 			stats.SyncNS += time.Since(t).Nanoseconds()
++			if lineage.ReclaimTracked {
++				lineage.Layers[index].PendingReclaim = nil
++				changed = true
++			}
+ 		} else if !isCurrentWriteFile && len(holes) != 0 {
+ 			for _, hole := range holes {
+ 				lineage.ReclaimSkippedBytes += hole.Length
+@@ -175,6 +226,12 @@ func reclaimSupersededMemory(memoryPath string) (memoryReclaimStats, error) {
+ 	lineage.ReclaimedBytes += stats.ReclaimedBytes
+ 	stats.SkippedBytes = lineage.ReclaimSkippedBytes
+ 
++	if err := ctx.Err(); err != nil {
++		return stats, err
++	}
++	if lineage.ReclaimTracked && !changed {
++		return stats, nil
++	}
+ 	started = time.Now()
+ 	updated, err := json.Marshal(&lineage)
+ 	if err != nil {
+@@ -198,6 +255,9 @@ func reclaimSupersededMemory(memoryPath string) (memoryReclaimStats, error) {
+ 		err = closeErr
+ 	}
+ 	if err == nil {
++		if err := ctx.Err(); err != nil {
++			return stats, err
++		}
+ 		err = os.Rename(temporaryName, sidecar)
+ 	}
+ 	if err != nil {
+@@ -213,3 +273,28 @@ func reclaimSupersededMemory(memoryPath string) (memoryReclaimStats, error) {
+ 	stats.CommitNS = time.Since(started).Nanoseconds()
+ 	return stats, nil
+ }
++
++func validatePendingReclaim(layer reclaimMemoryLayer, logical uint64) error {
++	var end uint64
++	for _, retained := range layer.Ranges {
++		if retained.Offset < end || retained.Offset >= logical || retained.Length > logical-retained.Offset || retained.Length == 0 {
++			return fmt.Errorf("invalid retained range in %s", layer.Name)
++		}
++		end = retained.Offset + retained.Length
++	}
++	end = 0
++	retained := layer.Ranges
++	for _, hole := range layer.PendingReclaim {
++		if hole.Offset < end || hole.Offset >= logical || hole.Length == 0 || hole.Length > logical-hole.Offset {
++			return fmt.Errorf("invalid pending range in %s", layer.Name)
++		}
++		end = hole.Offset + hole.Length
++		for len(retained) > 0 && retained[0].Offset+retained[0].Length <= hole.Offset {
++			retained = retained[1:]
++		}
++		if len(retained) > 0 && retained[0].Offset < end {
++			return fmt.Errorf("pending range overlaps live RAM in %s", layer.Name)
++		}
++	}
++	return nil
++}
+diff --git a/Cubelet/services/cubebox/incremental_memory_reclaim_test.go b/Cubelet/services/cubebox/incremental_memory_reclaim_test.go
+index 1cac5ce..a902efe 100644
+--- a/Cubelet/services/cubebox/incremental_memory_reclaim_test.go
++++ b/Cubelet/services/cubebox/incremental_memory_reclaim_test.go
+@@ -3,10 +3,14 @@
+ package cubebox
+ 
+ import (
++	"bytes"
++	"context"
+ 	"encoding/json"
+ 	"os"
+ 	"path/filepath"
++	"sync"
+ 	"testing"
++	"time"
+ )
+ 
+ func writeReclaimFixture(t *testing.T, shared bool) (string, string, uint64) {
+@@ -159,3 +163,152 @@ func TestReclaimSupersededMemoryPreservesManagedExternalLayers(t *testing.T) {
+ func ptrString(value string) *string {
+ 	return &value
+ }
++
++func trackedFixture(t *testing.T, count int) (string, string, []byte) {
++	t.Helper()
++	path, old, page := writeReclaimFixture(t, false)
++	size := page * uint64(2*count+1)
++	data := bytes.Repeat([]byte{0x5a}, int(size))
++	if err := os.WriteFile(old, data, 0600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Truncate(path, int64(size)); err != nil {
++		t.Fatal(err)
++	}
++	untouched := filepath.Join(path+".layers", "000002.mem")
++	if err := os.WriteFile(untouched, data, 0400); err != nil {
++		t.Fatal(err)
++	}
++	lineage := reclaimMemoryLineage{SchemaVersion: 1, LogicalBytes: size, ReclaimTracked: true, Layers: []reclaimMemoryLayer{
++		{Name: "000000.mem", Ranges: []reclaimMemoryRange{{Length: page}}},
++		{Name: "000001.mem"},
++		{Name: "000002.mem"},
++	}}
++	for offset := page; offset < size; offset += 2 * page {
++		hole := reclaimMemoryRange{Offset: offset, Length: page}
++		lineage.Layers[0].PendingReclaim = append(lineage.Layers[0].PendingReclaim, hole)
++		lineage.Layers[1].Ranges = append(lineage.Layers[1].Ranges, hole)
++		lineage.Layers[2].Ranges = append(lineage.Layers[2].Ranges, reclaimMemoryRange{Offset: offset + page, Length: page})
++	}
++	raw, err := json.Marshal(lineage)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(path+".lineage.json", raw, 0600); err != nil {
++		t.Fatal(err)
++	}
++	return path, old, raw
++}
++
++func TestReclaimTrackedSharedRetry(t *testing.T) {
++	path, old, raw := trackedFixture(t, 1)
++	reader := path + ".reader"
++	if err := os.Link(old, reader); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Chmod(old, 0400); err != nil {
++		t.Fatal(err)
++	}
++	stats, err := reclaimSupersededMemory(path)
++	if err != nil || stats.PunchedRanges != 0 || stats.SkippedBytes != uint64(os.Getpagesize()) {
++		t.Fatalf("shared: %+v %v", stats, err)
++	}
++	if actual, err := os.ReadFile(path + ".lineage.json"); err != nil || !bytes.Equal(raw, actual) {
++		t.Fatal("shared layer lost pending ranges")
++	}
++	if err := os.Remove(reader); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Chmod(old, 0600); err != nil {
++		t.Fatal(err)
++	}
++	stats, err = reclaimSupersededMemory(path)
++	if err != nil || stats.PunchedRanges != 1 || stats.SkippedBytes != 0 {
++		t.Fatalf("retry: %+v %v", stats, err)
++	}
++}
++
++func TestReclaimTrackedPendingOnly(t *testing.T) {
++	path, old, _ := trackedFixture(t, 1)
++	stats, err := reclaimSupersededMemory(path)
++	if err != nil || stats.PunchedRanges != 1 {
++		t.Fatalf("%+v %v", stats, err)
++	}
++	data, err := os.ReadFile(old)
++	if err != nil {
++		t.Fatal(err)
++	}
++	page := os.Getpagesize()
++	if data[0] != 0x5a || data[page] != 0 || data[2*page] != 0x5a {
++		t.Fatal("punched outside pending range")
++	}
++	sidecar := path + ".lineage.json"
++	raw, err := os.ReadFile(sidecar)
++	if err != nil || bytes.Contains(raw, []byte("pending_reclaim")) {
++		t.Fatalf("pending not cleared: %v", err)
++	}
++	before, err := os.Stat(sidecar)
++	if err != nil {
++		t.Fatal(err)
++	}
++	again, err := reclaimSupersededMemory(path)
++	if err != nil || again.PunchedRanges != 0 || again.AllocatedAfter != stats.AllocatedAfter {
++		t.Fatalf("%+v %v", again, err)
++	}
++	after, err := os.Stat(sidecar)
++	if err != nil || !os.SameFile(before, after) {
++		t.Fatal("no-op rewrote lineage")
++	}
++}
++
++type cancelAfterPunch struct {
++	context.Context
++	cancel context.CancelFunc
++	old    string
++}
++
++func (watch cancelAfterPunch) Err() error {
++	if data, err := os.ReadFile(watch.old); err == nil && data[os.Getpagesize()] == 0 {
++		watch.cancel()
++	}
++	return watch.Context.Err()
++}
++
++func TestReclaimTrackedCancellation(t *testing.T) {
++	path, old, raw := trackedFixture(t, 33)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	stats, err := reclaimSupersededMemoryContext(cancelAfterPunch{ctx, cancel, old}, path)
++	if err != context.Canceled || stats.PunchedRanges != 32 {
++		t.Fatalf("%+v %v", stats, err)
++	}
++	actual, err := os.ReadFile(path + ".lineage.json")
++	if err != nil || !bytes.Equal(raw, actual) {
++		t.Fatal("cancel committed pending changes")
++	}
++}
++
++func TestMemoryReclaimCoordinatorPreemption(t *testing.T) {
++	coordinator := memoryReclaimCoordinator{slots: make(chan struct{}, 1)}
++	coordinator.slots <- struct{}{}
++	coordinator.schedule("sandbox", "first")
++	var group sync.WaitGroup
++	for index := 0; index < 16; index++ {
++		group.Add(1)
++		go func() {
++			defer group.Done()
++			coordinator.schedule("sandbox", "replacement")
++			coordinator.cancelAndWait("sandbox")
++		}()
++	}
++	done := make(chan struct{})
++	go func() { group.Wait(); coordinator.cancelAndWait("sandbox"); close(done) }()
++	select {
++	case <-done:
++	case <-time.After(5 * time.Second):
++		t.Fatal("reclaim cancellation deadlocked")
++	}
++	if len(coordinator.jobs) != 0 {
++		t.Fatal("job still registered")
++	}
++}
+diff --git a/Cubelet/services/cubebox/managed_memory_layers.go b/Cubelet/services/cubebox/managed_memory_layers.go
+index e187386..fa4be76 100644
+--- a/Cubelet/services/cubebox/managed_memory_layers.go
++++ b/Cubelet/services/cubebox/managed_memory_layers.go
+@@ -409,12 +409,19 @@ func (batch *managedMemoryGCBatch) run(requested time.Time, key string,
+ }
+ 
+ func gcManagedMemoryLayers() (managedMemoryLayerGCStats, error) {
++	return runMemoryLayerGC(true)
++}
++
++func runMemoryLayerGC(includeOrdinary bool) (managedMemoryLayerGCStats, error) {
+ 	requested := time.Now()
+ 	roots := managedMemoryLayerRoots()
+ 	sort.Strings(roots)
+ 	grace := managedMemoryLayerGrace()
+-	key := strings.Join(roots, "\x00") + fmt.Sprint(grace)
++	key := strings.Join(roots, "\x00") + fmt.Sprint(grace, includeOrdinary)
+ 	return managedMemoryGCRequests.run(requested, key, func(started time.Time) (managedMemoryLayerGCStats, error) {
++		if includeOrdinary {
++			return collectMemoryLayersAt(started, grace, true)
++		}
+ 		return gcManagedMemoryLayersAt(started, grace)
+ 	})
+ }
+@@ -423,6 +430,10 @@ func gcManagedMemoryLayers() (managedMemoryLayerGCStats, error) {
+ // liveness. Scan published lineage sidecars while holding the same layer-root
+ // lock used by takeover, then delete only unreferenced, non-pending layers.
+ func gcManagedMemoryLayersAt(now time.Time, grace time.Duration) (managedMemoryLayerGCStats, error) {
++	return collectMemoryLayersAt(now, grace, false)
++}
++
++func collectMemoryLayersAt(now time.Time, grace time.Duration, includeOrdinary bool) (managedMemoryLayerGCStats, error) {
+ 	var stats managedMemoryLayerGCStats
+ 	nowStart := time.Now()
+ 	roots := managedMemoryLayerRoots()
+@@ -450,6 +461,25 @@ func gcManagedMemoryLayersAt(now time.Time, grace time.Duration) (managedMemoryL
+ 		layerRoots = append(layerRoots, layerRoot)
+ 	}
+ 	stats.RootLockNS = time.Since(nowStart).Nanoseconds()
++	hasLayers := includeOrdinary
++	for _, root := range layerRoots {
++		entries, err := os.ReadDir(root)
++		if err != nil {
++			return stats, err
++		}
++		for _, entry := range entries {
++			if entry.IsDir() {
++				hasLayers = true
++				break
++			}
++		}
++		if hasLayers {
++			break
++		}
++	}
++	if !hasLayers {
++		return stats, nil
++	}
+ 	t := time.Now()
+ 	references, err := scanManagedReferences(roots, &stats)
+ 	stats.ReferencesNS = time.Since(t).Nanoseconds()
+diff --git a/Cubelet/services/cubebox/managed_memory_layers_test.go b/Cubelet/services/cubebox/managed_memory_layers_test.go
+index b0825c3..019569d 100644
+--- a/Cubelet/services/cubebox/managed_memory_layers_test.go
++++ b/Cubelet/services/cubebox/managed_memory_layers_test.go
+@@ -332,3 +332,15 @@ func unixFlockUnlock(file *os.File) error {
+ 	}
+ 	return file.Close()
+ }
++
++func TestManagedEmptyRootsSkipLineageScan(t *testing.T) {
++	root := t.TempDir()
++	t.Setenv("CLAWBOX_COLD_SNAPSHOT_ROOT", root)
++	t.Setenv("CLAWBOX_WARM_SNAPSHOT_ROOT", t.TempDir())
++	if err := os.WriteFile(filepath.Join(root, "broken.lineage.json"), []byte("{"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := gcManagedMemoryLayersAt(time.Now(), 0); err != nil {
++		t.Fatal(err)
++	}
++}
+diff --git a/Cubelet/services/cubebox/memory_reclaim_coordinator.go b/Cubelet/services/cubebox/memory_reclaim_coordinator.go
+new file mode 100644
+index 0000000..2b5afe2
+--- /dev/null
++++ b/Cubelet/services/cubebox/memory_reclaim_coordinator.go
+@@ -0,0 +1,88 @@
++package cubebox
++
++import (
++	"context"
++	"path/filepath"
++	"sync"
++
++	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
++)
++
++type memoryReclaimJob struct {
++	path   string
++	cancel context.CancelFunc
++	done   chan struct{}
++}
++
++type memoryReclaimCoordinator struct {
++	mu    sync.Mutex
++	jobs  map[string]*memoryReclaimJob
++	slots chan struct{}
++}
++
++func (coordinator *memoryReclaimCoordinator) cancelAndWait(sandboxID string) {
++	coordinator.mu.Lock()
++	job := coordinator.jobs[sandboxID]
++	coordinator.mu.Unlock()
++	if job != nil {
++		job.cancel()
++		<-job.done
++	}
++}
++
++func (coordinator *memoryReclaimCoordinator) cancelByPath(path string) {
++	coordinator.mu.Lock()
++	var matching []*memoryReclaimJob
++	for _, job := range coordinator.jobs {
++		if job.path == path {
++			matching = append(matching, job)
++		}
++	}
++	coordinator.mu.Unlock()
++	for _, job := range matching {
++		job.cancel()
++		<-job.done
++	}
++}
++
++func (coordinator *memoryReclaimCoordinator) schedule(sandboxID, memoryPath string) {
++	for {
++		coordinator.cancelAndWait(sandboxID)
++		coordinator.mu.Lock()
++		if coordinator.jobs[sandboxID] == nil {
++			break
++		}
++		coordinator.mu.Unlock()
++	}
++	if coordinator.jobs == nil {
++		coordinator.jobs = make(map[string]*memoryReclaimJob)
++	}
++	if coordinator.slots == nil {
++		coordinator.slots = make(chan struct{}, 4)
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	job := &memoryReclaimJob{path: filepath.Clean(memoryPath), cancel: cancel, done: make(chan struct{})}
++	coordinator.jobs[sandboxID] = job
++	coordinator.mu.Unlock()
++	go func() {
++		defer func() {
++			cancel()
++			coordinator.mu.Lock()
++			delete(coordinator.jobs, sandboxID)
++			close(job.done)
++			coordinator.mu.Unlock()
++		}()
++		select {
++		case coordinator.slots <- struct{}{}:
++			defer func() { <-coordinator.slots }()
++		case <-ctx.Done():
++			return
++		}
++		stats, err := reclaimSupersededMemoryContext(ctx, memoryPath)
++		if err != nil {
++			log.G(ctx).Warnf("async RAM reclaim deferred sandbox=%s path=%s ranges=%d: %v", sandboxID, memoryPath, stats.PunchedRanges, err)
++			return
++		}
++		log.G(ctx).Infof("async RAM reclaim sandbox=%s path=%s allocated_before=%d allocated_after=%d reclaimed=%d skipped=%d ranges=%d", sandboxID, memoryPath, stats.AllocatedBefore, stats.AllocatedAfter, stats.ReclaimedBytes, stats.SkippedBytes, stats.PunchedRanges)
++	}()
++}
+diff --git a/Cubelet/services/cubebox/pause_cow.go b/Cubelet/services/cubebox/pause_cow.go
+index ff13f30..b04da0c 100644
+--- a/Cubelet/services/cubebox/pause_cow.go
++++ b/Cubelet/services/cubebox/pause_cow.go
+@@ -266,6 +266,7 @@ func (s *service) updateWithPauseCow(
+ 	req *cubebox.UpdateCubeSandboxRequest,
+ 	sb *cubeboxstore.CubeBox,
+ ) (*cubebox.UpdateCubeSandboxResponse, error) {
++	s.memoryReclaim.cancelAndWait(req.SandboxID)
+ 	rsp := &cubebox.UpdateCubeSandboxResponse{
+ 		RequestID: req.RequestID,
+ 		Ret:       &errorcode.Ret{RetCode: errorcode.ErrorCode_Success},
+@@ -732,17 +733,23 @@ func (s *service) updateWithPauseCow(
+ 			timing.Cleaned = s.bestEffortCleanupPauseSnapshot(cleanupCtx, req.RequestID, prev, prevBackend)
+ 			if timing.Cleaned &&
+ 				snapshotMechanism == "incremental-cow" && directMemory {
+-				started := time.Now()
+-				stats, reclaimErr := reclaimSupersededMemory(directMemoryPath)
+-				timing.PrivateNS = time.Since(started).Nanoseconds()
+-				timing.Private = stats
+-				cleanupDetails["reclaim_ok"] = reclaimErr == nil
+-				if reclaimErr != nil {
+-					stepLog.Warnf("incremental RAM reclaim deferred path=%s: %v", directMemoryPath, reclaimErr)
++				async := os.Getenv("CLAWBOX_ASYNC_MEMORY_RECLAIM") == "1"
++				cleanupDetails["reclaim_async"] = async
++				if async {
++					s.memoryReclaim.schedule(req.SandboxID, directMemoryPath)
+ 				} else {
+-					stepLog.Infof("incremental RAM reclaim path=%s allocated_before=%d allocated_after=%d reclaimed=%d skipped=%d ranges=%d",
+-						directMemoryPath, stats.AllocatedBefore, stats.AllocatedAfter,
+-						stats.ReclaimedBytes, stats.SkippedBytes, stats.PunchedRanges)
++					started := time.Now()
++					stats, reclaimErr := reclaimSupersededMemory(directMemoryPath)
++					timing.PrivateNS = time.Since(started).Nanoseconds()
++					timing.Private = stats
++					cleanupDetails["reclaim_ok"] = reclaimErr == nil
++					if reclaimErr != nil {
++						stepLog.Warnf("incremental RAM reclaim deferred path=%s: %v", directMemoryPath, reclaimErr)
++					} else {
++						stepLog.Infof("incremental RAM reclaim path=%s allocated_before=%d allocated_after=%d reclaimed=%d skipped=%d ranges=%d",
++							directMemoryPath, stats.AllocatedBefore, stats.AllocatedAfter,
++							stats.ReclaimedBytes, stats.SkippedBytes, stats.PunchedRanges)
++					}
+ 				}
+ 			}
+ 		}
+diff --git a/Cubelet/services/cubebox/rollback.go b/Cubelet/services/cubebox/rollback.go
+index 692c0ff..0c4a751 100644
+--- a/Cubelet/services/cubebox/rollback.go
++++ b/Cubelet/services/cubebox/rollback.go
+@@ -77,6 +77,7 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
+ 
+ 	unlock := s.sandboxLifecycleLocks.Lock(req.GetSandboxID())
+ 	defer unlock()
++	s.memoryReclaim.cancelAndWait(req.GetSandboxID())
+ 
+ 	stepLog := log.G(ctx).WithFields(CubeLog.Fields{
+ 		"step":       "rollbackSandbox",
+diff --git a/Cubelet/services/cubebox/service.go b/Cubelet/services/cubebox/service.go
+index e7bf58d..9bfec59 100644
+--- a/Cubelet/services/cubebox/service.go
++++ b/Cubelet/services/cubebox/service.go
+@@ -189,12 +189,13 @@ func init() {
+ }
+ 
+ type service struct {
+-	config       *ServicesConfig
+-	cubeboxMgr   *local
+-	cleaner      *deadContainerCleaner
+-	eventMonitor *eventMonitor
+-	engine       *workflow.Engine
+-	events       *exchange.Exchange
++	memoryReclaim memoryReclaimCoordinator
++	config        *ServicesConfig
++	cubeboxMgr    *local
++	cleaner       *deadContainerCleaner
++	eventMonitor  *eventMonitor
++	engine        *workflow.Engine
++	events        *exchange.Exchange
+ 	cubebox.UnimplementedCubeboxMgrServer
+ 	numaNodeIndex         uint32
+ 	sandboxLifecycleLocks *utils.ResourceLocks
+@@ -271,6 +272,7 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
+ 			return rsp, nil
+ 		}
+ 		defer unlock()
++		s.memoryReclaim.cancelAndWait(sid)
+ 	}
+ 	if err := checkParam(ctx, req); err != nil {
+ 		rerr, _ := ret.FromError(err)
+@@ -545,6 +547,7 @@ func getAllocatedPort(createInfo *workflow.CreateContext) []*cubebox.PortMapping
+ }
+ 
+ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRequest) (*cubebox.DestroyCubeSandboxResponse, error) {
++	s.memoryReclaim.cancelAndWait(req.GetSandboxID())
+ 	rsp := &cubebox.DestroyCubeSandboxResponse{
+ 		RequestID: req.RequestID,
+ 		SandboxID: req.SandboxID,
+@@ -684,6 +687,7 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
+ 			return rsp, nil
+ 		}
+ 		defer unlock()
++		s.memoryReclaim.cancelAndWait(req.SandboxID)
+ 
+ 		sb, ctx, getErr = s.loadDestroySandboxRuntime(destroyCtx, req.SandboxID)
+ 		ctx = log.WithLogger(ctx, stepLog)
+diff --git a/Cubelet/services/cubebox/template_ops.go b/Cubelet/services/cubebox/template_ops.go
+index 2833ddf..72fcd88 100644
+--- a/Cubelet/services/cubebox/template_ops.go
++++ b/Cubelet/services/cubebox/template_ops.go
+@@ -552,6 +552,14 @@ func (s *service) CleanupTemplate(ctx context.Context, req *cubebox.CleanupTempl
+ 		timing.Objects = len(refs)
+ 	}
+ 	started = time.Now()
++	for _, ref := range refs {
++		if filepath.IsAbs(ref.Name) {
++			s.memoryReclaim.cancelByPath(filepath.Clean(ref.Name))
++		}
++	}
++	if path := strings.TrimSpace(req.GetAnnotations()[crashRollbackReclaimMemoryAnnotation]); path != "" {
++		s.memoryReclaim.cancelByPath(filepath.Clean(path))
++	}
+ 	// The on-disk package (S3 pause-snapshots/snapshots home) and its catalog
+ 	// are the only record of which cubecow objects are still out there, so
+ 	// they outlive a failed object sweep and a retry can pick up where this
+@@ -605,7 +613,7 @@ func (s *service) CleanupTemplate(ctx context.Context, req *cubebox.CleanupTempl
+ 		}
+ 	}
+ 	started = time.Now()
+-	stats, gcErr := gcManagedMemoryLayers()
++	stats, gcErr := runMemoryLayerGC(req.GetAnnotations()[crashRollbackReclaimMemoryAnnotation] != "")
+ 	if timing != nil {
+ 		timing.GCNS = time.Since(started).Nanoseconds()
+ 		timing.GC = stats
+diff --git a/Cubelet/services/cubebox/update.go b/Cubelet/services/cubebox/update.go
+index f436614..6d7dce5 100644
+--- a/Cubelet/services/cubebox/update.go
++++ b/Cubelet/services/cubebox/update.go
+@@ -171,6 +171,7 @@ type resumeResult struct {
+ // the sandbox lifecycle lock. It does not validate the current state because
+ // explicit Resume and Destroy intentionally apply different state policies.
+ func (s *service) resumeLocked(ctx context.Context, sb *cubeboxstore.CubeBox, opts resumeOptions) resumeResult {
++	s.memoryReclaim.cancelAndWait(sb.ID)
+ 	// The caller's runtime resume budget covers task loading and the resume RPC.
+ 	// Delete persists the converged state with its normal delete marker after
+ 	// this function returns, so it avoids a second synchronous store write in
+diff --git a/hypervisor/vmm/src/snapshot_lineage.rs b/hypervisor/vmm/src/snapshot_lineage.rs
+index e9eb359..9a37e5e 100644
+--- a/hypervisor/vmm/src/snapshot_lineage.rs
++++ b/hypervisor/vmm/src/snapshot_lineage.rs
+@@ -28,6 +28,8 @@ pub struct Range {
+ pub struct Layer {
+     pub name: String,
+     pub ranges: Vec<Range>,
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub pending_reclaim: Vec<Range>,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub external_path: Option<PathBuf>,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+@@ -49,6 +51,8 @@ impl Layer {
+ 
+ #[derive(Clone, Debug, Serialize, Deserialize)]
+ pub struct Lineage {
++    #[serde(default, skip_serializing_if = "is_false")]
++    pub reclaim_tracked: bool,
+     pub schema_version: u32,
+     pub logical_bytes: u64,
+     pub allocated_bytes: u64,
+@@ -387,12 +391,14 @@ impl Lineage {
+     pub fn external_base(path: PathBuf, ranges: Vec<Range>) -> Self {
+         let logical_bytes = ranges.iter().map(|range| range.length).sum();
+         Self {
++            reclaim_tracked: false,
+             schema_version: 1, logical_bytes, allocated_bytes: 0,
+             dirty_bytes: None, transferred_bytes: 0, effective_private_bytes: 0,
+             reclaimed_bytes: 0, full_base: false,
+             layers: vec![Layer {
+                 name: "000000.mem".into(), ranges, external_path: Some(path),
+                 layer_id: None, managed: false,
++                pending_reclaim: Vec::new(),
+             }],
+             takeover_markers: Vec::new(),
+         }
+@@ -435,16 +441,22 @@ impl Lineage {
+                         external_path: Some(external.clone()),
+                         layer_id: layer.layer_id.clone(),
+                         managed: layer.managed,
++                        pending_reclaim: Vec::new(),
+                     });
+                     continue;
+                 }
++                let newly_superseded = subtract_ranges(&layer.ranges, &ranges)?;
++                let mut pending = layer.pending_reclaim.clone();
++                pending.extend(newly_superseded);
++                let pending_reclaim = normalize_ranges(pending)?;
+                 match fs::hard_link(&source, layer_dir(path).join(&name)) {
+                     Ok(()) => layers.push(Layer {
+                         name,
+-                        ranges,
+                         external_path: None,
+                         layer_id: None,
+                         managed: false,
++                        ranges,
++                        pending_reclaim,
+                     }),
+                     Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
+                         if std::env::var(CROSS_TIER_FLAG).as_deref() != Ok("1") {
+@@ -459,6 +471,7 @@ impl Lineage {
+                             external_path: Some(managed_path),
+                             layer_id: Some(layer_id),
+                             managed: true,
++                            pending_reclaim: Vec::new(),
+                         });
+                     }
+                     Err(error) => return Err(error),
+@@ -473,6 +486,7 @@ impl Lineage {
+             LEGACY_LINEAGE_SCHEMA_VERSION
+         };
+         Ok(Self {
++            reclaim_tracked: true,
+             schema_version, logical_bytes, allocated_bytes: 0,
+             dirty_bytes: None, transferred_bytes: 0, effective_private_bytes: 0,
+             reclaimed_bytes: 0, full_base: parent.is_none(), layers,
+@@ -488,15 +502,17 @@ impl Lineage {
+         let dirty_bytes = ranges.iter().map(|r| r.length).sum::<u64>();
+         self.transferred_bytes += dirty_bytes;
+         self.dirty_bytes = if self.full_base { None } else { Some(dirty_bytes) };
+-        if !ranges.is_empty() {
++        let new_layer = (!ranges.is_empty()).then_some(self.layers.len());
++        if new_layer.is_some() {
+             let name = format!("{:06}.mem", self.layers.len());
+             fs::hard_link(path, layer_dir(path).join(&name))?;
+             self.layers.push(Layer {
+                 name, ranges, external_path: None, layer_id: None, managed: false,
++                pending_reclaim: Vec::new(),
+             });
+         }
+         let mut inodes = HashSet::new();
+-        for layer in &self.layers {
++        for (index, layer) in self.layers.iter().enumerate() {
+             if layer.external_path.is_some() {
+                 continue;
+             }
+@@ -506,7 +522,7 @@ impl Lineage {
+             if inodes.insert((metadata.dev(), metadata.ino())) {
+                 self.allocated_bytes += metadata.blocks() * 512;
+             }
+-            if durable { file.sync_all()?; }
++            if durable && new_layer == Some(index) { file.sync_all()?; }
+         }
+         let target = sidecar(path);
+         // GC scans both tiers under these locks. Protect references to existing
+@@ -569,12 +585,14 @@ mod tests {
+         File::create(&target).unwrap().set_len(4096).unwrap();
+         fs::create_dir(layer_dir(&target)).unwrap();
+         let lineage = Lineage {
++            reclaim_tracked: false,
+             schema_version: LINEAGE_SCHEMA_VERSION, logical_bytes: 4096,
+             allocated_bytes: 0, dirty_bytes: Some(0), transferred_bytes: 0,
+             effective_private_bytes: 0, reclaimed_bytes: 0, full_base: false,
+             layers: vec![Layer {
+                 name: "000000.mem".into(), ranges: vec![Range { gpa: 0x40000000, offset: 0, length: 4096 }],
+                 external_path: Some(layer_path), layer_id: Some("existing".into()), managed: true,
++                pending_reclaim: Vec::new(),
+             }],
+             takeover_markers: vec![],
+         };
+@@ -808,6 +826,97 @@ mod tests {
+             .map(|range| range.length).sum::<u64>(), 5 * page);
+     }
+ 
++    #[test]
++    fn pending_reclaim_accumulates_and_fully_replaced_layers_drop_out() {
++        let directory = Directory::new();
++        let span = |offset, length| Range { gpa: offset, offset, length };
++        let layout = vec![span(0, 24576)];
++        let checkpoint = |name: &str, parent: Option<(&Path, &Lineage)>, dirty: Vec<Range>| {
++            let path = directory.0.join(name);
++            File::create(&path).unwrap().set_len(24576).unwrap();
++            Lineage::inherit(&path, parent, 24576, &dirty).unwrap()
++                .publish(&path, dirty, true).unwrap();
++            let lineage = Lineage::load(&path, &layout, 4096).unwrap().unwrap();
++            assert!(lineage.reclaim_tracked);
++            (path, lineage)
++        };
++        let (base, first) = checkpoint("base", None, layout.clone());
++        let (mid, second) = checkpoint("mid", Some((&base, &first)), vec![span(0, 8192)]);
++        assert_eq!(second.layers[0].pending_reclaim, vec![span(0, 8192)]);
++        let (next, third) = checkpoint("next", Some((&mid, &second)), vec![span(8192, 4096)]);
++        assert_eq!(third.layers[0].pending_reclaim, vec![span(0, 12288)]);
++        assert!(third.layers[1].pending_reclaim.is_empty());
++        let (last, fourth) = checkpoint("last", Some((&next, &third)), vec![span(0, 8192)]);
++        assert_eq!(fourth.layers.len(), 3);
++        assert_eq!(fourth.layers[0].pending_reclaim, third.layers[0].pending_reclaim);
++        for (index, source) in [&base, &next, &last].iter().enumerate() {
++            let layer = &fourth.layers[index];
++            assert_eq!(layer.name, format!("{:06}.mem", index));
++            assert_eq!(fs::metadata(layer.file_path(&last)).unwrap().ino(),
++                       fs::metadata(source).unwrap().ino());
++        }
++        assert_eq!(fs::read_dir(layer_dir(&last)).unwrap().count(), 3);
++    }
++
++    fn checkpoint(dir: &Directory, name: &str, parent: Option<(&Path, &Lineage)>,
++                  start: u64, pages: u64) -> (PathBuf, Lineage) {
++        let path = dir.0.join(name);
++        let layout = [test_range(0, 8)];
++        let writes = vec![test_range(start, pages)];
++        File::create(&path).unwrap().set_len(8 * 4096).unwrap();
++        Lineage::inherit(&path, parent, 8 * 4096, &writes).unwrap()
++            .publish(&path, writes, true).unwrap();
++        let lineage = Lineage::load(&path, &layout, 4096).unwrap().unwrap();
++        assert!(lineage.reclaim_tracked);
++        (path, lineage)
++    }
++
++    fn test_range(start: u64, pages: u64) -> Range {
++        Range { gpa: 0x40000000 + start * 4096, offset: start * 4096, length: pages * 4096 }
++    }
++
++    #[test]
++    fn pending_only_tracks_new_overwrites_after_reclaim() {
++        let dir = Directory::new();
++        let (base, first) = checkpoint(&dir, "base", None, 0, 8);
++        let (child, mut second) = checkpoint(&dir, "child", Some((&base, &first)), 1, 3);
++        assert_eq!(second.layers[0].pending_reclaim, [test_range(1, 3)]);
++        second.layers[0].pending_reclaim.clear();
++        let (_, third) = checkpoint(&dir, "third", Some((&child, &second)), 2, 1);
++        assert!(third.layers[0].pending_reclaim.is_empty());
++        assert_eq!(third.layers[1].pending_reclaim, [test_range(2, 1)]);
++        assert!(third.layers[2].pending_reclaim.is_empty());
++    }
++
++    #[test]
++    fn unfinished_pending_merges_with_adjacent_overwrite() {
++        let dir = Directory::new();
++        let (base, first) = checkpoint(&dir, "base", None, 0, 8);
++        let (child, second) = checkpoint(&dir, "child", Some((&base, &first)), 1, 2);
++        let (_, third) = checkpoint(&dir, "third", Some((&child, &second)), 3, 1);
++        assert_eq!(third.layers[0].pending_reclaim, [test_range(1, 3)]);
++        assert!(third.layers[1].pending_reclaim.is_empty());
++    }
++
++    #[test]
++    fn overwritten_middle_layer_is_not_linked() {
++        let dir = Directory::new();
++        let (base, first) = checkpoint(&dir, "base", None, 0, 8);
++        let (child, second) = checkpoint(&dir, "child", Some((&base, &first)), 1, 2);
++        let (third, parent) = checkpoint(&dir, "third", Some((&child, &second)), 5, 1);
++        let links = fs::metadata(&child).unwrap().nlink();
++        let (last, lineage) = checkpoint(&dir, "last", Some((&third, &parent)), 1, 2);
++        assert_eq!(fs::metadata(&child).unwrap().nlink(), links);
++        assert_eq!(lineage.layers.len(), 3);
++        assert_eq!(fs::read_dir(layer_dir(&last)).unwrap().count(), 3);
++        for (index, source) in [&base, &third, &last].iter().enumerate() {
++            let layer = &lineage.layers[index];
++            assert_eq!(layer.name, format!("{index:06}.mem"));
++            assert_eq!(fs::metadata(layer.file_path(&last)).unwrap().ino(),
++                       fs::metadata(source).unwrap().ino());
++        }
++    }
++
+     #[test]
+     fn zero_dirty_checkpoint_adds_no_empty_layer() {
+         let directory = Directory::new();
+@@ -861,6 +970,7 @@ mod tests {
+         let target = directory.0.join("child.mem");
+         fs::write(&target, vec![0; page as usize]).unwrap();
+         let lineage = Lineage {
++            reclaim_tracked: false,
+             schema_version: LINEAGE_SCHEMA_VERSION,
+             logical_bytes: page,
+             allocated_bytes: 0,
+@@ -875,6 +985,7 @@ mod tests {
+                 external_path: Some(layer_path),
+                 layer_id: Some("managed-test".into()),
+                 managed: true,
++                pending_reclaim: Vec::new(),
+             }],
+             takeover_markers: vec![marker.clone()],
+         };
+@@ -908,6 +1019,7 @@ mod tests {
+         fs::write(&target, vec![0; page as usize]).unwrap();
+         fs::write(sidecar(&target).with_extension("json.pending"), b"stale").unwrap();
+         let lineage = Lineage {
++            reclaim_tracked: false,
+             schema_version: LINEAGE_SCHEMA_VERSION,
+             logical_bytes: page,
+             allocated_bytes: 0,
+@@ -922,6 +1034,7 @@ mod tests {
+                 external_path: Some(layer_path),
+                 layer_id: Some("managed-test".into()),
+                 managed: true,
++                pending_reclaim: Vec::new(),
+             }],
+             takeover_markers: vec![marker.clone()],
+         };

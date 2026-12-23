@@ -16,6 +16,7 @@ TIER_API_PATCH_FILE=$SCRIPT_DIR/tiered-memory-api.patch
 TIER_ISOLATION_PATCH_FILE=$SCRIPT_DIR/tiered-memory-isolation.patch
 TIMING_PATCH_FILE=$SCRIPT_DIR/checkpoint-phase-timing.patch
 CLEANUP_TIMING_PATCH_FILE=$SCRIPT_DIR/cleanup-previous-timing.patch
+INCREMENTAL_RECLAIM_PATCH_FILE=$SCRIPT_DIR/incremental-reclaim-fastpath.patch
 STREAM_SYNC_PATCH_FILE=$SCRIPT_DIR/snapshot-stream-sync.patch
 CGROUP_TIMING_PATCH_FILE=$SCRIPT_DIR/cgroup-destroy-timing.patch
 INCREMENTAL_PATCH_FILE=$SCRIPT_DIR/incremental-cow-snapshot.patch
@@ -141,6 +142,7 @@ PATCH_FILES=(
   "$GUEST_RESTORE_DEADLINE_PATCH_FILE"
   "$UNIFIED_PATCH_FILE" "$UNIFIED_RAW_DIRECT_PATCH_FILE" "$UNIFIED_SOURCE_FILE"
   "$CLEANUP_TIMING_PATCH_FILE" "$STREAM_SYNC_PATCH_FILE" "$CGROUP_TIMING_PATCH_FILE"
+  "$INCREMENTAL_RECLAIM_PATCH_FILE"
 )
 for patch_file in "${PATCH_FILES[@]}"; do
   [[ -f "$patch_file" ]] || { echo "missing CubeSandbox patch: $patch_file" >&2; exit 1; }
@@ -159,7 +161,10 @@ previous_snapshot_patchset() {
   [[ -f "$installed" ]] || return 1
   digest=$(
     for patch_file in "${PATCH_FILES[@]}"; do
-      [[ "$patch_file" == "$STREAM_SYNC_PATCH_FILE" || "$patch_file" == "$CGROUP_TIMING_PATCH_FILE" ]] && continue
+      [[ "$patch_file" == "$INCREMENTAL_RECLAIM_PATCH_FILE" ]] && continue
+      if [[ "$1" != timing ]]; then
+        [[ "$patch_file" == "$STREAM_SYNC_PATCH_FILE" || "$patch_file" == "$CGROUP_TIMING_PATCH_FILE" ]] && continue
+      fi
       [[ "$1" == baseline && "$patch_file" == "$CLEANUP_TIMING_PATCH_FILE" ]] && continue
       [[ "$patch_file" == "$UNIFIED_SOURCE_FILE" ]] && patch_file="$installed"
       sha256sum "$patch_file" | awk '{print $1}'
@@ -183,7 +188,11 @@ check_restore_stack() (
 
 finish_patchset() {
   local patch_file
-  for patch_file in "$STREAM_SYNC_PATCH_FILE" "$CGROUP_TIMING_PATCH_FILE" "$CLEANUP_TIMING_PATCH_FILE"; do
+  for patch_file in "$STREAM_SYNC_PATCH_FILE" "$CGROUP_TIMING_PATCH_FILE" "$CLEANUP_TIMING_PATCH_FILE" "$INCREMENTAL_RECLAIM_PATCH_FILE"; do
+    if [[ "$patch_file" == "$CLEANUP_TIMING_PATCH_FILE" ]] &&
+      git -C "$SOURCE_DIR" apply --reverse --check "$INCREMENTAL_RECLAIM_PATCH_FILE" >/dev/null 2>&1; then
+      continue
+    fi
     if ! git -C "$SOURCE_DIR" apply --reverse --check "$patch_file" >/dev/null 2>&1; then
       git -C "$SOURCE_DIR" apply --check "$patch_file"
       git -C "$SOURCE_DIR" apply "$patch_file"
@@ -231,7 +240,7 @@ require_current_patchset() {
 if [[ -d "$SOURCE_DIR/.git" ]]; then
   if [[ -f "$PATCHSET_STAMP" ]] && {
     [[ "$(cat "$PATCHSET_STAMP")" == "$PATCHSET_ID" ]] ||
-    previous_snapshot_patchset baseline || previous_snapshot_patchset cleanup;
+    previous_snapshot_patchset timing || previous_snapshot_patchset baseline || previous_snapshot_patchset cleanup;
   }; then
     # The final compression patch overlaps cross-tier/bidirectional relocation.
     # The matching complete stamp plus final reverse check owns that sequence.

@@ -28,6 +28,9 @@ def test_semantic_source_prepare_is_pinned_and_non_destructive() -> None:
     helper = (ROOT / "deploy" / "cubesandbox" / "prepare-semantic-source.sh").read_text(
         encoding="utf-8"
     )
+    assert 'INCREMENTAL_RECLAIM_PATCH_FILE=$SCRIPT_DIR/incremental-reclaim-fastpath.patch' in helper
+    assert '"$CLEANUP_TIMING_PATCH_FILE" "$INCREMENTAL_RECLAIM_PATCH_FILE"' in helper
+    assert "previous_snapshot_patchset timing" in helper
     patch = (ROOT / "deploy" / "cubesandbox" / "semantic-tcp-endpoint.patch").read_text(
         encoding="utf-8"
     )
