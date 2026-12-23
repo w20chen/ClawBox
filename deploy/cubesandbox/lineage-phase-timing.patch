@@ -1,0 +1,31 @@
+diff --git a/hypervisor/vmm/src/memory_manager.rs b/hypervisor/vmm/src/memory_manager.rs
+index ddb06f9..cb4a22e 100644
+--- a/hypervisor/vmm/src/memory_manager.rs
++++ b/hypervisor/vmm/src/memory_manager.rs
+@@ -3583,9 +3583,12 @@ impl MemoryManager {
+             // the tmpfs NUMA1 policy before the LOCAL VMM writes them.
+             snapshot_lineage::allocate_warm(&target.path, &ranges).map_err(io_error)?;
+         }
+-        let lineage = Lineage::inherit(&target.path,
+-            parent.map(|(path, lineage)| (path.as_path(), lineage)), logical_bytes,
+-            &ranges).map_err(io_error)?;
++        let lineage = crate::checkpoint_metrics::measure(
++            "memory.lineage_inherit", &target_path, None, || {
++                Lineage::inherit(&target.path,
++                    parent.map(|(path, lineage)| (path.as_path(), lineage)), logical_bytes,
++                    &ranges)
++            }).map_err(io_error)?;
+         let mut cold_bytes_since_discard = 0_u64;
+         for r in &ranges {
+             self.save_range_to_file(&file, &MemoryRange { gpa: r.gpa, length: r.length }, r.offset)?;
+@@ -3603,7 +3606,9 @@ impl MemoryManager {
+                 }
+             }
+         }
+-        lineage.publish(&target.path, ranges, !target_volatile).map_err(io_error)?;
++        crate::checkpoint_metrics::measure(
++            "memory.lineage_publish", &target_path, None,
++            || lineage.publish(&target.path, ranges, !target_volatile)).map_err(io_error)?;
+         if !target_volatile && cold_bytes_since_discard != 0 {
+             discard_cold_snapshot_cache(&file).map_err(io_error)?;
+         }
