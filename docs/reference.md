@@ -1254,6 +1254,11 @@ lock without waiting for more observations.
 Requalify and use a new run ID after updating host code. No host apply, image
 rebuild or retraining is required.
 
+With the managed model gateway and SSH warmup, detached local Agents launch
+before the worker joins the warmup. Model submission and Tool admission wait
+for a verified identity. Synchronous and subagent launches still wait before
+starting. This ordering is independent of SSH preload and connection reuse.
+
 `inference.configuration.policy_ssh_preload` is a boolean, default `true`.
 It requires Linux Runtime VMs with Python `fork` and Unix descriptor passing.
 Imports are retained in a private per-Runtime listener; each command still runs

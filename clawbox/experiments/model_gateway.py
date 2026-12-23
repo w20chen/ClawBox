@@ -15,6 +15,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import Future
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 from .http_server import LocalHTTPServer as ThreadingHTTPServer
@@ -69,6 +70,7 @@ class SessionGatewayState:
         self.created_unix_s = time.time()
         self._condition = threading.Condition()
         self._active_requests = 0
+        self.startup_gate: tuple[Future[None], Callable[[dict], None] | None] | None = None
         self._draining = False
         self._delivery_generation = 0
         self._flush_when_idle = False
@@ -144,6 +146,18 @@ class SessionGatewayState:
             self.gateway.flush()
 
     def complete_http(self, payload: dict[str, Any], *, logical_request_id: str | None = None) -> tuple[int, str, bytes, str]:
+        # Wait before starting the model clock or making the pair evictable.
+        startup = self.startup_gate
+        if startup is not None:
+            gate, emit = startup
+            started = time.monotonic()
+            try:
+                gate.result()
+            finally:
+                if emit is not None:
+                    emit(dict(event='model_startup_wait', session_id=self.session_id,
+                              logical_request_id=logical_request_id,
+                              startup_gate_seconds=time.monotonic() - started))
         return self.gateway.complete_http(payload, logical_request_id=logical_request_id)
 
     def mark_delivery(self, request_id: str, *, delivered: bool) -> None:

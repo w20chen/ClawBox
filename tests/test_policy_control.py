@@ -59,6 +59,65 @@ def _post_json(session, path: str, value: dict) -> dict:
     return json.load(urllib.request.urlopen(request))
 
 
+@pytest.mark.parametrize('failed', [False, True])
+def test_ssh_startup_wait_precedes_claim_and_leaves_admission_worker_free(failed):
+    from concurrent.futures import Future
+    waiting, recorded = Event(), Event()
+    claims, rows = [], []
+
+    class Gate(Future):
+        def add_done_callback(self, callback):
+            super().add_done_callback(callback)
+            waiting.set()
+
+    class Knowledge:
+        async def request(self, operation, session, payload):
+            assert operation == 'claim'
+            claims.append(session)
+            return {}
+
+    def record(row):
+        rows.append(row)
+        recorded.set()
+
+    with PolicyControlServer(advertise_host='127.0.0.1', advertised_port=0,
+                             bind_host='127.0.0.1', bind_port=0, admission_workers=1) as server:
+        server.knowledge_manager = Knowledge()
+        early = server.register('early', admit=lambda _: {}, complete=lambda _: {},
+                                request_timing=record)
+        ready = server.register('ready', admit=lambda _: {}, complete=lambda _: {})
+        gate = Gate()
+        early.set_startup_gate(gate)
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(_post, early, '/v1/tool/admit', 'one', receipt='first')
+            try:
+                assert waiting.wait(3)
+                assert not claims and not early.records()
+                other = pool.submit(_post, ready, '/v1/tool/admit', 'two')
+                assert other.result(timeout=3)['decision'] == 'ADMIT'
+                assert claims == ['ready']
+                # Span a full Windows monotonic clock tick for the timing assertion.
+                time.sleep(.03)
+            finally:
+                if failed:
+                    gate.set_exception(RuntimeError('identity failed'))
+                else:
+                    gate.set_result(None)
+            if failed:
+                with pytest.raises(urllib.error.HTTPError) as error:
+                    first.result(timeout=3)
+                assert error.value.code == 409
+                assert claims == ['ready'] and not early.records()
+            else:
+                assert first.result(timeout=3)['decision'] == 'ADMIT'
+                assert claims == ['ready', 'early']
+            assert recorded.wait(2)
+            _post(ready, '/v1/tool/complete', 'two')
+            if not failed:
+                _post(early, '/v1/tool/complete', 'one')
+            assert 0 < rows[0]['startup_gate_seconds'] <= rows[0]['latency_seconds']
+
+
 def test_live_progress_signal_is_authenticated_ordered_and_forwarded():
     from clawtune_sidecar.signal_protocol import envelope
     forwarded = []

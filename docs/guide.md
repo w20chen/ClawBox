@@ -1564,6 +1564,13 @@ under `serving-sim/<arm>/model-io/`; parent diagnostics describe the signal loop
 Use updated host source and a new run ID; no VM rebuild, host apply or retraining
 is required. An I/O process failure fails requests without reexecuting them.
 
+A detached local Agent can load modules during SSH identity verification.
+Compare arrival to the first model request and check `model_startup_wait`
+and `policy_http_timing.startup_gate_seconds` for early requests. The
+worker's SSH join overlaps startup and should not be added to these waits.
+Use the updated worker and a new qualified run ID. No host apply, image
+rebuild or retraining is needed for this startup change.
+
 `inference.configuration.policy_ssh_preload: true` (default) imports the SSH
 policy wrapper once per Runtime VM. Every invocation forks a fresh process and
 retains its own arguments, environment, stdio, admission and completion handling.

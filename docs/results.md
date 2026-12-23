@@ -206,8 +206,17 @@ operations, so do not add it to its children.
 
 `native_ssh_warmup_finished` separates executor queueing, execution, retries, and
 identity results. `native_ssh_identity_ready.critical_path_wait_seconds` measures
-the session's blocking join. Warmup overlaps Runtime startup; adding both full
-durations would double-count time. Failed Runtime readiness preserves
+the worker's blocking join. For a detached local Agent with a managed gateway,
+the `agent_launch` startup stage ends when the Runtime accepts the launch.
+The Agent can load modules during the join. Model submission and tool admission
+wait for successful SSH identity verification and the `agent_runnable` event.
+Early requests report their own `startup_gate_seconds` in `model_startup_wait`
+or `policy_http_timing` for Tool admission. Tool requests wait before claiming
+predictions or occupying an admission worker. The model clock starts after
+this wait. The Agent deadline still runs from launch.
+The join can therefore include useful work. Compare arrival to first model
+request to measure startup latency, and count overlapping intervals only once.
+Failed Runtime readiness preserves
 `openclaw/SESSION/sidecar-startup.log`.
 
 ## Timing interpretation

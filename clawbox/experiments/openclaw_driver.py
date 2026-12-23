@@ -14,6 +14,7 @@ import shlex
 import tarfile
 import time
 import urllib.parse
+from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
@@ -1053,15 +1054,27 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
             if time.monotonic() >= ready_until:
                 raise RuntimeError('OpenClaw subagent gateway health failed; inspect gateway.log: ' + health.stderr[-1000:])
             time.sleep(.5)
-    if startup_wait is not None:
-        startup_wait()
-    if startup_event is not None:
-        startup_event({
-            "event": "agent_runnable",
-            "session_id": session_id,
-            "stage": "agent_runnable",
-            "status": "ok",
-        })
+    def finish_startup(deadline: float | None = None) -> None:
+        if startup_wait is not None:
+            startup_wait()
+        if overlap and cancelled is not None and cancelled():
+            raise InterruptedError("OpenClaw Agent cancelled during startup")
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("OpenClaw detached Agent timed out during startup")
+        if startup_event is not None:
+            startup_event({
+                "event": "agent_runnable",
+                "session_id": session_id,
+                "stage": "agent_runnable",
+                "status": "ok",
+            })
+
+    # Only a detached local Agent can load modules while the worker joins
+    # SSH warmup. Keep synchronous and shared-gateway launches in order.
+    overlap = (resident_poll is not None and not subagents and model_gateway is not None
+               and startup_begin is not None and startup_wait is not None)
+    if not overlap:
+        finish_startup()
     instruction = prompt
     agent_args = [
         "agent", *([] if subagents else ["--local"]), "--agent", "main", "--session-id", session_id,
@@ -1083,22 +1096,45 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
             + (f'python3 {shlex.quote(completion_notify_file)} agent; ' if notify_completion else '')
             + 'exit "$status"'
         )
-        launched = runtime_executor.execute(
+        launch_command = (
             agent_prefix
             + f"mkdir -p {shlex.quote(home + '/completion')}; "
             + f"rm -f {shlex.quote(agent_exit_file)} "
             + f"{shlex.quote(agent_stdout_file)} {shlex.quote(agent_stderr_file)}; "
             + f"nohup /bin/sh -c {shlex.quote(body)} </dev/null "
             + f">{shlex.quote(agent_stdout_file)} 2>{shlex.quote(agent_stderr_file)} & "
-            + f"printf '%s\\n' $! > {shlex.quote(agent_pid_file)}",
-            30,
+            + f"printf '%s\\n' $! > {shlex.quote(agent_pid_file)}"
         )
-        if launched.exit_code:
-            raise RuntimeError(
-                f"OpenClaw Runtime VM launch failed: {launched.stderr[-2000:]}"
-            )
-        agent_started = time.monotonic()
-        deadline = None if timeout_seconds is None else agent_started + timeout_seconds
+        gate = Future() if overlap else None
+        if gate is not None:
+            policy_control.set_startup_gate(gate)
+            model_gateway.startup_gate = (gate, startup_event)
+        launched = None
+        try:
+            launched = runtime_executor.execute(launch_command, 30)
+            if launched.exit_code:
+                raise RuntimeError(
+                    f"OpenClaw Runtime VM launch failed: {launched.stderr[-2000:]}"
+                )
+            agent_started = time.monotonic()
+            deadline = None if timeout_seconds is None else agent_started + timeout_seconds
+            if gate is not None:
+                emit_startup_stage("agent_launch", root_started)
+                finish_startup(deadline)
+        except BaseException as exc:
+            if gate is not None:
+                # Wake early requests and reject retries until session teardown.
+                gate.set_exception(exc)
+                if launched is not None and not launched.exit_code:
+                    try:
+                        resident_poll(f"kill -TERM $(cat {shlex.quote(agent_pid_file)}) 2>/dev/null || true", 10)
+                    except Exception as cleanup_error:
+                        exc.add_note(f"Agent stop failed during startup cleanup: {cleanup_error}")
+            raise
+        if gate is not None:
+            gate.set_result(None)
+            model_gateway.startup_gate = None
+            policy_control.set_startup_gate(None)
         if notify_completion:
             from .runtime_completion import wait_runtime_completion
             try:
@@ -1111,7 +1147,10 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
                 raise
         elif resident_wait is not None and timeout_seconds is not None:
             try:
-                status = resident_wait(agent_exit_file, float(timeout_seconds))
+                remaining = deadline - time.monotonic() if overlap else float(timeout_seconds)
+                if remaining <= 0:
+                    raise TimeoutError()
+                status = resident_wait(agent_exit_file, remaining)
             except TimeoutError:
                 resident_poll(
                     f"kill -TERM $(cat {shlex.quote(agent_pid_file)}) 2>/dev/null || true",

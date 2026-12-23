@@ -770,6 +770,107 @@ def test_openclaw_runner_cancels_detached_agent_after_arm_failure(
     assert any("POLL kill -TERM" in command for command in commands)
 
 
+@pytest.mark.parametrize("failure", [None, "identity", "launch", "cancelled", "timeout"])
+def test_detached_agent_loads_during_warmup_but_requests_wait_for_identity(
+    monkeypatch, tmp_path, failure,
+):
+    from concurrent.futures import Future, ThreadPoolExecutor
+    from threading import Barrier
+    from clawbox.experiments import openclaw_driver
+    from clawbox.experiments.model_gateway import SessionGatewayState
+    from clawbox.experiments.policy_control import PolicyControlSession, _Session
+
+    # Synchronize on both real request entry points, without timing sleeps.
+    blocked = Barrier(3, timeout=5)
+    calls, pending, stages, events, stops = [], [], [], [], []
+    now = [100.]
+    monkeypatch.setattr(openclaw_driver, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+
+    class ObservedGate(Future):
+        def result(self, timeout=None):
+            if not self.done():
+                blocked.wait()
+            return super().result(timeout=5)
+
+    monkeypatch.setattr(openclaw_driver, "Future", ObservedGate)
+    gateway = SessionGatewayState(
+        session_id="session-a", token="model", store_path=tmp_path / "gateway",
+        mode="api", trace=None, time_scale=1, upstream_base_url="http://model.test",
+        upstream_api_key="test", upstream_model="test-model",
+    )
+    gateway.url = "http://gateway.test/v1"
+    gateway.gateway.complete_http = lambda *a, **kw: calls.append("model")
+    state = _Session("session-a", "token", admit=lambda _: calls.append("tool") or {},
+                     complete=lambda _: {})
+    policy = PolicyControlSession(PolicySession(), state)
+    request = {"execution_id": "early", "command_sha256": "a" * 64}
+
+    def execute(command, timeout):
+        if "nohup /bin/sh -c" in command:
+            assert stages == ["prewarming"]
+            stages.append("launched")
+            pending.extend([pool.submit(gateway.complete_http, {}),
+                            pool.submit(state.admission, request)])
+            blocked.wait()
+            assert not calls and not state.executions
+            if failure == "launch":
+                return CommandResult(1, "", "launch failed", 0)
+        return CommandResult(0, "", "", 0)
+
+    def join():
+        assert stages == ["prewarming", "launched"]
+        if failure == "identity":
+            raise RuntimeError("identity failed")
+        now[0] += 61 if failure == "timeout" else 4
+        stages.append("verified")
+
+    def startup_event(event):
+        events.append(event)
+        if event['event'] == 'agent_runnable':
+            stages.append('agent_runnable')
+
+    def wait_for_agent(*args):
+        assert args[1] == 56
+        for item in pending:
+            item.result(timeout=5)
+        assert stages[-1] == "agent_runnable"
+        assert sorted(calls) == ["model", "tool"]
+        assert gateway.startup_gate is state.startup_gate is None
+        # Stop before collecting guest artifacts.
+        raise RuntimeError("requests passed")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        error, message = {
+            'timeout': (TimeoutError, 'timed out during startup'),
+            'cancelled': (InterruptedError, 'cancelled during startup'),
+        }.get(failure, (RuntimeError, f"{failure} failed" if failure else "requests passed"))
+        with pytest.raises(error, match=message):
+            run_openclaw(
+                prompt="test", session_id="session-a", configuration={"model": "test-model"},
+                ssh=NativeSSHConfig(target="executor@192.0.2.20:2222",
+                                    identity_private_key="key", host_public_key="ssh-ed25519 test",
+                                    sandbox_id="tool-a", host_key_alias="clawbox-tool-tool-a"),
+                policy_control=policy, runtime_executor=SimpleNamespace(execute=execute),
+                output_dir=tmp_path, timeout_seconds=60, model_gateway=gateway,
+                resident_poll=lambda command, _: stops.append(command), resident_wait=wait_for_agent,
+                startup_begin=lambda: stages.append("prewarming"), startup_wait=join,
+                startup_event=startup_event, cancelled=lambda: failure == "cancelled",
+            )
+        if failure:
+            for item in pending:
+                with pytest.raises(error, match=message):
+                    item.result(timeout=5)
+            with pytest.raises(error, match=message):
+                state.admission(request)
+            with pytest.raises(error, match=message):
+                gateway.complete_http({})
+            assert not calls and not state.executions and "agent_runnable" not in stages
+        assert bool(stops) == (failure in {'identity', 'timeout', 'cancelled'})
+        assert all('kill -TERM' in cmd for cmd in stops)
+        assert any(e['event'] == 'model_startup_wait' and e['startup_gate_seconds'] >= 0
+                   for e in events)
+
+
 def test_openclaw_resident_wait_replaces_repeated_status_polling(
     monkeypatch, tmp_path: Path,
 ) -> None:

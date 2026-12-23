@@ -253,6 +253,18 @@ class PolicyHTTPServer:
                 if path.endswith('/start'):
                     record['phase'] = body.get('phase', 'start')
                 if path.endswith('/admit'):
+                    # A detached Agent can reach setup before its SSH identity
+                    # is verified. Leave receipt ownership and the admission
+                    # pool free while this session waits for its own startup.
+                    gate = state.startup_gate
+                    if gate is not None:
+                        started = time.monotonic()
+                        try:
+                            await asyncio.shield(asyncio.wrap_future(gate))
+                        finally:
+                            record['startup_gate_seconds'] = time.monotonic() - started
+                        if disconnected.is_set():
+                            raise ConnectionResetError('client disconnected during startup')
                     if body.get('prediction_receipt'):
                         # A forecast lock held by another thread must not stop
                         # the ASGI loop from returning unrelated acknowledgements.
@@ -306,7 +318,8 @@ class PolicyHTTPServer:
                 # an interrupted arm. Do not persist bodies, tokens or errors.
                 fields = ('path', 'request_start', 'request_wall_time_ns', 'response_end',
                           'latency_seconds', 'body_received_seconds', 'response_ready_seconds',
-                          'callback_queue_seconds', 'callback_seconds', 'knowledge_seconds', 'status', 'error_type',
+                          'startup_gate_seconds', 'callback_queue_seconds', 'callback_seconds',
+                          'knowledge_seconds', 'status', 'error_type',
                           'duplicate', 'execution_id', 'phase', 'client_address')
                 state.request_timing({'event': 'policy_http_timing', 'session_id': state.session_id,
                                       **{key: record[key] for key in fields if key in record}})

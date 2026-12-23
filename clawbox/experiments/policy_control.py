@@ -13,6 +13,7 @@ import re
 import secrets
 import threading
 import time
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable
@@ -74,6 +75,7 @@ class _Session:
     runtime_completed: set[str] = field(default_factory=set)
     runtime_notifications: dict[str, threading.Event] = field(
         default_factory=lambda: {phase: threading.Event() for phase in ('agent', 'subagents')})
+    startup_gate: Future[None] | None = None
 
     @staticmethod
     def _finite(value: Any, name: str, *, positive: bool = False) -> float:
@@ -210,6 +212,10 @@ class _Session:
 
     def admission(self, request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         """Return an idempotent admission; the callback runs exactly once."""
+        # A backend setup call may arrive even before the first model request.
+        gate = self.startup_gate
+        if gate is not None:
+            gate.result()
         execution_id = request["execution_id"]
         with self.condition:
             if self.lifecycle is not SessionLifecycle.ACTIVE:
@@ -386,6 +392,9 @@ class PolicyControlSession:
         self.session_id = state.session_id
         self.token = state.token
         self.url = server.url
+
+    def set_startup_gate(self, gate: Future[None] | None) -> None:
+        self._state.startup_gate = gate
 
     @property
     def lifecycle(self) -> SessionLifecycle:
