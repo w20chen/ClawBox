@@ -177,7 +177,7 @@
     "template_base_sharing": "required"
   },
   "catalog_source": {
-    "base_git_revision": "9fd01c510424eaef4cbf660ab1b78a7db278ba45",
+    "base_git_revision": "1a54cadef4ee21a3466ae96015c32e8829270a87",
     "includes_working_tree_changes": true,
     "note": "Current catalog source hashes use LF line endings. Historical results and real VM qualification have separate records.",
     "sha256": {
@@ -187,7 +187,7 @@
       "clawbox/experiments/priority.py": "86eb03fe5d97c0a4e6806d02d1f35d8b54de3b9509767860a255796f7aea5c3b",
       "clawbox/experiments/llc_c2.py": "11f26db3ad31bf2245b828f8c442d698f3717940424d38e6b5f55d2a65c49a54",
       "clawbox/experiments/mpam.py": "4a9e50254eaf99cf167b0dba3889796fec959ceb5064121bfe088ed2530c3978",
-      "clawbox/experiments/worker.py": "78e157a40d3a4a592503bd84680cbb00052d8fdac15d03c6c3ac5c9da593775d",
+      "clawbox/experiments/worker.py": "988b7613f55b516ec381c5e08efa1c9e9c062e9141b99cd132fb7a4f48b92dbc",
       "clawbox/experiments/host_scheduler.py": "38b5b93cd58aedd8988cd45296ce4fd5f83825ae114455c52c8128b56f17a8cc",
       "clawbox/experiments/qualification.py": "aafe465b99ad9e1d1b14e4f1b60b64d03cea709e1c6d346dcbbd7e22ec61cb62",
       "clawbox/experiments/runtime_qualification.py": "99955862f910a04a847c5360c84a882e58ac104ead28e318d57faa11836e1f68",
@@ -196,16 +196,16 @@
       "clawbox/experiments/serving_sim_inputs.py": "193331e19a8b981906c23c950d5b92e41f7e65e1276c2d2c01aa7e49952c19eb",
       "clawbox/experiments/host_kb.py": "44560fa8904a58431b70122a64d7559e0c9982c3371b874deeae6ebbf81d5606",
       "clawbox/experiments/mpam_predictive.py": "451058e0be072059a6138d2a3d431a4d7d89513b544b3ad6d07d483d3bdc9e1e",
-      "clawbox/experiments/numa_placement.py": "d1f4552be0a04017c26c41747e2213f6b15bcc6364012a9f7553780bd075fbd0",
+      "clawbox/experiments/numa_placement.py": "1df80817729d6479c41b6c3f10e130f4bed806c2fb50a47a8baddf228e6a3ee1",
       "clawbox/cli.py": "d8ca1764abbbdee99deb717526e34f7de4be51188ec23fcf7b0af16cf1822bdf",
       "clawbox/cube/snapshot_lineage.py": "b437f116c115574d522d376c5297cb6608372936d40b833a892750b4be27017e",
       "clawbox/cube/managed_snapshot.py": "1540aadba66adb8c22767a51207ecd16484eee56f89f9a943df6652150edf8c1",
-      "clawbox/cube/lifecycle.py": "8ff359b620c97d02c7248d2a190fa6f786d2611aa12560e7a5aa9bb79f41f0ba",
-      "clawbox/experiments/policy.py": "5409207f1a778dc1b23675abe150c0ec813ef7c4a4592362075dc39956dcb8f1",
+      "clawbox/cube/lifecycle.py": "ea6486a1ebed7ac072f826936983bdb5181df8bd9e024fe461cfc1fcf6027c44",
+      "clawbox/experiments/policy.py": "8a60c2aa7b5dfb83ecd84e4d7bbc876bb9878b05fd95a45f835341f2b2c828c5",
       "clawbox/experiments/measurements.py": "c6654b432f42be9aebb09e156ff24a5ca20a8d0fab9a3afbda3a3e1f4ab544a4",
-      "clawbox/experiments/watermark.py": "68a869d9c8c7cdde02bbd96cea9e906956dfe2fe9ee0674b37a8255bac8fcb47",
+      "clawbox/experiments/watermark.py": "b5f436d5e6bfe6ee2f87ae66cca510d17733d38c61fc8725b6795d38150e517a",
       "clawbox/experiments/arrivals.py": "27a558ab4577ab7daf1635abd6fe239542fc88e64ac008b2dbd8d57696406850",
-      "clawbox/cube/client.py": "70aa050d9c796898f561aa365c970eac2b1d48e7026e22ea24ea73bf2a7502aa",
+      "clawbox/cube/client.py": "d954692bf93f0c7f97d725f4c90743101c3226825ef82e8db4fa3adf0ad75d7c",
       "clawbox/cube/snapshot.py": "623e055dc0f0936ac8af73d3f5b25a93aa45b8f5565fd253080de8ed51f57e4f",
       "clawbox/cube/peer_replica.py": "dca207fe30f818d1e8b1fcc63b809fadc4271ac2fc073d2acf4d7aec4173cb8e",
       "clawbox/common/execution.py": "498f71756d056e451a7f2c39a67a6caaf359b2eb1c06b57560eecf7c108252a2",
@@ -213,7 +213,7 @@
       "clawbox/experiments/peer_resume.py": "81950c3b1ede7be4f197599c4b2f1d3f9d11186c4a4f91bbba65aa465713ff89",
       "clawbox/experiments/tool_completion.py": "38e94f7d36116fec668b120fb5f5df73c6e67a0075cb7ee19df051c145e840a1",
       "clawbox/experiments/session_binding.py": "d5695d64d87646b9b405d0aa52ba625f0b658ba0604333129d86c372897fc10e",
-      "clawbox/experiments/model_wait.py": "76510404b17dedb21691e0524302fdec0f6445ba0d119dc72ee56754c76dc5a8",
+      "clawbox/experiments/model_wait.py": "feecd4bfc95ecab82d32d6b4d2ab782b1cdffd387e1f60fa3b7a7f4114321e83",
       "clawbox/experiments/tool_admission.py": "e4431130910af5ef1b6af8b47a3eaa1d2495d900d178b37874d75961968e2844",
       "clawbox/experiments/snapshot_timing.py": "aec30ec80ec2831c9e9b7292e1f67a29718d264ee42943c83d1584970e908590"
     }
