@@ -452,7 +452,7 @@ environment. Check out the pinned ClawTune commit in the **new** clone.
 
 ```bash
 release=$(dirname "$PWD")
-rev=$(python -c 'import json; print(json.load(open("configs/experiments/full1280/kunpeng/manifest.json"))["clawtune_revision"])')
+rev=$(python -c 'import json; print(json.load(open("configs/experiments/full1280/paper12/manifest.json"))["clawtune_revision"])')
 git -C ../ClawTune checkout --detach "$rev"
 cp -n "$HOME/.config/clawbox/host.json" "$release/profile.json"
 cp -n "$HOME/.config/clawbox/machine.env" "$release/machine.env"
@@ -509,7 +509,7 @@ overlay digest from the selected baseline.
   set -ea
   source "${CLAWBOX_MACHINE_ENV:-$HOME/.config/clawbox/machine.env}"
   export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
-  baseline=configs/experiments/full1280/kunpeng/baseline.yaml
+  baseline=configs/experiments/full1280/paper12/baseline.yaml
   read -r runtime tool archive digest < <(python - "$baseline" <<'PY'
 import sys, yaml
 b = yaml.safe_load(open(sys.argv[1]))

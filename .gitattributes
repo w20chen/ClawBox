@@ -5,4 +5,4 @@
 Dockerfile* text eol=lf
 deploy/cubesandbox/*.patch whitespace=-blank-at-eol,-space-before-tab
 # Preserve the archived input bytes covered by the historical SHA-256.
-configs/experiments/llc/archive/feedback-v1-20261217/baseline-mpam.yaml -text
+archive/experiments/llc/archive/feedback-v1-20261217/baseline-mpam.yaml -text

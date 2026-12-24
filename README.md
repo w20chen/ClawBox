@@ -31,27 +31,17 @@ The smallest inputs are
 [`smoke.jsonl`](examples/traces/smoke.jsonl). See the
 [example index](examples/README.md) for configuration and supporting assets.
 
-The selected kunpeng Full1280 defaults are the maintained
-[baseline](configs/experiments/full1280/kunpeng/baseline.yaml) and
-[workload](configs/experiments/full1280/kunpeng/workload.yaml), with source and
-host asset references in the [manifest](configs/experiments/full1280/kunpeng/manifest.json).
-They use 16 GPU engines and retained collector templates. Full1280 and all four
-LLC presets use load-aware initial placement.
-They still validate [physical template sharing](docs/workloads.md#prove-template-sharing).
-The paths refer to assets on kunpeng. Use the generic examples above for a new host.
+[Paper12 on kunpeng](configs/experiments/full1280/paper12/README.md) is
+the single maintained experiment profile. It offers 1,280 sessions over a
+900-second measurement window. Two 6A clusters simulate 12 GPU engines
+with ThunderAgent and CPU-KV feedback. The default CPU policy is C0.
+Select C2, B or MPAM with `--llc-policy` on the same inputs.
 
-The [paper12 comparison](docs/guide.md#full1280-paper-comparison-on-kunpeng)
-uses 12 engines, ThunderAgent with `cpu-kv`, C0 and two node-local SSDs.
-CPU forecasts guide pause ranking and reservation lending. KV block order stays native.
-Cost-aware resume requires an applied peer receipt and measured calibration. Compare variants
-within that profile to isolate a single mechanism.
-
-For CPU/LLC comparisons, use one [shared baseline for C0, C2, B and MPAM](configs/experiments/llc/kunpeng/README.md).
-**C0 is the default**, including the maintained Full1280 baseline. MPAM selects
-`clawtune-predictive-v1`; all other LLC/MPAM variants are [deprecated](configs/experiments/llc/DEPRECATED.md).
-They share one workload; their [experiment index](configs/experiments/llc/history/README.md)
-separates retained references from archived variants and unproven performance claims.
-These optional policies do not replace the Full1280 snapshot standard above.
+Follow the [run guide](docs/guide.md#full1280-paper-comparison-on-kunpeng).
+Cost-aware resume requires two independently provisioned SSD domains, an
+applied receipt and measured calibration. Each run needs fresh qualification.
+[Archived experiments](archive/experiments/README.md) retain the old
+16-engine profiles and historical results.
 
 Use [LS/BE CPU scheduling](docs/reference.md#lsbe-cpu-qos) to measure how
 background work affects latency-sensitive sessions. It defaults to off.

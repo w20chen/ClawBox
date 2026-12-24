@@ -1,0 +1,34 @@
+{
+  "status": "requires-peer-setup-calibration-and-qualification",
+  "qualification_receipt": null,
+  "host": "kunpeng",
+  "creation_standard": "/home/weitianc/.config/clawbox/standards/creation-145-20261108/manifest.json",
+  "clawtune_revision": "fae15ef1e99129203b7786fa457dfa2d801c97f1",
+  "runtime_template": "tpl-7e62910bb5424adc92a8f364",
+  "tool_template": "tpl-97a81027d4c3412a8e11b8ae",
+  "simulator_upstream_revision": "ab16142d9835052d5966f3c19679ce6d22789004",
+  "simulator_tree": "4c8110134626e278b9e73c7dd19bc0ba0cad22d5",
+  "snapshot_library_sha256": "8e60ef0abb3f6038a619a81eb862777661ab240ca780425484ee66ec4ba91612",
+  "inputs_sha256": {
+    "baseline.yaml": "bcc049e7ab528e5595b4f8aac6ddf0d21d2a6c761279f5cfd4cd5bef7dbd6a1e",
+    "workload.yaml": "5adc8ef4f8dc7f47bc64205a2d3c97b0d2bc7efb330246e9376c6fd4b5c30355",
+    "host.yaml": "bd5351b765093b421b0a70e5f22a0fff765dc3b628187ad41279c96f5b708694"
+  },
+  "bundle_sha256": {
+    "workload.json": "f69649e67501367e0c088e03b48bc6ae12f0189826843eddf6eb723619c2df22",
+    "manifest.json": "38b4b66fe5cf388fa5949ac0706c7af220975d7141089ea772d09ec575d9c607",
+    "catalog.json": "4ec7c587e772ef8206493e05b0ad03ee113ad6cffde3998123266856c8e5c29f"
+  },
+  "peer_plan_targets": {
+    "network": {
+      "bandwidth_mbit_per_direction": 400000,
+      "latency_ms_one_way": 0,
+      "mtu": 1500
+    },
+    "direct_io": true,
+    "transfer_cpus": {
+      "node0": "0-3",
+      "node1": "80-83"
+    }
+  }
+}

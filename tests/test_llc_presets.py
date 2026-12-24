@@ -1,4 +1,4 @@
-"""Scientific comparison contract for the four independently selectable policies."""
+"""Provenance and reproducibility checks for the archived 16-engine comparisons."""
 import hashlib
 import json
 from pathlib import Path
@@ -10,7 +10,9 @@ from clawbox.experiments.configuration import BaselineConfig, load_configuration
 from clawbox.experiments.spec import expand_matrix
 
 
-PRESET = Path(__file__).resolve().parents[1] / 'configs/experiments/llc/kunpeng'
+ROOT = Path(__file__).resolve().parents[1]
+PRESET = ROOT / 'archive/experiments/llc/kunpeng'
+PAPER = ROOT / 'configs/experiments/full1280/paper12'
 
 
 def baseline():
@@ -72,7 +74,7 @@ def test_frozen_snapshot_cannot_be_reselected():
         configured_spec(args)
 
 
-def test_four_policies_compile_on_prepared_host():
+def test_archived_four_policies_compile_on_prepared_host():
     if not Path('/data/clawbox-e2e-async-20261202/gpu-bundle/workload.json').is_file():
         pytest.skip('requires recorded Kunpeng workload; schema/contract checks run everywhere')
     for policy in ('c0', 'c2', 'b', 'mpam'):
@@ -151,7 +153,7 @@ def test_run_index_distinguishes_selection_from_performance_acceptance():
     assert not index['original_runs_modified']
 
 
-def test_full1280_default_change_preserves_other_conditions_and_invalidates_receipt():
+def test_archived_full1280_c0_transition_preserved_shared_conditions():
     full = PRESET.parents[1] / 'full1280/kunpeng'
     old_path = PRESET / '../archive/full1280-before-c0-20261217/baseline.yaml'
     old = yaml.safe_load(old_path.read_text())
@@ -193,7 +195,7 @@ def test_full1280_default_change_preserves_other_conditions_and_invalidates_rece
     for key in ('template_id', 'source_image_reference', 'image_digest'):
         old['environment']['runtime'][key] = runtime[key]
     overlay = current['execution'].pop('tool_runtime_overlay')
-    for preset in (PRESET, full.parent / 'paper12'):
+    for preset in (PRESET, PAPER):
         shared = yaml.safe_load((preset / 'baseline.yaml').read_text())
         restore = shared['mechanisms']['restore']
         assert restore['prewarm'] == 'eta'
@@ -222,7 +224,7 @@ def test_deprecated_catalog_has_no_additional_current_policy():
     assert not (PRESET / '../candidates/feedback-v1/baseline.yaml').exists()
 
 
-def test_current_catalog_matches_retained_sources():
+def test_archived_catalog_matches_retained_sources():
     manifest = json.loads((PRESET / 'manifest.json').read_text())
     sources = manifest['catalog_source']['sha256']
     assert 'clawbox/experiments/mpam_predictive.py' in sources

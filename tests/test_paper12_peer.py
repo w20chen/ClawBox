@@ -7,45 +7,61 @@ import pytest
 
 from clawbox.experiments import snapshot_host
 from clawbox.experiments.configuration import (
-    BaselineConfig, WorkloadConfig, compile_configuration, freeze_experiment, read_document,
+    BaselineConfig, compile_configuration, freeze_experiment, read_document,
 )
 from clawbox.experiments.spec import ExperimentSpec, ServingSimLaunchSpec
 
 ROOT = Path(__file__).parents[1] / 'configs/experiments/full1280/paper12'
 
 
-@pytest.fixture
-def paper(tmp_path, monkeypatch):
+def test_paper12_inputs_and_host_are_consistent():
+    manifest = json.loads((ROOT / 'manifest.json').read_text())
+    for name, expected in manifest['inputs_sha256'].items():
+        assert hashlib.sha256((ROOT / name).read_bytes()).hexdigest() == expected
     baseline = read_document(ROOT / 'baseline.yaml')
-    raw = read_document(ROOT / 'workload.yaml')
-    raw['tasks']['cases'] = [dict(case_id=x, source='swe_rebench', source_reference=x) for x in ('a', 'b')]
-    path = tmp_path / 'host.yaml'
-    snapshot_host.init(path)
-    plan = snapshot_host.load(path).model_dump()
-    plan['shared_dram']['capacity_mib'] = 102400
-    plan['receipt'] = baseline['peer_storage']['host_receipt']
-    storage = snapshot_host.storage_configuration(snapshot_host.SnapshotStorageHostSpec.model_validate(plan))
-    receipt = dict(status='applied', schema_version=2, host_configuration=plan, storage=storage)
-    data = json.dumps(receipt).encode()
-    calibration = dict(measured=True, host_receipt_sha256=hashlib.sha256(data).hexdigest(),
-                       provenance='unit-test-only', costs=dict(effective_transfer_mib_per_second=100,
-                       import_seconds=.1, native_restore_seconds=.2, resource_wait_seconds=1))
-    paths = dict(baseline['peer_storage'])
-    read_bytes, read_text = Path.read_bytes, Path.read_text
+    host = read_document(ROOT / 'host.yaml')
+    workload = read_document(ROOT / 'workload.yaml')['submission']
+    assert workload['concurrency_levels'] == [1280]
+    assert workload['measurement_window_seconds'] == 900
+    arrivals = workload['session_arrival_offsets_seconds']
+    assert len(arrivals) == 1280 and arrivals == sorted(arrivals)
+    assert arrivals[0] == 0 and arrivals[-1] < 900
+    resources = baseline['environment']['resources']
+    for role, key in [('runtime', 'runtime_template'), ('sandbox', 'tool_template')]:
+        assert baseline['environment'][role]['template_id'] == host[key] == manifest[key]
+    assert resources['target_node'] == host['node']
+    assert resources['warm_memory_capacity_mib'] == host['warm_gib'] * 1024
+    assert resources['warm_numa_node'] == host['warm_node']
+    for node, target in zip(resources['compute_nodes'], host['compute_nodes'], strict=True):
+        for k in ('node_id', 'cpus', 'numa_node'):
+            assert node[k] == target[k]
+        for k, h in [('low_watermark', 'low'), ('high_watermark', 'high'), ('memory_capacity', 'memory')]:
+            assert node[k + '_mib'] == target[h + '_gib'] * 1024
 
-    def read_receipt(file):
-        if file == Path(paths['host_receipt']):
-            return json.dumps(receipt).encode()
-        return read_bytes(file)
 
-    def read_calibration(file, *args, **kw):
-        if file == Path(paths['restore_calibration']):
-            return json.dumps(calibration)
-        return read_text(file, *args, **kw)
+@pytest.mark.parametrize('policy', ['c0', 'c2', 'b', 'mpam'])
+def test_paper12_llc_changes_only_cpu_policy(paper, policy):
+    source, workload, *_ = paper
+    base = BaselineConfig.model_validate(source)
+    selected = base.select_llc(policy)
+    spec = compile_configuration(selected, workload)
+    assert spec.execution.tool_call_cpu_policy == policy
+    assert spec.execution.resume_policy == 'cost-aware'
+    assert 'llc_presets' not in spec.design
+    assert base.select_llc(None) == base.select_llc('c0')
+    assert selected.mechanisms.placement.tool_call_cpu_include_smt == (policy == 'b')
+    assert not spec.execution.tool_host_scheduler_observation
+    if policy == 'mpam':
+        predictive = selected.mechanisms.placement.mpam_class_policy.predictive
+        assert (predictive.ways, predictive.min_overlap_seconds) == (16, 5)
 
-    monkeypatch.setattr(Path, 'read_bytes', read_receipt)
-    monkeypatch.setattr(Path, 'read_text', read_calibration)
-    return baseline, WorkloadConfig.model_validate(raw), receipt, calibration
+    def shared(config):
+        values = config.model_dump(mode='json', exclude={'name', 'llc_presets'})
+        for key in ('tool_call_cpu_policy', 'tool_call_cpu_include_smt', 'mpam_class_policy'):
+            values['mechanisms']['placement'].pop(key)
+        return values
+
+    assert shared(selected) == shared(base)
 
 
 def test_paper12_freezes_cpu_kv_pause_and_lending_with_standard_capacity(paper):
@@ -54,6 +70,7 @@ def test_paper12_freezes_cpu_kv_pause_and_lending_with_standard_capacity(paper):
     frozen = ExperimentSpec.model_validate(freeze_experiment(spec)['specification'])
     configuration = frozen.inference.configuration['serving_sim_launch']
     launch = ServingSimLaunchSpec.model_validate(configuration)
+    assert launch.cpu_affinity[:2] == (240, 242)
     assert (launch.topology, launch.cluster_count) == ('6A', 2)
     assert (launch.scheduling_policy, launch.collaboration_policy) == ('thunderagent', 'cpu-kv')
     assert launch.return_cache is None
@@ -75,6 +92,7 @@ def test_paper12_peer_defaults_freeze_without_external_inputs(paper):
     assert spec.execution.tool_call_cpu_policy == 'c0'
     assert spec.policies[0].runtime_checkpoint == 'amortized'
     assert spec.policies[0].gpu_prewarm == 'eta'
+    assert spec.policies[0].snapshot_timing.initial_queue_seconds == 4.0
     assert spec.resources.managed_snapshot.private_storage == 'tool_warm'
     assert spec.resources.cold_snapshot_root is None
     assert [node.low_watermark_mib for node in spec.resources.compute_nodes] == [448*1024]*2

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import yaml
 
-from clawbox.experiments.configuration import BaselineConfig, WorkloadConfig, compile_configuration
+from clawbox.experiments.configuration import BaselineConfig, compile_configuration
 
 
 path = Path(__file__).parents[1] / 'scripts' / 'prepare_gpu_method_comparison.py'
@@ -115,7 +115,7 @@ def test_tool_runtime_overlay_requires_an_absolute_digest_pinned_pair():
 
 
 def test_comparison_manifest_records_inherited_overlay(tmp_path, monkeypatch):
-    root = path.parents[1] / 'configs/experiments/full1280/kunpeng'
+    root = path.parents[1] / 'configs/experiments/full1280/paper12'
     out = tmp_path / 'comparison'
     monkeypatch.setattr(sys, 'argv', [str(path), '--baseline', str(root / 'baseline.yaml'),
         '--workload', str(root / 'workload.yaml'), '--output', str(out)])
@@ -126,15 +126,8 @@ def test_comparison_manifest_records_inherited_overlay(tmp_path, monkeypatch):
         assert yaml.safe_load((out / f'baseline-{method}.yaml').read_text())['execution']['tool_runtime_overlay'] == overlay
 
 
-def test_full1280_five_methods_and_one_way_controls_compile():
-    root = path.parents[1] / 'configs/experiments/full1280/kunpeng'
-    source = yaml.safe_load((root / 'baseline.yaml').read_text(encoding='utf-8'))
-    raw = yaml.safe_load((root / 'workload.yaml').read_text(encoding='utf-8'))
-    # Inline two cases so compilation never opens the host-only dataset.
-    raw['tasks']['cases'] = [
-        dict(case_id=name, source='swe_rebench', source_reference=name) for name in ('a', 'b')
-    ]
-    workload = WorkloadConfig.model_validate(raw)
+def test_full1280_five_methods_and_one_way_controls_compile(paper):
+    source, workload, *_ = paper
     for name, (scheduler, mode, enhanced) in methods.METHODS.items():
         row = methods.method_baseline(source, name)
         spec = compile_configuration(BaselineConfig.model_validate(row), workload)

@@ -148,4 +148,4 @@
 - 收益方向在多数 60 秒活动窗口一致；
 - scheduler decision counters 能解释收益来源。
 
-这个计划可以在 10 小时内完成九个单次正式点，并保留对照、消融、机制计数和证据链；唯一明确放弃的是跨运行重复性估计。当前冻结基线和最近 Full1280 证据记录在 [manifest.json](C:/Users/29068/Desktop/ClawBox/configs/experiments/full1280/kunpeng/manifest.json:37)。
+这个计划可以在 10 小时内完成九个单次正式点，并保留对照、消融、机制计数和证据链；唯一明确放弃的是跨运行重复性估计。当时的 Full1280 基线和证据见[历史清单](archive/experiments/full1280/kunpeng/manifest.json)。

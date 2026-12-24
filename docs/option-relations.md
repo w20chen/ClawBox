@@ -43,7 +43,7 @@ rules after combining the two files.
 
 | Options | Relationship and reason |
 | --- | --- |
-| Selected LLC policies | [One baseline with four choices via `--llc-policy`](../configs/experiments/llc/kunpeng/README.md): **C0 (default)**, original C2, original B, and **MPAM clawtune-predictive-v1**. Share workload and non-placement settings; host SMT stays enabled. The maintained Full1280 baseline also uses C0. All other LLC/MPAM variants are [deprecated](../configs/experiments/llc/DEPRECATED.md) and require their original code revision. Selection does not imply measured benefit. |
+| Selected LLC policies | [One baseline with four choices via `--llc-policy`](../configs/experiments/full1280/paper12/README.md): **C0 (default)**, original C2, original B, and **MPAM clawtune-predictive-v1**. Share workload and non-placement settings; host SMT stays enabled. All other LLC/MPAM variants are [deprecated](../archive/experiments/llc/DEPRECATED.md) and require their original code revision. Selection does not imply measured benefit. |
 | Admission `off/fixed/predicted` | Mutually exclusive strategies for Tool growth admission. Fixed needs a calibrated static MiB budget; predicted needs a matching prediction artifact. VM lifecycle admission remains separate. |
 | Runtime memory protection / proactive memory reclaim | Independent. Only memory protection requires the per-VM pressure controller and memory PSI. |
 | C0/C2/B/MPAM | Select one CPU policy; default C0. C2/B narrow CPU affinity. Predictive MPAM preserves the CPU pool and uses host-live PMU history plus MPAM/resctrl. B+MPAM command masks are deprecated. All three optimization policies require managed placement, explicit pools, a VM cgroup and suitable cache topology. |

@@ -5,30 +5,17 @@ ClawBox's supported interface is `clawbox experiment`. Each session has a
 in the task workspace. Complete the [host installation](installation.md) before
 following this walkthrough.
 
-For the selected kunpeng Full1280 default (retained collector templates,
-16 GPU engines and managed snapshots), use the maintained
-[baseline](../configs/experiments/full1280/kunpeng/baseline.yaml) and
-[workload](../configs/experiments/full1280/kunpeng/workload.yaml).
-The [manifest](../configs/experiments/full1280/kunpeng/manifest.json) records
-the selected versions and host asset locations. Historical host copies remain
-frozen; use the checked-in inputs for current defaults. The selected snapshot
-backend has direct-I/O qualification and a Full1280 mechanism screening recorded
-in the manifest; a new formal run still performs its own qualification. Earlier
-throughput results do not validate it. The CLI always
-uses the explicitly supplied `--baseline` and `--workload`; it does not silently
-replace older experiment inputs.
+Use [Paper12](../configs/experiments/full1280/paper12/README.md) for new kunpeng
+experiments. Its [manifest](../configs/experiments/full1280/paper12/manifest.json)
+records the input hashes, source pins and network targets. The CLI uses the
+explicit `--baseline` and `--workload` paths. The [archive](../archive/experiments/README.md)
+preserves older inputs and receipts.
 
-The kunpeng Full1280 and LLC inputs share a [host configuration](../configs/experiments/llc/kunpeng/host.yaml)
-and a digest-pinned [Tool startup archive](workloads.md#apply-a-small-collector-repair-at-tool-startup).
-The checked-in inputs use ClawTune `fae15ef` on the host, in the shared Runtime
-template and in the Tool collector. The directory `tool-progress-fae15ef` stores the
-pinned archive. The matching kunpeng checkout is
-`$HOME/clawbox-main-fae15ef/ClawBox`. Start a fresh shell there and use
-`bash scripts/clawbox` to load the saved environment. For another host or
-revision, follow the [upgrade procedure](installation.md#upgrade-a-retained-kunpeng-installation).
-No branch checkout is required at VM startup. Count installation
-time in every arm and run the [kunpeng input checks](#kunpeng-input-checks)
-before qualification.
+Use a checkout containing the current peer implementation. Keep ClawTune
+`fae15ef` on the host, in the shared Runtime template and in the
+[Tool startup archive](workloads.md#apply-a-small-collector-repair-at-tool-startup).
+Count installation time in every arm. Check the
+[kunpeng inputs](#kunpeng-input-checks) after preparing storage.
 
 ### Full1280 paper comparison on kunpeng
 
@@ -54,8 +41,7 @@ on SSD. The five-method GPU comparison generator uses this control for every
 arm because the reactive methods disable ETA.
 When Runtime stays resident, Tool resumes on the current node. Only a fully
 paused pair can move, and the predicted saving must exceed 0.25 seconds.
-Several of these settings differ from the 16-engine default. For a prefetch
-comparison, keep both arms on this profile and vary only the prefetch settings.
+For a prefetch comparison, keep both arms on this profile and vary only the prefetch settings.
 The CPU uses the median response estimate to prepare paused VMs and switches
 to the earlier estimate (`p25`) under pressure.
 It loads private SSD pages on demand using direct reads. Fault observation
@@ -69,8 +55,7 @@ below, build a direct library with
 `bash scripts/build-snapshot-store.sh "$PWD/build/direct" direct`, and set
 `environment.resources.managed_snapshot.library` in a copy of the baseline.
 Verify the other host-specific paths, digests and available resources before
-qualification. This profile needs no new model training. Keep the 16-engine
-input files unchanged.
+qualification. This profile needs no new model training.
 
 First complete the [two-node storage setup](#cross-node-resume-study). Under
 `peer_storage`, set the absolute paths to the applied receipt, native control
@@ -87,7 +72,7 @@ out=/data/clawbox-results
 id="paper12-$(date -u +%Y%m%d-%H%M%S)"
 mkdir -p "$out"
 inputs=(--baseline "$profile/baseline.yaml" --workload "$profile/workload.yaml")
-host=(--host-config configs/experiments/llc/kunpeng/host.yaml --creation-standard "$std/manifest.json")
+host=(--host-config "$profile/host.yaml" --creation-standard "$std/manifest.json")
 cli=(bash scripts/clawbox --sudo --output-root "$out" experiment)
 "${cli[@]}" validate "${inputs[@]}" &&
 "${cli[@]}" qualify "${inputs[@]}" "${host[@]}" --concurrency 16 --receipt "$out/$id.qual.json" &&
@@ -231,7 +216,7 @@ stop all VM workloads and preview `bash scripts/clawbox --sudo experiment base-c
 Review the listed files before adding `--apply`. Template sources stay on SSD.
 Use a fresh qualification and run ID after cleanup.
 
-Use the current presets with a fresh qualification and run ID. They keep
+Use Paper12 with a fresh qualification and run ID. Its defaults keep
 proactive cache reclaim enabled and leave dynamic Tool working-set protection
 off. For a separate pressure experiment, set `mechanisms.runtime.memory_protection`
 to `true` and verify memory PSI support. This requires no template rebuild or
@@ -448,36 +433,30 @@ Explicit cases take precedence over loading the manifest. Keep per-task template
 identities in `tasks.cases[].sandbox` when tasks need different images. The
 baseline's `environment.sandbox` supplies defaults for cases without overrides.
 
-Full1280 and the four LLC presets place new sessions by load. Run
+Paper12 places new sessions by load for all four CPU policies. Run
 `experiment describe` and check for `load_aware llc=c0 sharing_check=required`.
 The saved proof still has to match the Tool templates. Run `validate --inputs`
 to check it without creating VMs.
 
-For LLC comparisons, keep the [Kunpeng baseline and workload](../configs/experiments/llc/kunpeng/README.md)
-together. Use the same `--llc-policy` value for validation, qualification,
-preflight and run. Omitting the flag selects C0. C0 is the
-default and control, including the maintained Full1280 baseline; C2 and B retain
-their original Tool-call CPU settings. MPAM uses ClawTune to identify a high-miss call and
-a concurrent peer with higher predicted hit traffic. Speedup is unproven. All other LLC/MPAM variants are
-[deprecated](../configs/experiments/llc/DEPRECATED.md); frozen inputs/results remain.
+For LLC comparisons, use the same `--llc-policy` value for validation,
+qualification, preflight and run. Omitting the flag selects C0. The optional
+MPAM policy requires platform support. Its throughput benefit is unproven.
 
 From the repository root on the prepared host:
 
 ```bash
 policy=c0  # c0, c2, b, or mpam
-preset=configs/experiments/llc/kunpeng
+preset=configs/experiments/full1280/paper12
 bash scripts/clawbox experiment validate \
   --baseline "$preset/baseline.yaml" --llc-policy "$policy" --workload "$preset/workload.yaml" --inputs
 bash scripts/clawbox experiment describe \
   --baseline "$preset/baseline.yaml" --llc-policy "$policy" --workload "$preset/workload.yaml" --json
 ```
 
-Follow the preset README's `qualify` (16 real sessions), `preflight`, and `run`
-commands for a future launch. A new input/source revision needs its own
-qualification and run ID. Historical receipts do not qualify these reorganized
-presets. Keep the original arrival sequence, resource budgets and native GPU16
-configuration; dependency installation has no tool-specific concurrency cap.
-The 1800 s measurement window does not imply completion of all 1280 sessions.
+Use the [Paper12 commands](#full1280-paper-comparison-on-kunpeng) with
+`--llc-policy "$policy"` in the inputs array. Keep the 12 engines, 900-second
+window, storage, scheduler observations and other settings identical across arms.
+Use a new qualification and run ID for each selection.
 
 Host SMT is enabled for all methods. C2's binding selects one thread per core,
 B selects both SMT siblings; C0 and MPAM keep the full assigned CPU pool. B
@@ -492,8 +471,7 @@ mounted resctrl filesystem exposing at least 28-way L3 for this preset. Follow
 in a coordinated maintenance window. Existing MPAM hosts need no image rebuild,
 host apply or retraining for rule changes. Such changes still require a new
 baseline identity, run ID and qualification. Keep `conditions.prediction_source: host-live`.
-Set `mechanisms.placement.mpam_class_policy.layout: predictive_shared` and edit
-`predictive` in the supplied MPAM baseline. The [option reference](reference.md#tool-call-cpu-placement)
+The MPAM settings live under `llc_presets.mpam.mpam_class_policy`. The [option reference](reference.md#tool-call-cpu-placement)
 lists thresholds and units. ClawTune supplies duration and quality-gated PMU
 predictions. Cold or weak evidence keeps full width. No extra predictor is trained.
 
@@ -904,7 +882,7 @@ alongside nonzero exits, incomplete tasks, and timing coverage. Use the same
 window rule for the no-BE reference and every policy, and label partial-run SLO
 comparisons as observations rather than completed-trace guarantees.
 
-The [current MPAM selection](../configs/experiments/llc/MPAM_SELECTION.md)
+The [current MPAM selection](../archive/experiments/llc/MPAM_SELECTION.md)
 keeps C0 CPU placement. It restricts allocation for a single Tool VM per LLC
 only while a predicted beneficiary remains active. Archived capacity measurements
 do not update ClawTune or change the MPAM preset.
@@ -1176,14 +1154,14 @@ over eligible Tools. Confirm a new pair actually starts during the pause.
 Requalify and use a new run ID.
 No host apply, rebuild or retraining is needed.
 
-The kunpeng Full1280 baseline uses 464/480/500 GiB per node for LOW, HIGH
-and capacity. The 256 MiB snapshot allowance leaves 463.75/479.75/499.75 GiB.
+The kunpeng Full1280 baseline uses 448/480/500 GiB per node for LOW, HIGH
+and capacity. The 256 MiB snapshot allowance leaves 447.75/479.75/499.75 GiB.
 HIGH triggers reclamation and pauses new creation until LOW. A real blocked
 request can trigger reclamation earlier. An empty queue at HIGH minus 1 GiB
-does not trigger a checkpoint just to reserve operation space. The 16 GiB
+does not trigger a checkpoint just to reserve operation space. The 32 GiB
 gap controls when to reopen creation. The separate 20 GiB above HIGH helps
 restore existing sessions. These are experiment watermarks within the same
-host allocation. Leave the shared host plan and LLC inputs unchanged.
+host allocation. Keep watermarks fixed across comparisons.
 
 With `mechanisms.restore.timing` configured, `demand_restore_headroom` defaults
 to `true`. Creation and speculative restores use the ordinary limit. An actual
@@ -1226,15 +1204,15 @@ to the request's simulator observation to inspect the forecast at dispatch.
 
 Inspect `snapshot_preparation_dispatch.estimates` by role. For each node and
 VM size, Tool restores now share recent queue times across templates and
-storage tiers. The first observation replaces the 25 s prior. Compare
+storage tiers. The first observation replaces the 4 s Paper12 prior. Compare
 `seconds.queue` against `sandbox_restored.materialization_reservation_wait_seconds`
 and check `snapshot_response_timing` for readiness before the response.
 Keep `runtime_respect_prewarm` off for pressure-driven Runtime checkpointing
 when a forecast expires during Tool checkpoint.
 
 For `prewarm: eta` with `mechanisms.restore.timing`, the defaults are
-`prewarm_forecast: pressure` and `admission_mode: queued`. Full1280 on kunpeng,
-Paper12 and all four LLC policies select both explicitly. Remove any fixed
+`prewarm_forecast: pressure` and `admission_mode: queued`. Paper12 and its optional
+LLC policies select both explicitly. Remove any fixed
 `median` or `p25` override from a custom baseline to inherit the new forecast.
 Under local pressure the dispatcher prepares a paused VM for the earlier P25 forecast.
 Otherwise it uses the median. Check `prewarm_quantile` and `prewarm_reason`
@@ -1360,11 +1338,11 @@ After interruption, `experiment abort RUN_ID` cleans this run's increments and
 configuration after owned VMs stop. Old converted-template artifacts and unrelated
 data are preserved.
 The old branching runner, forced checkpoint trials and idle-page reclaim
-settings have been removed. Start new runs from the maintained baselines.
+settings have been removed. Start new runs from the maintained baseline.
 
 ### Cross-node resume study
 
-Keep the 16-engine input unchanged. Use an isolated, idle host with two compute nodes,
+Use an isolated, idle host with two compute nodes,
 two local SSD domains and a shared WARM pool. Compare `home`, `load-aware`
 and `cost-aware` with the same storage, workload and GPU timing.
 
@@ -1388,7 +1366,15 @@ and `encode_wait` under `distributions_seconds`. The latter measures time
 spent waiting at export or restore. These distributions can cover different
 lineages and their quantiles cannot be subtracted to infer hidden time.
 
-Use the saved peer plan if one exists. Otherwise generate it once and replace
+Check the saved plan against the Paper12 manifest before applying it.
+Set the state root to `/data/clawbox-paper12-peer`, its receipt to
+`receipt.json` there and the shared DRAM size to 102400 MiB on NUMA 2.
+Use direct I/O for both images. The generated 16 GiB per domain
+is too small for the template set. Size each independently and allow
+for increments and metadata below the 85% limit. Verify the live
+per-direction shaping and use a measured calibration for this storage mode.
+
+If no plan exists, generate one once. Replace
 the review placeholders with the host's actual device identities, free-space
 budgets, NUMA assignments and saved shared-memory profile before checking it.
 
@@ -2134,8 +2120,8 @@ requires a new run ID and qualification, but no host apply, VM image rebuild or
 retraining. Keep the same explicit speed setting across compared arms.
 
 For the five-method CPU/GPU comparison, generate explicit reviewed inputs with
-`scripts/prepare_gpu_method_comparison.py`. Use a shared storage setting such
-as `raw`. The reactive controls cannot use `tool_warm`, which requires ETA.
+`scripts/prepare_gpu_method_comparison.py`. The generator converts Paper12 to `raw` in all five arms.
+Use a calibration measured in raw mode for those generated arms. The reactive controls cannot use `tool_warm`, which requires ETA.
 All methods inherit the same demand restore setting, including its default
 when the timing block omits the flag.
 `native`, `T0`, and `C0` disable both
@@ -2239,46 +2225,14 @@ consumed GPU service cannot resume. After reboot, restore and verify the saved
 host configuration before starting the new run. External services remain
 manually managed when `serving_sim_launch` is absent.
 
-The default Full1280 baseline uses two independent `8A` clusters, exposing 16
-A-role engines with native calibrated token timing. This is the selected
-moderate-pressure point: prior observations showed more LLM contention than 32
-engines without the persistent queue growth seen with 8 engines. Capacity is
-still finite;
-check observed queueing before describing the LLM tier as unconstrained. This
-explicit baseline setting does not change the generic single-cluster schema
-default or existing frozen experiments:
-
-```yaml
-    base_url: http://127.0.0.1:18096
-    serving_sim_launch:
-      # Keep the environment/catalog/cache fields from the managed example above.
-      cpu_affinity: [240, 241, 242, 243, 244, 245, 246, 247]
-      cores: 8
-      topology: 8A
-      cluster_count: 2
-      decode_time_scale: null
-      tpot_ms: null
-      routing: sticky_balanced_by_case
-      startup_timeout_seconds: 600
-```
-
-On kunpeng, `configs/experiments/full1280/kunpeng/baseline.yaml` is the only
-maintained Full1280 baseline and explicitly selects `scheduling_policy: native`.
-For a simulator-policy comparison, make a new experiment input from that file
-and change only `scheduling_policy` to `continuum` or `thunderagent`; do not add
-another project baseline. Retain the creation standard and use a new run ID for
-every policy. `launch` qualifies the changed inputs before running;
-configuration validation alone does not qualify the 16-engine baseline.
-This selects main's retained collector templates and synchronous KB. Python
-preload and authenticated SSH reuse remain enabled. Native-client and HTTP-pool
-candidate implementations are not included in this main. The selected snapshot
-policy enables cost-aware reclaim, amortized Runtime checkpoints, Tool-category
-hot-page prediction and bounded ETA pre-restoration. Partial running-page reclaim
-and idle CPU weighting remain disabled. Fixed-root directory-check reuse and
-compiled signal validation are enabled explicitly.
-The previous standard and frozen 32-engine performance inputs remain unchanged.
-This selection needs no image rebuild, retraining or host apply; qualify the
-new combination before its first formal run.
+Paper12 runs two independent 6A clusters on ports 18096 and 18097.
+The first two entries of `cpu_affinity` select logical CPUs 240 and 242,
+on separate physical cores. The eight entries are a pool of allowed CPUs.
+The topology specifies six simulated engines per process. Check both cluster
+receipts for timing, scheduling, affinity and cache geometry. Leave both
+decode overrides unset. See [Paper12](#full1280-paper-comparison-on-kunpeng)
+for the selected policies and [input checks](#kunpeng-input-checks) for host validation. Changing the GPU scheduler also requires compatible
+collaboration and signal settings.
 
 ### Kunpeng input checks
 
@@ -2286,7 +2240,7 @@ From a configured checkout on kunpeng, verify the Tool archive and validate
 the current inputs without creating VMs. Pass the same host and creation
 standard to qualification and launch. If the archive is missing, restore the
 matching file or [package a replacement](workloads.md#apply-a-small-collector-repair-at-tool-startup)
-and bind the replacement to each comparison preset. For a Tool-only update,
+and bind the replacement to the Paper12 baseline. For a Tool-only update,
 [build from source](workloads.md#build-from-the-two-git-checkouts), then
 [verify the archive and write new baselines](workloads.md#select-the-archive-on-the-experiment-host).
 Use the generated baseline path in validation, qualification and launch.
@@ -2296,57 +2250,41 @@ archive, the binding command performs this check against its receipt.
 
 ```bash
 standards=/home/weitianc/.config/clawbox/standards
-baseline=configs/experiments/full1280/kunpeng/baseline.yaml
+baseline=configs/experiments/full1280/paper12/baseline.yaml
 (cd "$standards/tool-progress-fae15ef" && sha256sum -c SHA256SUMS)
 ```
 
 For the replacement example set
-`baseline="$HOME/clawbox-builds/tool-progress-v1/full1280/kunpeng/baseline.yaml"`
+`baseline="$HOME/clawbox-builds/tool-progress-v1/full1280/paper12/baseline.yaml"`
 and run the following check.
 
 ```bash
 standards=/home/weitianc/.config/clawbox/standards
 bash scripts/clawbox experiment validate \
   --baseline "$baseline" \
-  --workload configs/experiments/full1280/kunpeng/workload.yaml \
-  --host-config configs/experiments/llc/kunpeng/host.yaml \
+  --workload configs/experiments/full1280/paper12/workload.yaml \
+  --host-config configs/experiments/full1280/paper12/host.yaml \
   --creation-standard "$standards/creation-145-20261108/manifest.json" --inputs
 ```
 
 Leave both decode override fields null to use the simulator's native model;
 there is no fixed milliseconds-per-token value under varying load.
 
-`base_url` is the first of four consecutive local ports (18096--18099 here).
-`cores` is the maximum real
-CPU budget for the pool: cluster 0 uses the first CPU, cluster 1 the second, and
-clusters wrap round-robin when `cluster_count` exceeds `cores`. The topology is
-still per cluster; do not replace the pool with one `4x8A` topology. Cases are
-sorted deterministically, each unique trace is assigned to one cluster, and all
-rollouts of that trace remain there. An explicitly grouped 80-base × 16-rollout
-workload gives 20 base traces per cluster. `concurrency: 1280` alone does not
-select that grouping: round-robin assignment repeats the configured corpus.
-All signal streams are
-consumed and logged with `cluster_id`; one failed stream or incomplete native
-close invalidates the arm.
-
-Before using four clusters, reserve the CPU set outside VM compute CPUs, verify all
-four ports are unused, and leave memory for independent simulator processes.
-Each cluster uses one configured CPU, so this four-cluster pool uses CPUs
-240--243 from the example's eight-CPU budget. Check actual available memory
-and simulator process growth during qualification. Changing `cluster_count`, routing, ports, or CPU
-placement requires qualification and a new run ID. It does not require host
-apply, VM image rebuild or retraining unless the reserved host CPU/service limits
-themselves change. Multi-cluster cold startup may need a larger
-`startup_timeout_seconds` (600 seconds in the example); this deadline is outside
-workload execution.
+The clusters use consecutive ports starting at `base_url`. Sorted cases assign
+unique traces round-robin. All rollouts of a trace stay on one cluster. Inspect
+the logs by `cluster_id`. A failed signal stream or incomplete native close
+invalidates the arm. Reserve CPUs outside the VM pools, verify available
+memory and check the actual placement during qualification. Cluster startup
+has a separate 600-second timeout. Changing CPU placement, routing, ports or
+cluster count requires fresh qualification.
 
 Reserve the listener ports against automatic ephemeral source-port allocation
 before starting the pool, especially on hosts whose ephemeral range begins below
 the simulator port. From the checkout on the Linux host:
 
 ```bash
-python3 scripts/configure-simulator-ports.py --base-port 18096 --cluster-count 4
-sudo python3 scripts/configure-simulator-ports.py --base-port 18096 --cluster-count 4 --apply
+python3 scripts/configure-simulator-ports.py --base-port 18096 --cluster-count 2
+sudo python3 scripts/configure-simulator-ports.py --base-port 18096 --cluster-count 2 --apply
 ```
 
 The first command previews the merged range. Apply preserves existing reserved
@@ -2530,13 +2468,11 @@ mechanisms:
 
 The selected Full1280 baseline uses this adaptive ETA path as the standard policy,
 with queued admission, at most 8 concurrent preparations and a 65536 MiB pair
-budget. Its initial admission-wait estimate is 25 seconds per VM, so a Runtime and
-Tool pair starts roughly 50 seconds earlier until rolling observations replace the
-bootstrap value. The larger residency budget addresses the observed case where
-completed preparations retained all eight 4 GiB pair reservations while later
-forecasts waited; ordinary memory admission remains authoritative. These values
-are one standard policy, not a menu of Full1280 variants. `prewarm: off` remains
-useful only for a matched experimental control.
+budget. Each missing VM initially contributes 4 seconds for admission and
+3 seconds for restore. Add a single 0.5-second margin for the pair.
+The initial lead is 7.5 seconds for one VM or 14.5 for both. Ordinary admission
+still applies. For an ETA-off comparison use `raw` in both arms because
+`tool_warm` requires timed ETA.
 
 The same baseline permits 32 total lifecycle transfers but only 8 concurrent
 checkpoint or spill writes. Demand restore bypasses the smaller write limit and

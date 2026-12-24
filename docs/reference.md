@@ -498,9 +498,9 @@ proof requires physical verification and does not alter the ranking.
 ### Tool-call CPU placement
 
 Fields are under `mechanisms.placement` in the baseline. Select C0, C2, B or MPAM
-explicitly; comparing methods uses separate baseline files and the same workload.
+using the same baseline and workload.
 
-The [four selected Kunpeng presets](../configs/experiments/llc/kunpeng/README.md)
+The [four selected Kunpeng presets](../configs/experiments/full1280/paper12/README.md)
 share `baseline.yaml` and `workload.yaml`. With this pair, pass
 `--llc-policy c0|c2|b|mpam` to select a single policy before freezing.
 Omitting the option uses the baseline unchanged (C0 here). The option
@@ -509,13 +509,13 @@ Each entry under `llc_presets` supplies its arm `name` and
 `tool_call_cpu_include_smt`. Only `mpam` requires and accepts
 `mpam_class_policy`. All other placement settings come from
 `mechanisms.placement`. C2/B preserve original
-Tool-call CPU parameters. C0 is the default in both the schema and maintained
+Tool-call CPU parameters. C0 is the default in the schema and maintained
 Full1280 input. MPAM selects clawtune-predictive-v1. Its throughput benefit
 is unproven. Host SMT stays on for all four. `tool_call_cpu_include_smt` only
 changes C2/B's CPU masks. All four presets use load-aware placement.
 Changing parameters creates a custom policy. Removed variants and their
 configuration fields require the original experiment revision for reproduction.
-See the [deprecation record](../configs/experiments/llc/DEPRECATED.md).
+See the [deprecation record](../archive/experiments/llc/DEPRECATED.md).
 
 | Field | Default | Meaning |
 | --- | --- | --- |
@@ -876,7 +876,7 @@ Fields below are under baseline `execution` except the rows explicitly prefixed
 | `kb_update_threads` | 2 | Observation workers per host-live KB process, integer 0–8. Keeps unrelated pairs' predictions responsive during overlay computation and journal writes; each pair still waits for its own durable update before its next request. `0` uses the synchronous computation lane. Uses host control CPUs; requires updated host code and a new run ID, without host apply, image rebuild or retraining. |
 | `kb_http_timeout_seconds` | 30 | Positive finite seconds for prediction and the total observation delivery deadline. |
 | `kb_observation_retries` | 2 | 0–5 additional observation delivery attempts within that deadline. Commands are never retried. |
-| `kb_observation_mode` | `sync` | Host-live observation delivery: the default waits for durable commit, matching the selected collector baseline. The maintained [Full1280 baseline](../configs/experiments/full1280/kunpeng/baseline.yaml) explicitly selects `sync` and uses 16 engines. Optional `async` returns a `queued` acknowledgement after the bounded host queue owns the payload. Queued is not an applied generation or crash-durable receipt. Same-pair KB operations remain ordered; session finalization and shutdown drain updates and fail on errors. An interrupted owner is detected by uncommitted claims. Async requires a ToolBridge with `kb_async_ack: true`; rebuild older Tool templates when enabling it. Switching mode requires qualification and a new run ID, without host apply or retraining. |
+| `kb_observation_mode` | `sync` | Host-live observation delivery: the default waits for durable commit, matching the selected collector baseline. The maintained [Full1280 baseline](../configs/experiments/full1280/paper12/baseline.yaml) explicitly selects `sync` and uses 12 engines. Optional `async` returns a `queued` acknowledgement after the bounded host queue owns the payload. Queued is not an applied generation or crash-durable receipt. Same-pair KB operations remain ordered; session finalization and shutdown drain updates and fail on errors. An interrupted owner is detected by uncommitted claims. Async requires a ToolBridge with `kb_async_ack: true`; rebuild older Tool templates when enabling it. Switching mode requires qualification and a new run ID, without host apply or retraining. |
 | `clawtune_signals.endpoint` | `null` | HTTP(S) receiver URL reachable from Runtime VMs; unset disables external publication. URLs cannot contain credentials or fragments. The destination is added to Runtime outbound rules. Requires the updated Runtime plugin/sidecar. |
 | `clawtune_signals.admission_eta` | `true` | Correct host-live shell Session ETA with observed admission waiting and guest execution boundaries. Runtime polling runs only when `endpoint` is configured or `runtime_session_signals` is enabled; otherwise no consumer receives the estimate, so the Runtime uses upstream execution-only Session ETA without polling the host. Host Tool accounting and command predictions remain enabled. Requires the updated Runtime adapter and a Tool bridge supporting progress events (qualification checks support; rebuild older Tool images). Online conditional median from up to 512 recent executions, at least 3 comparable completed waits; ongoing waits are censored. Active polling runs every 1 s; evidence expires after 2 s. Cold/unsupported/stale cases return null. New run ID; this polling gate needs no host apply, image rebuild or KB retraining. `false` disables host correction even with a destination. |
 | `clawtune_signals.token_env` | `null` | Name of the worker environment variable containing the receiver bearer token. Missing configured tokens fail the run with a remedy. The frozen spec stores only the variable name. |
@@ -1051,7 +1051,7 @@ for Docker extraction (optional `--guest-collector-helper FILE`). Both write
 `--output ARCHIVE` and an adjacent `ARCHIVE.json` receipt. On the destination
 host, `--bind-archive ARCHIVE --baseline INPUT --output NEW_BASELINE` verifies
 the pair and writes the path and SHA256 to a separate YAML file.
-The default is null. The kunpeng Full1280, paper12 and LLC presets explicitly select
+The default is null. The Paper12 baseline explicitly selects
 the same archive. GPU comparison inputs inherit it unless both the path and
 digest are overridden. The generated manifest records the effective selection.
 With host-live prediction, the guest helper must return compact observations.
@@ -1181,7 +1181,7 @@ repeat it when changing the simulator listener range.
 | `forecast_interval_seconds` | 0.5 seconds | Minimum interval between same-phase response forecasts; positive and smaller than validity. Manual `serve`: `--forecast-interval-seconds`. |
 | `forecast_window_seconds` | 5.0 seconds | Positive rolling token-speed window and maximum age for reusing an engine rate in queue ETA. Manual `serve`: `--forecast-window-seconds`. |
 | `forecast_validity_seconds` | 2.0 seconds | Positive forecast lifetime; expires independently of its predicted completion deadline. Manual `serve`: `--forecast-validity-seconds`. |
-| `cluster_count` | `1` in the schema; `2` in the default Full1280 baseline | Number of independent simulator clusters. Full1280 uses `topology: 8A`, giving 16 A-role engines, with `tpot_ms: null` and `decode_time_scale: null`. Managed clusters use consecutive ports beginning at `base_url`; the entire range must fit below 65536 and be unused. Use multiple `8A` clusters to add capacity, not one enlarged topology. Changes require qualification and a new run ID; no VM image rebuild or retraining. |
+| `cluster_count` | `1` in the schema; `2` in the default Full1280 baseline | Number of independent simulator clusters. Paper12 uses `topology: 6A`, giving 12 A-role engines, with `tpot_ms: null` and `decode_time_scale: null`. Managed clusters use consecutive ports beginning at `base_url`; the entire range must fit below 65536 and be unused. Add independent clusters to scale capacity. Changes require qualification and a new run ID; no VM image rebuild or retraining. |
 | `routing` | `sticky_balanced_by_case` | The only supported pool route. Sorted cases assign each unique trace round-robin once; all sessions and Tool audits for that trace remain on the same cluster. |
 | `persistence` | `final` | `native` or `final`; current sim-release uses the same native incremental-input flushing and shutdown-only final summaries for both. ClawBox verifies successful native close. |
 | `nofile` | 65536 descriptors | Minimum process soft limit. A lower hard limit fails with a remedy; configure the host/service limit before retrying. |
@@ -1436,7 +1436,7 @@ one already in progress.
 | --- | --- | --- |
 | `initial_checkpoint_seconds` | required, positive seconds | Per-VM bootstrap checkpoint budget; not a measured value. |
 | `initial_restore_seconds` | required, positive seconds | Per-VM bootstrap restore budget; include expected readiness work until samples are available. |
-| `initial_queue_seconds` | 0 seconds | Per-VM bootstrap admission wait; nonnegative. |
+| `initial_queue_seconds` | 0 seconds in the schema, 4 in Paper12 | Estimated restore admission wait per VM until the first observation for its NUMA domain, role and size. |
 | Demand ordering under `demand_restore_headroom` | enabled with the allowance | With HARD above HIGH, the oldest runnable demand restore may pass a creation or speculative queue head up to twice per head. A demand restore blocked by the local budget can be overtaken twice by smaller demand restores within the existing wake batch. Each checks local and global memory again. Speculative work cannot use this path until promoted. In joint mode a confirmed LOCAL-only deficit wakes the controller to reclaim idle VMs before borrowing. See `restore_admission.bypassed_class` and the `demand_restore` decision context. |
 | `prewarm_forecast` | `pressure` | With ETA prewarm, select P25 under local pressure and P50 otherwise. Explicit `median` and `p25` select fixed forecasts for comparisons. Requalify with a new run ID. |
 | `runtime_respect_prewarm` | `false` | Requires `amortized` and ETA prewarm. After Tool pause, retain Runtime unless a fresh forecast exceeds Runtime checkpoint time plus the pair's restore lead (queue, restore, readiness, margin) plus minimum released seconds. Requalify and use a new run ID. No host apply, image rebuild or retraining. |
@@ -1450,7 +1450,7 @@ one already in progress.
 | `prewarm_memory_budget_mib` | required, positive MiB | Per-arm sum of configured capacities of speculatively restored VMs. Held until response demand or session cleanup, including after preparation completes. This is an additional bound, not a replacement for physical memory admission. |
 | `poll_interval_seconds` | 0.1 seconds | Recheck pending work every 0.01–5 seconds, including between fresh forecasts. |
 
-The Full1280 kunpeng, Paper12 and LLC presets all use the timed ETA defaults
+Paper12 and its optional LLC policies use the timed ETA defaults
 `pressure` and `queued`. Setting `prewarm: off` disables prediction-based
 restore and pressure tracking even when timing is present for demand headroom.
 With `idle_only`, dispatch waits for an empty queue and checks that each

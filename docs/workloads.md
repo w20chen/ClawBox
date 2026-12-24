@@ -253,8 +253,8 @@ matching revisions for a Tool-only repair.
 #### Build from the two Git checkouts
 
 Run from the ClawBox root on Linux or WSL with Python 3.12+, Git, GNU tar and
-Go 1.25+ on PATH. For the maintained presets use clean Git checkouts with the
-ClawTune revision from the [manifest](../configs/experiments/full1280/kunpeng/manifest.json).
+Go 1.25+ on PATH. For the maintained profile use clean Git checkouts with the
+ClawTune revision from the [manifest](../configs/experiments/full1280/paper12/manifest.json).
 Use a new output path. The exported Docker build context lacks Git metadata
 and cannot replace the source checkout for this command.
 
@@ -293,12 +293,11 @@ destination. Set `bundle` to the destination directory. Run from ClawBox.
 
 ```bash
 bundle="$HOME/clawbox-builds/tool-progress-v1"
-for preset in full1280/kunpeng full1280/paper12 llc/kunpeng; do
-  python3 scripts/package-tool-runtime-overlay.py \
-    --bind-archive "$bundle/overlay.tgz" \
-    --baseline "configs/experiments/$preset/baseline.yaml" \
-    --output "$bundle/$preset/baseline.yaml" || exit 1
-done
+preset=full1280/paper12
+python3 scripts/package-tool-runtime-overlay.py \
+  --bind-archive "$bundle/overlay.tgz" \
+  --baseline "configs/experiments/$preset/baseline.yaml" \
+  --output "$bundle/$preset/baseline.yaml"
 ```
 
 Binding checks size and SHA256 against the receipt, uses the destination's

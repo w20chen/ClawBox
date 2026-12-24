@@ -1,5 +1,28 @@
 kind: clawbox-baseline
-name: paper12-demand
+name: paper12-c0
+# Optional CPU policies share all other experiment settings.
+llc_presets:
+  c2:
+    name: paper12-c2
+    tool_call_cpu_include_smt: false
+  b:
+    name: paper12-b
+    tool_call_cpu_include_smt: true
+  mpam:
+    name: paper12-mpam-clawtune-predictive-v1
+    tool_call_cpu_include_smt: false
+    mpam_class_policy:
+      layout: predictive_shared
+      duration_source: lattice
+      predictive:
+        ways: 16
+        min_samples: 2
+        min_active_vms: 4
+        max_restricted_vms: 1
+        confirm_seconds: 1
+        min_overlap_seconds: 5
+        min_misses_per_cpu_second: 4000000
+        min_miss_ratio_gap: 0.1
 # Bind the two real SSD domains at compile time. No single-disk fallback.
 peer_storage:
   host_receipt: /data/clawbox-paper12-peer/receipt.json
@@ -46,11 +69,8 @@ environment:
     pool_memory_budget_mib: 983040
     cubelet_storage_root: /data/cubelet/storage
     cube_cow_headroom_per_vm_mib: 144
-    local_memory_low_watermark_mib: 917504
-    local_memory_high_watermark_mib: 983040
     shared_memory_borrow_limit_mib: 102400
     emergency_free_memory_mib: 1024
-    local_memory_capacity_mib: 1024000
     warm_memory_capacity_mib: 102400
     snapshot_compression: block-zstd
     managed_snapshot:
@@ -58,7 +78,7 @@ environment:
       tool_warm_seconds: 30.0
       tool_return_history: false
       raw_restore_io: direct
-      library: /data/clawbox-paper12-20261214-aNCf/lib-direct/libclawbox-snapshot.so
+      library: /data/clawbox-paper12-20261224-1538/direct/libclawbox-snapshot.so
       access_sample_every: 8
       access_max_windows: 4
       hot_prefetch_mib: 0
@@ -96,21 +116,17 @@ inference:
     serving_sim_launch:
       venv: /mnt/clawbox-cube/clawbox-full1280-clawtune-20261122/sim-venv-ab16142
       trace_catalog: /data/clawbox-e2e-async-20261202/gpu-bundle/catalog.json
-      cpu_affinity:
-      - 240
-      - 241
-      - 242
-      - 243
-      - 244
-      - 245
-      - 246
-      - 247
+      # One process per cluster. 240 and 241 are SMT siblings on kunpeng.
+      cpu_affinity: [240, 242, 244, 246, 248, 250, 252, 254]
       cores: 8
       topology: 6A
       scheduling_policy: thunderagent
       decode_time_scale: null
       tpot_ms: null
       cluster_count: 2
+      forecast_interval_seconds: 0.5
+      forecast_window_seconds: 5.0
+      forecast_validity_seconds: 2.0
       persistence: final
       nofile: 65536
       startup_timeout_seconds: 600.0
@@ -206,7 +222,8 @@ mechanisms:
     timing:
       initial_checkpoint_seconds: 2.0
       initial_restore_seconds: 3.0
-      initial_queue_seconds: 1.0
+      # Per-VM restore admission wait until the first matching sample.
+      initial_queue_seconds: 4.0
       admission_mode: queued
       safety_margin_seconds: 0.5
       minimum_released_seconds: 1.0

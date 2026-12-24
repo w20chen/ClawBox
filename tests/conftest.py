@@ -33,3 +33,45 @@ def clawtune_shell_parser() -> Path:
         return ensure_compatible_adapter()
     except MvdanClientError:
         raise
+
+
+@pytest.fixture
+def paper(tmp_path, monkeypatch):
+    """Two synthetic cases and matching peer evidence for offline policy tests."""
+    import hashlib
+    import json
+
+    from clawbox.experiments import snapshot_host
+    from clawbox.experiments.configuration import WorkloadConfig, read_document
+
+    root = Path(__file__).parents[1] / 'configs/experiments/full1280/paper12'
+    baseline = read_document(root / 'baseline.yaml')
+    raw = read_document(root / 'workload.yaml')
+    raw['tasks']['cases'] = [dict(case_id=x, source='swe_rebench', source_reference=x) for x in ('a', 'b')]
+    path = tmp_path / 'host.yaml'
+    snapshot_host.init(path)
+    plan = snapshot_host.load(path).model_dump()
+    plan['shared_dram']['capacity_mib'] = 102400
+    plan['receipt'] = baseline['peer_storage']['host_receipt']
+    storage = snapshot_host.storage_configuration(snapshot_host.SnapshotStorageHostSpec.model_validate(plan))
+    receipt = dict(status='applied', schema_version=2, host_configuration=plan, storage=storage)
+    data = json.dumps(receipt).encode()
+    calibration = dict(measured=True, host_receipt_sha256=hashlib.sha256(data).hexdigest(),
+                       provenance='unit-test-only', costs=dict(effective_transfer_mib_per_second=100,
+                       import_seconds=.1, native_restore_seconds=.2, resource_wait_seconds=1))
+    paths = dict(baseline['peer_storage'])
+    read_bytes, read_text = Path.read_bytes, Path.read_text
+
+    def read_receipt(file):
+        if file == Path(paths['host_receipt']):
+            return json.dumps(receipt).encode()
+        return read_bytes(file)
+
+    def read_calibration(file, *args, **kw):
+        if file == Path(paths['restore_calibration']):
+            return json.dumps(calibration)
+        return read_text(file, *args, **kw)
+
+    monkeypatch.setattr(Path, 'read_bytes', read_receipt)
+    monkeypatch.setattr(Path, 'read_text', read_calibration)
+    return baseline, WorkloadConfig.model_validate(raw), receipt, calibration

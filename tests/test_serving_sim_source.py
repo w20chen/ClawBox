@@ -17,10 +17,10 @@ def test_missing_bundled_simulator_assets_fail(tmp_path, monkeypatch):
         source.verify_simulator_source()
 
 
-def test_full1280_baseline_explicitly_selects_native_scheduler():
-    root = Path(__file__).resolve().parents[1] / 'configs/experiments/full1280/kunpeng'
+def test_full1280_baseline_explicitly_selects_thunderagent():
+    root = Path(__file__).resolve().parents[1] / 'configs/experiments/full1280/paper12'
     document = read_document(root / 'baseline.yaml')
     BaselineConfig.model_validate(document)
     launch = document['inference']['configuration']['serving_sim_launch']
-    assert launch['scheduling_policy'] == 'native'
+    assert launch['scheduling_policy'] == 'thunderagent'
     assert 'sim_root' not in launch

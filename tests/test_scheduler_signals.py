@@ -250,7 +250,7 @@ def test_late_ssh_completion_after_terminal_stays_local(cancelled):
         'tool.finished', 'runtime.ready']
 
 
-def test_tool_runtime_overlay_is_authenticated_installed_and_timed(tmp_path):
+def test_tool_runtime_overlay_is_authenticated_installed_and_timed(tmp_path, monkeypatch):
     from clawbox.experiments.spec import ToolRuntimeOverlaySpec
     from clawbox.experiments.worker import (
         _install_tool_runtime_overlay, _tool_runtime_overlay_bytes,
@@ -258,7 +258,11 @@ def test_tool_runtime_overlay_is_authenticated_installed_and_timed(tmp_path):
     archive = tmp_path / "overlay.tar.gz"
     archive.write_bytes(b"small authenticated overlay")
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    overlay = ToolRuntimeOverlaySpec(path=archive.as_posix(), sha256=digest)
+    # The guest contract uses a slash-rooted host path. On Windows resolve
+    # the same temporary file on its own drive without passing a drive prefix.
+    if archive.drive:
+        monkeypatch.chdir(tmp_path)
+    overlay = ToolRuntimeOverlaySpec(path=archive.as_posix()[len(archive.drive):], sha256=digest)
     writes, commands, events = [], [], []
 
     class Client:
