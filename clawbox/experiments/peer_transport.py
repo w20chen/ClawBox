@@ -115,6 +115,17 @@ def sparse_metadata(path: Path | str) -> dict[str, Any]:
 
 
 def _validate_object(obj: dict[str, Any]) -> None:
+    registration = obj.get('source_registration')
+    if 'source_registration' in obj and (not isinstance(registration, str)
+            or len(registration) != 64 or any(c not in '0123456789abcdef' for c in registration)):
+        raise ValueError('invalid source registration')
+    if 'managed_key' in obj:
+        key = obj['managed_key']
+        if (not isinstance(key, str) or len(key) != 32 or any(c not in '0123456789abcdef' for c in key)
+                or not obj.get('private_ram') or obj.get('extents')
+                or obj.get('storage_domain') == 'shared_dram'
+                or not obj['relative_path'].startswith('ram/')):
+            raise ValueError('invalid managed RAM marker')
     if not isinstance(obj.get("object_id"), str) or len(obj["object_id"]) != 64:
         raise ValueError("object_id must be a SHA256 hex digest")
     int(obj["object_id"], 16)
@@ -133,6 +144,12 @@ def _validate_object(obj: dict[str, Any]) -> None:
         previous = offset + length
 
 
+def _registry_id(obj):
+    # Separate short-lived source registrations even when two VMs have
+    # identical punched files or packs. The receiver still deduplicates by SHA.
+    return obj.get('source_registration', obj['object_id'])
+
+
 def register_manifest(domain_root: Path, manifest: dict[str, Any]) -> None:
     """Register native-exported immutable paths, verifying once at publication."""
     domain_root = domain_root.resolve()
@@ -140,7 +157,7 @@ def register_manifest(domain_root: Path, manifest: dict[str, Any]) -> None:
     for obj in manifest["objects"]:
         _validate_object(obj)
         path = _inside(domain_root, Path(obj.get("source_path") or source_root / _relative(obj["relative_path"])))
-        registry = domain_root / ".clawbox-peer" / "registry" / (obj["object_id"] + ".json")
+        registry = domain_root / ".clawbox-peer" / "registry" / (_registry_id(obj) + ".json")
         identity = _identity(path)
         if registry.exists():
             saved = json.loads(registry.read_text())
@@ -296,7 +313,8 @@ def fetch_object(root: Path, obj: dict[str, Any], address: str, port: int, timeo
         try:
             with socket.create_connection((address, port), timeout=timeout) as connection:
                 connection.settimeout(timeout)
-                protocol += _send_header(connection, {"op": "get", "object_id": oid})
+                registration = _registry_id(obj)
+                protocol += _send_header(connection, {"op": "get", "object_id": registration})
                 reply, count = _recv_header(connection)
                 protocol += count
                 if not reply.get("ok"):
@@ -323,7 +341,7 @@ def fetch_object(root: Path, obj: dict[str, Any], address: str, port: int, timeo
                     os.fsync(stream.fileno())
                 footer, count = _recv_header(connection)
                 protocol += count
-                if footer != {"complete": True, "object_id": oid} or digest.hexdigest() != obj["sha256"]:
+                if footer != {"complete": True, "object_id": registration} or digest.hexdigest() != obj["sha256"]:
                     raise RuntimeError("incomplete or corrupt peer object")
             os.chmod(temporary, obj["mode"])
             target = cache / oid
@@ -478,6 +496,7 @@ class PeerReplicaStore:
             staging.mkdir(parents=True)
             try:
                 object_paths = {}
+                ram_aliases = {}
                 for obj in manifest["objects"]:
                     relative = _relative(obj["relative_path"])
                     shared = self._shared_object(obj)
@@ -491,7 +510,26 @@ class PeerReplicaStore:
                     if cached is None:
                         raise RuntimeError("target immutable object vanished before publish")
                     # Relocatable JSON belongs to this package; its rewrite must not mutate CAS.
-                    if target.suffix == ".json":
+                    if obj.get("private_ram"):
+                        # Punched markers have identical sparse content across VMs.
+                        # Preserve only original inode aliases, never tag the CAS.
+                        identity = tuple(obj["file_identity"][:2])
+                        if identity in ram_aliases:
+                            previous, key = ram_aliases[identity]
+                            if key != obj.get('managed_key'):
+                                raise RuntimeError("inconsistent RAM alias identity")
+                            os.link(previous, target)
+                        else:
+                            if obj["extents"]:
+                                _reflink_local(cached, target, obj["mode"])
+                            else:
+                                with target.open('xb') as marker:
+                                    marker.truncate(obj['logical_bytes'])
+                                os.chmod(target, obj['mode'])
+                            if 'managed_key' in obj:
+                                os.setxattr(target, 'user.clawbox.object', obj['managed_key'].encode())
+                            ram_aliases[identity] = target, obj.get('managed_key')
+                    elif target.suffix == ".json":
                         shutil.copyfile(cached, target)
                         os.chmod(target, obj["mode"])
                     elif stat.S_IMODE(cached.stat().st_mode) != obj["mode"]:

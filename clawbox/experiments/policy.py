@@ -71,6 +71,7 @@ class SessionState:
     completed_model_waits: set[str] = field(default_factory=set)
     response_ready: bool = False
     migration_in_progress: bool = False
+    peer_restore_waiter: Event | None = None
     shared_runtime: bool = False
     snapshot_next_use_revision: int = 0
     runtime_checkpoint_decision: dict | None = None
@@ -861,6 +862,10 @@ class PolicyCoordinator:
             state.model_waits.pop(wait_id)
             state.completed_model_waits.add(wait_id)
             state.response_ready = True
+            # Authority stays here until the destination's native restore
+            # finishes. Its speculative admission may already be queued.
+            if state.peer_restore_waiter is not None:
+                state.peer_restore_waiter.set()
             # An ETA restore can already own the lifecycle lock. Wake its
             # admission ticket before waiting for that same restore to finish.
             if self.restore_headroom('restore', False):
@@ -1800,6 +1805,7 @@ class PolicyCoordinator:
                 blocked_head_timeout_s: float | None = None,
                 progress_entrance: bool = False,
                 speculative: bool = False, admission_info: dict | None = None,
+                migration_source: PolicyCoordinator | None = None,
                 _observations: tuple[
                     tuple[int, int] | None, tuple[int, int] | None, dict | None,
                 ] | None = None) -> float:
@@ -1846,6 +1852,13 @@ class PolicyCoordinator:
             timing.update(started_monotonic_s=started, sample_s=sampled-started,
                           pressure_relief_s=0., pressure_attempts=0)
         with timed_lock(entrance, 'admission.reservation_condition'):
+            incoming = None
+            if speculative and migration_source is not None:
+                if self.demand is not migration_source.demand or wait_class != 'restore':
+                    raise ValueError('peer admission requires a shared restore ledger')
+                incoming = migration_source._sessions[session_id]
+                if not incoming.migration_in_progress or incoming.peer_restore_waiter is not None:
+                    raise RuntimeError('peer admission requires exclusive migration ownership')
             if timing is not None:
                 timing['queued_monotonic_s'] = time.monotonic()
                 timing['lock_s'] = timing['queued_monotonic_s'] - sampled
@@ -1861,6 +1874,8 @@ class PolicyCoordinator:
                 total_bytes=total, speculative=speculative,
             )
             self._waiter_events[ticket] = Event()
+            if incoming is not None:
+                incoming.peer_restore_waiter = self._waiter_events[ticket]
             if track_pressure and wait_class == 'restore':
                 self._prewarm_pressure_tickets.add(ticket)
             if wait_class != "create" and not capacity_claim:
@@ -1881,7 +1896,7 @@ class PolicyCoordinator:
                     # Once the response is waiting for this pair, reuse the
                     # same ticket as demand. Recheck all limits before commit.
                     if speculative and self.restore_headroom(wait_class, False):
-                        state = self._sessions.get(session_id)
+                        state = incoming if incoming is not None else self._sessions.get(session_id)
                         if state is not None and state.response_ready:
                             speculative = False
                             restore_headroom = True
@@ -2158,6 +2173,9 @@ class PolicyCoordinator:
                 waited = time.monotonic() - started
                 self._record_wait_locked(wait_class, waited)
                 raise
+            finally:
+                if incoming is not None:
+                    incoming.peer_restore_waiter = None
             # Still holding the commit lock. Do not queue again just to record
             # the wait while an admitted VM is holding an unused reservation.
             waited = time.monotonic() - started
@@ -2726,12 +2744,14 @@ class PolicyCoordinator:
 
     def restore(self, session_id: str, amount_mib: int,
                 operation: Callable[[], float], timeout_s: float, *,
-                speculative: bool = False, admission_info: dict | None = None) -> tuple[float, float]:
+                speculative: bool = False, admission_info: dict | None = None,
+                migration_source: PolicyCoordinator | None = None) -> tuple[float, float]:
         """Reserve a VM footprint, restore, and try one capacity recovery."""
         with span('restore.reservation'):
             waited = self.acquire(
                 session_id, amount_mib, timeout_s, wait_class="restore",
                 speculative=speculative, admission_info=admission_info,
+                migration_source=migration_source,
             )
         try:
             try:

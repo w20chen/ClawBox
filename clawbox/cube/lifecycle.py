@@ -654,6 +654,8 @@ class CubeSandboxLifecycle:
                         and self.snapshot_reservation_bytes > self.snapshot_pool.capacity_bytes):
                     if self.snapshot_storage == "warm-only":
                         raise WarmCapacityError("WARM pool is too small; disk fallback is disabled")
+                    if self.uses_tool_warm:
+                        self._placement_basis = 'capacity'
                     tier = SnapshotTier.COLD
                 if tier is SnapshotTier.LOCAL:
                     raise ValueError("cannot checkpoint a sandbox to LOCAL")
@@ -1149,7 +1151,10 @@ class CubeSandboxLifecycle:
                 raise LifecycleError("peer storage domain/control socket is not configured")
             root = self.warm_snapshot_root if self._snapshot_tier is SnapshotTier.WARM else self.cold_snapshot_root
             path = self._replica_memory_path or f"{root.rstrip('/')}/{self.sandbox_id}/{self.role}-g{self._generation}.mem"
+            if getattr(self.managed_snapshot_store, 'private_storage', None) == 'predictive' and not hasattr(self, '_peer_packs'):
+                raise LifecycleError('predictive export requires pinned peer packs')
             return export_snapshot(self.peer_control_socket, storage_domain=self.storage_domain,
+                                   **({'peer_packs': self._peer_packs} if hasattr(self, '_peer_packs') else {}),
                                    domain_root=self.storage_domain_root, memory_path=path,
                                    shared_dram_root=self.warm_snapshot_root)
 
@@ -1164,9 +1169,18 @@ class CubeSandboxLifecycle:
             # The package lives below <domain>/.clawbox-peer/replicas/<id>.
             package = Path(ready["target_root"])
             domain_root = package.parents[2]
+            if ('managed_packs' in ready.get('manifest', {})) != hasattr(self, '_peer_packs'):
+                raise LifecycleError('peer binding requires matching pinned packs')
             result = import_replica(self.peer_control_socket, ready, str(domain_root))
+            if hasattr(self, '_peer_packs'):
+                self._peer_packs.bind(ready, result['memory_path'])
             if self._snapshot_tier is SnapshotTier.WARM and self._snapshot_key is not None and self.snapshot_pool:
                 old_path = self.snapshot_pool.manifest(self._snapshot_key).path
+                alias = Path(result["memory_path"])
+                if (not self.warm_snapshot_root or alias.is_symlink()
+                        or not alias.resolve().is_relative_to(Path(self.warm_snapshot_root).resolve())
+                        or not alias.samefile(old_path)):
+                    raise LifecycleError("peer import did not preserve the WARM snapshot inode")
                 if old_path != result["memory_path"]:
                     self.snapshot_pool.rebind_path(self._snapshot_key, expected_path=old_path,
                                                    path=result["memory_path"])
@@ -1524,7 +1538,14 @@ class CubeSandboxLifecycle:
             host_memory_before = self._observe_physical()
             try:
                 if self.sandbox_id is not None:
-                    self.client.kill_sandbox(self.sandbox_id)
+                    try:
+                        # Native destroy may remove the encoder's input.
+                        if hasattr(self.managed_snapshot_store, 'wait_lineage'):
+                            self.managed_snapshot_store.wait_lineage(
+                                (self.ownership.session_id, self.role), cancel_if_queued=True,
+                                reason='release')
+                    finally:
+                        self.client.kill_sandbox(self.sandbox_id)
                     if self.numa_borrower is not None:
                         self.numa_borrower.release_destroyed(self.sandbox_id)
                 if (self.managed_snapshot_store is not None

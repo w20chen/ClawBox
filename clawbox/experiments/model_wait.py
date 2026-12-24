@@ -1,7 +1,7 @@
 """Runtime recovery, GPU-triggered pair prewarm and model response delivery."""
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
 from threading import Event, Lock
 import time
@@ -316,8 +316,13 @@ class ModelWait:
         request_id = str(event.get("request_id"))
         self.progress_event('model_end', request_id)
         response_ready_monotonic = time.monotonic()
-        snapshot_outcome = (self.session.coordinator.snapshot_wait_outcome(self.session_id, request_id)
-                            if self.session.arm.policy.snapshot_timing is not None else {})
+        binding = self.session_binding
+        # Binding.commit can move the wait before activate_destination
+        # refreshes SessionResources. Snapshot and publish against its owner.
+        with binding.lock if binding else nullcontext():
+            owner = binding.domain.coordinator if binding else self.session.coordinator
+            snapshot_outcome = (owner.snapshot_wait_outcome(self.session_id, request_id)
+                                if self.session.arm.policy.snapshot_timing is not None else {})
         if self.policy_events.preparation is not None:
             self.policy_events.preparation.cancel((self.session_id, request_id))
         # Publish generation before waiting for the lifecycle lock.
@@ -326,7 +331,9 @@ class ModelWait:
         with self.generated_model_requests_lock:
             self.generated_model_requests.add(request_id)
         publish_started = time.monotonic()
-        self.session.coordinator.complete_model_wait(self.session_id, request_id)
+        with binding.lock if binding else nullcontext():
+            owner = binding.domain.coordinator if binding else self.session.coordinator
+            owner.complete_model_wait(self.session_id, request_id)
         published = time.monotonic()
         self.events.write({
             "event": "model_response_ready",

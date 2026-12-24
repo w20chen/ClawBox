@@ -31,8 +31,15 @@ def method_baseline(source: dict[str, Any], method: str, *,
     scheduling, collaboration, enhanced = METHODS[method]
     result = copy.deepcopy(source)
     result['name'] = f"{source['name']}-{method}"
+    # Reactive controls have no forecast. Use the same raw storage for all
+    # five arms so that enabling GPU feedback does not also switch tiers.
+    storage = result.get('environment', {}).get('resources', {}).get('managed_snapshot', {})
+    if storage.get('private_storage') == 'tool_warm':
+        storage.update(private_storage='raw', tool_return_history=False)
     launch = result['inference']['configuration']['serving_sim_launch']
     launch.update(scheduling_policy=scheduling, collaboration_policy=collaboration)
+    if collaboration != 'cpu-kv':
+        launch.pop('cpu_kv', None)
     if enhanced:
         launch['return_cache'] = launch.get('return_cache') or dict(trigger='tool-finished', budget_mib=4096)
     else:
@@ -130,6 +137,8 @@ def main() -> int:
             tool_runtime_overlay_sha256=args.tool_runtime_overlay_sha256)
         launch = row['inference']['configuration']['serving_sim_launch']
         receipts[method] = dict(scheduling_policy=launch['scheduling_policy'],
+                                private_storage=row.get('environment', {}).get('resources', {}).get(
+                                    'managed_snapshot', {}).get('private_storage', 'predictive'),
                                 collaboration_policy=launch['collaboration_policy'],
                                 return_cache=launch.get('return_cache'),
                                 bidirectional_coordination=METHODS[method][2])

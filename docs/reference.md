@@ -183,20 +183,23 @@ Linux logical CPU IDs; vCPU counts do not reserve physical cores.
 
 The default uses one managed block store and resumes on the current node.
 The [cross-node study](guide.md#cross-node-resume-study) retains the same
-worker and native incremental restore. It transfers raw private layers only.
+worker and native incremental restore. Raw layers and managed packs can coexist in one lineage.
 
 | Field | Default and requirements |
 | --- | --- |
-| `environment.resources.snapshot_scheduling_storage` | Null by default. The only supported topology is `peer-local-ssd` with transport `peer-network`. Copy the applied receipt's `storage` with matching node IDs, distinct roots, `local_capacity_mib_by_node` (at least 512 MiB each) and `transfer_endpoints` for both nodes. Add absolute `host_receipt` and `native_control_socket` paths. `transfer_timeout_seconds` defaults to 300. |
-| `environment.resources` | Match `warm_snapshot_root` and `warm_memory_capacity_mib` to the peer WARM root and budget. Set `cold_snapshot_root: null` and `managed_snapshot.private_storage: raw`. Each VM writes under its current node's local `cold/` directory. Encoded packs and Tool WARM placement cannot migrate. |
+| `peer_storage` | Paper12 uses this baseline field. Supply absolute `host_receipt`, `native_control_socket` and (for cost-aware placement) `restore_calibration` paths. Compilation resolves the storage and costs into the frozen experiment. Omit inline storage and set `cold_snapshot_root: null`. The receipt must be applied, match both NUMA nodes and cover the WARM budget. |
+| `peer_storage.restore_calibration` | JSON or YAML containing `measured: true`, `host_receipt_sha256` (SHA-256 of the exact applied receipt bytes), a nonempty `provenance` identifying the measurement runs, and `costs` with the four numeric fields listed below. A new receipt requires matching calibration evidence. |
+| `environment.resources.snapshot_scheduling_storage` | Inline alternative. The only supported topology is `peer-local-ssd` with transport `peer-network`. Copy the applied receipt's `storage` with matching node IDs, distinct roots, `local_capacity_mib_by_node` (at least 512 MiB each) and `transfer_endpoints` for both nodes. Add absolute `host_receipt` and `native_control_socket` paths. `transfer_timeout_seconds` defaults to 300. |
+| `environment.resources` | Match `warm_snapshot_root` and `warm_memory_capacity_mib` to the peer WARM root and budget. Set `cold_snapshot_root: null`. Use `raw` for SSD-only increments, `tool_warm` for timed Tool placement or `predictive` for forecast-gated background packing. Each VM writes COLD increments under the current node's `cold/` directory. Shared payloads stay in tmpfs through migration. |
 | `mechanisms.placement.resume_policy` | `home` keeps the current node. `load-aware` ranks feasible nodes by resource wait. `cost-aware` also counts missing data transfer, import and native restore. A move requires both VMs paused and a Runtime resume. Tool follows the committed destination. |
 | `mechanisms.placement.migration_threshold_seconds` | 0.25 seconds. Cost-aware moves only when the predicted saving strictly exceeds this value. Missing home cost keeps the current node. |
-| `snapshot_scheduling_storage.restore_costs` | Required for cost-aware. Record measured `effective_transfer_mib_per_second`, `import_seconds`, `native_restore_seconds`, `resource_wait_seconds` and their `provenance`. Network shaping limits alone do not measure effective throughput. |
+| `snapshot_scheduling_storage.restore_costs` | Required for cost-aware. Record measured `effective_transfer_mib_per_second`, `import_seconds`, `native_restore_seconds`, `resource_wait_seconds` and their `provenance`. Inline costs also require `measured: true` and `host_receipt_sha256` inside `restore_costs`. Frozen inputs are checked against the applied receipt again on the host. |
+| `costs.transfer_mib_per_second_by_direction` | Optional measured rates in MiB/s. Supply both `node0->node1` and `node1->node0` with positive values. When omitted, both directions use `effective_transfer_mib_per_second`. The network shaping limit alone does not establish throughput. |
 
 For non-home resume use managed placement without fixed session CPU slots,
 `idle_reclaim.policy: wait` or `gpu`, `scope: agent_and_tool` and
-`runtime_checkpoint: always`. Leave `restore.timing.runtime_respect_prewarm`
-false. Hold these settings constant in the home control. Policy changes need
+a supported Runtime checkpoint policy. Paper12 uses `amortized`. A Tool with
+a resident Runtime resumes locally. Hold these settings constant in the home control. Policy changes need
 a fresh qualification and run ID. They require no image rebuild or retraining.
 Storage layout or link changes require checking and applying the host plan.
 
@@ -1316,7 +1319,8 @@ changes do not require host apply, image rebuilding, or retraining by themselves
 | `--cores` | 4 real logical CPUs selected from allowed affinity; prefix with `taskset -c CPU_LIST` on a shared host |
 | `--topology` | `8A`; simulated GPU topology, independent of real CPU count |
 | `--scheduling-policy` | `native`; choose `native`, `continuum`, or `thunderagent`. Continuum profile and ThunderAgent YAML are bundled. |
-| `--collaboration-policy` | `"off"` by default. For `serve`, `retention-only` requires ThunderAgent. `joint-kv` requires `--scheduling-policy thunderagent` or `continuum`. The matching horizon/event/late-grace options are positive seconds and default to 120/5/2. |
+| `--collaboration-policy` | `"off"` by default. For `serve`, `retention-only` and `cpu-kv` require ThunderAgent. `joint-kv` requires `--scheduling-policy thunderagent` or `continuum`. The matching horizon/event/late-grace options are positive seconds and default to 120/5/2. |
+| `--cpu-kv` | Optional JSON object with the CPU-informed pause and KV replacement settings. Requires `serve` with `cpu-kv`. |
 | `--return-cache` | Optional JSON object with the `return_cache` settings above, e.g. `'{"trigger":"tool-finished","budget_mib":4096}'`. Requires `serve` with `joint-kv`. |
 | `--trace-catalog` | Required by serve; use the prepared bundle's catalog |
 | `--out` | Required new directory for serve/smoke; preserve completed outputs |
@@ -1417,7 +1421,9 @@ response is already ready. With `amortized`, also retain Runtime when a fresh
 remaining-time forecast is no greater than its measured checkpoint + restore/readiness
 + safety margin + minimum released seconds. Unknown or expired forecasts allow
 ordinary reclamation. The latter mode requires `restore.timing` and GPU forecasts;
-both modes require `scope: agent_and_tool` and `placement.resume_policy: home`.
+both modes require `scope: agent_and_tool`. With peer storage, retaining
+Runtime also retains the pair's CPU lease and placement. A later Runtime
+resume can choose a new destination only when both roles are paused.
 Tool reclamation and all memory admission limits remain in force. Response delivery
 waits for the existing checkpoint fence, including when Runtime is retained.
 Explicit qualification/page-profile checkpoints retain their prescribed pair scope.
@@ -1728,8 +1734,10 @@ setting and record it with a new run ID.
 The live bridge anchors initial duration at actual Tool start and forwards
 available execution-progress updates. `runtime_session_signals` independently
 controls aggregate Runtime forecasts; it need not be enabled for Tool progress.
-It changes native evictable KV replacement order without adding reference-count
-reservations, Continuum retention, or an extra DRAM partition. Optional `cpu_kv`:
+The generic defaults enable soft KV replacement. Paper12 explicitly disables
+`reorder_kv` and enables `rank_native_pauses` and `lend_native_reservations`
+with a 5-second pause horizon. This preserves native block allocation and uses
+no Continuum retention or extra DRAM partition. The table lists generic defaults.
 
 | Field | Default | Meaning |
 |---|---:|---|

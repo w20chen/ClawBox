@@ -25,7 +25,8 @@ def test_peer_resume_policies_roundtrip_without_branching_or_global_cold_root():
         warm_capacity_mib=resources['warm_memory_capacity_mib'],
         host_receipt='/peer/receipt.json',
         native_control_socket='/peer/native.sock',
-        restore_costs=dict(provenance='unit-test-only', effective_transfer_mib_per_second=100,
+        restore_costs=dict(provenance='unit-test-only', measured=True, host_receipt_sha256='a'*64,
+                           effective_transfer_mib_per_second=100,
                            import_seconds=.1, native_restore_seconds=.2, resource_wait_seconds=1),
     )
     raw['mechanisms']['idle_reclaim'].update(policy='wait', scope='agent_and_tool')
@@ -43,7 +44,6 @@ def test_peer_resume_policies_roundtrip_without_branching_or_global_cold_root():
     for key, value, error in (
         ('snapshot_scheduling_storage', dict(resources['snapshot_scheduling_storage'],
                                              host_receipt='relative.json'), 'host_receipt'),
-        ('managed_snapshot', dict(private_storage='predictive'), 'private_storage=raw'),
         ('cold_snapshot_root', '/global', 'cold_snapshot_root'),
         ('warm_snapshot_root', '/different', 'warm_root'),
         ('snapshot_scheduling_storage', dict(resources['snapshot_scheduling_storage'],

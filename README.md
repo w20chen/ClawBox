@@ -41,7 +41,9 @@ They still validate [physical template sharing](docs/workloads.md#prove-template
 The paths refer to assets on kunpeng. Use the generic examples above for a new host.
 
 The [paper12 comparison](docs/guide.md#full1280-paper-comparison-on-kunpeng)
-uses 12 engines, ThunderAgent, C2 and raw SSD increments. Compare variants
+uses 12 engines, ThunderAgent with `cpu-kv`, C0 and two node-local SSDs.
+CPU forecasts guide pause ranking and reservation lending. KV block order stays native.
+Cost-aware resume requires an applied peer receipt and measured calibration. Compare variants
 within that profile to isolate a single mechanism.
 
 For CPU/LLC comparisons, use one [shared baseline for C0, C2, B and MPAM](configs/experiments/llc/kunpeng/README.md).

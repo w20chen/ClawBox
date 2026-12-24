@@ -699,6 +699,66 @@ def test_peer_raw_store_needs_no_global_disk(monkeypatch, enabled, budget, expec
             service.close()
         assert all((root/'cold').is_dir() for root in roots.values())
 
+def test_peer_export_fences_active_encoder_and_pins_each_node(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from clawbox.cube.managed_snapshot import SnapshotStore
+    from clawbox.cube.peer_packs import pin_peer_packs
+    from clawbox.experiments.spec import ManagedSnapshotSpec
+    with tempfile.TemporaryDirectory(dir=os.environ['CLAWBOX_STORE_TEST_SSD']) as disk, \
+            tempfile.TemporaryDirectory(dir='/dev/shm') as ram:
+        roots = {str(i): Path(disk)/str(i) for i in range(2)}
+        for path in roots.values():
+            path.mkdir()
+        nodes = [SimpleNamespace(node_id=str(i), numa_node=i) for i in range(2)]
+        resources = SimpleNamespace(
+            snapshot_scheduling_storage=SimpleNamespace(topology='peer-local-ssd', local_roots=roots),
+            managed_snapshot=ManagedSnapshotSpec(library=os.environ['CLAWBOX_STORE_LIB'],
+                private_storage='predictive', hot_prefetch_mib=0, local_compressed_mib=0),
+            compute_nodes=(), warm_snapshot_root=ram, cold_snapshot_root=None,
+            warm_numa_node=2, warm_memory_capacity_mib=8)
+        store = SnapshotStore.for_experiment(resources, disk, 'peer', pool=None, emit=lambda _: None,
+                                             peer_nodes=nodes)
+        owner = ('test', 'tool')
+        vm = SimpleNamespace(_lock=threading.RLock(), managed_snapshot_store=store,
+            ownership=SimpleNamespace(session_id='test'), role='tool')
+        started, proceed, waiting = threading.Event(), threading.Event(), threading.Event()
+        pack, wait = store.native.pack, store.wait_lineage
+        def block(*args, **kwargs):
+            started.set()
+            assert proceed.wait(10)
+            return pack(*args, **kwargs)
+        def observe(*args, **kwargs):
+            waiting.set()
+            return wait(*args, **kwargs)
+        def export():
+            with pin_peer_packs(vm) as pinned:
+                record, = pinned.records.values()
+                assert not store.transition(record, 'shared_compressed')
+                return record
+        monkeypatch.setattr(store.native, 'pack', block)
+        monkeypatch.setattr(store, 'wait_lineage', observe)
+        try:
+            snap = roots['1']/'cold'/'vm'
+            layers = Path(str(snap)+'.layers')
+            layers.mkdir()
+            (layers/'delta').write_bytes(b'Z'*65536)
+            Path(str(snap)+'.lineage.json').write_text(json.dumps(dict(layers=[dict(name='delta')])))
+            assert store.register_lineage_async(snap, owner=owner, home_node=1, next_use=time.monotonic()+800)
+            assert started.wait(5)
+            with ThreadPoolExecutor(1) as pool:
+                job = pool.submit(export)
+                assert waiting.wait(5) and not job.done()
+                proceed.set()
+                record = job.result(timeout=5)
+            assert Path(record.container).is_relative_to(roots['1'])
+            assert not list(store.peer_cold_roots[0].iterdir())
+            assert not hasattr(vm, '_peer_packs')
+            assert store.transition(record, 'shared_compressed')
+        finally:
+            proceed.set()
+            store.close()
+
+
 @pytest.mark.parametrize("record_faults", [False, True])
 def test_demand_only_clears_stale_hints_without_tool_tracker(store, record_faults, monkeypatch):
     from types import SimpleNamespace

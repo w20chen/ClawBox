@@ -520,9 +520,13 @@ def validate_peer_storage(storage) -> dict[str, Any]:
     """Bind experiment qualification to live owned pools, helpers and shaping."""
     receipt_path = Path(storage.host_receipt)
     try:
-        receipt = json.loads(receipt_path.read_text())
+        receipt_data = receipt_path.read_bytes()
+        receipt = json.loads(receipt_data)
     except (OSError, ValueError) as exc:
         raise RuntimeError("peer storage receipt missing; run snapshot-storage check/apply") from exc
+    costs = getattr(storage, 'restore_costs', None)
+    if costs is not None and costs.host_receipt_sha256 != hashlib.sha256(receipt_data).hexdigest():
+        raise RuntimeError("restore calibration is stale for this applied peer storage receipt")
     if receipt.get("status") != "applied" or receipt.get("schema_version") != 2:
         raise RuntimeError("peer storage receipt is not an applied schema-2 plan")
     spec = SnapshotStorageHostSpec.model_validate(receipt["host_configuration"])

@@ -1,8 +1,10 @@
 """One explicit baseline and one workload, compiled into the existing worker."""
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal
+import hashlib
+import json
 import os
 
 import yaml
@@ -14,7 +16,7 @@ from .design import (
 )
 from .spec import (
     AgentSpec, ExperimentSpec, InferenceSpec, MpamClassPolicy, StrictFrozenModel, ValidationSpec,
-    WorkloadSpec,
+    SnapshotSchedulingStorageSpec, WorkloadSpec,
 )
 
 
@@ -39,10 +41,61 @@ class LLCPreset(StrictFrozenModel):
     mpam_class_policy: MpamClassPolicy | None = None
 
 
+class PeerStorageInput(StrictFrozenModel):
+    """Host evidence resolved once into the normal frozen storage settings."""
+    host_receipt: str
+    native_control_socket: str
+    restore_calibration: str | None = None
+
+    @model_validator(mode='after')
+    def absolute_paths(self):
+        for name, value in self.model_dump().items():
+            if value is not None and (not PurePosixPath(value).is_absolute()
+                                      or '..' in PurePosixPath(value).parts):
+                raise ValueError(f'peer_storage.{name} must be an absolute host path')
+        return self
+
+    def resolve(self, resources) -> dict:
+        from .snapshot_host import SnapshotStorageHostSpec, storage_configuration
+        try:
+            data = Path(self.host_receipt).read_bytes()
+            receipt = json.loads(data)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f'cannot read peer storage receipt {self.host_receipt}: {exc}') from exc
+        if (not isinstance(receipt, dict) or receipt.get('schema_version') != 2
+                or receipt.get('status') != 'applied'):
+            raise ValueError('peer_storage requires an applied schema-2 host receipt')
+        plan = SnapshotStorageHostSpec.model_validate(receipt.get('host_configuration'))
+        storage = storage_configuration(plan)
+        if receipt.get('storage') != storage:
+            raise ValueError('peer storage receipt differs from its host configuration')
+        if {n.node_id: n.numa_node for n in resources.compute_nodes} != {
+                key: n.numa_node for key, n in plan.nodes.items()}:
+            raise ValueError('peer storage NUMA nodes must match compute nodes')
+        if (plan.shared_dram.numa_node != resources.warm_numa_node
+                or plan.shared_dram.root != resources.warm_snapshot_root
+                or resources.warm_memory_capacity_mib > plan.shared_dram.capacity_mib):
+            raise ValueError('peer storage WARM pool does not match the experiment')
+        storage.update(host_receipt=self.host_receipt, native_control_socket=self.native_control_socket,
+                       warm_capacity_mib=resources.warm_memory_capacity_mib)
+        if self.restore_calibration:
+            calibration = read_document(Path(self.restore_calibration))
+            if (calibration.get('measured') is not True
+                    or calibration.get('host_receipt_sha256') != hashlib.sha256(data).hexdigest()):
+                raise ValueError('restore calibration must be measured against this peer storage receipt')
+            costs = calibration.get('costs')
+            if not isinstance(costs, dict):
+                raise ValueError('restore calibration requires a costs mapping')
+            storage['restore_costs'] = {**costs, 'provenance': calibration.get('provenance'),
+                                        'measured': True, 'host_receipt_sha256': calibration['host_receipt_sha256']}
+        return SnapshotSchedulingStorageSpec.model_validate(storage).model_dump(mode='json')
+
+
 class BaselineConfig(StrictFrozenModel):
     kind: Literal['clawbox-baseline'] = 'clawbox-baseline'
     name: str = Field(pattern=r'^[a-z0-9][a-z0-9_-]{0,63}$')
     environment: Environment
+    peer_storage: PeerStorageInput | None = None
     llc_presets: dict[Literal['c2', 'b', 'mpam'], LLCPreset] = Field(default_factory=dict)
     agent: AgentSpec = Field(default_factory=AgentSpec)
     inference: InferenceSpec
@@ -51,6 +104,17 @@ class BaselineConfig(StrictFrozenModel):
     mechanisms: Mechanisms = Field(default_factory=Mechanisms)
     conditions: Conditions = Field(default_factory=Conditions)
     execution: BaselineExecution = Field(default_factory=BaselineExecution)
+
+    @model_validator(mode='after')
+    def one_storage_source(self):
+        if self.peer_storage is not None:
+            r = self.environment.resources
+            if r.snapshot_scheduling_storage is not None or r.cold_snapshot_root:
+                raise ValueError('peer_storage conflicts with inline storage or cold_snapshot_root')
+            if (self.mechanisms.placement.resume_policy == 'cost-aware'
+                    and not self.peer_storage.restore_calibration):
+                raise ValueError('cost-aware peer_storage requires restore_calibration')
+        return self
 
     @model_validator(mode='after')
     def validate_llc_presets(self):
@@ -161,7 +225,23 @@ def load_configuration(baseline_path: Path, workload_path: Path, *,
 
 
 def compile_configuration(baseline: BaselineConfig, workload: WorkloadConfig) -> ExperimentSpec:
-    raw = baseline.model_dump(mode='json', exclude={'llc_presets'})
+    raw = baseline.model_dump(mode='json', exclude={'llc_presets', 'peer_storage'})
+    if baseline.peer_storage is not None:
+        raw['environment']['resources']['snapshot_scheduling_storage'] = (
+            baseline.peer_storage.resolve(baseline.environment.resources))
+    elif (storage := baseline.environment.resources.snapshot_scheduling_storage) is not None:
+        # Validate editable inline inputs against the same live plan as peer_storage.
+        # A frozen experiment remains self-contained until host preflight.
+        plan = PeerStorageInput(host_receipt=storage.host_receipt,
+                                native_control_socket=storage.native_control_socket)
+        expected = plan.resolve(baseline.environment.resources)
+        actual = storage.model_dump(mode='json')
+        if any(actual[k] != v for k, v in expected.items()
+               if k not in {'restore_costs', 'transfer_timeout_seconds'}):
+            raise ValueError('inline peer storage differs from its applied receipt')
+        if storage.restore_costs and storage.restore_costs.host_receipt_sha256 != hashlib.sha256(
+                Path(storage.host_receipt).read_bytes()).hexdigest():
+            raise ValueError('inline restore calibration must match this peer storage receipt')
     raw.pop('kind')
     name = raw.pop('name')
     raw.update(schema_version=4, experiment_id=f'{name}-{workload.name}',

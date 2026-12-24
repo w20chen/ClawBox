@@ -1061,7 +1061,11 @@ def test_peer_qualification_checks_both_new_generations_with_source_hidden(tmp_p
     for root in roots.values():
         root.mkdir()
     domain = SimpleNamespace(placements={})
-    vm = SimpleNamespace(storage_domain='n0', peer_control_socket='socket', role='tool')
+    from clawbox.experiments.snapshot_pool import WarmSnapshotPool
+    from clawbox.experiments.spec_types import SnapshotTier
+    vm = SimpleNamespace(storage_domain='n0', peer_control_socket='socket', role='tool',
+                         uses_tool_warm=False, _snapshot_tier=SnapshotTier.COLD,
+                         snapshot_pool=WarmSnapshotPool(65536), _snapshot_key=None)
     hidden, restored = [], []
 
     @contextmanager
@@ -1108,3 +1112,80 @@ def test_peer_qualification_checks_both_new_generations_with_source_hidden(tmp_p
         assert [p['digest'] for p in proofs] == [1, 2]
     assert restored == ['n1', 'n0']
     assert not hidden
+
+
+@pytest.mark.parametrize('fault', [None, 'copy', 'wrong_tier', 'leak'])
+def test_peer_warm_probe_uses_both_tiers_in_both_directions(tmp_path, monkeypatch, fault):
+    import os
+    import time
+    from contextlib import contextmanager
+    from types import SimpleNamespace as NS
+    from clawbox.cube import peer_replica
+    from clawbox.experiments.managed_snapshot_qualification import _peer_roundtrip
+    from clawbox.experiments.snapshot_pool import WarmSnapshotPool, SnapshotKey
+    from clawbox.experiments.spec_types import SnapshotTier
+    warm = tmp_path/'warm'
+    warm.mkdir()
+    nodes = [NS(node_id=f'n{i}', cpus=str(i), numa_node=i) for i in range(2)]
+    roots = {n.node_id: tmp_path/n.node_id for n in nodes}
+    for root in roots.values():
+        root.mkdir()
+    pool = WarmSnapshotPool(65536)
+    vm = NS(role='tool', storage_domain='n0', peer_control_socket='socket', uses_tool_warm=True,
+            snapshot_pool=pool, managed_snapshot_store=NS(tool_warm_seconds=30), _snapshot_key=None)
+
+    @contextmanager
+    def isolate(socket, source):
+        assert source != vm.storage_domain
+        yield {'restored': True}
+
+    def forecast(deadline, revision, expires_at):
+        vm.revision = revision
+        vm.near = deadline - time.monotonic() < 30
+
+    def checkpoint():
+        if vm._snapshot_key and vm._snapshot_tier is SnapshotTier.WARM:
+            pool.remove(vm._snapshot_key)
+        vm._snapshot_key = SnapshotKey('a', 'tool', vm.revision)
+        vm._snapshot_tier = SnapshotTier.WARM if vm.near and fault != 'wrong_tier' else SnapshotTier.COLD
+        vm.original = (warm if vm.near else roots[vm.storage_domain])/f'g{vm.revision}.mem'
+        vm.original.write_bytes(b'live')
+        vm._replica_memory_path = str(vm.original)
+        Path(str(vm.original)+'.lineage.json').write_text(json.dumps(dict(full_base=False, transferred_bytes=4096)))
+        if vm.near:
+            pool.reserve(vm._snapshot_key, 4096)
+            pool.commit(vm._snapshot_key, path=str(vm.original), logical_bytes=4096,
+                        allocated_bytes=4096, transferred_bytes=4096)
+
+    def bind(ready):
+        vm.storage_domain = ready['target']
+        alias = (warm if vm.near else roots[vm.storage_domain])/f'alias{vm.revision}.mem'
+        if vm.near and fault != 'copy':
+            os.link(vm.original, alias)
+        else:
+            alias.write_bytes(vm.original.read_bytes())
+        if vm.near:
+            pool.rebind_path(vm._snapshot_key, expected_path=str(vm.original), path=str(alias))
+        return dict(snapshot_id=vm.revision, memory_path=str(alias))
+
+    def restore():
+        if vm.near:
+            pool.retain_for_vm(vm._snapshot_key)
+            if fault != 'leak':
+                vm.original.unlink()
+
+    monkeypatch.setattr(peer_replica, 'source_domain_unavailable', isolate)
+    vm.set_snapshot_next_use, vm.checkpoint_and_evict = forecast, checkpoint
+    vm.bind_replica, vm.restore = bind, restore
+    vm.export_paused_generation = lambda: dict(snapshot_id=vm.revision)
+    store = NS(spec=NS(local_roots=roots, warm_root=warm),
+               stage_replica=lambda manifest, target: dict(target=target, transfer=dict(shared_warm_hits=1)))
+    args = (vm, NS(placements={}), nodes, store, lambda signal: 'digest')
+    if fault:
+        with pytest.raises(RuntimeError, match='peer WARM|requested tier'):
+            _peer_roundtrip(*args)
+    else:
+        proofs = _peer_roundtrip(*args)
+        assert {(p['source'], p['tier']) for p in proofs} == {
+            (n.node_id, tier) for n in nodes for tier in ('warm', 'cold')}
+        assert vm.storage_domain == 'n0' and pool.committed_bytes == 4096

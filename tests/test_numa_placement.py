@@ -70,6 +70,23 @@ def test_resume_candidate_observes_admission_predecessors_when_own_restore_fits(
     assert not placement.sessions  # Selection observes; it does not acquire CPU or memory.
 
 
+def test_resume_candidate_uses_demand_headroom_only_for_real_restores():
+    placement, _, _ = scheduler()
+    placement.suspended['session'] = ('n0', 2, 'template')
+    for domain in placement.domains.values():
+        coordinator = domain.coordinator
+        coordinator.policy = fixture_policy('predicted-wait-snapshot', snapshot_timing=dict(
+            initial_checkpoint_seconds=2., initial_restore_seconds=3., prewarm_memory_budget_mib=16,
+            demand_restore_headroom=True))
+        coordinator.progress_budget_bytes = 12 * MIB
+    demand = placement.resume_candidates('session', memory_mib=11)['n1']
+    assert demand['blocked'] is False
+    assert demand['eligible'] is True
+    speculative = placement.resume_candidates('session', memory_mib=11, speculative=True)['n1']
+    assert speculative['blocked'] is True
+    assert speculative['eligible'] is False
+
+
 def test_resume_queue_observation_skips_duplicate_inflight_lifecycle_waiter():
     from clawbox.experiments.policy import AdmissionRequest
     placement,ledger,_ = scheduler()

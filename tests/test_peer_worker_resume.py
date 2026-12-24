@@ -74,6 +74,7 @@ def callback_environment(tmp_path, *, failure=None):
     peer_store = SimpleNamespace(
         estimate_missing=lambda manifest, node: {'payload_bytes': 1024**2},
         active_transfers=lambda source, target: 1, stage_replica=stage)
+    environment['store'] = peer_store
     environment['resume_peer_pair'] = bind_peer_resume(
         binding=binding, session_placement=scheduler, peer_store=peer_store, peer_cpu=None,
         priority_domain=None, reservations=reservations, events=SimpleNamespace(write=events.append),
@@ -133,6 +134,168 @@ def test_worker_pending_tool_request_keeps_pair_home(tmp_path):
     assert binding.current == 'n0' and not calls
     assert scheduler.sessions['session'][0] == 'n0'
     assert any(event.get('reason') == 'pending_tool_admission' for event in events)
+
+
+@pytest.mark.parametrize('policy', ['load-aware', 'cost-aware'])
+def test_unblocked_home_skips_export(tmp_path, policy):
+    env, scheduler, _, events, binding, calls = callback_environment(tmp_path)
+    scheduler.release('other')
+    binding.domain.arm.execution.resume_policy = policy
+    assert env['resume_peer_pair']('runtime', speculative=False, admission_info={}) is None
+    assert not calls and binding.current == 'n0'
+    decision, = [e for e in events if e['event'] == 'resume_placement_decision']
+    assert decision['export_skipped'] == 'home_immediately_available'
+    assert decision['decision_seconds'] >= 0 and decision['selected_domain'] == 'n0'
+
+
+def test_directional_transfer_and_pinned_warm_destination(tmp_path):
+    from contextlib import contextmanager
+    env, _, _, events, binding, calls = callback_environment(tmp_path)
+    costs = binding.domain.arm.resources.snapshot_scheduling_storage.restore_costs
+    costs.transfer_mib_per_second_by_direction = {'n0->n1': 50, 'n1->n0': 100}
+    vm = binding.lifecycles['tool']
+    @contextmanager
+    def guard(key):
+        yield
+        assert vm.cold_snapshot_root == str(tmp_path/'n1') and vm.snapshot_home_node == 1
+        calls.append(('unpin', 'tool'))
+    vm.snapshot_pool = Settings(consume_guard=guard)
+    vm._snapshot_key = 'warm-key'
+    env['resume_peer_pair']('runtime', speculative=False, admission_info={})
+    decision, = [e for e in events if e['event'] == 'resume_placement_decision']
+    assert decision['candidates']['n1']['artifact_seconds'] == pytest.approx(2 / 50 + .02)
+    assert calls.index(('unpin', 'tool')) < calls.index(('restore', 'runtime'))
+
+
+def test_warm_alias_does_not_hide_identical_cold_dependency(tmp_path):
+    env, _, _, events, binding, _ = callback_environment(tmp_path)
+    for role, vm in binding.lifecycles.items():
+        domain = 'shared_dram' if role == 'tool' else 'n0'
+        vm.export_paused_generation = lambda role=role, domain=domain: dict(
+            role=role, objects=[dict(object_id='identical', storage_domain=domain)])
+    env['store'].estimate_missing = lambda manifest, node: {
+        'payload_bytes': 4096 * len({obj['object_id'] for obj in manifest['objects']
+                                     if obj['storage_domain'] != 'shared_dram'})}
+    env['resume_peer_pair']('runtime', speculative=False, admission_info={})
+    decision, = [e for e in events if e['event'] == 'resume_placement_decision']
+    assert decision['candidates']['n1']['missing_payload_bytes'] == 4096
+
+
+def test_first_import_with_unknown_outcome_fences_both_roles(tmp_path):
+    env, _, _, events, binding, calls = callback_environment(tmp_path)
+
+    def lost_reply(ready):
+        raise ConnectionError('lost import response')
+
+    binding.lifecycles['runtime'].bind_replica = lost_reply
+    with pytest.raises(ConnectionError, match='lost import'):
+        env['resume_peer_pair']('runtime', speculative=False, admission_info={})
+    assert binding.transition == 'unknown'
+    assert events[-1]['source_authoritative'] is False
+    with pytest.raises(RuntimeError, match='unknown'):
+        env['resume_peer_pair']('tool', speculative=False, admission_info={})
+    assert not any(action == 'restore' for action, _ in calls)
+
+
+def test_tool_only_pause_keeps_live_runtime_and_cpu_lease(tmp_path):
+    env, scheduler, _, events, binding, calls = callback_environment(tmp_path)
+    scheduler.release('other')
+    scheduler.resume_cpu('session', 'n0', timeout=1.)
+    runtime = binding.lifecycles['runtime']
+    runtime._state, runtime.resident = 'running', True
+    assert not scheduler.suspend_pair('session', tool=binding.lifecycles['tool'], runtime=runtime)
+    assert env['resume_peer_pair']('tool', speculative=False, admission_info={}) is None
+    assert not calls and binding.current == 'n0' and binding.epoch == 0
+    assert scheduler.sessions['session'][0] == 'n0'
+    assert any(row.get('reason') == 'runtime_resident' for row in events)
+
+
+def test_response_promotes_queued_peer_restore_before_authority_moves(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from experiment_fixtures import policy
+
+    env, scheduler, _, events, binding, _ = callback_environment(tmp_path)
+    source = env['coordinator']
+    target = scheduler.domains['n1'].coordinator
+    for coordinator in (source, target):
+        coordinator.policy = policy('predicted-wait-snapshot', runtime_checkpoint='amortized',
+            snapshot_timing=dict(initial_checkpoint_seconds=2., initial_restore_seconds=3.,
+                                 prewarm_memory_budget_mib=16, demand_restore_headroom=True))
+    # The selected destination fills to HIGH during transfer. Only demand fits.
+    target.progress_budget_bytes = 12 * 1024**2
+    vm = binding.lifecycles['tool']
+    original = vm.bind_replica
+    sampled = Event()
+    def bind(ready):
+        def full():
+            sampled.set()
+            return 10 * 1024**2, 100 * 1024**2
+        target.physical_sample = full
+        return original(ready)
+    vm.bind_replica = bind
+    info = {}
+    with ThreadPoolExecutor(1) as pool:
+        task = pool.submit(env['resume_peer_pair'], 'runtime', speculative=True, admission_info=info)
+        assert sampled.wait(2)
+        source.complete_model_wait('session', 'request')
+        task.result(timeout=3)
+    assert binding.current == 'n1'
+    assert info['promoted_on_response'] and not info['speculative']
+    assert target._sessions['session'].response_ready
+    assert not target._waiters
+
+
+def test_migrated_runtime_observes_queue_service_and_ready_on_destination(tmp_path):
+    from clawbox.experiments.snapshot_timing import SnapshotCostModel
+    from clawbox.experiments.worker import ExperimentWorker
+
+    env, scheduler, _, events, binding, _ = callback_environment(tmp_path)
+    source = env['coordinator']
+    target = scheduler.domains['n1'].coordinator
+    for domain in scheduler.domains.values():
+        domain.coordinator.snapshot_costs = SnapshotCostModel(Settings(sample_window=32, quantile=.9))
+        domain.arm.resources.restore_growth_margin_mib = None
+    vm = binding.lifecycles['runtime']
+    vm._session_binding = binding
+    vm._session_resume_handler = env['resume_peer_pair']
+    vm.timings = [{}]
+    key = source.snapshot_cost_key('session', 'runtime')
+    ExperimentWorker._restore_with_one_victim(
+        None, binding.domain.arm, 'session', vm, source, SimpleNamespace(write=events.append),
+        role='runtime')
+    assert binding.current == 'n1'
+    target.observe_restore_ready('session', 'runtime', .04)
+    assert not source._restore_cost_keys
+    assert not source.snapshot_costs._samples
+    assert target.snapshot_costs.estimate(key, 'queue')[1] == 1
+    assert target.snapshot_costs.estimate(key, 'restore')[1] == 1
+    assert target.snapshot_costs.estimate(key, 'ready') == (.04, 1)
+
+
+def test_model_response_after_commit_before_resource_refresh(tmp_path):
+    from threading import Event
+    from clawbox.experiments.model_wait import ModelWait
+    from clawbox.experiments.session_binding import SessionResources
+
+    env, _, _, events, binding, _ = callback_environment(tmp_path)
+    arm = Settings(policy=Settings(snapshot_timing=object(), consumes_gpu_signals=True))
+    session = SessionResources(arm, env['coordinator'], None)
+    env['resume_peer_pair']('runtime', speculative=False, admission_info={})
+    assert binding.domain.coordinator is not session.coordinator
+    for vm in binding.lifecycles.values():
+        vm.checkpoint_since = lambda started: None
+    wait = ModelWait(
+        session_id='session', session=session, session_binding=binding,
+        runtime_snapshot_enabled=True, runtime_lifecycle=binding.lifecycles['runtime'],
+        lifecycle=binding.lifecycles['tool'], events=Settings(write=events.append),
+        policy_events=Settings(preparation=None), signals=None, timeline={}, wait_lock=Lock(),
+        tool_prewarm_gate=Lock(), prewarm_stopping=Event(), arm_cancel=None,
+        progress_event=lambda *a: None, restore=None, reconnect_relay=None,
+        observe_openclaw_agent_pid=None, prepare_restored_tool=None)
+    wait.prepare_model_response(1, {}, dict(request_id='request', request_started_at=1, model_generated_at=2))
+    assert binding.domain.coordinator._sessions['session'].response_ready
+    assert any(e['event'] == 'snapshot_response_timing' for e in events)
 
 
 @pytest.mark.parametrize('abandoned', [False, True])

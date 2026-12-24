@@ -426,6 +426,22 @@ def check_template_sharing_evidence(spec: ExperimentSpec) -> None:
                          'evidence.template_base_sharing_artifact') from exc
 
 
+def _require_peer_runtime(storage, sandbox):
+    """Check the running SDK and Cubelet before creating any workload VM."""
+    import inspect
+    from clawbox.cube.peer_replica import native_control
+    for method in ('connect', 'relocate_snapshot'):
+        callback = getattr(sandbox, method, None)
+        if callback is None or 'storage_domain' not in inspect.signature(callback).parameters:
+            raise RuntimeError(f'peer-local-ssd requires CubeSandbox SDK {method}(storage_domain=...)')
+    try:
+        health = native_control(storage.native_control_socket, '/health')
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise RuntimeError(f'peer Cubelet health check failed at {storage.native_control_socket}: {exc}') from exc
+    if health.get('domains') != storage.local_roots:
+        raise RuntimeError('peer Cubelet domains differ from the applied SSD roots')
+
+
 def require_host_ready(spec: ExperimentSpec, *, current_images: bool = True,
                        launch_checks: bool = True) -> None:
     if launch_checks:
@@ -463,6 +479,8 @@ def require_host_ready(spec: ExperimentSpec, *, current_images: bool = True,
     if spec.resources.snapshot_scheduling_storage is not None:
         from .snapshot_host import validate_peer_storage
         validate_peer_storage(spec.resources.snapshot_scheduling_storage)
+        from cubesandbox import Sandbox
+        _require_peer_runtime(spec.resources.snapshot_scheduling_storage, Sandbox)
     apply_environment(profile)
     sibling_clawtune = Path(__file__).resolve().parents[3] / "ClawTune"
     if sibling_clawtune.is_dir():
@@ -561,6 +579,10 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
                 "peer_bidirectional_restore_verified": all(
                     item.get('peer_bidirectional_restore_verified') is True
                     for item in templates.values()),
+                "peer_tool_warm_verified": all(
+                    item.get('peer_tool_warm_verified') is True for item in templates.values()),
+                "peer_predictive_verified": all(
+                    item.get('peer_predictive_verified') is True for item in templates.values()),
                 "direct_cold_checkpoint_verified": all(
                     item.get('direct_cold_checkpoint_verified') is True
                     for item in templates.values()),
@@ -588,6 +610,8 @@ def snapshot_roundtrip_test(spec: ExperimentSpec, *, artifact_root: Path, _node=
                   "passed": all(r["passed"] for r in nodes.values()), "nodes": nodes,
                   "mechanism": spec.resources.snapshot_mechanism, "storage": spec.resources.snapshot_storage,
                   "peer_bidirectional_restore_verified": all(r.get('peer_bidirectional_restore_verified') is True for r in nodes.values()),
+                  "peer_tool_warm_verified": all(r.get('peer_tool_warm_verified') is True for r in nodes.values()),
+                  "peer_predictive_verified": all(r.get('peer_predictive_verified') is True for r in nodes.values()),
                   "direct_cold_checkpoint_verified": all(r.get('direct_cold_checkpoint_verified') is True for r in nodes.values()),
                   "incremental_delta_verified": all(r.get("incremental_delta_verified", False) for r in nodes.values()),
                   "cold_relocation_verified": all(
@@ -637,7 +661,7 @@ def _borrow_allocation_command(probe_id: str, maximum_mib: int) -> str:
 
 
 def live_borrow_roundtrip_test(
-    spec: ExperimentSpec, *, artifact_root: Path, _node=None,
+    spec: ExperimentSpec, *, artifact_root: Path, _node=None, _peer_nodes=(),
 ) -> dict[str, Any]:
     if spec.schema_version == 4:
         return design_probes(spec, live_borrow_roundtrip_test, artifact_root=artifact_root)
@@ -649,6 +673,7 @@ def live_borrow_roundtrip_test(
     if spec.resources.compute_nodes:
         nodes = {node.node_id: live_borrow_roundtrip_test(
             _node_spec(spec, node), artifact_root=artifact_root / node.node_id, _node=node,
+            _peer_nodes=spec.resources.compute_nodes,
         ) for node in spec.resources.compute_nodes}
         result = {"required": bool(spec.resources.shared_memory_borrow_limit_mib),
                   "passed": all(r["passed"] for r in nodes.values()), "nodes": nodes,
@@ -669,7 +694,7 @@ def live_borrow_roundtrip_test(
     )
     from clawbox.cube.managed_snapshot import SnapshotStore
     store = SnapshotStore.for_experiment(spec.resources, artifact_root, probe_id,
-                                        pool=shared_pool, emit=lambda _: None)
+                                        pool=shared_pool, emit=lambda _: None, peer_nodes=_peer_nodes)
     borrower = SandboxNumaBorrower(
         Path(spec.resources.local_memory_cgroup),
         local_node=spec.resources.local_numa_node,
@@ -1608,6 +1633,13 @@ def _probe_mismatches(spec, receipt):
     if (storage is not None and storage.topology == 'peer-local-ssd'
             and receipt.get('snapshot_roundtrip_test', {}).get('peer_bidirectional_restore_verified') is not True):
         mismatches.append('peer_bidirectional_restore_verified')
+    if (storage is not None and spec.resources.managed_snapshot.private_storage == 'tool_warm'
+            and receipt.get('snapshot_roundtrip_test', {}).get('peer_tool_warm_verified') is not True):
+        mismatches.append('peer_tool_warm_verified')
+    if (storage is not None and storage.topology == 'peer-local-ssd'
+            and spec.resources.managed_snapshot.private_storage == 'predictive'
+            and receipt.get('snapshot_roundtrip_test', {}).get('peer_predictive_verified') is not True):
+        mismatches.append('peer_predictive_verified')
     if (storage is not None and storage.topology == 'peer-local-ssd'
             and spec.resources.snapshot_storage == 'tiered'
             and receipt.get('snapshot_roundtrip_test', {}).get('direct_cold_checkpoint_verified') is not True):

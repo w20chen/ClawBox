@@ -29,6 +29,18 @@ def baseline():
     }
 
 
+def test_five_methods_do_not_inherit_paper12_cpu_kv_options():
+    root = path.parents[1] / 'configs/experiments/full1280/paper12'
+    source = yaml.safe_load((root / 'baseline.yaml').read_text(encoding='utf-8'))
+    source['environment']['resources']['managed_snapshot']['private_storage'] = 'raw'
+    for name, (_, mode, _) in methods.METHODS.items():
+        row = methods.method_baseline(source, name)
+        launch = BaselineConfig.model_validate(row).inference.configuration['serving_sim_launch']
+        assert launch['collaboration_policy'] == mode
+        assert 'cpu_kv' not in launch
+    assert source['inference']['configuration']['serving_sim_launch']['cpu_kv']['rank_native_pauses']
+
+
 def test_reactive_methods_retain_demand_headroom():
     source = baseline()
     source['mechanisms']['restore']['timing'] = dict(

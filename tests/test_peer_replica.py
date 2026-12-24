@@ -49,6 +49,16 @@ def test_export_includes_every_lineage_layer_and_preserves_sibling_names(tmp_pat
     assert manifest["native"]["source_paths"]["/old/live-rootfs"] == mapping[catalog["rootfs_dev"]]
 
 
+def test_export_rejects_unpinned_punched_file(tmp_path, monkeypatch):
+    catalog, memory = _fixture(tmp_path)
+    memory.touch()
+    os.setxattr(memory, 'user.clawbox.object', b'a'*32)
+    monkeypatch.setattr(peer_replica, 'native_control', lambda *args: catalog)
+    with pytest.raises(RuntimeError, match='pinned peer packs'):
+        peer_replica.export_snapshot('socket', storage_domain='node0', domain_root=str(tmp_path),
+                                     memory_path=str(memory))
+
+
 def test_export_rejects_actual_external_host_directory(tmp_path, monkeypatch):
     catalog, memory = _fixture(tmp_path)
     memory.write_bytes(b"memory")
@@ -118,7 +128,8 @@ def test_shared_ram_import_uses_real_hardlink_and_private_relocated_lineage(tmp_
     assert str(source) in Path(str(memory) + ".lineage.json").read_text()
 
 
-def test_managed_layer_peer_import_preserves_schema_identity(tmp_path, monkeypatch):
+@pytest.mark.parametrize('shared_ancestor', [False, True])
+def test_managed_layer_peer_import_preserves_schema_identity(tmp_path, monkeypatch, shared_ancestor):
     source = tmp_path / "source"
     source.mkdir()
     catalog, _ = _fixture(source)
@@ -130,7 +141,7 @@ def test_managed_layer_peer_import_preserves_schema_identity(tmp_path, monkeypat
     delta_dir = Path(str(memory) + ".layers")
     delta_dir.mkdir()
     os.link(memory, delta_dir / "000001.mem")
-    managed = source / "cold" / "layers" / "stable-layer-1" / "000000.mem"
+    managed = (warm if shared_ancestor else source / "cold") / "layers" / "stable-layer-1" / "000000.mem"
     managed.parent.mkdir(parents=True)
     managed.write_bytes(b"A" * 8192)
     Path(str(memory) + ".lineage.json").write_text(json.dumps({
@@ -184,6 +195,10 @@ def test_managed_layer_peer_import_preserves_schema_identity(tmp_path, monkeypat
         result["memory_path"],
     )
     relocated = metadata["external_layer_allocations"][0]
+    if shared_ancestor:
+        assert Path(relocated['path']) == managed and managed.stat().st_nlink == 1
+    else:
+        assert Path(relocated['path']).is_relative_to(target)
     assert relocated["layer_id"] == "stable-layer-1"
     assert Path(relocated["path"]).parent.name == "stable-layer-1"
     assert Path(relocated["path"]).parent.parent.name == "layers"
@@ -245,6 +260,10 @@ def test_pending_tool_roundtrip_keeps_reactivated_source_backing(tmp_path, monke
     vm = CubeSandboxLifecycle.__new__(CubeSandboxLifecycle)
     original = str(tmp_path / "warm" / "original.mem")
     replica = str(tmp_path / "warm" / "replica.mem")
+    vm.warm_snapshot_root = str(tmp_path / "warm")
+    Path(vm.warm_snapshot_root).mkdir()
+    Path(original).write_bytes(b"generation-1")
+    os.link(original, replica)
     vm._lock = RLock()
     vm._state = SandboxState.SWAPPED
     vm.peer_control_socket = "socket"
@@ -259,6 +278,48 @@ def test_pending_tool_roundtrip_keeps_reactivated_source_backing(tmp_path, monke
     vm.bind_replica({"storage_domain": "node0", "target_root": str(tmp_path / "node0" / ".clawbox-peer" / "replicas" / "roundtrip")})
     assert vm._warm_paths == {original}
     assert vm._peer_retired_warm_paths == {replica}
+    Path(replica).unlink()
+    Path(replica).write_bytes(b"generation-1")
+    monkeypatch.setattr(peer_replica, "import_replica", lambda *args, **kwargs: {"memory_path": replica})
+    from clawbox.cube.lifecycle import LifecycleError
+    with pytest.raises(LifecycleError, match="WARM snapshot inode"):
+        vm.bind_replica({"storage_domain": "node1", "target_root": str(tmp_path / "node1" / ".clawbox-peer" / "replicas" / "bad")})
+    assert vm.storage_domain == 'node0' and vm._warm_paths == {original}
+
+
+def test_warm_handoff_tracks_destination_growth_and_rejects_copies(tmp_path):
+    from clawbox.experiments.snapshot_pool import WarmSnapshotPool, SnapshotKey
+    pool = WarmSnapshotPool(1024**2)
+    key = SnapshotKey('test', 'tool', 1)
+    source, alias = (str(tmp_path / f'{n}.mem') for n in ('old', 'new'))
+    before, after = (Path(f'{p}.layers/0000.mem') for p in (source, alias))
+    for layer in (before, after):
+        layer.parent.mkdir()
+        layer.write_bytes(b'A'*4096)
+    stat = before.stat()
+    identity = f'{stat.st_dev}:{stat.st_ino}'
+    size = stat.st_blocks * 512
+    pool.reserve(key, 65536)
+    item = pool.commit(key, path=source, logical_bytes=65536, allocated_bytes=size,
+                       transferred_bytes=4096, owned_layer_identities=(identity,),
+                       owned_layer_files={identity: (str(before), size)})
+    with pytest.raises(RuntimeError, match='pinned'):
+        pool.rebind_path(key, expected_path=source, path=alias)
+    with pool.consume_guard(key):
+        with pytest.raises(RuntimeError, match='inode changed'):
+            pool.rebind_path(key, expected_path=source, path=alias)
+        assert item.path == source
+        after.unlink()
+        os.link(before, after)
+        pool.rebind_path(key, expected_path=source, path=alias)
+        assert item.owned_layer_files[identity] == (str(after), size)
+        assert pool.committed_bytes == size
+    before.unlink()
+    after.write_bytes(b'A'*32768)
+    pool.refresh_managed_warm_layers()
+    assert pool.committed_bytes == after.stat().st_blocks*512 > size
+    pool.remove(key)
+    assert pool.committed_bytes == 0
 
 
 def test_twenty_package_generations_keep_bounded_paths_and_native_siblings(tmp_path, monkeypatch):

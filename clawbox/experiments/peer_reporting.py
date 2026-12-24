@@ -8,6 +8,8 @@ from pathlib import Path
 import statistics
 
 PHASE_DEFINITIONS = {
+    'encode_service': 'Background encoder wall time per completed lineage, including placement.',
+    'encode_wait': 'Time spent fencing background encoding before export or restore. Excludes teardown.',
     'creation': 'Lifecycle create service, excluding placement and admission queue waits.',
     'checkpoint': 'Lifecycle checkpoint service, including configured compression; one role per sample.',
     'native_restore': 'Full lifecycle restore service: cgroup preparation, decompression, native resume API, placement verification/pinning and restore observation; excludes admission and peer staging/import.',
@@ -17,6 +19,11 @@ PHASE_DEFINITIONS = {
     'runtime_resume_to_runnable': 'Runtime resume request through relay reconnect and preserved agent PID verification.',
     'arrival_to_runnable': 'Frozen offered arrival through initial agent_runnable event, including dispatch/preparation/admission.',
     'export': 'Paused native catalog/dependency discovery and immutable object metadata/hash export.',
+    'decision': 'Time through placement selection including any exports and inventory checks, before staging or CPU reacquisition.',
+    'runtime_resume_to_ready': 'Runtime subset of resume_to_ready, before relay reconnect.',
+    'tool_resume_to_ready': 'Tool subset of resume_to_ready, before bridge recovery.',
+    'tool_warm_restore': 'Tool resume_to_ready for a WARM generation at restore.',
+    'tool_cold_restore': 'Tool resume_to_ready for a COLD generation at restore.',
     'transfer_stage': 'Per-role stage after manifest registration through ready package publication; includes object queues, TCP service and package construction.',
     'transfer_object': 'Completed object TCP connection/handshake, receive/hash/write and final publication; excludes object lock queue.',
     'transfer_queue': 'Per-object lock queue before its transfer starts.',
@@ -97,6 +104,7 @@ def summarize_peer(result, path):
         if row['offered_by_cutoff'] is False:
             row['status'] = 'not_offered'
     counts = Counter()
+    encoding = Counter()
     samples = defaultdict(list)
     phases, decisions = [], []
     domains, snapshots = {}, {}
@@ -136,7 +144,18 @@ def summarize_peer(result, path):
             continue
         sid = row.get('session_id')
         session = sessions.get(sid)
-        if name == 'session_placement':
+        if name == 'snapshot_object_committed' and 'stored_bytes' in row:
+            encoding['objects'] += 1
+            encoding['data_bytes'] += row['data_bytes']
+            encoding['stored_bytes'] += row['stored_bytes']
+            encoding['encode_cpu_seconds'] += row['encode_cpu_seconds']
+        elif name == 'snapshot_lineage_encode_ready':
+            phase(row, 'encode_service', row['service_seconds'])
+        elif name == 'snapshot_lineage_encode_wait' and row.get('reason') in ('restore', 'peer_export'):
+            phase(row, 'encode_wait', row['wait_seconds'])
+        elif name == 'snapshot_lineage_encode_skipped':
+            encoding['skipped_lineages'] += 1
+        elif name == 'session_placement':
             domains[sid] = row.get('compute_domain')
             if session is not None:
                 session['initial_domain'] = domains[sid]
@@ -156,12 +175,16 @@ def summarize_peer(result, path):
                 session['arrival_to_terminal_seconds'] = stamp-arrival
         elif name == 'resume_placement_decision':
             counts['decisions'] += 1
+            phase(row, 'decision', row.get('decision_seconds'))
+            if row.get('export_skipped') == 'home_immediately_available':
+                counts['immediate_home_skips'] += 1
             selected = row.get('selected_domain')
             counts['move_decisions' if selected != row.get('source_domain') else 'home_decisions'] += 1
             decisions.append({'arm_id': arm_id, 'session_id': sid, 'epoch': row.get('epoch'),
                 'transaction_id': row.get('transaction_id'), 'monotonic_s': stamp,
                 'source_domain': row.get('source_domain'), 'selected_domain': selected,
                 'policy': row.get('policy'),
+                'decision_seconds': row.get('decision_seconds'), 'export_skipped': row.get('export_skipped'),
                 'predicted_ready_seconds_json': json.dumps(row.get('predicted_ready_seconds'), sort_keys=True),
                 'candidate_evidence_json': json.dumps(row.get('candidates'), sort_keys=True)})
         elif name == 'session_migration_committed':
@@ -230,10 +253,21 @@ def summarize_peer(result, path):
                 session.setdefault('rollout_index', row.get('rollout_index'))
         elif name == 'sandbox_paused':
             phase(row, 'checkpoint', row.get('service_seconds'))
+            if row.get('role') == 'tool' and row.get('snapshot_tier') in ('warm', 'cold'):
+                counts[f"tool_{row['snapshot_tier']}_checkpoints"] += 1
+                metrics = (row.get('lifecycle_timing') or {}).get('snapshot_metrics') or {}
+                if metrics.get('placement_basis') == 'capacity':
+                    counts['tool_capacity_fallbacks'] += 1
         elif name == 'sandbox_restored':
             phase(row, 'native_restore', row.get('service_seconds'))
             phase(row, 'memory_wait', row.get('materialization_reservation_wait_seconds'))
             phase(row, 'resume_to_ready', row.get('resume_to_ready_seconds'))
+            role = row.get('role')
+            if role in ('runtime', 'tool'):
+                phase(row, f'{role}_resume_to_ready', row.get('resume_to_ready_seconds'))
+            tier = (row.get('lifecycle_timing') or {}).get('tier_from')
+            if role == 'tool' and tier in ('warm', 'cold'):
+                phase(row, f'tool_{tier}_restore', row.get('resume_to_ready_seconds'))
             stages = (row.get('lifecycle_timing') or {}).get('stage_seconds') or {}
             phase(row, 'decompress', stages.get('snapshot_decompress_s'))
             phase(row, 'native_restore_api', stages.get('api_restore_s'))
@@ -360,15 +394,20 @@ def summarize_peer(result, path):
         'tools_per_second_fixed_window': tools/horizon if valid_window and horizon else None,
         **{key: counts[key] if has_events else None for key in ('decisions', 'move_decisions', 'home_decisions',
             'migrations', 'migration_failures', 'migration_rejections', 'unknown_migrations',
-            'local_replica_hits', 'object_cache_hits', 'shared_warm_hits')},
+            'local_replica_hits', 'object_cache_hits', 'shared_warm_hits', 'immediate_home_skips',
+            'tool_warm_checkpoints', 'tool_cold_checkpoints', 'tool_capacity_fallbacks')},
         'incomplete_transfers': max(0, counts['transfer_started']-counts['transfer_completed']) if has_events else None,
         'completed_transfer_payload_bytes': payload if has_events else None,
         'transfer_payload_bytes': payload if has_events and counts['transfer_started'] == counts['transfer_completed'] else None,
         'transfer_protocol_bytes': protocol if has_events and counts['transfer_started'] == counts['transfer_completed'] else None,
         'transfer_interface_bytes': None,
         'transfer_directions': links,
+        'private_encoding': {**encoding, 'data_to_stored_ratio': (
+            encoding['data_bytes']/encoding['stored_bytes'] if encoding['stored_bytes'] else None)},
         'distributions_seconds': {name: _dist(samples[name]) for name in (
+            'encode_service', 'encode_wait',
             'creation', 'checkpoint', 'native_restore', 'native_restore_api', 'resume_to_ready', 'arrival_to_runnable',
+            'decision', 'runtime_resume_to_ready', 'tool_resume_to_ready', 'tool_warm_restore', 'tool_cold_restore',
             'export', 'transfer_stage', 'transfer_object', 'transfer_queue', 'import', 'decompress',
             'import_helper', 'import_catalog_lookup', 'import_metadata_alias_rewrite',
             'import_shared_decompress', 'import_target_decompress', 'import_side_decompress', 'import_native_api',
@@ -426,6 +465,15 @@ def render_peer_lines(run_root, results, event_path):
               'These are sampled occupancy measurements, not offered concurrency or CPU execution counts. '
               'Base-cache hits require actual VM private mappings to prepared device/inode identities; SSD template hits '
               'require the selected local catalog and an observed open local rootfs descriptor. Neither is a physical I/O hit rate.']
+    lines += ['', '| Arm | Tool WARM / COLD checkpoints | Capacity fallbacks | Immediate home skips | Decision p50/p90 s | Runtime ready p50/p90 s | Tool WARM ready p50/p90 s | Tool COLD ready p50/p90 s |',
+              '|---|---:|---:|---:|---:|---:|---:|---:|']
+    for row in summaries:
+        lines.append(f"| {row['arm_id']} | {row['tool_warm_checkpoints']}/{row['tool_cold_checkpoints']} | "
+            f"{row['tool_capacity_fallbacks']} | {row['immediate_home_skips']} | "
+            + ' | '.join(distribution(row, name) for name in
+                         ('decision', 'runtime_resume_to_ready', 'tool_warm_restore', 'tool_cold_restore')) + ' |')
+    lines += ['', 'Decision time includes export. Ready times include admission and stop before relay or bridge recovery. '
+              'Checkpoint and restore tiers are measured separately because a WARM generation may spill.']
     lines += ['', '| Arm | Creation p50/p90 s | Checkpoint p50/p90 s | Lifecycle restore p50/p90 s | Resume-to-native-ready p50/p90 s | Runtime resume-to-runnable p50/p90 s | Arrival-to-runnable p50/p90 s |',
               '|---|---:|---:|---:|---:|---:|---:|']
     for row in summaries:

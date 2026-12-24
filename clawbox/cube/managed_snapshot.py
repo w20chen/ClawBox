@@ -130,13 +130,23 @@ def atomic_json(path: Path, value):
     os.replace(temporary, path)
 
 
-def source_key(path: Path):
+def managed_key(path: Path):
     try:
-        return os.getxattr(path, 'user.clawbox.object').decode('ascii')
+        key = os.getxattr(path, 'user.clawbox.object').decode('ascii')
     except OSError as exc:
         import errno
         if exc.errno != errno.ENODATA:
             raise
+        return None
+    if len(key) != 32 or any(c not in '0123456789abcdef' for c in key):
+        raise RuntimeError('invalid managed snapshot object identity')
+    return key
+
+
+def source_key(path: Path):
+    key = managed_key(path)
+    if key is not None:
+        return key
     stat = path.stat()
     return f'{stat.st_dev:x}-{stat.st_ino:x}-{stat.st_size:x}-{stat.st_mtime_ns//10**9:x}-{stat.st_mtime_ns%10**9:x}'
 
@@ -191,7 +201,19 @@ class NativeStore:
                 'matching library, and run experiment qualify before launch') from exc
         self.lib.cb_store_open.argtypes = [C.c_char_p]
         self.lib.cb_store_open.restype = C.c_void_p
+        self.lib.cb_store_size.argtypes = [C.c_void_p]
+        self.lib.cb_store_size.restype = C.c_uint64
         self.lib.cb_store_close.argtypes = [C.c_void_p]
+
+    def verify(self, path, logical_bytes):
+        handle = self.lib.cb_store_open(os.fsencode(path))
+        if not handle:
+            raise RuntimeError(self.lib.cb_store_error().decode())
+        try:
+            if self.lib.cb_store_size(handle) != logical_bytes:
+                raise RuntimeError('peer pack logical size mismatch')
+        finally:
+            self.lib.cb_store_close(handle)
 
     def check(self, result):
         if result:
@@ -237,7 +259,8 @@ class ObjectRecord:
 
 class SnapshotStore:
     @classmethod
-    def for_experiment(cls, resources, artifact_root, run_id, *, pool, emit, snapshots_enabled=True):
+    def for_experiment(cls, resources, artifact_root, run_id, *, pool, emit, snapshots_enabled=True,
+                       peer_nodes=()):
         settings = resources.managed_snapshot
         storage = getattr(resources, 'snapshot_scheduling_storage', None)
         peer = storage is not None and storage.topology == 'peer-local-ssd'
@@ -245,7 +268,8 @@ class SnapshotStore:
                 and resources.warm_numa_node is not None and resources.warm_memory_capacity_mib >= 4):
             raise ValueError('snapshots require tmpfs warm_snapshot_root, disk cold_snapshot_root, '
                              'warm_numa_node and warm_memory_capacity_mib >= 4; apply the host layout')
-        nodes = [n.numa_node for n in resources.compute_nodes] or [resources.local_numa_node]
+        compute = peer_nodes or resources.compute_nodes
+        nodes = [n.numa_node for n in compute] or [resources.local_numa_node]
         if None in nodes:
             raise ValueError('snapshots require explicit local NUMA placement')
         roots = [resources.warm_snapshot_root]
@@ -267,6 +291,11 @@ class SnapshotStore:
             if peer:
                 (path / 'cold').mkdir(exist_ok=True)
         suffix = 'clawbox-pages-'+uuid.uuid4().hex
+        domains = {}
+        if peer and settings.private_storage == 'predictive':
+            domains = {n.node_id: n.numa_node for n in compute}
+            if set(domains) != set(storage.local_roots) or len(set(nodes)) != len(domains):
+                raise ValueError('predictive peer storage needs a distinct NUMA node per SSD')
         if settings.restore_fault_history and (
                 not hasattr(C.CDLL(settings.library), 'cb_fault_window_bytes')
                 or C.CDLL(settings.library).cb_fault_window_bytes() != 1030 * 8):
@@ -275,6 +304,9 @@ class SnapshotStore:
         result = cls(library=settings.library, root=Path(artifact_root)/suffix,
             shared_root=Path(resources.warm_snapshot_root)/suffix,
             cold_root=None if peer else Path(resources.cold_snapshot_root)/suffix,
+            peer_nodes=domains,
+            peer_cold_roots={numa: Path(storage.local_roots[name])/'cold'/suffix
+                             for name, numa in domains.items()},
             shared_node=resources.warm_numa_node,
             capacity_bytes=resources.warm_memory_capacity_mib*1024**2,
             local_roots={node: Path(settings.local_root)/(suffix+'-node'+str(node)) for node in nodes}
@@ -300,7 +332,7 @@ class SnapshotStore:
                  capacity_bytes, pool=None, emit=lambda _: None, local_roots=None,
                  local_capacity_bytes=0, high=.9, low=.75,
                  reclaim_rate=1024*1024**2, restore_rate=512*1024**2, metrics_interval=5.,
-                 placement_interval=1.):
+                 placement_interval=1., peer_nodes=None, peer_cold_roots=None):
         self.native = NativeStore(library)
         self.private_storage = 'predictive'
         self.tool_return_history = False
@@ -313,7 +345,10 @@ class SnapshotStore:
         self.cold = Path(cold_root) if cold_root else None
         self.registry = self.root/'objects'
         self.local_roots = {int(n): Path(p) for n, p in (local_roots or {}).items()}
-        self._store_dirs = tuple(p for p in (self.shared, self.cold, *self.local_roots.values()) if p)
+        self.peer_nodes = dict(peer_nodes or {})
+        self.peer_cold_roots = {n: Path(p) for n, p in (peer_cold_roots or {}).items()}
+        self._store_dirs = tuple(p for p in (self.shared, self.cold, *self.local_roots.values(),
+                                             *self.peer_cold_roots.values()) if p)
         for path in (self.registry, *self._store_dirs):
             path.mkdir(parents=True, exist_ok=False)
         self.shared_node, self.capacity, self.pool = shared_node, capacity_bytes, pool
@@ -512,9 +547,10 @@ class SnapshotStore:
         if tier == 'local_compressed':
             return self.local_roots[home_node]/(key+'-'+uuid.uuid4().hex+'.pack'), home_node
         if tier == 'ssd':
-            if self.cold is None:
-                raise RuntimeError('peer-local-ssd has no shared SSD for packed objects')
-            return self.cold/(key+'-'+uuid.uuid4().hex+'.pack'), -1
+            root = self.cold or self.peer_cold_roots.get(home_node)
+            if root is None:
+                raise RuntimeError('peer-local-ssd has no SSD for this snapshot owner')
+            return root/(key+'-'+uuid.uuid4().hex+'.pack'), -1
         raise ValueError('unknown snapshot tier')
 
     def _fits(self, tier, size, home_node):
@@ -571,6 +607,7 @@ class SnapshotStore:
                                        ('local_compressed', min(upper, self._local_headroom(home_node))),
                                        ('ssd', upper)])
                 record = None
+                cpu_start = time.thread_time()
                 for tier, limit in candidates:
                     if limit < index_bytes(size):
                         continue
@@ -640,6 +677,8 @@ class SnapshotStore:
                         and self._promotion_due(record, next_use)):
                     self._promote(record, next_use)
                 self.emit(dict(event='snapshot_object_committed', **asdict(record),
+                               encode_cpu_seconds=time.thread_time()-cpu_start,
+                               stored_bytes=allocated(record.container),
                                shared_bytes=self.used))
                 return record
 
@@ -842,7 +881,7 @@ class SnapshotStore:
                        next_use_remaining_seconds=max(0., remaining)))
         return True
 
-    def wait_lineage(self, owner, *, cancel_if_queued=False):
+    def wait_lineage(self, owner, *, cancel_if_queued=False, reason='restore'):
         """Fence publication, or retain raw backing when restore beats encoding."""
         with self.lock:
             pending = self._pending_lineages.get(owner)
@@ -862,7 +901,7 @@ class SnapshotStore:
             with self.lock:
                 if self._pending_lineages.get(owner) is pending:
                     self._pending_lineages.pop(owner, None)
-            self.emit(dict(event='snapshot_lineage_encode_wait', owner=repr(owner),
+            self.emit(dict(event='snapshot_lineage_encode_wait', owner=repr(owner), reason=reason,
                            wait_seconds=time.monotonic()-started, status=status))
 
     def update_next_use(self, owner, deadline, expires_at, *, revision=None):
@@ -1047,7 +1086,7 @@ class SnapshotStore:
         try:
             # Releasing an owner removes its snapshot immediately afterwards;
             # packing work that has not started has no value.
-            self.wait_lineage(owner, cancel_if_queued=True)
+            self.wait_lineage(owner, cancel_if_queued=True, reason='release')
         finally:
             with self._operation():
                 with self.lock:

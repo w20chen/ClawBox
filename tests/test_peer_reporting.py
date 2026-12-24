@@ -63,6 +63,34 @@ def fixture(tmp_path):
     return result, path, events
 
 
+def test_peer_summary_separates_tool_placement_restore_and_decision(tmp_path):
+    result, path, rows = fixture(tmp_path)
+    rows[1:1] = [
+        record('snapshot_object_committed', 10.05, stored_bytes=128, data_bytes=1024, encode_cpu_seconds=.3),
+        record('snapshot_lineage_encode_ready', 10.06, service_seconds=.5),
+        record('snapshot_lineage_encode_wait', 10.07, reason='release', wait_seconds=.3),
+        record('snapshot_lineage_encode_wait', 10.08, reason='peer_export', wait_seconds=.01),
+        record('sandbox_paused', 10.1, role='tool', snapshot_tier='warm'),
+        record('sandbox_paused', 10.2, role='tool', snapshot_tier='cold',
+               lifecycle_timing={'snapshot_metrics': {'placement_basis': 'capacity'}}),
+        record('sandbox_restored', 10.3, role='tool', resume_to_ready_seconds=.4,
+               lifecycle_timing={'tier_from': 'cold'}),
+        record('resume_placement_decision', 10.4, source_domain='node0', selected_domain='node0',
+               decision_seconds=.002, export_skipped='home_immediately_available'),
+    ]
+    path.write_text(''.join(json.dumps(row)+'\n' for row in rows))
+    summary, _, _, decisions = summarize_peer(result, path)
+    assert summary['private_encoding']['data_to_stored_ratio'] == 8
+    assert summary['distributions_seconds']['encode_wait']['mean'] == .01
+    assert summary['distributions_seconds']['encode_service']['mean'] == .5
+    assert summary['immediate_home_skips'] == summary['tool_capacity_fallbacks'] == 1
+    assert summary['tool_warm_checkpoints'] == summary['tool_cold_checkpoints'] == 1
+    assert summary['distributions_seconds']['decision']['p50'] == .002
+    assert summary['distributions_seconds']['tool_cold_restore']['p50'] == .4
+    assert summary['distributions_seconds']['tool_warm_restore']['n'] == 0
+    assert decisions[0]['export_skipped'] == 'home_immediately_available'
+
+
 def test_peer_report_keeps_censored_sessions_and_uses_frozen_horizon(tmp_path):
     result, path, _ = fixture(tmp_path)
     summary, sessions, phases, decisions = summarize_peer(result, path)

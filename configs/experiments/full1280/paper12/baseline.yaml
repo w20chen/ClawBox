@@ -1,5 +1,10 @@
 kind: clawbox-baseline
 name: paper12-demand
+# Bind the two real SSD domains at compile time. No single-disk fallback.
+peer_storage:
+  host_receipt: /data/clawbox-paper12-peer/receipt.json
+  native_control_socket: /data/clawbox-paper12-peer/control/native.sock
+  restore_calibration: /data/clawbox-paper12-peer/restore-calibration.json
 environment:
   runtime:
     template_id: tpl-7e62910bb5424adc92a8f364
@@ -37,7 +42,6 @@ environment:
       memory_capacity_mib: 512000
       low_watermark_mib: 458752
       high_watermark_mib: 491520
-    snapshot_scheduling_storage: null
     target_node: 193.124.7.2
     pool_memory_budget_mib: 983040
     cubelet_storage_root: /data/cubelet/storage
@@ -50,7 +54,9 @@ environment:
     warm_memory_capacity_mib: 102400
     snapshot_compression: block-zstd
     managed_snapshot:
-      private_storage: raw
+      private_storage: tool_warm
+      tool_warm_seconds: 30.0
+      tool_return_history: false
       raw_restore_io: direct
       library: /data/clawbox-paper12-20261214-aNCf/lib-direct/libclawbox-snapshot.so
       access_sample_every: 8
@@ -61,10 +67,9 @@ environment:
       shared_high: 0.9
       shared_low: 0.75
       restore_fault_history: true
-      tool_return_history: false
       prefetch_profile: role
     warm_snapshot_root: /mnt/clawbox-pool
-    cold_snapshot_root: /data/clawbox-full1280-activeirq-20261107/cold
+    cold_snapshot_root: null
     local_numa_node: null
     local_memory_cgroup: /sys/fs/cgroup/cube_sandbox/sandbox
     warm_numa_node: 2
@@ -112,7 +117,16 @@ inference:
       tokenizer_dir: /var/tmp/clawbox-gpu-interop-20261113/huggingface/hub/models--Qwen--Qwen3.6-27B-FP8/snapshots/e89b16ebf1988b3d6befa7de50abc2d76f26eb09
       cache_dir: /var/tmp/clawbox-gpu-interop-20261113/source-03/.sim-cache
       hf_hub_cache: /var/tmp/clawbox-gpu-interop-20261113/huggingface/hub
-      collaboration_policy: joint-kv
+      # Dec 21 CPU-KV scheduling arm, with Paper12's standard 6A capacity.
+      collaboration_policy: cpu-kv
+      cpu_kv:
+        horizon_s: 2.0
+        ready_grace_s: 1.0
+        scan_blocks: 256
+        reorder_kv: false
+        rank_native_pauses: true
+        lend_native_reservations: true
+        pause_horizon_s: 5.0
     policy_ssh_control_persist_seconds: 60
     policy_ssh_preload: true
 evidence:
@@ -146,9 +160,9 @@ mechanisms:
     memory_protection: false
   placement:
     placement_cpu_overcommit: 1024.0
-    resume_policy: home
+    resume_policy: cost-aware
     migration_threshold_seconds: 0.25
-    tool_call_cpu_policy: c2
+    tool_call_cpu_policy: c0
     cpu_qos_policy: 'off'
     cpu_qos_group_idle: false
     tool_call_cpu_pressure_ratio: 0.1
@@ -222,6 +236,7 @@ execution:
     runtime_session_signals: false
     gpu_response_forecasts: true
     gpu_scheduler_bridge: true
+    gpu_scheduler_information: all
   kb_scope_policy: pair
   retain_clause_telemetry_artifacts: false
   kb_http_timeout_seconds: 30.0

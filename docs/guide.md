@@ -36,7 +36,24 @@ For the **12-engine, 900-second** comparison use the paired
 [baseline](../configs/experiments/full1280/paper12/baseline.yaml) and
 [workload](../configs/experiments/full1280/paper12/workload.yaml).
 The profile uses two 6A clusters, native GPU timing, unchanged session
-arrivals, ThunderAgent, bidirectional signals, C2 and raw incremental checkpoints.
+arrivals, ThunderAgent, bidirectional signals, C0 and incremental checkpoints
+on two node-local SSDs. Both nodes retain 448/480/500 GiB LOW/HIGH/capacity.
+Paper12 selects [`cpu-kv`](#use-tool-forecasts-in-thunderagent) with all CPU signals,
+native pause ranking and demand-triggered reservation lending. The pause horizon
+is 5 seconds. KV block reordering is disabled and no Return Cache is allocated.
+The preset retains the standard 6A capacity and GPU response forecasts for VM
+preparation. The earlier 16 GiB per-card study used a different capacity and
+disabled those forecasts. Rebuild the bundled Dynamo shim for pause ranking
+with `bash serving_sim/routers/dynamo_shim_d66/build.sh` before qualification
+if the installed shim lacks that support.
+Paper12 uses `cost-aware` placement with `amortized` Runtime checkpointing.
+The `tool_warm` profile keeps raw Tool increments in shared memory when
+dispatch is predicted within 30 seconds and there is space. Other increments
+go to the current node's SSD. The `raw` control keeps all private increments
+on SSD. The five-method GPU comparison generator uses this control for every
+arm because the reactive methods disable ETA.
+When Runtime stays resident, Tool resumes on the current node. Only a fully
+paused pair can move, and the predicted saving must exceed 0.25 seconds.
 Several of these settings differ from the 16-engine default. For a prefetch
 comparison, keep both arms on this profile and vary only the prefetch settings.
 The CPU uses the median response estimate to prepare paused VMs and switches
@@ -55,7 +72,11 @@ Verify the other host-specific paths, digests and available resources before
 qualification. This profile needs no new model training. Keep the 16-engine
 input files unchanged.
 
-From the repository root on the configured host, use a fresh ID for each run.
+First complete the [two-node storage setup](#cross-node-resume-study). Under
+`peer_storage`, set the absolute paths to the applied receipt, native control
+socket and measured calibration on this host. The checked-in paths are deployment
+targets. Missing evidence stops compilation. Keep the 100 GiB shared WARM budget.
+Use a fresh ID for each run from the repository root on the configured host.
 Wait for an idle VM domain, 2,560 Ready unowned TAPs and free service ports.
 
 ```bash
@@ -1343,11 +1364,29 @@ settings have been removed. Start new runs from the maintained baselines.
 
 ### Cross-node resume study
 
-Keep Full1280 unchanged. Use an isolated, idle host with two compute nodes,
-two local SSD domains and a shared WARM pool. This study uses raw incremental
-checkpoints. Compare `home`, `load-aware` and `cost-aware` with the same
-storage, workload and GPU timing. The managed compression policy remains
-separate. This configuration still needs real VM qualification.
+Keep the 16-engine input unchanged. Use an isolated, idle host with two compute nodes,
+two local SSD domains and a shared WARM pool. Compare `home`, `load-aware`
+and `cost-aware` with the same storage, workload and GPU timing.
+
+For compressed migration set `private_storage: predictive`, `raw_restore_io: direct`,
+`restore_fault_history: false` and `tool_return_history: false`. Keep next-use
+forecasts enabled. A short or missing forecast can leave a raw increment
+alongside compressed ancestors. This single-host NUMA simulation shares
+the object registry. Each SSD owns a separate pack directory. The sender
+pins the lineage, stages local DRAM packs on its own SSD and transfers missing
+pack blocks and indexes through the existing TCP path. Shared packs stay
+in place. The destination rebinds stable IDs to verified local files and
+decodes blocks on demand. Local DRAM packs initially land on the destination
+SSD. Decision time includes export and staging of these local packs.
+Use native restore calibration from the same storage mode. Demand decoding
+can continue after resume and has no separate fixed surcharge.
+
+Check `peer_predictive_verified` for both roles and directions after real
+VM qualification. In `peer-summary.json`, `private_encoding` covers committed
+objects, including index and allocation overhead. Compare `encode_service`
+and `encode_wait` under `distributions_seconds`. The latter measures time
+spent waiting at export or restore. These distributions can cover different
+lineages and their quantiles cannot be subtracted to infer hidden time.
 
 Use the saved peer plan if one exists. Otherwise generate it once and replace
 the review placeholders with the host's actual device identities, free-space
@@ -1384,7 +1423,17 @@ peer prepare "$plan" --control-socket "$SOCKET" "${templates[@]}" --receipt prep
 peer qualify-network "$plan" --output network.json
 ```
 
-Copy the applied receipt's `storage` mapping into the study baseline as
+Paper12 resolves the applied receipt's storage mapping automatically. For
+initial calibration, make a copy with `mechanisms.placement.resume_policy: home`
+and omit `peer_storage.restore_calibration`. Keep both local SSDs enabled.
+Qualify the two transfer directions with the source hidden and collect
+Runtime admission and restore samples on this storage setup. Record the
+measured effective payload rate, per-VM import time, native Runtime service
+time and fallback resource wait using the [calibration fields](reference.md#managed-snapshot-compatibility).
+Record which samples contributed, including missed or censored requests.
+Then use the cost-aware baseline with a new qualification and run ID.
+
+For an inline configuration without `peer_storage`, copy the applied receipt's `storage` mapping into the study baseline as
 `environment.resources.snapshot_scheduling_storage`. Use `peer-local-ssd`
 with `peer-network` and keep both nodes' capacities and transfer endpoints.
 Add `host_receipt` and
@@ -1394,6 +1443,12 @@ ordinary validate, qualify, preflight and run sequence below. Input validation
 alone cannot establish host readiness. Qualification temporarily hides the
 source SSD in Cube's mount namespace during each restore and checks the RAM
 digest for both roles in both directions. Keep the host idle for this check.
+For `tool_warm`, qualification additionally checks both directions for WARM
+Tool generations, shared inode identity, destination accounting, a COLD
+successor and retirement of the source alias. A raw-only receipt cannot
+qualify that configuration. Inspect `peer-summary.json` for private Tool
+checkpoint counts, capacity fallbacks and ready times by restore tier.
+Decision latency includes exports. A zero-wait home decision skips export.
 
 After all VMs stop, preview `peer cleanup-replicas "$plan" --run-id "$id"
 --control-socket "$SOCKET"` for each owned experiment or probe ID

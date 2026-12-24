@@ -13,30 +13,74 @@ from clawbox.cube.client import CubeSandboxClient, OwnedSandboxJournal, Ownershi
 from clawbox.cube.lifecycle import CubeSandboxLifecycle
 from clawbox.cube.managed_snapshot import SnapshotStore, file_resident_bytes
 from .snapshot_pool import WarmSnapshotPool
+from .spec_types import SnapshotTier
 
 
 def _peer_roundtrip(vm, domain, nodes, store, digest):
-    """Restore a new raw generation in each direction with the source SSD hidden."""
+    """Restore a new generation in each direction with the source SSD hidden."""
+    from clawbox.cube.peer_packs import pin_peer_packs
     from clawbox.cube.peer_replica import source_domain_unavailable
     home = vm.storage_domain
     remote, = [node for node in nodes if node.node_id != home]
     proofs = []
-    for target in (remote, next(node for node in nodes if node.node_id == home)):
+    local = next(node for node in nodes if node.node_id == home)
+    manager = getattr(vm, 'managed_snapshot_store', None)
+    predictive = getattr(manager, 'private_storage', None) == 'predictive'
+    # Exercise both directions for each tier, including a COLD successor
+    # retaining a WARM ancestor and a WARM successor of a COLD generation.
+    steps = [(remote, False), (local, False)]
+    if vm.uses_tool_warm:
+        steps = [(remote, True), (local, False), (remote, False), (local, True)]
+    for revision, (target, warm) in enumerate(steps, 2):
         source = vm.storage_domain
         expected = digest('USR2')
+        if predictive:
+            now = time.monotonic()
+            vm.set_snapshot_next_use(now + 1000, revision=revision, expires_at=now + 60)
+        if vm.uses_tool_warm:
+            now = time.monotonic()
+            deadline = now if warm else now + vm.managed_snapshot_store.tool_warm_seconds + 60
+            vm.set_snapshot_next_use(deadline, revision=revision, expires_at=now + 60)
         vm.checkpoint_and_evict()
-        lineage = json.loads(Path(str(vm._replica_memory_path) + '.lineage.json').read_text())
+        if vm._snapshot_tier is not (SnapshotTier.WARM if warm else SnapshotTier.COLD):
+            raise RuntimeError('peer checkpoint did not use the requested tier')
+        original = Path(vm._replica_memory_path)
+        lineage = json.loads(Path(str(original) + '.lineage.json').read_text())
         if lineage.get('full_base') is not False or not lineage.get('transferred_bytes'):
             raise RuntimeError('peer qualification requires a nonempty incremental checkpoint')
-        manifest = vm.export_paused_generation()
-        ready = store.stage_replica(manifest, target.node_id)
-        imported = vm.bind_replica(ready)
-        root = Path(store.spec.local_roots[target.node_id]).resolve()
-        if (vm.storage_domain != target.node_id or imported['snapshot_id'] != manifest['snapshot_id']
-                or not Path(imported['memory_path']).resolve().is_relative_to(root)):
-            raise RuntimeError('peer import did not bind the requested local generation')
-        vm.cold_snapshot_root = str(root / 'cold')
-        vm.snapshot_home_node = target.numa_node
+        pool = vm.snapshot_pool
+        if predictive:
+            owner = (vm.ownership.session_id, vm.role)
+            records = manager.wait_lineage(owner)
+            if not records or not all(manager.transition(r, 'ssd') for r in records):
+                raise RuntimeError('peer qualification requires private SSD packs')
+        with pool.consume_guard(vm._snapshot_key) as pinned, pin_peer_packs(vm):
+            manifest = vm.export_paused_generation()
+            packs = manifest.get('managed_packs', {})
+            if predictive and (not packs or any(m['encoding'] != 'zstd' or m['tier'] != 'ssd'
+                                                for m in packs.values())):
+                raise RuntimeError('peer qualification did not export compressed SSD packs')
+            ready = store.stage_replica(manifest, target.node_id)
+            import_start = time.monotonic()
+            imported = vm.bind_replica(ready)
+            import_seconds = time.monotonic() - import_start
+            root = Path(store.spec.local_roots[target.node_id]).resolve()
+            if predictive and any(manager.records[k].home_node != target.numa_node
+                                  or not Path(manager.records[k].container).resolve().is_relative_to(root)
+                                  for k in packs):
+                raise RuntimeError('peer import retained a remote pack')
+            expected_root = Path(store.spec.warm_root).resolve() if warm else root
+            path = Path(imported['memory_path']).resolve()
+            if (vm.storage_domain != target.node_id or imported['snapshot_id'] != manifest['snapshot_id']
+                    or not path.is_relative_to(expected_root)):
+                raise RuntimeError('peer import did not bind the requested local generation')
+            if warm and (pinned is None or Path(pinned.path).resolve() != path
+                         or original.resolve() == path or not original.samefile(path)
+                         or not ready.get('transfer', {}).get('shared_warm_hits')
+                         or not pool.committed_bytes):
+                raise RuntimeError('peer WARM handoff lost its shared inode or pool charge')
+            vm.cold_snapshot_root = str(root / 'cold')
+            vm.snapshot_home_node = target.numa_node
         # This probe owns a single paused VM. prepare() and verify() use
         # this placement when Cube recreates the native cgroup.
         domain.placements[0] = (target.cpus, target.numa_node)
@@ -46,8 +90,13 @@ def _peer_roundtrip(vm, domain, nodes, store, digest):
                 raise RuntimeError(f'{vm.role} peer restore RAM digest mismatch')
         if not isolation['restored']:
             raise RuntimeError('peer source isolation was not released')
+        if warm and (original.exists() or not path.exists() or not pinned.retained_by_vm):
+            raise RuntimeError('peer WARM restore did not retire only the old alias')
         proofs.append(dict(role=vm.role, source=source, target=target.node_id,
+                           managed_packs=packs,
+                           tier=vm._snapshot_tier.value, pool_committed_bytes=pool.committed_bytes,
                            snapshot_id=manifest['snapshot_id'], digest=expected,
+                           stage_seconds=ready.get('stage_seconds'), import_seconds=import_seconds,
                            isolation=isolation, transfer=ready.get('transfer')))
     return proofs
 
@@ -67,11 +116,13 @@ def probe(spec, artifact_root, node=None, *, peer_nodes=()):
     buffered = spec.resources.managed_snapshot.raw_restore_io == 'buffered'
     peer_options = _peer_probe_options(spec, node)
     peer_proofs = []
+    verify_warm = bool(peer_options) and spec.resources.managed_snapshot.private_storage == 'tool_warm'
     if peer_options:
         from .peer_transport import PeerReplicaStore
         peer_store = PeerReplicaStore(spec.resources.snapshot_scheduling_storage,
                                       emit=emit, run_id=probe_id)
-    store = SnapshotStore.for_experiment(spec.resources, artifact_root, probe_id, pool=pool, emit=emit)
+    store = SnapshotStore.for_experiment(spec.resources, artifact_root, probe_id, pool=pool, emit=emit,
+                                         peer_nodes=peer_nodes)
     domain = _native_probe_domain(spec, node)
     failure = None
     try:
@@ -179,10 +230,11 @@ time.sleep(600)
             proofs.append(dict(role=role, generation=1, digest=actual,
                 shared_bytes=store.used, tier='ssd_raw', private_restore_verified=True))
             if peer_options:
-                # Packing a transferred layer could alter a hardlinked replica.
-                # Exercise only the raw objects selected for peer experiments.
                 peer_proofs.extend(_peer_roundtrip(vm, domain, peer_nodes, peer_store, digest))
                 vm.close()
+                usage = pool.usage_snapshot()
+                if usage['reserved_bytes'] or usage['committed_bytes'] != usage['managed_warm_bytes']:
+                    raise RuntimeError('closed peer VM retained a private WARM reservation or charge')
                 continue
             expected = digest('USR2')
 
@@ -288,7 +340,7 @@ time.sleep(600)
     if failure is None and len(raw_io_proofs) != 2:
         failure = RuntimeError(
             f'expected Tool and Runtime raw direct-I/O proofs; got {len(raw_io_proofs)}')
-    if failure is None and peer_options and len(peer_proofs) != 4:
+    if failure is None and peer_options and len(peer_proofs) != (6 if verify_warm else 4):
         failure = RuntimeError('missing bidirectional Runtime or Tool peer restore evidence')
     if failure is None and not peer_options and len(cold_io_proofs) != 2:
         failure = RuntimeError(
@@ -306,6 +358,8 @@ time.sleep(600)
         failure=str(failure) if failure else None)
     if peer_options:
         result.update(peer_bidirectional_restore_verified=failure is None,
+                      peer_tool_warm_verified=verify_warm and failure is None,
+                      peer_predictive_verified=store.private_storage == 'predictive' and failure is None,
                       peer_proofs=peer_proofs, peer_run_id=probe_id)
     (artifact_root/'result.json').write_text(json.dumps(result, indent=2))
     if failure is not None:

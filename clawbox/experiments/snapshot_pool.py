@@ -880,6 +880,18 @@ class WarmSnapshotPool:
             item = self._manifests[key]
             if item.path != expected_path or item.pinned < 1:
                 raise RuntimeError("WARM path handoff requires the current pinned generation")
+            # After native restore the source aliases are retired. Keep tracking
+            # physical growth of the *destination* files of the lazy restore.
+            rebound = {}
+            for identity, (source, size) in item.owned_layer_files.items():
+                if source != expected_path and not source.startswith(expected_path + '.layers/'):
+                    raise RuntimeError("unexpected owned WARM layer outside the current generation")
+                alias = path + source[len(expected_path):]
+                stat = os.stat(alias)
+                if f'{stat.st_dev}:{stat.st_ino}' != identity:
+                    raise RuntimeError(f'WARM layer inode changed during handoff: {alias}')
+                rebound[identity] = (alias, size)
+            item.owned_layer_files = rebound
             item.path = path
 
     def remove(self, key: SnapshotKey, *, consume_pinned: bool = False) -> SnapshotManifest:

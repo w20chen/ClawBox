@@ -348,8 +348,9 @@ class SessionPlacement:
                               if row[0] == key and sid != session_id)
                 sampled_at, used, pending, reasons = self._placement_memory(key, memory_mib)
                 # Restore does not allocate the one-time creation headroom.
-                reasons = c._pressure_reasons(memory_mib*MIB,
-                    restore_headroom=c.restore_headroom('restore', speculative))
+                headroom = c.restore_headroom('restore', speculative)
+                reasons = c._pressure_reasons(memory_mib*MIB, restore_headroom=headroom)
+                limit = c._local_budget(existing_progress=False, restore_headroom=headroom)
                 queue = c.restore_queue_observation(session_id, memory_mib, speculative=speculative)
                 waits = c._lifecycle_wait_samples['restore']
                 # Historical admitted restore waits provide a causal estimate.
@@ -358,7 +359,7 @@ class SessionPlacement:
                 estimate = (sum(waits[-32:]) / len(waits[-32:]) if waits else None)
                 result[key] = {
                     'eligible': item[1] <= self.capacity[key]
-                                and memory_mib*MIB+c.operation_headroom_bytes <= c.budget_bytes,
+                                and memory_mib*MIB+c.operation_headroom_bytes <= limit,
                     'blocked': blocked, 'offered_vcpus': offered,
                     'restore_admission_queue': queue,
                     'cpu_capacity': self.capacity[key], 'safety_reasons': list(reasons),

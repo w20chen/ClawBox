@@ -3553,6 +3553,9 @@ class ExperimentWorker:
         configured_mib = arm.runtime.memory_mib if role == "runtime" else arm.sandbox.memory_mib
         reservation_mib = arm.resources.lifecycle_reservation_mib(configured_mib, restoring=lifecycle)
         if peer_result is not None:
+            # The Runtime handoff committed inside resume_handler. The next
+            # ready sample and future prewarm estimates use the new domain.
+            coordinator = binding.domain.coordinator
             elapsed = peer_result['elapsed']
             reservation_wait = peer_result['reservation_wait']
             reservation_mib = peer_result['reservation_mib']

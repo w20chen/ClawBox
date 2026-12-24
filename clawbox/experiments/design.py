@@ -386,10 +386,19 @@ def design_overview(spec):
         if resolved.resources.template_base_sharing == 'required':
             requirements.append('physical template-base sharing qualification')
         if p.snapshot_next_use_residency:
+            storage = resolved.resources.snapshot_scheduling_storage
+            mode = resolved.resources.managed_snapshot.private_storage
+            qualification = ('bidirectional raw peer restore' if storage else 'cross-tier snapshot relocation')
+            if storage and mode == 'tool_warm':
+                qualification += ' and mixed WARM/COLD Tool handoff'
+            if storage and mode == 'predictive':
+                qualification = 'bidirectional packed peer restore with source SSD hidden'
             requirements.append(
                 'serving_sim response_forecast feed with expiry; online GPU signals; idle reclaim; '
-                'qualified cross-tier snapshot relocation'
+                f'qualified {qualification}'
             )
+            if mode == 'raw':
+                warnings.append('Raw private increments stay on SSD. Next-use forecasts do not place them in WARM.')
             warnings.append(
                 'next-use uses expiring native-response ETA from completed responses and online progress; excludes HTTP and VM restore.'
             )

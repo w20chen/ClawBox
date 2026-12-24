@@ -989,7 +989,7 @@ def test_managed_checkpoint_reports_whether_encoding_was_accepted(tmp_path, acce
             calls.append(('submit', owner, Path(path), kwargs['home_node']))
             return accepted
 
-        def wait_lineage(self, owner, *, cancel_if_queued=False):
+        def wait_lineage(self, owner, *, cancel_if_queued=False, reason='restore'):
             calls.append(('wait', owner, cancel_if_queued))
             return []
 

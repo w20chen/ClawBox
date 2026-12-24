@@ -367,8 +367,12 @@ class PeerTransferEndpoint(StrictFrozenModel):
 
 class PeerRestoreCosts(StrictFrozenModel):
     """Frozen calibration inputs, distinct from configured bandwidth limits."""
-    provenance: str = Field(min_length=1)
+    provenance: str = Field(pattern=r"\S")
+    measured: Literal[True]
+    host_receipt_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     effective_transfer_mib_per_second: float = Field(gt=0, allow_inf_nan=False)
+    transfer_mib_per_second_by_direction: dict[str, Annotated[
+        float, Field(gt=0, allow_inf_nan=False)]] | None = None
     import_seconds: float = Field(ge=0, allow_inf_nan=False)
     native_restore_seconds: float = Field(ge=0, allow_inf_nan=False)
     resource_wait_seconds: float = Field(ge=0, allow_inf_nan=False)
@@ -394,6 +398,10 @@ class SnapshotSchedulingStorageSpec(StrictFrozenModel):
         nodes = set(self.local_roots)
         if len(nodes) != 2:
             raise ValueError("snapshot storage requires exactly two local node roots")
+        if self.restore_costs and self.restore_costs.transfer_mib_per_second_by_direction is not None:
+            directions = {f'{a}->{b}' for a in nodes for b in nodes if a != b}
+            if set(self.restore_costs.transfer_mib_per_second_by_direction) != directions:
+                raise ValueError("transfer_mib_per_second_by_direction must cover both peer directions")
         for field in ('native_control_socket', 'host_receipt'):
             path = PurePosixPath(getattr(self, field))
             if not path.is_absolute() or '..' in path.parts:
@@ -1160,14 +1168,17 @@ class ExperimentSpec(StrictFrozenModel):
                 raise ValueError("peer warm_root must match resources.warm_snapshot_root")
             if self.resources.cold_snapshot_root:
                 raise ValueError("peer-local-ssd uses each node's cold directory; set cold_snapshot_root: null")
-            if self.resources.managed_snapshot.private_storage != "raw":
-                raise ValueError("peer-local-ssd requires managed_snapshot.private_storage=raw; "
-                                 "encoded private objects cannot be transferred")
+            mode = self.resources.managed_snapshot.private_storage
+            if mode == "tool_warm" and any(
+                    p.reclamation is not ReclamationPolicy.SNAPSHOT_PAUSE
+                    or p.gpu_prewarm != "eta" or p.snapshot_timing is None
+                    or not p.snapshot_next_use_residency for p in self.policies):
+                raise ValueError("peer tool_warm requires timed ETA prewarm and next-use forecasts")
             if not self.resources.local_memory_cgroup or self.execution.placement_policy == "os_default":
                 raise ValueError("peer-local-ssd requires managed placement and local_memory_cgroup")
         if self.execution.resume_policy != "home":
-            if any(p.runtime_checkpoint != 'always' for p in self.policies):
-                raise ValueError('adaptive runtime checkpoint requires resume_policy=home')
+            # Adaptive checkpoints may retain Runtime. Only the fully
+            # swapped pairs enter destination selection in bind_peer_resume.
             if not peer_storage:
                 raise ValueError("non-home resume requires peer-local-ssd in the ordinary trace worker")
             if self.execution.placement_policy == "os_default" or self.execution.session_cpu_slots:
