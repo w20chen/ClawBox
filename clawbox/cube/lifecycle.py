@@ -1215,28 +1215,29 @@ class CubeSandboxLifecycle:
         if self.checkpoint_failure:
             raise LifecycleError(self.checkpoint_failure)
         stage_seconds: dict[str, float] = _StageSeconds()
-        preparation_start = None
         if self.managed_snapshot_store is not None:
             if hasattr(self.managed_snapshot_store, 'wait_lineage'):
                 self.managed_snapshot_store.wait_lineage(
                     (self.ownership.session_id, self.role), cancel_if_queued=True,
                 )
             self.managed_snapshot_store.check()
-            if hasattr(self.managed_snapshot_store, 'prefetch'):
-                preparation_start = time.time(), time.monotonic()
-                with self._measure_stage(stage_seconds, 'prefetch_plan_s'):
-                    self.managed_snapshot_store.prefetch(
-                        self, self.snapshot_hot_prefetch_bytes, tool_profile_key)
         with self._snapshot_access():
             if self.sandbox_id is None or self._state is not SandboxState.SWAPPED:
                 raise LifecycleError("CubeSandbox is not swapped out")
             before = self._state
-            started_wall, started_mono = preparation_start or (time.time(), time.monotonic())
+            started_wall, started_mono = time.time(), time.monotonic()
             storage_observations: dict[str, Any] = {}
             with self._measure_stage(stage_seconds, "physical_observation_before_s"):
                 host_memory_before = self._observe_physical()
             resume_attempted = False
             try:
+                # Prefetch hints and fault windows belong to the authoritative
+                # snapshot path. Pin it through preparation, native restore and
+                # sampling: a concurrent WARM spill removes the old layer paths.
+                if hasattr(self.managed_snapshot_store, 'prefetch'):
+                    with self._measure_stage(stage_seconds, 'prefetch_plan_s'):
+                        self.managed_snapshot_store.prefetch(
+                            self, self.snapshot_hot_prefetch_bytes, tool_profile_key)
                 self._state = SandboxState.RESTORING
                 if self.prepare_cgroup is not None:
                     with self._measure_stage(stage_seconds, "prepare_cgroup_s"):
@@ -1328,6 +1329,11 @@ class CubeSandboxLifecycle:
                         pass
                 self._state = (before if not resume_attempted or remote_state == "paused"
                                else SandboxState.UNKNOWN)
+                if hasattr(self.managed_snapshot_store, 'clear_prefetch'):
+                    try:
+                        self.managed_snapshot_store.clear_prefetch(self)
+                    except Exception as cleanup_exc:
+                        exc.add_note(f"restore prefetch cleanup failed: {cleanup_exc!r}")
                 self._record(
                     "restore", before, self._state, started_wall, started_mono,
                     status="error", error_type=type(exc).__name__,

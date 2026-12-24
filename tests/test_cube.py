@@ -2207,6 +2207,16 @@ def test_lifecycle_consumption_waits_for_selected_spill(operation: str) -> None:
     lifecycle.start()
     lifecycle.checkpoint_and_evict(tier=SnapshotTier.WARM)
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    prefetched = threading.Event()
+    prepared_paths = []
+
+    def prefetch(vm, *_):
+        prepared_paths.append(vm._replica_memory_path)
+        prefetched.set()
+
+    lifecycle.managed_snapshot_store = SimpleNamespace(
+        check=lambda: None, prefetch=prefetch, clear_prefetch=lambda _: None,
+        release_owner=lambda _: None)
     relocate = client.relocate_snapshot
 
     def delayed_relocate(*args, **kwargs):
@@ -2226,15 +2236,50 @@ def test_lifecycle_consumption_waits_for_selected_spill(operation: str) -> None:
         consuming = executor.submit(consume)
         try:
             assert not finished.wait(0.1)
+            assert not prefetched.is_set()
         finally:
             release.set()
         spilling.result(timeout=5)
         consuming.result(timeout=5)
     assert pool.committed_bytes == 0
     if operation == "restore":
+        assert prepared_paths == [f"/cold/{lifecycle.sandbox_id}/tool-g1.mem"]
         assert lifecycle.resident and lifecycle.tier is SnapshotTier.LOCAL
         lifecycle.close()
     assert not _Sandbox.items
+
+
+def test_restore_preparation_failure_cleans_partial_hints_before_retry(tmp_path):
+    _Sandbox.items = {}
+    vm = CubeSandboxLifecycle(CubeSandboxClient(sandbox_class=_Sandbox),
+        template='tpl', node_name='node-a', ownership=_owner(),
+        cold_snapshot_root=str(tmp_path/'cold'))
+    vm.start()
+    vm.checkpoint_and_evict()
+    hint = tmp_path/'partial.fault-window'
+    calls = []
+
+    def prefetch(*_):
+        calls.append(True)
+        with hint.open('xb') as f:
+            f.write(b'partial')
+        if len(calls) == 1:
+            raise OSError('second fault window could not be created')
+
+    vm.managed_snapshot_store = SimpleNamespace(check=lambda: None,
+        prefetch=prefetch, clear_prefetch=lambda _: hint.unlink(missing_ok=True),
+        release_owner=lambda _: None)
+    with pytest.raises(OSError, match='second fault window'):
+        vm.restore()
+    assert not hint.exists()
+    assert vm.timings[-1]['state_after'] == 'swapped'
+    assert vm.timings[-1]['status'] == 'error'
+    vm.restore()
+    assert vm.resident and not hint.exists()
+    with pytest.raises(Exception, match='not swapped out'):
+        vm.restore()
+    assert len(calls) == 2  # Invalid lifecycle states must not create new hints.
+    vm.close()
 
 
 @pytest.mark.parametrize("fail_runtime_create,preflight_failure", [

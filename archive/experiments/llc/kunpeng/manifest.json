@@ -200,7 +200,7 @@
       "clawbox/cli.py": "d8ca1764abbbdee99deb717526e34f7de4be51188ec23fcf7b0af16cf1822bdf",
       "clawbox/cube/snapshot_lineage.py": "b437f116c115574d522d376c5297cb6608372936d40b833a892750b4be27017e",
       "clawbox/cube/managed_snapshot.py": "f6712f83b969db4786d2608ed6e73e64f2f5afb8ddd0ea96c39e36282f4096eb",
-      "clawbox/cube/lifecycle.py": "47bf552f01b45c78956a119d88066a318fd3d8dbfa0e55016573858487791276",
+      "clawbox/cube/lifecycle.py": "67d5b97b5ac874a5087fefdb556ee932a52c96b4fa04a1b2064b0dac7bcff00b",
       "clawbox/experiments/policy.py": "f4e562e6436a07c0f26082832ed661abb9b41c13ca95967b88cf1bece3c73e5b",
       "clawbox/experiments/measurements.py": "c6654b432f42be9aebb09e156ff24a5ca20a8d0fab9a3afbda3a3e1f4ab544a4",
       "clawbox/experiments/watermark.py": "b3172c180ea814df7a6600626ddb7d7c501d3b05f06b6d19c76d47a05365f516",
