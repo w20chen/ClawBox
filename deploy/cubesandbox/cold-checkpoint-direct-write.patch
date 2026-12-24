@@ -1,0 +1,127 @@
+--- a/hypervisor/vmm/src/memory_manager.rs
++++ b/hypervisor/vmm/src/memory_manager.rs
+@@ -3552,6 +3552,15 @@
+         file.set_len(logical_bytes).map_err(io_error)?;
+         let target_path = target.path.to_string_lossy().into_owned();
+         let target_volatile = snapshot_lineage::volatile(&file).map_err(io_error)?;
++        if !target_volatile {
++            // Page-cache allocation under LOCAL pressure can spend minutes in
++            // direct reclaim. KVM ranges and guest mappings are page aligned.
++            crate::cold_snapshot_write::enable(&file).map_err(io_error)?;
++        }
++        crate::checkpoint_metrics::record_details(
++            "memory.checkpoint_write_mode", &target_path, 0.0, None, None,
++            serde_json::json!({"direct": !target_volatile}),
++        );
+         // Reading KVM dirty logs clears bits. Any failed attempt must force a
+         // full base on retry, never reuse a baseline with lost dirty history.
+         let valid = self.snapshot_parent_valid.swap(false, Ordering::SeqCst);
+--- a/hypervisor/vmm/src/lib.rs
++++ b/hypervisor/vmm/src/lib.rs
+@@ -71,5 +71,6 @@
+ pub mod checkpoint_metrics;
+ mod snapshot_lineage;
++mod cold_snapshot_write;
+ mod base_cache;
+ mod warm_blocks;
+ mod clone3;
+diff --git a/hypervisor/vmm/src/cold_snapshot_write.rs b/hypervisor/vmm/src/cold_snapshot_write.rs
+new file mode 100644
+--- /dev/null
++++ b/hypervisor/vmm/src/cold_snapshot_write.rs
+@@ -0,0 +1,95 @@
++// COLD delta writes must not allocate another copy in the host page cache.
++// The caller keeps WARM/tmpfs buffered and syncs data before publication.
++use std::fs::File;
++use std::io;
++use std::os::unix::io::AsRawFd;
++
++pub(crate) fn enable(file: &File) -> io::Result<()> {
++    let fd = file.as_raw_fd();
++    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
++    if flags < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    if flags & libc::O_DIRECT == 0
++        && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_DIRECT) } < 0
++    {
++        return Err(io::Error::last_os_error());
++    }
++    // Do not fall back to buffered writes after an I/O or alignment error.
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::fs::OpenOptions;
++    use std::io::{Seek, SeekFrom, Write};
++    use std::path::PathBuf;
++    use std::sync::atomic::{AtomicUsize, Ordering};
++
++    static NEXT: AtomicUsize = AtomicUsize::new(0);
++
++    struct TestFile(PathBuf, File);
++    impl Drop for TestFile {
++        fn drop(&mut self) {
++            let _ = std::fs::remove_file(&self.0);
++        }
++    }
++
++    fn test_file() -> TestFile {
++        let root = std::env::var_os("CLAWBOX_DIRECT_WRITE_TEST_DIR")
++            .map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
++        let path = root.join(format!("clawbox-direct-{}-{}",
++            std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
++        let file = OpenOptions::new().read(true).write(true).create_new(true)
++            .open(&path).unwrap();
++        TestFile(path, file)
++    }
++
++    #[repr(align(4096))]
++    struct Aligned([u8; 8192]);
++
++    #[test]
++    fn direct_writes_preserve_cursor_holes_and_data() {
++        let mut target = test_file();
++        target.1.set_len(12288).unwrap();
++        target.1.seek(SeekFrom::Start(4096)).unwrap();
++        enable(&target.1).unwrap();
++        enable(&target.1).unwrap();
++        let flags = unsafe { libc::fcntl(target.1.as_raw_fd(), libc::F_GETFL) };
++        assert_ne!(flags & libc::O_DIRECT, 0);
++        assert_eq!(flags & libc::O_ACCMODE, libc::O_RDWR);
++        target.1.write_all(&Aligned([0xa5; 8192]).0).unwrap();
++        assert_eq!(target.1.stream_position().unwrap(), 12288);
++        target.1.sync_all().unwrap();
++        let data = std::fs::read(&target.0).unwrap();
++        assert_eq!(&data[..4096], &[0; 4096]);
++        assert_eq!(&data[4096..], &[0xa5; 8192]);
++    }
++
++    #[test]
++    fn unaligned_direct_write_fails_without_buffered_retry() {
++        let mut target = test_file();
++        enable(&target.1).unwrap();
++        target.1.seek(SeekFrom::Start(1)).unwrap();
++        let error = target.1.write(&Aligned([0x55; 8192]).0).unwrap_err();
++        assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
++        assert_eq!(target.1.metadata().unwrap().len(), 0);
++        assert_ne!(unsafe { libc::fcntl(target.1.as_raw_fd(), libc::F_GETFL) }
++            & libc::O_DIRECT, 0);
++    }
++
++    #[test]
++    fn direct_overwrite_preserves_other_ranges() {
++        let mut target = test_file();
++        target.1.write_all(&[0x11; 12288]).unwrap();
++        enable(&target.1).unwrap();
++        target.1.seek(SeekFrom::Start(4096)).unwrap();
++        target.1.write_all(&Aligned([0x22; 8192]).0[..4096]).unwrap();
++        target.1.sync_all().unwrap();
++        let data = std::fs::read(&target.0).unwrap();
++        assert_eq!(&data[..4096], &[0x11; 4096]);
++        assert_eq!(&data[4096..8192], &[0x22; 4096]);
++        assert_eq!(&data[8192..], &[0x11; 4096]);
++    }
++}

@@ -22,6 +22,7 @@ SPARSE_RECLAIM_PATCH_FILE=$SCRIPT_DIR/sparse-private-reclaim.patch
 LOCAL_RETIRE_PATCH_FILE=$SCRIPT_DIR/private-layer-retirement.patch
 BOUNDED_RECLAIM_PATCH_FILE=$SCRIPT_DIR/bounded-page-reclaim.patch
 STARTUP_NETWORK_PATCH_FILE=$SCRIPT_DIR/startup-network-recovery.patch
+DIRECT_CHECKPOINT_PATCH_FILE=$SCRIPT_DIR/cold-checkpoint-direct-write.patch
 STREAM_SYNC_PATCH_FILE=$SCRIPT_DIR/snapshot-stream-sync.patch
 CGROUP_TIMING_PATCH_FILE=$SCRIPT_DIR/cgroup-destroy-timing.patch
 CGROUP_DRAIN_PATCH_FILE=$SCRIPT_DIR/cgroup-drain-before-reuse.patch
@@ -153,6 +154,7 @@ PATCH_FILES=(
   "$LINEAR_LINEAGE_PATCH_FILE"
   "$SPARSE_RECLAIM_PATCH_FILE" "$LOCAL_RETIRE_PATCH_FILE"
   "$BOUNDED_RECLAIM_PATCH_FILE" "$STARTUP_NETWORK_PATCH_FILE"
+  "$DIRECT_CHECKPOINT_PATCH_FILE"
 )
 for patch_file in "${PATCH_FILES[@]}"; do
   [[ -f "$patch_file" ]] || { echo "missing CubeSandbox patch: $patch_file" >&2; exit 1; }
@@ -171,6 +173,7 @@ previous_snapshot_patchset() {
   [[ -f "$installed" ]] || return 1
   digest=$(
     for patch_file in "${PATCH_FILES[@]}"; do
+      [[ "$patch_file" == "$DIRECT_CHECKPOINT_PATCH_FILE" ]] && continue
       [[ "$patch_file" == "$BOUNDED_RECLAIM_PATCH_FILE" || "$patch_file" == "$STARTUP_NETWORK_PATCH_FILE" ]] && continue
       [[ "$patch_file" == "$SPARSE_RECLAIM_PATCH_FILE" || "$patch_file" == "$LOCAL_RETIRE_PATCH_FILE" ]] && continue
       [[ "$1" != linear && "$patch_file" == "$LINEAR_LINEAGE_PATCH_FILE" ]] && continue
@@ -191,7 +194,19 @@ previous_unbounded_patchset() {
   local digest patch_file
   digest=$(
     for patch_file in "${PATCH_FILES[@]}"; do
+      [[ "$patch_file" == "$DIRECT_CHECKPOINT_PATCH_FILE" ]] && continue
       [[ "$patch_file" == "$BOUNDED_RECLAIM_PATCH_FILE" || "$patch_file" == "$STARTUP_NETWORK_PATCH_FILE" ]] && continue
+      sha256sum "$patch_file" | awk '{print $1}'
+    done | sha256sum | awk '{print $1}'
+  )
+  [[ "$(cat "$PATCHSET_STAMP")" == "$CUBE_SOURCE_TAG $digest" ]]
+}
+
+previous_buffered_checkpoint_patchset() {
+  local digest patch_file
+  digest=$(
+    for patch_file in "${PATCH_FILES[@]}"; do
+      [[ "$patch_file" == "$DIRECT_CHECKPOINT_PATCH_FILE" ]] && continue
       sha256sum "$patch_file" | awk '{print $1}'
     done | sha256sum | awk '{print $1}'
   )
@@ -206,6 +221,10 @@ check_restore_stack() (
   trap 'rm -f "$scratch/index" "$scratch/index.lock"; rmdir "$scratch"' EXIT
   export GIT_INDEX_FILE="$scratch/index"
   git -C "$SOURCE_DIR" add -- hypervisor/vmm/src/{memory_manager,lib,warm_blocks,seccomp_filters}.rs
+  if git -C "$SOURCE_DIR" apply --reverse --check "$DIRECT_CHECKPOINT_PATCH_FILE" >/dev/null 2>&1; then
+    git -C "$SOURCE_DIR" add -- hypervisor/vmm/src/cold_snapshot_write.rs
+    git -C "$SOURCE_DIR" apply --cached --reverse "$DIRECT_CHECKPOINT_PATCH_FILE"
+  fi
   git -C "$SOURCE_DIR" apply --cached --reverse "$UNIFIED_RAW_DIRECT_PATCH_FILE"
   git -C "$SOURCE_DIR" apply --cached --reverse "$UNIFIED_PATCH_FILE"
   git -C "$SOURCE_DIR" apply --cached --reverse --check "$WARM_BLOCKS_PATCH_FILE"
@@ -213,7 +232,7 @@ check_restore_stack() (
 
 finish_patchset() {
   local patch_file
-  for patch_file in "$STREAM_SYNC_PATCH_FILE" "$CGROUP_TIMING_PATCH_FILE" "$CGROUP_DRAIN_PATCH_FILE" "$CLEANUP_TIMING_PATCH_FILE" "$LINEAGE_METRICS_PATCH_FILE" "$LINEAR_LINEAGE_PATCH_FILE" "$SPARSE_RECLAIM_PATCH_FILE" "$LOCAL_RETIRE_PATCH_FILE" "$BOUNDED_RECLAIM_PATCH_FILE" "$STARTUP_NETWORK_PATCH_FILE"; do
+  for patch_file in "$STREAM_SYNC_PATCH_FILE" "$CGROUP_TIMING_PATCH_FILE" "$CGROUP_DRAIN_PATCH_FILE" "$CLEANUP_TIMING_PATCH_FILE" "$LINEAGE_METRICS_PATCH_FILE" "$LINEAR_LINEAGE_PATCH_FILE" "$SPARSE_RECLAIM_PATCH_FILE" "$LOCAL_RETIRE_PATCH_FILE" "$BOUNDED_RECLAIM_PATCH_FILE" "$STARTUP_NETWORK_PATCH_FILE" "$DIRECT_CHECKPOINT_PATCH_FILE"; do
     # Private retirement extends the cleanup timing hunks in template_ops.go.
     if [[ "$patch_file" == "$CLEANUP_TIMING_PATCH_FILE" ]] &&
        git -C "$SOURCE_DIR" apply --reverse --check "$LOCAL_RETIRE_PATCH_FILE" >/dev/null 2>&1; then
@@ -276,7 +295,7 @@ require_current_patchset() {
 if [[ -d "$SOURCE_DIR/.git" ]]; then
   if [[ -f "$PATCHSET_STAMP" ]] && {
     [[ "$(cat "$PATCHSET_STAMP")" == "$PATCHSET_ID" ]] ||
-    previous_unbounded_patchset || previous_snapshot_patchset linear || previous_snapshot_patchset drain ||
+    previous_buffered_checkpoint_patchset || previous_unbounded_patchset || previous_snapshot_patchset linear || previous_snapshot_patchset drain ||
     previous_snapshot_patchset lineage || previous_snapshot_patchset timing ||
     previous_snapshot_patchset baseline || previous_snapshot_patchset cleanup;
   }; then

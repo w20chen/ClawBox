@@ -38,3 +38,9 @@
 后续 4 小时运行保持 full1280 负载、共享 SSD、现有冷热调度、初始排队估计 4 秒及原有 CPU/GPU 通信参数。启动流程先通过 128 并发真实 VM 资格验证，再进入测量。验收必须包含负载升高后的 checkpoint、发布锁等待、restore wait、失败任务，以及越过观测边界才结束的操作；短时成功样本不能证明 4 小时稳定性。实际资格回执、提交版本、配置哈希和运行状态保存在独立实验目录。
 
 最终版本的首次 4 小时启动在约 14 分钟时发现恢复竞态，已停止并保留全部日志：prefetch 在 snapshot consume guard 之前读取 WARM 路径，另一个线程可以在 native restore 前完成 WARM→COLD spill 并删除已准备的 fault-window。原生恢复实际成功后，采样旧路径报错使生命周期进入 UNKNOWN；后续重试还会在状态检查前生成新的临时文件。修复将预取和 fault-window 准备移入现有 consume guard 与生命周期锁保护，状态检查先于准备；准备或恢复失败时清理临时提示，已尝试恢复的未知状态仍保持 UNKNOWN，不伪装为安全换出。lineage 后台任务等待仍在生命周期锁外，避免与迁移回调形成死锁。确定性并发迁移及失败清理回归在旧代码上复现两处失败，在修复后通过。
+
+补上恢复竞态后，高压复测又捕获一笔 71.02 秒的 COLD Tool checkpoint，脏页约 2.27 GB。其 memory.send_total 为 69.84 秒，发布阶段 7.93 秒，单次 fsync 最长约 0.123 秒；不能把全部耗时归因于同步或发布锁。随后对另一个正在执行的慢 checkpoint 做 perf 采样，shrink_node_memcgs、mem_cgroup_iter、shrink_slab_memcg 分别占 CPU 样本的 41.18%、18.10%、7.24%，调用链来自 save_range_to_file → XFS buffered write → page-cache allocation → direct reclaim。证据保存在 /data/clawbox-paper12-fixed-20261224-2235/checkpoint-perf.data 和 checkpoint-perf-report.txt；该轮已中止并确认清理完成。
+
+新增 cold-checkpoint-direct-write.patch：只在 KVM COW 的非 tmpfs 数据目标上设置 O_DIRECT，避免快照写入为页缓存分配第二份内存。WARM、冷热选择、脏页范围、增量 lineage、同步及发布顺序保持原有行为；不支持直接 I/O 或地址/长度未对齐时明确失败，不静默回退到会触发长时间回收的缓冲写入。原生测试验证稀疏区间、数据往返、覆盖写保留其他区间，以及未对齐错误；3 项通过。325 个 Rust 源文件与干净准备结果完全一致，旧补丁栈升级、干净 v0.7.0 准备及重复执行均通过，Linux 部署脚本测试 9 项通过。实际部署和新负载复测仍须验证直接写入路径及延迟。
+
+直接写入 VMM 构建 SHA256：96323a239bf2b441dfc8c786f93329beae0bee7a187effff8518add2159b8164。使用与已部署版本相同的 Rust 1.77.2 工具链、离线锁定依赖及 release/LTO 构建。
