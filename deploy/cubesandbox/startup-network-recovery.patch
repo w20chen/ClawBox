@@ -1,0 +1,186 @@
+diff --git a/cubelog/common.go b/cubelog/common.go
+--- a/cubelog/common.go
++++ b/cubelog/common.go
+@@ -39,34 +39,31 @@
+ 	LocalIP = getLocalIP()
+ }
+ 
++func firstIPv4(addrs []net.Addr) string {
++	for _, addr := range addrs {
++		if ipnet, ok := addr.(*net.IPNet); ok && !ipnet.IP.IsLoopback() && ipnet.IP.To4() != nil {
++			return ipnet.IP.String()
++		}
++	}
++	return ""
++}
++
+ func getLocalIP() string {
+-	interfaces, err := net.Interfaces()
++	// Interface.Addrs dumps the entire address table on Linux. Doing that
++	// once per TAP makes logger initialization quadratic in VM capacity.
++	// Preserve eth0 preference, then obtain the fallback with one dump.
++	if iface, err := net.InterfaceByName("eth0"); err == nil {
++		if addrs, err := iface.Addrs(); err == nil {
++			if ip := firstIPv4(addrs); ip != "" {
++				return ip
++			}
++		}
++	}
++	addrs, err := net.InterfaceAddrs()
+ 	if err != nil {
+ 		return ""
+ 	}
+-
+-	var fallbackIP string
+-
+-	for _, iface := range interfaces {
+-		addrs, err := iface.Addrs()
+-		if err != nil {
+-			continue
+-		}
+-		for _, addr := range addrs {
+-			if ipnet, ok := addr.(*net.IPNet); ok && !ipnet.IP.IsLoopback() {
+-				if ipnet.IP.To4() != nil {
+-					if iface.Name == "eth0" {
+-						return ipnet.IP.String()
+-					}
+-					if fallbackIP == "" {
+-						fallbackIP = ipnet.IP.String()
+-					}
+-				}
+-			}
+-		}
+-	}
+-
+-	return fallbackIP
++	return firstIPv4(addrs)
+ }
+ 
+ func SetRegion(r Region) {
+diff --git a/Cubelet/network/runtime/startup_recover.go b/Cubelet/network/runtime/startup_recover.go
+--- a/Cubelet/network/runtime/startup_recover.go
++++ b/Cubelet/network/runtime/startup_recover.go
+@@ -18,6 +18,7 @@
+ 
+ 	"github.com/cilium/ebpf"
+ 	CubeLog "github.com/tencentcloud/CubeSandbox/cubelog"
++	"golang.org/x/sync/errgroup"
+ )
+ 
+ // recover reconciles durable state files with live host TAP devices after
+@@ -51,6 +52,7 @@
+ 		return err
+ 	}
+ 	processed := make(map[string]struct{}, len(records))
++	var unowned []*tapDevice
+ 	for _, tap := range taps {
+ 		record := statesByTapName[tap.Name]
+ 		if record == nil && tap.IP != nil {
+@@ -59,9 +61,19 @@
+ 		if record == nil && tap.Index != 0 {
+ 			record = statesByTapName[fmt.Sprintf("ifindex:%d", tap.Index)]
+ 		}
++		if record == nil {
++			unowned = append(unowned, tap)
++			continue
++		}
+ 		if err := s.recoverLiveTap(tap, record, processed); err != nil {
+ 			return err
+ 		}
++	}
++	// Independent no-state TAPs use the same concurrency-safe cleanup path
++	// as normal API teardown. Complete every cleanup attempt before publishing
++	// the recovered controller; failed attempts retain Cleaning ownership.
++	if err := recoverUnownedTaps(unowned, s.recoverReadyTapWithoutState); err != nil {
++		return err
+ 	}
+ 	for _, record := range records {
+ 		if err := s.recoverStateWithoutTap(record, processed); err != nil {
+@@ -69,6 +81,16 @@
+ 		}
+ 	}
+ 	return nil
++}
++
++func recoverUnownedTaps(taps []*tapDevice, recoverOne func(*tapDevice) error) error {
++	var group errgroup.Group
++	group.SetLimit(8)
++	for _, tap := range taps {
++		tap := tap
++		group.Go(func() error { return recoverOne(tap) })
++	}
++	return group.Wait()
+ }
+ 
+ // runStaleNetPolicyMapGC deletes allow_out_v2 / deny_out / dns_allow outer keys
+diff --git a/Cubelet/network/runtime/bounded_startup_test.go b/Cubelet/network/runtime/bounded_startup_test.go
+new file mode 100644
+--- /dev/null
++++ b/Cubelet/network/runtime/bounded_startup_test.go
+@@ -0,0 +1,66 @@
++package runtime
++
++import (
++	"errors"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func TestUnownedStartupCleanupBoundsAndJoinsFailures(t *testing.T) {
++	var active, peak, done atomic.Int32
++	release := make(chan struct{})
++released := false
++	entered := make(chan struct{}, 20)
++	taps := make([]*tapDevice, 20)
++	for i := range taps {
++		taps[i] = &tapDevice{Index: i}
++	}
++	failure := errors.New("cleanup failure")
++	result := make(chan error, 1)
++	go func() {
++		result <- recoverUnownedTaps(taps, func(tap *tapDevice) error {
++			n := active.Add(1)
++			for old := peak.Load(); n > old && !peak.CompareAndSwap(old, n); old = peak.Load() {
++			}
++			entered <- struct{}{}
++			<-release
++			active.Add(-1)
++			done.Add(1)
++			if tap.Index == 0 {
++				return failure
++			}
++			return nil
++		})
++	}()
++	defer func() {
++		if !released {
++			close(release)
++		}
++	}()
++	for i := 0; i < 8; i++ {
++		select {
++		case <-entered:
++		case <-time.After(time.Second):
++			t.Fatal("cleanup did not run concurrently")
++		}
++	}
++	if peak.Load() != 8 {
++		t.Fatalf("peak=%d", peak.Load())
++	}
++	select {
++	case <-entered:
++		t.Fatal("more than 8 cleanups started")
++	default:
++	}
++	close(release)
++	released = true
++	select {
++	case err := <-result:
++		if !errors.Is(err, failure) || active.Load() != 0 || done.Load() != 20 {
++			t.Fatalf("incomplete cleanup: %v %d %d", err, active.Load(), done.Load())
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("cleanup did not join")
++	}
++}

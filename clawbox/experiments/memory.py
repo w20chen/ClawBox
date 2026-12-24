@@ -523,13 +523,18 @@ class CgroupMemorySampler(NodeMemorySampler):
     def reclaim_file_cache(self, maximum_bytes: int = 8 * 1024**3) -> dict[str, int | str]:
         """Ask the kernel to reclaim charged cache; never discount it on paper.
 
-        Size the request from file minus shmem; memory.reclaim itself does not
-        select particular pages. EAGAIN means partial reclamation, not a failed
-        run. Effective swap policy is recorded separately, not assumed here.
+        Bound the request by clean inactive, unmapped file bytes. Reclaiming
+        the whole file charge also targets live template mappings and dirty
+        checkpoint writes, causing refaults and writeback during VM progress.
+        The kernel still chooses pages; EAGAIN means partial reclamation.
         """
         import errno
         stats = dict(line.split() for line in (self.cgroup / "memory.stat").read_text().splitlines())
-        requested = min(maximum_bytes, max(0, int(stats.get("file", 0)) - int(stats.get("shmem", 0))))
+        dirty = int(stats.get("file_dirty", 0)) + int(stats.get("file_writeback", 0))
+        unmapped = max(0, int(stats.get("file", 0)) - int(stats.get("shmem", 0))
+                       - int(stats.get("file_mapped", 0)))
+        inactive = max(0, int(stats.get("inactive_file", 0)))
+        requested = min(maximum_bytes, max(0, min(unmapped, inactive) - dirty))
         before, _ = self.current()
         status = "no_file_cache"
         if requested:

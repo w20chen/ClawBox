@@ -9,7 +9,7 @@ from typing import Any, Literal, TYPE_CHECKING
 
 from .control_timing import operation
 from .numa_borrow import NumaBorrowUnavailable, NumaRebindIncomplete
-from .policy import PressureReclaimRejected, VICTIM_SAMPLE_BATCH
+from .policy import PressureCheckpointTimeout, PressureReclaimRejected, VICTIM_SAMPLE_BATCH
 from .snapshot_pool import WarmCapacityError
 from .spec import ReclamationPolicy
 
@@ -46,6 +46,7 @@ class WatermarkController:
         self._borrow_lock = Lock()
         self._borrow_cursor = 0
         self.reclaim_executor = None
+        self._reclaim_jobs = set()
         self._stop = Event()
         self._wake = Event()
         self._thread: Thread | None = None
@@ -99,6 +100,12 @@ class WatermarkController:
             self._thread.join(timeout=30)
             if self._thread.is_alive():
                 raise RuntimeError("memory watermark controller did not stop")
+        with self._lock:
+            jobs = tuple(self._reclaim_jobs)
+        if jobs:
+            wait(jobs)
+            for job in jobs:
+                self._reclaim_finished(job)
         if self._error is not None:
             raise RuntimeError(f"memory watermark controller failed: {self._error}") from self._error
 
@@ -222,10 +229,10 @@ class WatermarkController:
             # an ambiguous VM UNKNOWN; PolicyCoordinator also excludes the
             # claimed victim when it releases the claim.  This is therefore a
             # candidate failure, not a failure of this shared controller.
-            checkpoint_timeout = (
-                type(exc).__name__ == 'ApiError'
-                and getattr(exc, 'status_code', None) == 408
-            )
+            native_timeout = isinstance(exc, PressureCheckpointTimeout)
+            cause = exc.__cause__ if native_timeout else exc
+            http_timeout = type(cause).__name__ == 'ApiError' and getattr(cause, 'status_code', None) == 408
+            checkpoint_timeout = native_timeout or http_timeout
             if not checkpoint_timeout and not isinstance(
                     exc, PressureReclaimRejected):
                 raise
@@ -238,11 +245,12 @@ class WatermarkController:
                 'action': 'reclaim',
                 'reason': reason,
                 'rejection_reason': (
-                    'cube_checkpoint_http_timeout' if checkpoint_timeout
+                    'cube_checkpoint_http_timeout' if http_timeout
+                    else 'cube_checkpoint_native_timeout' if native_timeout
                     else 'pressure_candidate_unavailable'
                 ),
-                'status_code': getattr(exc, 'status_code', None),
-                'error_type': type(exc).__name__,
+                'status_code': getattr(cause, 'status_code', None),
+                'error_type': type(cause).__name__,
                 'error': str(exc),
                 'controller_continues': True,
             })
@@ -261,6 +269,8 @@ class WatermarkController:
 
     def _reclaim_restore_gap(self, requester, reason, deficit):
         """Only the watermark thread batches work. Never queue a claimed VM."""
+        if self._current_deficit(requester, deficit) is None:
+            return False
         gap = deficit['gap_bytes']
         limit = self.shared_pool.snapshot_transfer_concurrency
         plan = self.coordinator.victim_plan(requester, gap=gap, limit=limit)
@@ -278,23 +288,30 @@ class WatermarkController:
             return self._reclaim_one(reason=reason, exclude=requester, candidate=candidate,
                                      gap=current['gap_bytes'], ticket=deficit['ticket'])
 
-        # Make progress even if all reclaim workers are busy. Cancel work that
-        # hasn't started when the inline attempt ends. Drain all active fences
-        # even if a checkpoint fails.
-        jobs = []
-        try:
-            with self._lock:
-                if self.reclaim_executor is not None:
-                    for item in plan[1:]:
-                        jobs.append(self.reclaim_executor.submit(pause, item))
-            reclaimed = pause(plan[0])
-        finally:
-            running = [job for job in jobs if not job.cancel()]
-            if running:
-                wait(running)
-        for job in running:
-            reclaimed |= job.result()
-        return reclaimed
+        # Keep the watermark loop available for the next restore ticket.
+        # Claims are taken inside each worker and are never counted as free RAM.
+        with self._lock:
+            executor = self.reclaim_executor
+            if executor is not None:
+                available = max(0, limit - len(self._reclaim_jobs))
+                for item in plan[:available]:
+                    job = executor.submit(pause, item)
+                    self._reclaim_jobs.add(job)
+                    job.add_done_callback(self._reclaim_finished)
+                return bool(available)
+        return pause(plan[0])
+
+    def _reclaim_finished(self, job):
+        with self._lock:
+            self._reclaim_jobs.discard(job)
+            if not job.cancelled():
+                try:
+                    job.result()
+                except Exception as exc:
+                    # Retain unexpected/accounting failures for the normal
+                    # controller health check, including during shutdown.
+                    self._error = self._error or exc
+        self._wake.set()
 
     def _migration_available(self) -> bool:
         # Advisory only. The borrower rechecks under its per-VM lock.
@@ -626,6 +643,8 @@ class WatermarkController:
 
     def _sample_once(self, elapsed: float, above_high: bool) -> bool:
         """Apply one deterministic watermark decision; split out for audit tests."""
+        if self._error is not None:
+            raise self._error
         local, shared, combined = self.sampler.tier_usage()
         charged_local = local
         local, local_free = self.sampler.pressure_usage(charged_local)

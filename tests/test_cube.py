@@ -1637,6 +1637,62 @@ def test_checkpoint_timeout_waits_without_reissuing_pause(tmp_path, monkeypatch,
     assert calls == [1]
 
 
+@pytest.mark.parametrize("role", ["tool", "runtime"])
+@pytest.mark.parametrize("code", [408, 130588])
+def test_pressure_timeout_fences_only_failed_pair(tmp_path, role, code):
+    from clawbox.experiments.policy import PressureCheckpointTimeout
+    from clawbox.experiments.spec import PolicySpec
+
+    class ApiError(RuntimeError):
+        status_code = 408 if code == 408 else 500
+
+    _Sandbox.items = {}
+    client = CubeSandboxClient(sandbox_class=_Sandbox, request_timeout_s=.01)
+    pool = WarmSnapshotPool(65536)
+    vm = CubeSandboxLifecycle(
+        client, template="tpl", node_name="node-a", ownership=_owner(), role=role,
+        snapshot_storage="warm-only", warm_snapshot_root=str(tmp_path),
+        snapshot_pool=pool, snapshot_reservation_bytes=8192,
+        default_snapshot_tier=SnapshotTier.WARM,
+    )
+    vm.start()
+    calls = []
+
+    def fail(sandbox, **kwargs):
+        calls.append(kwargs["generation"])
+        raise ApiError("HTTP 408" if code == 408 else
+                       "CubeMaster returned error code 130588: Cannot pause VM: "
+                       "Failed to drain inflight IO for block device disk-0 within timeout, status: launched")
+
+    client.pause_sandbox = fail
+    client.get_sandbox_state = lambda _: "running"
+    c = PolicyCoordinator(PolicySpec(
+        name="test", admission="off", reclamation="snapshot_pause",
+        eviction="wait_aware_pressure", restore="reactive", runtime_snapshot=True,
+    ), budget_mib=32, emergency_free_mib=0, operation_headroom_mib=0)
+    other = SimpleNamespace(resident=True, checkpoint_and_evict=lambda: .1)
+    victim = c.register("victim", vm if role == "tool" else other)
+    if role == "runtime":
+        c.register_runtime("victim", vm)
+    c.begin_model_wait("victim", "request")
+    with pytest.raises(PressureCheckpointTimeout, match=f"victim: {role} checkpoint"):
+        c.evict_one_for_watermark()
+    assert calls == [1] and vm.state.value == "unknown"
+    assert pool.reserved_bytes == 8192
+    assert not victim.eviction_in_progress and not c.demand.reclaiming
+    assert not c.wait_for_gpu_prewarm("victim", "request", claim=True)
+    for callback in (victim.check_checkpoint, lambda: c.set_tool_active("victim", True),
+                     lambda: c.complete_model_wait("victim", "request"), vm.restore):
+        with pytest.raises(RuntimeError, match=f"{role} checkpoint"):
+            callback()
+    healthy = c.register("other", other)
+    c.begin_model_wait("other", "next")
+    assert c.evict_one_for_watermark()
+    healthy.check_checkpoint()
+    vm.close()
+    assert pool.reserved_bytes == 0
+
+
 def test_checkpoint_slot_timeout_aborts_unstarted_warm_reservation(tmp_path) -> None:
     _Sandbox.items = {}
     client = CubeSandboxClient(sandbox_class=_Sandbox)
@@ -2362,6 +2418,23 @@ def test_openclaw_snapshot_pauses_runtime_and_restores_it_before_model_response(
             if item.template_id == template_id
         )
 
+    preparation_held = set()
+    real_creation_slot = worker_module.creation_slot
+    @contextmanager
+    def tracked_creation_slot(gate, events, session_id, *, phase="sandbox_create", cancelled=None):
+        with real_creation_slot(gate, events, session_id, phase=phase, cancelled=cancelled) as slot:
+            if phase == "sandbox_prepare":
+                preparation_held.add(session_id)
+            def release():
+                preparation_held.discard(session_id)
+                slot[2]()
+            try:
+                yield slot[0], slot[1], release
+            finally:
+                if phase == "sandbox_prepare":
+                    preparation_held.discard(session_id)
+    monkeypatch.setattr(worker_module, "creation_slot", tracked_creation_slot)
+
     def fake_run_openclaw(*, prompt, session_id, configuration, ssh,
                           policy_control, runtime_executor, output_dir,
                           timeout_seconds, model_gateway, prediction_manifest=None,
@@ -2388,8 +2461,10 @@ def test_openclaw_snapshot_pauses_runtime_and_restores_it_before_model_response(
         assert callable(startup_begin)
         assert callable(startup_event)
         assert callable(cancelled)
+        assert session_id in preparation_held
         startup_begin()
         startup_wait()
+        assert session_id not in preparation_held
         assert model_gateway.gateway.timeout_s == 120
         assert (
             created_vm("runtime-tpl").create_kwargs["env_vars"]
@@ -3084,3 +3159,77 @@ def test_owned_materialization_headroom_is_summed_per_overlapping_layer():
     }
 
     assert CubeSandboxLifecycle._owned_materialization_headroom(manifest) == 10
+
+
+def test_ssh_warmup_stops_at_deadline_without_another_command(monkeypatch):
+    clock = [1.]
+    monkeypatch.setattr(worker_module.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(worker_module.time, 'sleep', lambda _: None)
+    calls = []
+    class Executor:
+        def execute(self, command, timeout):
+            calls.append(timeout)
+            clock[0] += 10
+            raise TimeoutError("transport stopped")
+    with pytest.raises(TimeoutError, match="warmup deadline"):
+        worker_module.warm_runtime_ssh_route(
+            Executor(), NativeSSHRoute("t", 22, 1, "192.0.2.1", 2222), "s",
+            deadline=6.)
+    assert calls == [5.]
+
+
+def test_ssh_warmup_cancelled_before_queued_worker_starts():
+    with pytest.raises(InterruptedError, match="warmup cancelled"):
+        worker_module.warm_runtime_ssh_route(
+            None, NativeSSHRoute("t", 22, 1, "192.0.2.1", 2222), "s",
+            cancelled=lambda: True)
+
+
+def test_creation_slot_cancellation_does_not_start_or_leak_capacity():
+    from threading import Event, Semaphore, Thread
+    from types import SimpleNamespace
+    from clawbox.experiments.worker import creation_slot
+
+    gate = Semaphore(0)
+    cancel = Event()
+    waiting = Event()
+    rows = []
+    errors = []
+    def emit(row):
+        rows.append(row)
+        if row["event"].endswith("wait_started"):
+            waiting.set()
+    def run():
+        try:
+            with creation_slot(gate, SimpleNamespace(write=emit), "queued", cancelled=cancel):
+                errors.append(AssertionError("cancelled creation started"))
+        except InterruptedError:
+            pass
+        except BaseException as exc:
+            errors.append(exc)
+    thread = Thread(target=run)
+    thread.start()
+    assert waiting.wait(2)
+    cancel.set()
+    thread.join(2)
+    assert not thread.is_alive()
+    assert not errors
+    assert not gate.acquire(blocking=False)
+    assert not any(row["event"].endswith("gate_acquired") for row in rows)
+
+
+def test_creation_slot_cancel_race_releases_acquired_slot():
+    from threading import Event
+    from types import SimpleNamespace
+    from clawbox.experiments.worker import creation_slot
+
+    cancel = Event()
+    released = []
+    def acquire(*, timeout):
+        cancel.set()
+        return True
+    gate = SimpleNamespace(acquire=acquire, release=lambda: released.append(True))
+    with pytest.raises(InterruptedError):
+        with creation_slot(gate, SimpleNamespace(write=lambda row: None), "race", cancelled=cancel):
+            pytest.fail("cancelled creation started")
+    assert released == [True]

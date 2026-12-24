@@ -337,20 +337,52 @@ def test_parallel_restore_gap_is_bounded_and_rechecks_ticket(tmp_path, fail_firs
             barrier.wait()
             raise RuntimeError('parallel pause failed')
         c._sessions['first'].lifecycle.checkpoint_and_evict = fail
+    with ThreadPoolExecutor(2) as pool:
+        wm.reclaim_executor = pool
+        assert wm._reclaim_restore_gap('urgent', 'restore_local_deficit', deficit)
+    if fail_first:
+        with pytest.raises(RuntimeError, match='parallel pause failed'):
+            wm.stop()
+    else:
+        wm.stop()
+    assert c.pause_count == (1 if fail_first else 2)
+    assert not c.demand.reclaiming
+    assert not c._sessions['extra'].snapshot_victim_selection
+    c.blocked_restore = lambda info: None
+    assert not wm._reclaim_restore_gap('urgent', 'restore_local_deficit', deficit)
+    assert not any(s.eviction_in_progress for s in c._sessions.values())
+
+
+def test_restore_gap_does_not_block_controller_on_slow_checkpoint(tmp_path):
+    from threading import Event
+    from test_numa_joint import controller
+    c = _priced_tools(tmp_path, [('slow', 256*MIB, 160, 1)])
+    wm, _, _ = controller('joint')
+    wm.coordinator = c
+    wm.shared_pool.snapshot_transfer_concurrency = 1
+    from clawbox.experiments.policy import AdmissionRequest
+    deficit = dict(gap_bytes=256*MIB, ticket=object())
+    c._waiter_requests[deficit['ticket']] = AdmissionRequest('urgent', 256*MIB, 'restore', False)
+    c.blocked_restore = lambda info: (info.update(deficit), 'urgent')[1]
+    entered, release = Event(), Event()
+    def checkpoint():
+        entered.set()
+        assert release.wait(3)
+        return .1
+    c._sessions['slow'].lifecycle.checkpoint_and_evict = checkpoint
     with ThreadPoolExecutor(1) as pool:
         wm.reclaim_executor = pool
-        if fail_first:
-            with pytest.raises(RuntimeError, match='parallel pause failed'):
-                wm._reclaim_restore_gap('urgent', 'restore_local_deficit', deficit)
-        else:
+        try:
             assert wm._reclaim_restore_gap('urgent', 'restore_local_deficit', deficit)
-        assert c.pause_count == (1 if fail_first else 2)
-        assert not c.demand.reclaiming
-        assert not c._sessions['extra'].snapshot_victim_selection
-        c.blocked_restore = lambda info: None
-        assert not wm._reclaim_restore_gap('urgent', 'restore_local_deficit', deficit)
-        assert c.pause_count == (1 if fail_first else 2)
-    assert not any(s.eviction_in_progress for s in c._sessions.values())
+            assert entered.wait(1)
+            assert c.pause_count == 0
+            assert not wm._reclaim_restore_gap('urgent', 'restore_local_deficit', deficit)
+        finally:
+            release.set()
+    wm.stop()
+    assert c.pause_count == 1
+    assert not c.demand.reclaiming
+
 
 
 def creation_pressure(*, release=True):

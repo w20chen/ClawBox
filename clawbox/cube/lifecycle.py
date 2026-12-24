@@ -151,6 +151,7 @@ class CubeSandboxLifecycle:
         self.sandbox = None
         self.sandbox_id: str | None = None
         self._state = SandboxState.NEW
+        self.checkpoint_failure: str | None = None
         self._lock = RLock()
         self._timings: list[LifecycleTiming] = []
         self._tier = SnapshotTier.LOCAL
@@ -564,6 +565,16 @@ class CubeSandboxLifecycle:
                     for word in ('deadline exceeded', 'timed out'))))
 
     @staticmethod
+    def _is_pause_drain_timeout(exc: BaseException) -> bool:
+        # 130588 covers unrelated failures too. A failed virtio drain can
+        # leave the worker threads paused even when Master says "running".
+        return (
+            CubeSandboxLifecycle._pause_application_code(exc) == 130588
+            and "Failed to drain inflight IO for block device " in str(exc)
+            and " within timeout" in str(exc)
+        )
+
+    @staticmethod
     def _is_pause_begin_connection_error(exc: BaseException) -> bool:
         return (
             CubeSandboxLifecycle._pause_application_code(exc) == 130400
@@ -938,7 +949,8 @@ class CubeSandboxLifecycle:
                     if path is not None:
                         self._warm_paths.discard(path)
                     self._generation -= 1
-                self._state = (before if not pause_attempted or (remote_state == "running" and not incomplete_pause)
+                timed_out = incomplete_pause or self._is_pause_drain_timeout(exc)
+                self._state = (before if not pause_attempted or (remote_state == "running" and not timed_out)
                                else SandboxState.UNKNOWN)
                 self._record(
                     "checkpoint", before, self._state, started_wall, started_mono,
@@ -946,6 +958,10 @@ class CubeSandboxLifecycle:
                     host_memory_before=host_memory_before,
                     stage_seconds=stage_seconds,
                 )
+                # If Cube reports a committed pause but its manifest or pool
+                # accounting failed, keep that failure fatal to the controller.
+                if timed_out and pause_attempted and not pause_completed and remote_state != "paused":
+                    self.checkpoint_failure = f"{self.role} checkpoint g{self._generation}: {exc}"
                 raise
 
     def _lineage_snapshot_id(self, key: SnapshotKey | None) -> str | None:
@@ -1196,6 +1212,8 @@ class CubeSandboxLifecycle:
             return result
 
     def restore(self, *, tool_profile_key=None) -> float:
+        if self.checkpoint_failure:
+            raise LifecycleError(self.checkpoint_failure)
         stage_seconds: dict[str, float] = _StageSeconds()
         preparation_start = None
         if self.managed_snapshot_store is not None:
@@ -1365,6 +1383,7 @@ class CubeSandboxLifecycle:
                 # stay charged until a successor commits or the VM is destroyed.
                 self._tier = SnapshotTier.LOCAL
                 self._state = SandboxState.RUNNING
+                self.checkpoint_failure = None
                 elapsed = self._record(
                     "crash_rollback", before, self._state,
                     started_wall, started_mono,

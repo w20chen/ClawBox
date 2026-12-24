@@ -76,6 +76,23 @@ class SessionState:
     snapshot_next_use_revision: int = 0
     runtime_checkpoint_decision: dict | None = None
     snapshot_victim_selection: dict | None = None
+    checkpoint_failure: str | None = None
+
+    def check_checkpoint(self) -> None:
+        if self.checkpoint_failure:
+            raise RuntimeError(self.checkpoint_failure)
+
+    def checkpoint(self, vm: Pausable, tier: SnapshotTier | None) -> float | None:
+        try:
+            return vm.checkpoint_and_evict() if tier is None else vm.checkpoint_and_evict(tier=tier)
+        except Exception as exc:
+            # Only a native timeout still unresolved after lifecycle reconciliation
+            # belongs to this victim. Never downgrade e.g. a pool commit failure.
+            failure = getattr(vm, 'checkpoint_failure', None)
+            if not failure:
+                raise
+            self.checkpoint_failure = f'{self.session_id}: {failure}'
+            raise PressureCheckpointTimeout(self.checkpoint_failure) from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +147,10 @@ class AdmissionTimeout(RuntimeError):
 
 class PressureReclaimRejected(RuntimeError):
     """The claimed session cannot safely complete this pressure checkpoint."""
+
+
+class PressureCheckpointTimeout(PressureReclaimRejected):
+    """The victim must terminate without attempting to restore its failed VM."""
 
 
 @contextmanager
@@ -452,7 +473,7 @@ class PolicyCoordinator:
         with self.demand.progress_lock:
             state = self._sessions.get(session_id)
             wait = state.model_waits.get(wait_id) if state is not None else None
-            if wait is None or state.tool_active or state.response_ready:
+            if wait is None or state.checkpoint_failure or state.tool_active or state.response_ready:
                 return None
             now = time.monotonic()
             if self.policy.gpu_prewarm != 'eta' or self._gpu_response_remaining(wait, now) is None:
@@ -504,9 +525,10 @@ class PolicyCoordinator:
                        and (not self._target_creation or not w.speculative)
                        for w in self._waiter_requests.values()))
 
-    def register(self, session_id: str, lifecycle: Pausable) -> None:
+    def register(self, session_id: str, lifecycle: Pausable) -> SessionState:
         with self._condition:
             self._sessions[session_id] = SessionState(session_id, lifecycle, last_used=time.monotonic())
+            return self._sessions[session_id]
 
     def register_runtime(
         self, session_id: str, lifecycle: Pausable, *,
@@ -522,6 +544,7 @@ class PolicyCoordinator:
         now = time.monotonic()
         with self.demand.progress_lock:
             state = self._sessions[session_id]
+            state.check_checkpoint()
             if wait_id in state.model_waits or wait_id in state.completed_model_waits:
                 return
             # Concurrent model calls prove that single-thread quiescence cannot
@@ -559,7 +582,7 @@ class PolicyCoordinator:
         if not self.policy.consumes_gpu_signals:
             return {**result, "reason": "gpu_policy_disabled"}
         state = self._sessions.get(session_id)
-        if state is None or wait_id in state.completed_model_waits:
+        if state is None or state.checkpoint_failure or wait_id in state.completed_model_waits:
             return {**result, "reason": "request_not_waiting"}
         received = time.monotonic()
 
@@ -736,7 +759,7 @@ class PolicyCoordinator:
             while True:
                 state = self._sessions.get(session_id)
                 wait = state.model_waits.get(wait_id) if state else None
-                if wait is None or state.tool_active or wait.gpu_prewarm_complete:
+                if wait is None or state.checkpoint_failure or state.tool_active or wait.gpu_prewarm_complete:
                     return False
                 budget = self._snapshot_budget(state)
                 remaining, _, _ = self._prewarm_forecast(wait, time.monotonic(), budget)
@@ -880,6 +903,7 @@ class PolicyCoordinator:
             # response; the response callback can then restore Runtime first.
             while state.eviction_in_progress:
                 self._condition.wait()
+            state.check_checkpoint()
             self._condition.notify_all()
         self._publish_snapshot_next_use(state, None, revision)
 
@@ -982,6 +1006,8 @@ class PolicyCoordinator:
             # then restore through the normal managed path.
             while active and (state.eviction_in_progress or state.migration_in_progress):
                 self._condition.wait()
+            if active:
+                state.check_checkpoint()
             state.tool_active = active
             state.eviction_eligible = not active
             state.last_used = time.monotonic()
@@ -1036,6 +1062,7 @@ class PolicyCoordinator:
             while state.eviction_in_progress or state.migration_in_progress:
                 with span('admission.eviction_wait'):
                     self._condition.wait()
+            state.check_checkpoint()
             state.tool_active = True
             state.eviction_eligible = False
             state.last_used = time.monotonic()
@@ -1079,6 +1106,7 @@ class PolicyCoordinator:
             while state.eviction_in_progress or state.migration_in_progress:
                 with span('admission.eviction_wait'):
                     self._condition.wait()
+            state.check_checkpoint()
             with span('admission.active_update'):
                 state.tool_active = True
                 state.eviction_eligible = False
@@ -2432,10 +2460,13 @@ class PolicyCoordinator:
         """Use the arm's context-first selector without losing requester identity."""
         if self.pressure_relief is not None:
             return self.pressure_relief(context, exclude)
-        return self.evict_one_for_watermark(
-            exclude=exclude, reason="memory_admission" if exclude else "model_wait",
-            scope='global' if context == 'global_reclaim' else 'local',
-        )
+        try:
+            return self.evict_one_for_watermark(
+                exclude=exclude, reason="memory_admission" if exclude else "model_wait",
+                scope='global' if context == 'global_reclaim' else 'local',
+            )
+        except PressureCheckpointTimeout:
+            return False
 
     def _claim_for_demand(self, exclude: str) -> SessionState | None:
         """Price a blocked creation using home-node bytes, not configured VM size."""
@@ -2635,8 +2666,7 @@ class PolicyCoordinator:
                 # Tool resident too and let the owning session clean itself up.
                 if runtime is not None and victim.pair_before_pause is not None:
                     victim.pair_before_pause()
-                tool_elapsed = (victim.lifecycle.checkpoint_and_evict()
-                                if tier is None else victim.lifecycle.checkpoint_and_evict(tier=tier))
+                tool_elapsed = victim.checkpoint(victim.lifecycle, tier)
                 tool_checkpoint_cost = time.monotonic() - checkpoint_started
                 if tool_elapsed is not None and runtime is not None:
                     # The Tool VM is already gone. Keep the pair fence until
@@ -2656,8 +2686,7 @@ class PolicyCoordinator:
                 if runtime is not None:
                     if victim.runtime_before_pause is not None:
                         victim.runtime_before_pause()
-                    runtime_elapsed = (runtime.checkpoint_and_evict() if tier is None
-                                       else runtime.checkpoint_and_evict(tier=tier))
+                    runtime_elapsed = victim.checkpoint(runtime, tier)
                 if self.snapshot_costs is not None:
                     for role, elapsed, cost in (
                             ('tool', tool_elapsed, tool_checkpoint_cost),

@@ -1,0 +1,289 @@
+diff --git a/Cubelet/services/cubebox/managed_page_reclaim.go b/Cubelet/services/cubebox/managed_page_reclaim.go
+--- a/Cubelet/services/cubebox/managed_page_reclaim.go
++++ b/Cubelet/services/cubebox/managed_page_reclaim.go
+@@ -7,6 +7,7 @@
+ 	"os"
+ 	"path/filepath"
+ 	"sort"
++	"time"
+ 
+ 	"golang.org/x/sys/unix"
+ )
+@@ -132,6 +133,12 @@
+ 	return merged
+ }
+ 
++// Page punching is optional GC, performed under the publication lock shared
++// by every checkpoint. Bound a sweep's work and retain the remainder safely.
++// The elapsed budget is cooperative: it cannot interrupt one kernel syscall.
++const memoryPageReclaimMaxPunches = 64
++const memoryPageReclaimBudget = 25 * time.Millisecond
++
+ func reclaimReferencedMemoryPages(path string, pages map[memoryInode]*memoryPageUse, stats *managedMemoryLayerGCStats) error {
+ 	file, err := os.OpenFile(path, os.O_RDWR, 0)
+ 	if err != nil {
+@@ -155,6 +162,7 @@
+ 	if err != nil {
+ 		return err
+ 	}
++	deferred := false
+ 	for _, hole := range holes {
+ 		end := int64(hole.Offset + hole.Length)
+ 		for offset := int64(hole.Offset); offset < end; {
+@@ -178,12 +186,24 @@
+ 			if next <= data {
+ 				return fmt.Errorf("invalid RAM extent in %s", path)
+ 			}
++			if stats.PunchedRanges >= memoryPageReclaimMaxPunches ||
++				(!stats.pageReclaimStarted.IsZero() && time.Since(stats.pageReclaimStarted) >= memoryPageReclaimBudget) {
++				stats.PageReclaimDeferred = true
++				deferred = true
++				break
++			}
++			if stats.pageReclaimStarted.IsZero() {
++				stats.pageReclaimStarted = time.Now()
++			}
+ 			if err := unix.Fallocate(int(file.Fd()), unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, data, next-data); err != nil {
+ 				return fmt.Errorf("reclaim zero-reference RAM pages %s: %w", path, err)
+ 			}
+ 			stats.PunchedRanges++
+ 			offset = next
+ 		}
++		if deferred {
++			break
++		}
+ 	}
+ 	var after unix.Stat_t
+ 	if err := unix.Fstat(int(file.Fd()), &after); err != nil {
+@@ -192,6 +212,6 @@
+ 	if after.Blocks < before.Blocks {
+ 		stats.ReclaimedBytes += uint64(before.Blocks-after.Blocks) * 512
+ 	}
+-	use.reclaimed = true
++	use.reclaimed = !deferred
+ 	return nil
+ }
+diff --git a/Cubelet/services/cubebox/managed_memory_layers.go b/Cubelet/services/cubebox/managed_memory_layers.go
+--- a/Cubelet/services/cubebox/managed_memory_layers.go
++++ b/Cubelet/services/cubebox/managed_memory_layers.go
+@@ -36,6 +36,8 @@
+ 	Retained                                                     int
+ 	ReclaimedBytes                                               uint64
+ 	PunchedRanges                                                int
++	PageReclaimDeferred                                          bool
++	pageReclaimStarted                                           time.Time
+ }
+ 
+ func managedMemoryLayerRoots() []string {
+@@ -402,7 +404,7 @@
+ 	stats, err := collect(started)
+ 	stats.WaitNS = started.Sub(requested).Nanoseconds()
+ 	stats.HoldNS = time.Since(started).Nanoseconds()
+-	if err == nil {
++	if err == nil && !stats.PageReclaimDeferred {
+ 		batch.completedStart, batch.key = started, key
+ 	}
+ 	return stats, err
+diff --git a/Cubelet/services/cubebox/bounded_page_reclaim_test.go b/Cubelet/services/cubebox/bounded_page_reclaim_test.go
+new file mode 100644
+--- /dev/null
++++ b/Cubelet/services/cubebox/bounded_page_reclaim_test.go
+@@ -0,0 +1,83 @@
++package cubebox
++
++import (
++	"bytes"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"golang.org/x/sys/unix"
++)
++
++func TestPageReclaimBudgetPreservesLivePagesAndMakesProgress(t *testing.T) {
++	page := os.Getpagesize()
++	holes := memoryPageReclaimMaxPunches + 3
++	payload := bytes.Repeat([]byte{0x5a}, (2*holes+1)*page)
++	name := filepath.Join(t.TempDir(), "layer.mem")
++	if err := os.WriteFile(name, payload, 0600); err != nil {
++		t.Fatal(err)
++	}
++	var st unix.Stat_t
++	if err := unix.Stat(name, &st); err != nil {
++		t.Fatal(err)
++	}
++	use := &memoryPageUse{names: map[string]struct{}{name: {}}}
++	for n := 0; n <= 2*holes; n += 2 {
++		use.ranges = append(use.ranges, reclaimMemoryRange{Offset: uint64(n * page), Length: uint64(page)})
++	}
++	pages := map[memoryInode]*memoryPageUse{{uint64(st.Dev), st.Ino}: use}
++	done := false
++	for round := 0; round < 2*holes; round++ {
++		stats := managedMemoryLayerGCStats{}
++		if err := reclaimReferencedMemoryPages(name, pages, &stats); err != nil {
++			t.Fatal(err)
++		}
++		if stats.PunchedRanges > memoryPageReclaimMaxPunches {
++			t.Fatalf("unbounded sweep: %+v", stats)
++		}
++		if round == 0 && !stats.PageReclaimDeferred {
++			t.Fatal("expected a partial first sweep")
++		}
++		data, err := os.ReadFile(name)
++		if err != nil {
++			t.Fatal(err)
++		}
++		for n := 0; n <= 2*holes; n += 2 {
++			if !bytes.Equal(data[n*page:(n+1)*page], payload[n*page:(n+1)*page]) {
++				t.Fatalf("live page %d changed on sweep %d", n, round)
++			}
++		}
++		if !stats.PageReclaimDeferred {
++			for n := 1; n < 2*holes; n += 2 {
++				if !bytes.Equal(data[n*page:(n+1)*page], make([]byte, page)) {
++					t.Fatalf("garbage page %d was not reclaimed", n)
++				}
++			}
++			done = true
++			break
++		}
++	}
++	if !done {
++		t.Fatal("bounded sweeps made no eventual progress")
++	}
++}
++
++func TestPartialPageSweepDoesNotSuppressNextRequest(t *testing.T) {
++	var batch managedMemoryGCBatch
++	requested := time.Now().Add(-time.Second)
++	calls := 0
++	collect := func(time.Time) (managedMemoryLayerGCStats, error) {
++		calls++
++		return managedMemoryLayerGCStats{PageReclaimDeferred: true}, nil
++	}
++	for n := 0; n < 2; n++ {
++		stats, err := batch.run(requested, "same", collect)
++		if err != nil || stats.Reused {
++			t.Fatalf("partial sweep reused: %+v, %v", stats, err)
++		}
++	}
++	if calls != 2 {
++		t.Fatalf("collected %d times", calls)
++	}
++}
+diff --git a/Cubelet/plugins/cube/internals/cgroup/handle/v2/manager.go b/Cubelet/plugins/cube/internals/cgroup/handle/v2/manager.go
+--- a/Cubelet/plugins/cube/internals/cgroup/handle/v2/manager.go
++++ b/Cubelet/plugins/cube/internals/cgroup/handle/v2/manager.go
+@@ -326,27 +326,42 @@
+ 	if err != nil {
+ 		return fmt.Errorf("read memory.stat for reusable cgroup %q: %w", group, err)
+ 	}
+-	var fileBytes uint64
+-	var shmemBytes uint64
++	stats := map[string]uint64{}
+ 	for _, line := range strings.Split(string(raw), "\n") {
+ 		fields := strings.Fields(line)
+-		if len(fields) != 2 || (fields[0] != "file" && fields[0] != "shmem") {
++		if len(fields) != 2 {
++			continue
++		}
++		switch fields[0] {
++		case "file", "shmem", "file_mapped", "inactive_file", "file_dirty", "file_writeback":
++		default:
+ 			continue
+ 		}
+ 		value, parseErr := strconv.ParseUint(fields[1], 10, 64)
+ 		if parseErr != nil {
+ 			return fmt.Errorf("parse %s for reusable cgroup %q: %w", fields[0], group, parseErr)
+ 		}
+-		if fields[0] == "file" {
+-			fileBytes = value
+-		} else {
+-			shmemBytes = value
+-		}
+-	}
+-	if fileBytes <= shmemBytes {
+-		return nil
+-	}
+-	reclaimBytes := fileBytes - shmemBytes
++		stats[fields[0]] = value
++	}
++	// VM exit already releases anonymous RAM. A retiring leaf may own file
++	// pages mapped by other guests. Bound best-effort cache reclamation; the
++	// admission controller still samples actual charges before granting RAM.
++	reclaimBytes := stats["file"]
++	for _, excluded := range []uint64{stats["shmem"], stats["file_mapped"]} {
++		if excluded >= reclaimBytes {
++			return nil
++		}
++		reclaimBytes -= excluded
++	}
++	reclaimBytes = min(reclaimBytes, stats["inactive_file"])
++	for _, excluded := range []uint64{stats["file_dirty"], stats["file_writeback"]} {
++		if excluded >= reclaimBytes {
++			return nil
++		}
++		reclaimBytes -= excluded
++	}
++	const reusableCacheReclaimMaxBytes = 64 * 1024 * 1024
++	reclaimBytes = min(reclaimBytes, reusableCacheReclaimMaxBytes)
+ 	// memory.reclaim returns EAGAIN for partial reclaim. os.File.Write can
+ 	// interpret it as pollable I/O and wait forever; use one kernel write.
+ 	fd, err := syscall.Open(path.Join(groupPath, "memory.reclaim"), syscall.O_WRONLY|syscall.O_CLOEXEC, 0)
+diff --git a/Cubelet/plugins/cube/internals/cgroup/handle/v2/cleanup_timing_test.go b/Cubelet/plugins/cube/internals/cgroup/handle/v2/cleanup_timing_test.go
+--- a/Cubelet/plugins/cube/internals/cgroup/handle/v2/cleanup_timing_test.go
++++ b/Cubelet/plugins/cube/internals/cgroup/handle/v2/cleanup_timing_test.go
+@@ -18,7 +18,7 @@
+ 	if err := os.Mkdir(dir, 0700); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	for file, data := range map[string]string{"cgroup.procs": "", "cgroup.events": "populated 0\n", "memory.stat": "file 12288\nshmem 4096\n", "memory.reclaim": ""} {
++	for file, data := range map[string]string{"cgroup.procs": "", "cgroup.events": "populated 0\n", "memory.stat": "file 12288\nshmem 4096\ninactive_file 12288\n", "memory.reclaim": ""} {
+ 		if err := os.WriteFile(filepath.Join(dir, file), []byte(data), 0600); err != nil {
+ 			t.Fatal(err)
+ 		}
+diff --git a/Cubelet/plugins/cube/internals/cgroup/handle/v2/bounded_reclaim_test.go b/Cubelet/plugins/cube/internals/cgroup/handle/v2/bounded_reclaim_test.go
+new file mode 100644
+--- /dev/null
++++ b/Cubelet/plugins/cube/internals/cgroup/handle/v2/bounded_reclaim_test.go
+@@ -0,0 +1,39 @@
++package v2
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestRetiredCacheReclaimBounds(t *testing.T) {
++	cases := []struct{ name, stat, want string }{
++		{"missing_inactive", "file 12288\n", ""},
++		{"mapped", "file 12288\nfile_mapped 12288\ninactive_file 12288\n", ""},
++		{"dirty", "file 12288\ninactive_file 12288\nfile_dirty 8192\nfile_writeback 4096\n", ""},
++		{"clean", "file 32768\nshmem 4096\nfile_mapped 4096\ninactive_file 16384\nfile_dirty 4096\n", "12288"},
++		{"cap", "file 1073741824\ninactive_file 1073741824\n", "67108864"},
++		{"inconsistent", "file 4096\nshmem 8192\ninactive_file 8192\n", ""},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			h := &handler{root: t.TempDir()}
++			dir := filepath.Join(h.root, "retired")
++			if err := os.Mkdir(dir, 0700); err != nil {
++				t.Fatal(err)
++			}
++			for name, value := range map[string]string{"memory.stat": tc.stat, "memory.reclaim": ""} {
++				if err := os.WriteFile(filepath.Join(dir, name), []byte(value), 0600); err != nil {
++					t.Fatal(err)
++				}
++			}
++			if err := h.reclaimFileCache("/retired"); err != nil {
++				t.Fatal(err)
++			}
++			data, err := os.ReadFile(filepath.Join(dir, "memory.reclaim"))
++			if err != nil || string(data) != tc.want {
++				t.Fatalf("got %q, want %q, err=%v", data, tc.want, err)
++			}
++		})
++	}
++}

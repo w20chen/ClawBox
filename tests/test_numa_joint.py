@@ -4,7 +4,7 @@ import pytest
 
 from clawbox.experiments.measurements import observed_tool_concurrency
 from clawbox.experiments.watermark import WatermarkController
-from clawbox.experiments.policy import PressureReclaimRejected
+from clawbox.experiments.policy import PressureCheckpointTimeout, PressureReclaimRejected
 from clawbox.experiments.snapshot_pool import WarmSnapshotPool
 from clawbox.experiments.snapshot_pool import SnapshotKey
 from clawbox.experiments.numa_borrow import (
@@ -229,6 +229,20 @@ def test_checkpoint_http_timeout_rejects_one_victim_without_killing_controller()
         'controller_continues': True,
     }
     assert events[-1]['action'] == 'borrow'
+
+
+def test_native_checkpoint_timeout_rejects_only_the_pressure_victim():
+    c, calls, events = controller('joint')
+
+    def timeout(**_kwargs):
+        raise PressureCheckpointTimeout('victim: tool checkpoint g1: disk-0 drain timeout') from RuntimeError()
+
+    c.coordinator.evict_one_for_watermark = timeout
+    assert c._joint_relieve_pressure(reason='model_wait', context='idle_reclaim') == 'borrow'
+    assert calls == ['borrow']
+    assert c.checkpoint_timeout_count == c.reclaim_rejection_count == 1
+    assert events[0]['rejection_reason'] == 'cube_checkpoint_native_timeout'
+    assert 'victim' in events[0]['error'] and events[0]['controller_continues']
 
 
 def test_stale_pressure_candidate_does_not_kill_shared_controller():

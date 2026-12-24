@@ -192,21 +192,30 @@ def start_sandbox_pair(tool_lifecycle: CubeSandboxLifecycle,
 def warm_runtime_ssh_route(
     runtime_executor: Any, route: NativeSSHRoute, session_id: str,
     *, attempt_limit: int = 120, timing: dict[str, Any] | None = None,
+    deadline: float | None = None, cancelled=None,
 ) -> int:
     """Warm the long-lived Tool bridge through the proven Runtime route."""
     command = native_ssh_identity_command(route, session_id)
     last_error = ""
     for attempt in range(1, attempt_limit + 1):
+        if cancelled is not None and cancelled():
+            raise InterruptedError(f"SSH warmup cancelled for {session_id}")
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            raise TimeoutError(f"SSH warmup deadline exceeded for {session_id}: {last_error}")
         started = time.monotonic()
         detail: dict[str, Any] = {"attempt": attempt, "started_monotonic_s": started}
         try:
-            result = runtime_executor.execute(command, 30)
+            result = runtime_executor.execute(command, 30 if remaining is None else min(30, remaining))
         except Exception as exc:
             last_error = f"{type(exc).__name__}: {exc}"
             detail["error_type"] = type(exc).__name__
+            detail["error"] = str(exc)[-1000:]
         else:
             detail["exit_code"] = result.exit_code
             detail["identity_matches"] = result.stdout.strip() == session_id
+            if result.exit_code:
+                detail["stderr"] = result.stderr[-1000:]
             last_error = f"exit={result.exit_code}: " + result.stderr[-1000:]
         detail["execute_seconds"] = time.monotonic() - started
         detail["retry_sleep_seconds"] = 0.0
@@ -338,12 +347,19 @@ def worker_thread_scheduling(interval_seconds):
 
 
 @contextmanager
-def creation_slot(gate, events, session_id, *, phase='sandbox_create'):
+def creation_slot(gate, events, session_id, *, phase='sandbox_create', cancelled=None):
     """Bound a pipeline stage; allow release before the session finishes."""
     started = time.time()
     started_monotonic = time.monotonic()
     events.write({'event':phase + '_gate_wait_started','session_id':session_id})
-    gate.acquire()
+    if cancelled is None:
+        gate.acquire()
+    else:
+        while not cancelled.is_set():
+            if gate.acquire(timeout=0.1):
+                break
+        else:
+            raise InterruptedError(f"creation cancelled for {session_id}")
     acquired = time.time()
     acquired_monotonic = time.monotonic()
     held = True
@@ -355,6 +371,8 @@ def creation_slot(gate, events, session_id, *, phase='sandbox_create'):
             events.write({'event': phase + '_gate_released', 'session_id': session_id,
                           'held_seconds': time.monotonic()-acquired_monotonic})
     try:
+        if cancelled is not None and cancelled.is_set():
+            raise InterruptedError(f"creation cancelled for {session_id}")
         events.write({'event':phase + '_gate_acquired','session_id':session_id,
                       'wait_seconds':acquired_monotonic-started_monotonic})
         yield started, acquired, release
@@ -1161,10 +1179,12 @@ class ExperimentWorker:
             arm.concurrency, arm.execution.sandbox_create_concurrency,
         )
         sandbox_create_gate = Semaphore(create_limit)
-        # A bounded upstream stage may wait for resources or a create worker.
-        # It never occupies a create slot until its reservation is ready, and
-        # at most create_limit reservations can queue ahead of the workers.
-        sandbox_prepare_gate = Semaphore(create_limit)
+        # Bound the entire startup pipeline through SSH/collector readiness.
+        # Releasing after VM creation alone admits hundreds of unready pairs
+        # that compete for CPU and memory without being reclaimable victims.
+        # Match the existing warmup capacity rather than the VM-create limit.
+        startup_limit = min(64, session_worker_count(arm))
+        sandbox_prepare_gate = Semaphore(startup_limit)
         oom_before = None
         self._runtime_memory = None
         self._priority_domain = None
@@ -1249,7 +1269,7 @@ class ExperimentWorker:
         arm_started_wall = time.time()
         arm_started_monotonic = time.monotonic()
         telemetry_warmup_pool = ThreadPoolExecutor(
-            max_workers=min(64, session_worker_count(arm)),
+            max_workers=startup_limit,
             thread_name_prefix="tool-telemetry-warmup",
         )
         pool = ThreadPoolExecutor(
@@ -1326,7 +1346,8 @@ class ExperimentWorker:
 
         def dispatch_session(index):
             offset = offer_offsets[index]
-            time.sleep(max(0., arm_started_monotonic+offset-time.monotonic()))
+            if arm_cancel.wait(max(0., arm_started_monotonic+offset-time.monotonic())):
+                raise InterruptedError("arm cancelled before session arrival")
             session_id = f'{arm.arm_id}-{index:04d}'
             dispatched = time.monotonic()
             events.write({
@@ -1338,7 +1359,7 @@ class ExperimentWorker:
                 ),
             })
             with creation_slot(sandbox_prepare_gate, events, session_id,
-                               phase='sandbox_prepare') as slot:
+                               phase='sandbox_prepare', cancelled=arm_cancel) as slot:
                 # Waiting for arrival or a preparation slot has no guest side
                 # effects. Persist the start only when execution can begin, so
                 # an interruption does not discard untouched queued sessions.
@@ -2487,7 +2508,7 @@ class ExperimentWorker:
         # replay path or gateway setup error can leave a non-existent session
         # occupying policy state even though the main cleanup block was never
         # entered.
-        coordinator.register(session_id, lifecycle)
+        session_state = coordinator.register(session_id, lifecycle)
         coordinator.register_runtime(
             session_id, runtime_lifecycle,
             before_pair_pause=(
@@ -2561,11 +2582,13 @@ class ExperimentWorker:
                 events.write({'event': 'session_create_ready', 'session_id': session_id})
                 if sandbox_create_gate is not None:
                     slot = create_slots.enter_context(creation_slot(
-                        sandbox_create_gate, events, session_id))
+                        sandbox_create_gate, events, session_id, cancelled=arm_cancel))
                     timeline['sandbox_create_gate_wait_start'] = slot[0]
                     timeline['sandbox_create_gate_acquired'] = slot[1]
-                if creation_preparation_release is not None:
+                if creation_preparation_release is not None and arm.agent.driver is not AgentDriver.OPENCLAW:
                     creation_preparation_release()
+                if arm_cancel is not None and arm_cancel.is_set():
+                    raise InterruptedError(f"creation cancelled for {session_id}")
                 timeline["sandbox_create_start"] = time.time()
                 (
                     (tool_create_s, timeline["tool_create_start"], timeline["tool_ready"]),
@@ -2946,6 +2969,7 @@ class ExperimentWorker:
                 route_warmup_started = None
                 route_warmup_reported = False
                 route_warmup_timing: dict[str, Any] = {}
+                route_warmup_stop = Event()
 
                 def perform_tool_telemetry_warmup() -> int:
                     started = time.monotonic()
@@ -2955,6 +2979,10 @@ class ExperimentWorker:
                         attempts = warm_runtime_ssh_route(
                             runtime_executor, setup_route, session_id,
                             timing=route_warmup_timing,
+                            deadline=route_warmup_started + inference_configuration.get(
+                                "runtime_startup_timeout_seconds", 60),
+                            cancelled=lambda: route_warmup_stop.is_set() or (
+                                arm_cancel is not None and arm_cancel.is_set()),
                         )
                         status = "ok"
                         return attempts
@@ -2995,6 +3023,8 @@ class ExperimentWorker:
                     wait_started = time.monotonic()
                     attempts = route_warmup_future.result()
                     completed = time.monotonic()
+                    if creation_preparation_release is not None:
+                        creation_preparation_release()
                     assert route_warmup_started is not None
                     if route_cache.route is setup_route:
                         route_cache.needs_preflight = False
@@ -3027,6 +3057,12 @@ class ExperimentWorker:
                     lifecycle_lock=wait_lock,
                     snapshot_enabled=runtime_snapshot_enabled,
                 )
+
+                def check_cancelled() -> bool:
+                    # Reuse the completion poll. A failed pressure victim may
+                    # never receive another model response or Tool request.
+                    session_state.check_checkpoint()
+                    return arm_cancel is not None and arm_cancel.is_set()
 
                 with trace_scope('session_collection_timing', events.write, session_id):
                     try:
@@ -3067,7 +3103,7 @@ class ExperimentWorker:
                             startup_begin=begin_tool_telemetry_warmup,
                             startup_wait=await_tool_telemetry_warmup,
                             startup_event=events.write,
-                            cancelled=(arm_cancel.is_set if arm_cancel is not None else None),
+                            cancelled=check_cancelled,
                             **({"resident_wait": poll_resident_runtime.wait_for_file}
                                if not runtime_snapshot_enabled else {
                                    "resident_file_nonempty": poll_resident_runtime.watch_file_nonempty,
@@ -3076,6 +3112,9 @@ class ExperimentWorker:
                                }),
                         )
                     except BaseException:
+                        route_warmup_stop.set()
+                        if route_warmup_future is not None:
+                            route_warmup_future.cancel()
                         # Do not destroy the Tool VM while its bounded background
                         # route/collector warmup is still using the SSH endpoint.
                         try:

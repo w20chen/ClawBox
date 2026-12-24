@@ -48,7 +48,7 @@ def test_local_cgroup_uses_absolute_usage_and_host_emergency_guard(tmp_path: Pat
 
 def test_local_cache_reclaim_excludes_shmem_and_keeps_actual_accounting(tmp_path: Path) -> None:
     for name, value in {"memory.max": "1024000", "memory.current": "200000",
-                        "memory.stat": "file 100000\nshmem 30000\n"}.items():
+                        "memory.stat": "file 100000\nshmem 30000\ninactive_file 80000\n"}.items():
         (tmp_path / name).write_text(value)
     meminfo = tmp_path / "meminfo"
     meminfo.write_text("MemTotal: 10000 kB\nMemAvailable: 7000 kB\n")
@@ -89,3 +89,23 @@ def test_numa_cgroup_separates_local_and_shared_live_memory(tmp_path: Path) -> N
     assert summary.host_baseline_used_bytes == 3000 * 1024
     assert summary.host_peak_used_delta_bytes == 1000 * 1024
     assert summary.host_min_used_delta_bytes == 0
+
+
+@pytest.mark.parametrize("mapped,dirty,inactive,expected", [
+    (60000, 5000, 80000, 5000),
+    (0, 80000, 80000, 0),
+    (0, 0, 2000, 2000),
+])
+def test_cache_reclaim_does_not_budget_live_mappings_or_dirty_pages(
+        tmp_path, mapped, dirty, inactive, expected):
+    from clawbox.experiments.memory import CgroupMemorySampler
+    (tmp_path / "memory.max").write_text("1024000")
+    (tmp_path / "memory.current").write_text("200000")
+    (tmp_path / "memory.stat").write_text(
+        f"file 100000\nshmem 30000\nfile_mapped {mapped}\n"
+        f"file_dirty {dirty}\ninactive_file {inactive}\n")
+    (tmp_path / "meminfo").write_text("MemTotal: 10000 kB\nMemAvailable: 7000 kB\n")
+    sampler = CgroupMemorySampler(tmp_path, capacity_bytes=1024000,
+                                  meminfo=tmp_path / "meminfo", storage=tmp_path)
+    assert sampler.reclaim_file_cache()["requested_bytes"] == expected
+    assert (tmp_path / "memory.reclaim").exists() == bool(expected)
