@@ -39,6 +39,17 @@ class SnapshotCostModel:
     def _quantile(self, values: list[float]) -> float:
         return values[math.ceil(len(values) * self.spec.quantile) - 1]
 
+    def runtime_eta(self, key: tuple, *, contended: bool) -> tuple[float | None, int]:
+        """Predict one complete restore through relay readiness, in this domain."""
+        with self._lock:
+            values = sorted(self._samples.get(self._sample_key(key, 'runtime_total'), ()))
+        if not values:
+            return None, 0
+        # A waiting restore is current evidence of contention. Avoid adding
+        # separate high quantiles from unrelated queue, VM and relay samples.
+        quantile = .75 if contended else .5
+        return values[math.ceil(len(values) * quantile) - 1], len(values)
+
     def queue_estimate(self, key: tuple) -> tuple[float, int, float]:
         """Return lead estimate, sample count and observed median in one read."""
         with self._lock:

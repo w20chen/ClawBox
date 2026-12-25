@@ -123,8 +123,10 @@ class ModelWait:
             )
         finished = time.time()
         # Runtime restore can commit a peer migration. Charge readiness to the new owner.
+        ready_at = time.monotonic()
         self.session.coordinator.observe_restore_ready(
-            self.session_id, 'runtime', time.monotonic() - ready_started_monotonic,
+            self.session_id, 'runtime', ready_at - ready_started_monotonic,
+            total_seconds=ready_at - resume_started_monotonic,
         )
         self.signals.publish('runtime.ready', turn_id=max(1, self.signals.turn))
         if self.session_binding is not None:

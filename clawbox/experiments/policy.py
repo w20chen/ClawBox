@@ -398,12 +398,14 @@ class PolicyCoordinator:
             with self._condition:
                 self._restore_cost_keys[session_id, role] = key
 
-    def observe_restore_ready(self, session_id, role, seconds):
+    def observe_restore_ready(self, session_id, role, seconds, *, total_seconds=None):
         if self.snapshot_costs is not None:
             with self._condition:
                 key = self._restore_cost_keys.pop((session_id, role), None)
             if key is not None:
                 self.snapshot_costs.observe(key, 'ready', seconds)
+                if role == 'runtime' and total_seconds is not None:
+                    self.snapshot_costs.observe(key, 'runtime_total', total_seconds)
 
     def runtime_restore_forecast(self, session_id: str) -> dict | None:
         """Remaining Runtime queue, restore and post-restore readiness at publication."""
@@ -416,7 +418,15 @@ class PolicyCoordinator:
             key = self.snapshot_cost_key(session_id, 'runtime')
             estimates = {op: self.snapshot_costs.estimate(key, op)
                          for op in ('queue', 'restore', 'ready')}
-            return {'remaining_s': sum(value[0] for value in estimates.values()),
+            contended = any(request.wait_class == 'restore'
+                            for request in self._waiter_requests.values())
+            eta, samples = self.snapshot_costs.runtime_eta(key, contended=contended)
+            budget = sum(value[0] for value in estimates.values())
+            return {'remaining_s': budget if eta is None else eta,
+                    'estimator': ('component_budget' if eta is None else
+                                  'runtime_total_p75' if contended else 'runtime_total_p50'),
+                    'runtime_total_samples': samples, 'component_budget_s': budget,
+                    'restore_queued': contended,
                     'target': 'runtime.ready', 'role': 'runtime', 'tier': key[-1],
                     'seconds': {op: value[0] for op, value in estimates.items()},
                     'samples': {op: value[1] for op, value in estimates.items()}}

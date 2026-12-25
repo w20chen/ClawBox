@@ -181,6 +181,29 @@ def test_runtime_forecast_excludes_tool_and_pair_safety_margin():
     assert c.prewarm_plan('session', 'request')['lead_seconds'] > original_budget
 
 
+def test_runtime_eta_uses_completed_totals_and_current_restore_contention():
+    from clawbox.experiments.policy import AdmissionRequest
+    c = coordinator(runtime_snapshot=True)
+    waiting(c)
+    c._sessions['session'].runtime_lifecycle.resident = False
+    key = c.snapshot_cost_key('session', 'runtime')
+    for queue, restore, ready in [(20., 1., 1.), (1., 9., 1.), (0., 1., 2.), (0., 1., 1.)]:
+        c.observe_restore_cost('session', 'runtime', key, restore, queue)
+        c.observe_restore_ready('session', 'runtime', ready, total_seconds=queue+restore+ready)
+    forecast = c.runtime_restore_forecast('session')
+    assert forecast['remaining_s'] == 3. and forecast['runtime_total_samples'] == 4
+    assert forecast['component_budget_s'] == 31.
+    c._waiter_requests[object()] = AdmissionRequest('other', 1, 'tool_admission', False)
+    assert c.runtime_restore_forecast('session') == forecast
+    c._waiter_requests[object()] = AdmissionRequest('other', 1, 'restore', False)
+    assert c.runtime_restore_forecast('session')['remaining_s'] == 11.
+    # No readiness signal or sample from a failed/incomplete restore.
+    c.observe_restore_cost('session', 'runtime', key, 1., 120.)
+    assert c.runtime_restore_forecast('session')['runtime_total_samples'] == 4
+    c._sessions['session'].runtime_lifecycle.template = 'another'
+    assert c.runtime_restore_forecast('session')['estimator'] == 'component_budget'
+
+
 def test_runtime_forecast_uses_configured_prior_and_declines_missing_or_resident():
     c = coordinator()
     waiting(c)
