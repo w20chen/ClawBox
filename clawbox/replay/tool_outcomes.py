@@ -287,16 +287,19 @@ def match_tool_failures(
     harmless_failures: list[dict] | None = None,
     unexpected_failures: list[dict] | None = None,
 ) -> list[dict]:
-    """Classify failures by call identity, command, exit code, and error text.
+    """Audit native replay execution, separating workload from output changes.
 
     Audit callers remain strict when ``unexpected_failures`` is omitted. The
     experiment worker supplies that sink so divergences are reported while the
-    trace continues; ordinary replay completeness and final validation remain
-    authoritative for benchmark correctness.
+    trace continues. In that mode output equality is not required: equal test
+    workloads can have different assertions, and unknown changes are reported
+    as unverified rather than as proven harmful. Native artifact validation and
+    replay completeness still establish actual execution and call coverage.
     """
     ignored = harmless_failures if harmless_failures is not None else []
     expected = {}
     recorded_commands = {}
+    recorded_outputs = {}
     for action, following in zip(actions, actions[1:]):
         calls = action.output.get("tool_calls") or []
         messages = following.input
@@ -323,6 +326,7 @@ def match_tool_failures(
             if identity in recorded_commands:
                 raise ValueError("recorded Tool call IDs are not unique")
             recorded_commands[identity] = args.get("command")
+            recorded_outputs[identity] = content
             failure = _failure(content)
             if failure:
                 expected[identity] = (args.get("command"), failure)
@@ -380,10 +384,22 @@ def match_tool_failures(
             if unexpected_failures is None:
                 raise ValueError(f"unexpected replay Tool failure: {identity}")
             recorded_failure = evidence[1] if evidence else None
+            assessment = None
+            if (reason in {"recorded_call_did_not_fail", "failure_outcome_changed"}
+                    and identity in recorded_commands
+                    and command == recorded_commands[identity]
+                    and type(code) is int and code != 0
+                    and not details.get("noOutputTimedOut") and not details.get("exitSignal")
+                    and execution.get("execution_id")):
+                assessment = _workload_output_assessment(recorded_outputs[identity], text, code)
+            if assessment is not None and assessment['classification'] == 'executed_workload_output_variation':
+                ignored.append({'call_id': identity, 'exit_code': code, **assessment})
+                continue
             unexpected_failures.append({
                 "call_id": identity,
-                "classification": "harmful_replay_tool_divergence",
+                "classification": (assessment or {}).get('classification', "harmful_replay_tool_divergence"),
                 "reason": reason,
+                **({'workload_assessment': assessment} if assessment is not None else {}),
                 "command": command,
                 "observed_exit_code": code,
                 "recorded_exit_code": recorded_failure[0] if recorded_failure else 0,
@@ -415,3 +431,68 @@ def match_tool_failures(
             "recorded_error_excerpt": "",
         })
     return matched
+
+
+def _executed_test_counts(text: str) -> dict | None:
+    """Read workload counts, never test names, assertions or traceback text."""
+    summaries = re.findall(
+        r'(?m)^.*?((?:\d+ (?:passed|failed|skipped|xfailed|xpassed|errors?|warnings?|deselected)(?:, )?)+) in [\d.]+s[^\n]*$',
+        text,
+    )
+    if summaries:
+        counts = {kind.rstrip('s') if kind in {'errors', 'warnings'} else kind: int(n)
+                  for n, kind in re.findall(r'(\d+) (passed|failed|skipped|xfailed|xpassed|errors?|warnings?|deselected)', summaries[-1])}
+        return {'framework': 'pytest',
+                'executed': sum(counts.get(k, 0) for k in ('passed', 'failed', 'xfailed', 'xpassed')),
+                'skipped': counts.get('skipped', 0), 'errors': counts.get('error', 0),
+                'deselected': counts.get('deselected', 0)}
+    if re.search(r'(?m)^.*\bno tests ran in [\d.]+s', text):
+        return {'framework': 'pytest', 'executed': 0, 'skipped': 0, 'errors': 0, 'deselected': 0}
+    match = re.search(r'(?m)^Ran (\d+) tests? in [\d.]+s$', text)
+    if match and '_FailedTest' not in text:
+        return {'framework': 'unittest', 'executed': int(match[1])}
+    return None
+
+
+def _workload_output_assessment(recorded: str, observed: str, code: int) -> dict:
+    """Conservative semantic assessment after command/native identity checks.
+
+    Equal execution counts permit different test outcomes. A missing interpreter,
+    failed installation or early collection abort is a real workload problem.
+    Unknown changes retain their evidence; they are not silently certified.
+    """
+    before, after = _executed_test_counts(recorded), _executed_test_counts(observed)
+    counts = {'recorded_tests': before, 'observed_tests': after}
+    if code in {124, 137, 139, 143}:
+        return dict(classification='harmful_replay_tool_divergence', workload_reason='execution_interrupted', **counts)
+    if before is not None and after == before:
+        return dict(classification='executed_workload_output_variation',
+                    workload_reason='same_test_workload_counts', **counts)
+    if before is not None and before['executed'] > 0 and (after is None or after['executed'] == 0):
+        return dict(classification='harmful_replay_tool_divergence',
+                    workload_reason='recorded_tests_not_executed', **counts)
+    # Successful test bodies followed by a different assertion result are not
+    # dependency failures merely because the traceback quotes an import.
+    if after is None or after['executed'] == 0:
+        blockers = (
+            ('dependency_or_interpreter_missing', r'ModuleNotFoundError:|ImportError:|No module named |(?:command )?not found|cannot import name'),
+            ('installation_failed', r'ERROR: (?:Could not install|Could not find|No matching distribution|Failed building)|too many 50[234] error responses'),
+            ('test_collection_failed', r'Interrupted: .*errors? during collection|ERROR: (?:not found:|unrecognized arguments:)'),
+        )
+        for reason, pattern in blockers:
+            if re.search(pattern, observed):
+                return dict(classification='harmful_replay_tool_divergence', workload_reason=reason, **counts)
+    # The same failing application frame proves the recorded script reached
+    # the same operation; interpreter-specific traceback formatting is immaterial.
+    frames = lambda text: re.findall(r'(?m)^\s*File "(/testbed/[^"\n]+)", line \d+, in ([^\n]+)', text)
+    old_frames, new_frames = frames(recorded), frames(observed)
+    if (old_frames and new_frames and old_frames[-1] == new_frames[-1]
+            and before is None and after is None):
+        old_error = re.findall(r'(?m)^([\w.]+(?:Error|Exception)):', recorded)
+        new_error = re.findall(r'(?m)^([\w.]+(?:Error|Exception)):', observed)
+        if old_error and new_error and old_error[-1] == new_error[-1]:
+            return dict(classification='executed_workload_output_variation',
+                        workload_reason='same_application_failure_site')
+    return dict(classification='replay_workload_unverified',
+                workload_reason=('test_workload_counts_changed' if before is not None or after is not None
+                                 else 'output_changed_without_workload_proof'), **counts)

@@ -3251,13 +3251,16 @@ class ExperimentWorker:
                             "session_id": session_id,
                             "divergences": harmless_failures,
                         })
-                    if unexpected_failures:
-                        events.write({
-                            "event": "harmful_replay_tool_divergence",
-                            "session_id": session_id,
-                            "disposition": "reported",
-                            "divergences": unexpected_failures,
-                        })
+                    for classification in ('harmful_replay_tool_divergence', 'replay_workload_unverified'):
+                        divergences = [item for item in unexpected_failures
+                                       if item['classification'] == classification]
+                        if divergences:
+                            events.write({
+                                "event": classification,
+                                "session_id": session_id,
+                                "disposition": "reported",
+                                "divergences": divergences,
+                            })
                 if not tool_latencies:
                     raise RuntimeError(
                         "OpenClaw completed without using a required native Tool operation"

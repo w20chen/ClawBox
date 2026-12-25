@@ -233,6 +233,51 @@ def test_missing_runtime_failure_evidence_can_be_reported(monkeypatch):
     assert unexpected[0]["reason"] == "runtime_failure_evidence_missing"
 
 
+@pytest.mark.parametrize('recorded,actual,expected', [
+    ('6 passed in 1.0s\nExit code: 0',
+     '3 failed, 3 passed in 2.0s', 'executed_workload_output_variation'),
+    ('1 failed, 5 passed, 2 skipped in 1.0s\nExit code: 1',
+     '2 failed, 4 passed, 2 skipped in 3.0s', 'executed_workload_output_variation'),
+    ('no tests ran in 0.01s\nExit code: 5',
+     'platform linux -- Python 3.9\nno tests ran in 0.02s', 'executed_workload_output_variation'),
+    ('6 passed in 1.0s\nExit code: 0',
+     "ModuleNotFoundError: No module named 'pytest'", 'harmful_replay_tool_divergence'),
+    ('6 passed in 1.0s\nExit code: 0',
+     'Interrupted: 1 error during collection\n1 error in 0.1s', 'harmful_replay_tool_divergence'),
+    ('6 passed in 1.0s\nExit code: 0',
+     '1 failed, 2 passed in 1.0s', 'replay_workload_unverified'),
+    ('some output\nExit code: 1',
+     'different output', 'replay_workload_unverified'),
+])
+def test_native_workload_audit_does_not_require_matching_output(monkeypatch, recorded, actual, expected):
+    span = setup_case(monkeypatch, recorded, actual, command='python -m pytest tests')
+    span['execution']['execution_id'] = 'exec-real-native-call'
+    if 'no tests ran' in actual:
+        span['output']['exit_code'] = 5
+    harmless, unexpected = [], []
+    tool_outcomes.match_recorded_tool_failures(Path('trace'), [span], session_id='s', reported_failures=1,
+                                             harmless_failures=harmless, unexpected_failures=unexpected)
+    items = harmless + unexpected
+    assert len(items) == 1
+    assert items[0]['classification'] == expected
+
+
+@pytest.mark.parametrize('mutation', ['no_native_id', 'wrong_command', 'wrong_call', 'timeout', 'signal'])
+def test_semantic_output_rule_preserves_execution_fences(monkeypatch, mutation):
+    span = setup_case(monkeypatch, '6 passed in 1s\nExit code: 0', '1 failed, 5 passed in 1s')
+    span['execution']['execution_id'] = 'exec-real-native-call'
+    if mutation == 'no_native_id': span['execution'].pop('execution_id')
+    if mutation == 'wrong_command': span['execution']['requested_command'] = 'echo fake'
+    if mutation == 'wrong_call': span['span_id'] = 'unknown'
+    if mutation == 'timeout': span['output']['result']['details']['noOutputTimedOut'] = True
+    if mutation == 'signal': span['output']['result']['details']['exitSignal'] = 'SIGKILL'
+    harmless, unexpected = [], []
+    tool_outcomes.match_recorded_tool_failures(Path('trace'), [span], session_id='s', reported_failures=1,
+                                             harmless_failures=harmless, unexpected_failures=unexpected)
+    assert not harmless
+    assert unexpected[0]['classification'] == 'harmful_replay_tool_divergence'
+
+
 def test_openclaw_failure_summary_is_a_signal_not_a_span_count(monkeypatch):
     error = "TypeError: bug"
     first = setup_case(
