@@ -637,6 +637,10 @@ def cleanup_owned_sandboxes(
         journal=OwnedSandboxJournal(journal), cleanup_workers=cleanup_workers,
     )
     client.kill_owned_sandboxes(task_uid)
+    from .owned_process_cleanup import reap_retired_vm_shims
+    reaped = reap_retired_vm_shims(set(OwnedSandboxJournal(journal).sandbox_ids(task_uid=task_uid)))
+    if reaped:
+        atomic_json(journal.parent / 'native-orphan-cleanup.json', {'reaped': reaped})
     from .priority import cleanup_priority_domains
     directory=journal.parent/'priority-domains'
     if directory.exists():
