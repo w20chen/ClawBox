@@ -2,7 +2,41 @@ import json
 
 import pytest
 
-from clawbox.experiments.full1280_audit import analyze, breakdown, gpu_summary, paired, window
+from clawbox.experiments.full1280_audit import analyze, breakdown, gpu_summary, native_summary, paired, window
+
+
+def test_native_counts_attempts_with_failures_late_endings_and_missing_evidence():
+    def row(key, phase, start, seconds, status='ok'):
+        return dict(request_id=key, phase=phase, started_unix_s=start,
+                    status=status, duration_seconds=seconds)
+
+    entries = [
+        row('pre', 'cubelet.total', 9, 2),
+        row('a', 'cubelet.total', 10, 1),
+        row('a', 'cubelet.prepare', 10, .1),
+        row('b', 'cubelet.prepare', 11, .2),
+        row('b', 'cubelet.total', 11, 240, 'error'),
+        row('c', 'cubelet.prepare', 13, .1),
+        row('d', 'cubelet.total', 14, 7),
+        row('e', 'cubelet.total', 20, 1),
+        row(None, 'vm.freeze', 14, 6, 'error'),
+        row(None, 'memory.lineage_publish', 16, 8),
+    ]
+    bounds = dict(origin=10, seconds=10)
+    r = native_summary(entries, bounds)
+    assert (r['checkpoint_requests'], r['missing_total'], r['missing_prepare']) == (4, 1, 1)
+    assert [(e['request_id'], e['total_status'], e['after_cutoff']) for e in r['exceptions']] == [
+        ('b', 'error', True), ('c', None, None), ('d', 'ok', True)]
+    totals = r['phases']['cubelet.total']
+    assert totals['statuses'] == {'error': 1, 'ok': 2}
+    assert totals['seconds']['max'] == 240
+    assert totals['ok_in_window']['max'] == 1 and totals['after_cutoff'] == 2
+    assert r['phases']['vm.freeze']['after_cutoff'] == 0
+    assert r['phases']['memory.lineage_publish']['after_cutoff'] == 1
+    with pytest.raises(ValueError, match='duplicate'):
+        native_summary(entries + [entries[1]], bounds)
+    with pytest.raises(ValueError, match='timing'):
+        native_summary([row(None, 'vm.freeze', 10, float('nan'))], bounds)
 
 
 def event(name, t, **kwargs):

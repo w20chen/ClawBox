@@ -32,3 +32,5 @@ python -m scripts.prepare_full1280_ablation \
 - 对照 `prefetch_planned_bytes` 与 `restore_faults` 的实际预取范围、读取字节、缺页次数和服务时间。按 Runtime 和 Tool 各自的采样量解读。没有采样的组不能当作零缺页，实际读取的页面也可能没有再次使用。
 
 用 `--gpu-root "$arm/gpu-service"` 同时分析两个模拟集群的输出。报告按各集群的时钟原点对齐测量窗口，限实时倍率、无变速预热的实验。窗口内发送的请求按是否在截止前结束分组。调度等待、首 token 延迟、KV 命中和抢占统计只使用窗口内发送且完成的请求。KV 比例按 prompt token 加权。服务进程整个生命周期的反馈计数另列在 `lifetime_counts`，可能包含收尾阶段的反馈。CPU 侧 `agent_tools.per_second` 仅计窗口内明确标为 `agent-tool` 的 `tool_completed` 事件，排除后台维护。
+
+用 `--native-phases "$trial/candidate-native-phases.jsonl"` 复查原生快照长尾。使用同一次实验独占 Cube 服务期间采集、覆盖收尾阶段的日志。`native.phases` 以各阶段开始时刻落在窗口内为准。每个阶段的 `seconds` 包括失败和跨窗结束的耗时，`ok_in_window` 仅包含截止前成功的耗时。各阶段嵌套，耗时不能相加。`checkpoint_requests` 按 prepare 和 total 的请求 ID 并集计数。`exceptions` 追踪失败、跨窗结束和单边记录，缺失的结束记录没有耗时。两个阶段均未落盘的请求不能由该日志识别，应结合上层调用日志复核。

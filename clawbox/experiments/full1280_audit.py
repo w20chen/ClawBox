@@ -209,6 +209,55 @@ def storage_summary(events):
         restore_faults=faults)
 
 
+def native_summary(events, bounds):
+    """Keep native attempts started in the window, even if they finish in teardown."""
+    start = bounds['origin']
+    end = start + bounds['seconds']
+    phases = defaultdict(list)
+    requests = defaultdict(dict)
+    for event in events:
+        phase = event['phase']
+        if not (phase.startswith(('cubelet.', 'vm.')) or phase in (
+                'memory.lineage_publish', 'memory.lineage_inherit', 'memory.send_total',
+                'memory.sync_all', 'memory.drop_cache', 'memory.restore_lineage_load',
+                'memory.restore_anon_map', 'memory.restore_lineage_mmap')):
+            continue
+        t = event['started_unix_s']
+        elapsed = event['duration_seconds']
+        if not math.isfinite(t) or not math.isfinite(elapsed) or elapsed < 0:
+            raise ValueError('invalid native timing')
+        if not start <= t < end:
+            continue
+        phases[phase].append((elapsed, event['status'], t + elapsed > end))
+        if phase in ('cubelet.prepare', 'cubelet.total'):
+            key = event.get('request_id')
+            if not key or phase in requests[key]:
+                raise ValueError('missing or duplicate native checkpoint request ID for ' + phase)
+            requests[key][phase] = event
+    report = {}
+    for phase, rows in sorted(phases.items()):
+        report[phase] = dict(seconds=distribution(t for t, _, _ in rows),
+                             statuses=dict(Counter(s for _, s, _ in rows)),
+                             after_cutoff=sum(late for _, _, late in rows),
+                             ok_in_window=distribution(t for t, s, late in rows if s == 'ok' and not late))
+    exceptions = []
+    for key, entry in sorted(requests.items()):
+        total = entry.get('cubelet.total')
+        first = entry.get('cubelet.prepare', total)
+        duration = total['duration_seconds'] if total else None
+        late = total['started_unix_s'] + duration > end if total else None
+        if len(entry) < 2 or late or any(e['status'] != 'ok' for e in entry.values()):
+            exceptions.append(dict(request_id=key, sandbox_id=first.get('sandbox_id'),
+                                   snapshot_id=first.get('snapshot_id'),
+                                   offset_seconds=first['started_unix_s'] - start,
+                                   prepare_status=entry.get('cubelet.prepare', {}).get('status'),
+                                   total_status=total['status'] if total else None,
+                                   duration_seconds=duration, after_cutoff=late))
+    return dict(phases=report, checkpoint_requests=len(requests), exceptions=exceptions,
+                missing_total=sum('cubelet.total' not in r for r in requests.values()),
+                missing_prepare=sum('cubelet.prepare' not in r for r in requests.values()))
+
+
 def gpu_summary(root: Path, bounds):
     """Read joined, real-time simulator output for the same wall-clock window."""
     clusters = sorted(root.glob('clusters/*/output'))
@@ -404,6 +453,7 @@ def main():
     parser.add_argument('events', type=Path, help='one arm JSONL, including final cleanup events')
     parser.add_argument('--seconds', type=float, help='limit observation to a common prefix')
     parser.add_argument('--gpu-root', type=Path, help='matching finalized gpu-service directory')
+    parser.add_argument('--native-phases', type=Path, help='matching isolated native JSONL through cleanup')
     parser.add_argument('--reference', type=Path, help='prior report on the same workload and window')
     parser.add_argument('--out', required=True, type=Path)
     args = parser.parse_args()
@@ -413,6 +463,9 @@ def main():
     report['events'] = str(args.events)
     if args.gpu_root:
         report['gpu'] = gpu_summary(args.gpu_root, bounds)
+    if args.native_phases:
+        with args.native_phases.open('rb') as stream:
+            report['native'] = native_summary(map(json.loads, stream), bounds)
     if args.reference:
         report['paired_unflagged'] = paired(json.loads(args.reference.read_text()), report)
     with args.out.open('x', encoding='utf-8') as stream:
