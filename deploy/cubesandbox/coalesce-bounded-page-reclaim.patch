@@ -1,0 +1,213 @@
+diff --git a/Cubelet/services/cubebox/managed_page_reclaim.go b/Cubelet/services/cubebox/managed_page_reclaim.go
+--- a/Cubelet/services/cubebox/managed_page_reclaim.go
++++ b/Cubelet/services/cubebox/managed_page_reclaim.go
+@@ -140,6 +140,14 @@
+ const memoryPageReclaimBudget = 25 * time.Millisecond
+ 
+ func reclaimReferencedMemoryPages(path string, pages map[memoryInode]*memoryPageUse, stats *managedMemoryLayerGCStats) error {
++	// The reference census and whole-inode deletion remain mandatory. Once
++	// the optional page-punch budget is spent, do not reopen/sort every other
++	// retained inode under the publication lock.
++	if stats.PageReclaimDeferred || stats.PunchedRanges >= memoryPageReclaimMaxPunches ||
++		(!stats.pageReclaimStarted.IsZero() && time.Since(stats.pageReclaimStarted) >= memoryPageReclaimBudget) {
++		stats.PageReclaimDeferred = true
++		return nil
++	}
+ 	file, err := os.OpenFile(path, os.O_RDWR, 0)
+ 	if err != nil {
+ 		return err
+diff --git a/Cubelet/services/cubebox/managed_memory_layers.go b/Cubelet/services/cubebox/managed_memory_layers.go
+--- a/Cubelet/services/cubebox/managed_memory_layers.go
++++ b/Cubelet/services/cubebox/managed_memory_layers.go
+@@ -384,8 +384,9 @@
+ 
+ type managedMemoryGCBatch struct {
+ 	sync.Mutex
+-	completedStart time.Time
+-	key            string
++	completedStart      time.Time
++	key                 string
++	pageReclaimDeferred bool
+ }
+ 
+ var managedMemoryGCRequests managedMemoryGCBatch
+@@ -395,17 +396,20 @@
+ 	batch.Lock()
+ 	started := time.Now()
+ 	defer batch.Unlock()
+-	// Cleanup unlinks its references before requesting GC. A successful sweep
+-	// begun after this request already covered it, including under concurrency.
+-	// A request arriving during that sweep still requires a subsequent sweep.
++	// Cleanup unlinks its references before requesting GC. A successful census
++	// begun after this request already covered its unlinks and whole-inode GC.
++	// Optional page punching may be deferred; sharing that result does not
++	// claim those bytes were freed. Requests arriving during/after the census
++	// still perform another sweep, allowing deferred page reclamation to progress.
+ 	if batch.key == key && batch.completedStart.After(requested) {
+-		return managedMemoryLayerGCStats{WaitNS: started.Sub(requested).Nanoseconds(), Reused: true}, nil
++		return managedMemoryLayerGCStats{WaitNS: started.Sub(requested).Nanoseconds(), Reused: true, PageReclaimDeferred: batch.pageReclaimDeferred}, nil
+ 	}
+ 	stats, err := collect(started)
+ 	stats.WaitNS = started.Sub(requested).Nanoseconds()
+ 	stats.HoldNS = time.Since(started).Nanoseconds()
+-	if err == nil && !stats.PageReclaimDeferred {
++	if err == nil {
+ 		batch.completedStart, batch.key = started, key
++		batch.pageReclaimDeferred = stats.PageReclaimDeferred
+ 	}
+ 	return stats, err
+ }
+diff --git a/Cubelet/services/cubebox/bounded_page_reclaim_test.go b/Cubelet/services/cubebox/bounded_page_reclaim_test.go
+--- a/Cubelet/services/cubebox/bounded_page_reclaim_test.go
++++ b/Cubelet/services/cubebox/bounded_page_reclaim_test.go
+@@ -63,7 +63,7 @@
+ 	}
+ }
+ 
+-func TestPartialPageSweepDoesNotSuppressNextRequest(t *testing.T) {
++func TestPartialPageSweepSharesCensusButKeepsDeferredWork(t *testing.T) {
+ 	var batch managedMemoryGCBatch
+ 	requested := time.Now().Add(-time.Second)
+ 	calls := 0
+@@ -71,13 +71,16 @@
+ 		calls++
+ 		return managedMemoryLayerGCStats{PageReclaimDeferred: true}, nil
+ 	}
+-	for n := 0; n < 2; n++ {
+-		stats, err := batch.run(requested, "same", collect)
+-		if err != nil || stats.Reused {
+-			t.Fatalf("partial sweep reused: %+v, %v", stats, err)
+-		}
++	first, err := batch.run(requested, "same", collect)
++	if err != nil || first.Reused || !first.PageReclaimDeferred {
++		t.Fatalf("first sweep: %+v, %v", first, err)
+ 	}
+-	if calls != 2 {
+-		t.Fatalf("collected %d times", calls)
++	joined, err := batch.run(requested, "same", collect)
++	if err != nil || !joined.Reused || !joined.PageReclaimDeferred || calls != 1 || joined.ReclaimedBytes != 0 {
++		t.Fatalf("overlapping request did not share census safely: %+v, %v, calls=%d", joined, err, calls)
++	}
++	next, err := batch.run(time.Now(), "same", collect)
++	if err != nil || next.Reused || calls != 2 {
++		t.Fatalf("new request must continue deferred work: %+v, %v, calls=%d", next, err, calls)
+ 	}
+ }
+diff --git a/Cubelet/services/cubebox/gc_census_batch_test.go b/Cubelet/services/cubebox/gc_census_batch_test.go
+new file mode 100644
+--- /dev/null
++++ b/Cubelet/services/cubebox/gc_census_batch_test.go
+@@ -0,0 +1,113 @@
++package cubebox
++
++import (
++	"errors"
++	"path/filepath"
++	"sync"
++	"testing"
++	"time"
++)
++
++func TestDeferredPageBudgetDoesNotTouchLaterInodes(t *testing.T) {
++	for name, stats := range map[string]managedMemoryLayerGCStats{
++		"count":    {PunchedRanges: memoryPageReclaimMaxPunches},
++		"time":     {PunchedRanges: 1, pageReclaimStarted: time.Now().Add(-time.Second)},
++		"deferred": {PageReclaimDeferred: true},
++	} {
++		t.Run(name, func(t *testing.T) {
++			// The mandatory census is separate. This optional pass must do no more
++			// file I/O or range planning once its global budget is exhausted.
++			err := reclaimReferencedMemoryPages(filepath.Join(t.TempDir(), "not-opened"), nil, &stats)
++			if err != nil || !stats.PageReclaimDeferred {
++				t.Fatalf("spent page budget still accessed next inode: stats=%+v, err=%v", stats, err)
++			}
++		})
++	}
++}
++
++func TestDeferredCensusCoalescesConcurrentUnlinks(t *testing.T) {
++	var batch managedMemoryGCBatch
++	requested := time.Now().Add(-time.Second)
++	var wg sync.WaitGroup
++	const n = 16
++	reused := make([]bool, n)
++	deferred := make([]bool, n)
++	calls := 0
++	batch.Lock()
++	for i := 0; i < n; i++ {
++		wg.Add(1)
++		go func(i int) {
++			defer wg.Done()
++			stats, err := batch.run(requested, "roots", func(time.Time) (managedMemoryLayerGCStats, error) {
++				calls++
++				return managedMemoryLayerGCStats{PageReclaimDeferred: true}, nil
++			})
++			if err != nil {
++				t.Error(err)
++			}
++			reused[i], deferred[i] = stats.Reused, stats.PageReclaimDeferred
++		}(i)
++	}
++	batch.Unlock()
++	wg.Wait()
++	joins := 0
++	for i := range reused {
++		if reused[i] {
++			joins++
++		}
++		if !deferred[i] {
++			t.Error("deferred work lost")
++		}
++	}
++	if calls != 1 || joins != n-1 {
++		t.Fatalf("overlapping unlinks ran %d censuses and %d joins; want 1/%d", calls, joins, n-1)
++	}
++}
++
++func TestDeferredCensusDoesNotCoverLaterUnlink(t *testing.T) {
++	var batch managedMemoryGCBatch
++	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
++	go func() {
++		defer close(done)
++		_, err := batch.run(time.Now(), "roots", func(time.Time) (managedMemoryLayerGCStats, error) {
++			close(entered)
++			<-release
++			return managedMemoryLayerGCStats{PageReclaimDeferred: true}, nil
++		})
++		if err != nil {
++			t.Error(err)
++		}
++	}()
++	<-entered
++	requested := time.Now()
++	close(release)
++	<-done
++	calls := 0
++	result, err := batch.run(requested, "roots", func(time.Time) (managedMemoryLayerGCStats, error) {
++		calls++
++		return managedMemoryLayerGCStats{PageReclaimDeferred: true}, nil
++	})
++	if err != nil || result.Reused || calls != 1 {
++		t.Fatalf("later unlink skipped: %+v %v calls=%d", result, err, calls)
++	}
++}
++
++func TestDeferredCensusErrorsAreNotShared(t *testing.T) {
++	var batch managedMemoryGCBatch
++	requested := time.Now().Add(-time.Second)
++	want := errors.New("census failed")
++	_, err := batch.run(requested, "roots", func(time.Time) (managedMemoryLayerGCStats, error) {
++		return managedMemoryLayerGCStats{PageReclaimDeferred: true}, want
++	})
++	if !errors.Is(err, want) {
++		t.Fatal(err)
++	}
++	calls := 0
++	result, err := batch.run(requested, "roots", func(time.Time) (managedMemoryLayerGCStats, error) {
++		calls++
++		return managedMemoryLayerGCStats{PageReclaimDeferred: true}, nil
++	})
++	if err != nil || result.Reused || calls != 1 {
++		t.Fatalf("failed census was shared: %+v %v calls=%d", result, err, calls)
++	}
++}
