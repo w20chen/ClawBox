@@ -18,6 +18,8 @@ class IdlePrefix:
     blocks: dict = field(default_factory=dict)
     tools: dict = field(default_factory=dict)
     handoff: tuple | None = None
+    runtime_observed: float | None = None
+    runtime_ready: bool = False
 
 
 class CpuKVState:
@@ -69,7 +71,19 @@ class CpuKVState:
         if forecast and observed + event['valid_for_s'] <= now:
             self.counts['expired_signals'] += 1
             return False
-        if 'tool_call_id' in event:
+        if kind in {'runtime.restore_eta', 'runtime.ready'}:
+            if (not self.config['rank_native_pauses'] or entry.tools or entry.handoff
+                    or entry.runtime_ready or not entry.expected
+                    or (entry.runtime_observed is not None and observed < entry.runtime_observed)):
+                return False
+            entry.runtime_observed = observed
+            if kind == 'runtime.ready':
+                entry.runtime_ready = True
+                return False  # Never infer that the tools have finished.
+            if self.runtime_delay(event, now) is None:
+                self.counts['runtime_no_far_window'] += 1
+                return False
+        elif 'tool_call_id' in event:
             names = event.get('tool_names', [])
             if len(names) != 1 or names[0] not in entry.expected:
                 return False  # e.g. SSH maintenance is not a model-requested tool.
@@ -94,6 +108,16 @@ class CpuKVState:
             return False  # runtime ready alone does not prove tools are done.
         self.counts['accepted_' + kind] += 1
         return True
+
+    def runtime_delay(self, event, now):
+        """Only lend during a fresh, distant Runtime wait. Tool work still follows."""
+        observed = event['observed_at']
+        due = observed + event['remaining_s']
+        # Expire before the native router could turn this into a near return.
+        # A faster-than-predicted resume can stale the hint for at most one grace period.
+        expires = min(due - self.config['pause_horizon_s'],
+                      observed + min(event['valid_for_s'], self.config['ready_grace_s']))
+        return (due, expires) if expires > now else None
 
     def forecast(self, entry, now):
         grace = self.config['ready_grace_s']

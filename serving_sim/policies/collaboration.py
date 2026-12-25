@@ -108,20 +108,37 @@ class CollaborationPolicy:
             self.counts["overlay_no_target"] += 1
         else:
             self.counts["overlay_targeted"] += 1
-            self.counts["overlay_dispatches"] += int(engine.collaboration_signal(event, self.config))
             if self.mode == 'cpu-kv' and self.config['cpu_kv']['rank_native_pauses']:
-                state = engine.v.sched._cpu_kv
-                entry = state.programs.get(event['program_id'])
-                forecast = state.forecast(entry, self.sim.t) if entry is not None else None
-                if forecast is not None:
-                    due, expires = forecast
-                    applied = front.agg.set_cpu_return(
-                        front._now(), event['program_id'], max(0., due-self.sim.t),
-                        expires-self.sim.t, self.config['cpu_kv']['pause_horizon_s'],
-                        self.config['cpu_kv']['lend_native_reservations'])
-                    self.counts['native_cpu_forecasts'] += int(applied)
+                dispatched = engine.collaboration_signal(event, self.config, on_applied=self._native_return)
+            else:
+                dispatched = engine.collaboration_signal(event, self.config)
+            self.counts["overlay_dispatches"] += int(dispatched)
         self.counts["applied"] += 1
         return True
+
+    def _native_return(self, engine, event):
+        """Read the accepted update on the engine tick, after queued releases."""
+        front, program, now = self.sim.front, event['program_id'], self.sim.t
+        if front.engine.get(front.program_worker.get(program)) is not engine:
+            self.counts['native_target_changed'] += 1
+            return
+        state = engine.v.sched._cpu_kv
+        entry = state.programs.get(program)
+        if entry is None or entry.turn != event['turn_id']:
+            return
+        runtime = event['event'] == 'runtime.restore_eta'
+        forecast = state.runtime_delay(event, now) if runtime else state.forecast(entry, now)
+        if forecast is None:
+            return
+        due, expires = forecast
+        cfg = self.config['cpu_kv']
+        applied = front.agg.set_cpu_return(
+            front._now(), program, max(0., due-now), expires-now,
+            cfg['pause_horizon_s'], cfg['lend_native_reservations'])
+        self.counts['native_cpu_forecasts'] += int(applied)
+        source = 'runtime_delay' if runtime else 'tool_return'
+        self.counts[f'native_{source}_attempted'] += 1
+        self.counts[f'native_{source}_applied'] += int(applied)
 
     def stats(self) -> dict:
         result = dict(mode=self.mode, config=dict(self.config), counts=dict(self.counts),

@@ -1,9 +1,12 @@
 from collections import Counter
+import sys
 from types import SimpleNamespace as NS
+
+import pytest
 
 from clawbox.integrations.cpu_kv import CpuKVSpec
 from serving_sim.policies.cpu_kv import CpuKVState, IdlePrefix
-from serving_sim.policies.collaboration import configure_collaboration
+from serving_sim.policies.collaboration import CollaborationPolicy, configure_collaboration
 
 
 def state():
@@ -61,6 +64,73 @@ def test_cpu_mode_does_not_install_continuum_or_reserve_return_cache():
     configure_collaboration(cfg, 'cpu-kv')
     assert cfg['layout'][0]['overlays'] == ['cpu-kv']
     assert 'return_cache' not in cfg['collaboration']
+
+
+def test_runtime_wait_is_never_a_tool_completion_or_a_kv_pin():
+    s, now = state()
+    eta = dict(program_id='p', turn_id=1, observed_at=10., event='runtime.restore_eta',
+               remaining_s=9., valid_for_s=9.)
+    assert not s.observe(eta)
+    s.config['rank_native_pauses'] = True
+    assert not s.observe(dict(eta, turn_id=2))
+    assert not s.observe(dict(eta, remaining_s=5.))
+    assert not s.observe(dict(eta, observed_at=9.9))
+    assert s.observe(eta)
+    assert s.runtime_delay(eta, 10.) == (19., 11.)
+    assert s.runtime_delay(dict(eta, remaining_s=5.25), 10.) == (15.25, 10.25)
+    assert s.runtime_delay(dict(eta, valid_for_s=.125), 10.) == (19., 10.125)
+    assert not s.forecast(s.programs['p'], now[0])
+    now[0] += 1.
+    assert not s.observe(eta)
+    assert not s.observe(dict(eta, observed_at=11., event='runtime.ready'))
+    assert not s.observe(dict(eta, observed_at=11.))
+    assert not s.imminent(s.programs['p'], now[0])
+    s.programs['p'] = IdlePrefix(1, Counter(['exec', 'exec']))
+    assert signal(s, 1, 'tool.finished')
+    assert not s.observe(dict(eta, observed_at=11.))
+    assert not s.forecast(s.programs['p'], now[0])
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='native simulator engine')
+def test_router_reads_the_accepted_update_on_the_engine_tick():
+    from serving_sim.engine.engine_real import RealEngine
+    s, now = state()
+    s.config.update(rank_native_pauses=True, lend_native_reservations=True)
+    calls = []
+    engine = object.__new__(RealEngine)
+    engine.engine_busy = True
+    engine.collaboration_signals = []
+    engine.v = NS(sched=NS(_cpu_kv=s), overlays=[NS(collaboration_signal=True)],
+                  collaboration_signal=lambda event, config: s.observe(event))
+    front = NS(engine={0: engine}, program_worker={'p': 0}, _now=s.clock,
+               agg=NS(set_cpu_return=lambda *args: calls.append(args) or True))
+    sim = NS(front=front, t=now[0])
+    policy = CollaborationPolicy(sim, dict(mode='cpu-kv', cpu_kv=s.config))
+    eta = dict(program_id='p', turn_id=1, observed_at=10., event='runtime.restore_eta',
+               remaining_s=8., valid_for_s=8.)
+    policy.observe(eta)
+    assert not calls
+    sim.t = now[0] = 10.25
+    engine._read_collaboration_signals()
+    assert calls == [(10.25, 'p', 7.75, .75, 5., True)]
+    tool = dict(program_id='p', turn_id=1, observed_at=10.25, tool_names=['exec'],
+                event='tool.finished', tool_call_id=1)
+    policy.observe(tool)
+    policy.observe(dict(tool, tool_call_id=2))
+    assert len(calls) == 1
+    engine._read_collaboration_signals()
+    assert calls[1:] == [(10.25, 'p', 0., 1., 5., True)]
+    assert policy.counts['native_tool_return_applied'] == 1
+    assert policy.counts['native_runtime_delay_applied'] == 1
+    policy.observe(dict(tool, turn_id=2))
+    policy.observe(eta)
+    engine._read_collaboration_signals()
+    assert len(calls) == 2
+    policy.observe(dict(eta, event='handoff.forecast'))
+    front.program_worker.clear()
+    engine._read_collaboration_signals()
+    assert policy.counts['native_target_changed'] == 1
+    assert len(calls) == 2
 
 
 def test_cpu_kv_launch_defaults_and_explicit_policy_selection():

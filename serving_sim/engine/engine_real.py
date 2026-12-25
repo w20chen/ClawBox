@@ -5,6 +5,7 @@ import heapq
 import random
 import time as _time
 from collections import Counter, deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from serving_sim.engine import stepmodel
@@ -141,7 +142,7 @@ class RealEngine:
         self.flush_wait: set = set()                  # flushed jobs the engine thread still waits for
         self.aborts: list = []                        # aborts in the input queue, not yet read by the engine thread
         self.releases: list = []
-        self.collaboration_signals: list[tuple[dict, dict]] = []
+        self.collaboration_signals: list[tuple[dict, dict, Callable | None]] = []
         self.reqs: dict = {}                          # vLLM request id -> its call (call.Call)
         self.params: dict = {}                        # D: decode uid -> P's kv_transfer_params, until it is taken
         self.abort_at_first: set = set()              # D: cancelled decodes, aborted after their first token
@@ -238,19 +239,21 @@ class RealEngine:
             self.v.release(job, completed, last_step)
         self.releases = []
 
-    def collaboration_signal(self, event: dict, config: dict) -> bool:
+    def collaboration_signal(self, event: dict, config: dict, *, on_applied=None) -> bool:
         if not any(hasattr(overlay, "collaboration_signal") for overlay in self.v.overlays):
             return False
-        self.collaboration_signals.append((event, config))
+        self.collaboration_signals.append((event, config, on_applied))
         self.stalled = False
         if not self.engine_busy:
             self.wake()
         return True
 
     def _read_collaboration_signals(self) -> None:
-        for event, config in self.collaboration_signals:
-            self.v.collaboration_signal(event, config)
-        self.collaboration_signals = []
+        pending, self.collaboration_signals = self.collaboration_signals, []
+        for event, config, on_applied in pending:
+            applied = self.v.collaboration_signal(event, config)
+            if applied and on_applied is not None:
+                on_applied(self, event)
 
     def _read_aborts(self) -> None:
         for rid in self.aborts:
