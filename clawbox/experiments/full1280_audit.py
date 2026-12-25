@@ -1,0 +1,327 @@
+"""Audit a single Full 1280 arm from its event stream. Times are in seconds."""
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict
+import json
+import math
+from pathlib import Path
+
+DIVERGENCES = {'harmful_replay_tool_divergence', 'replay_workload_unverified'}
+LIFECYCLE = {'sandbox_created': 'create', 'sandbox_paused': 'checkpoint',
+             'sandbox_restored': 'restore', 'sandbox_destroyed': 'destroy'}
+PHASES = ('llm', 'tool', 'queue', 'vm')
+
+
+def distribution(values):
+    items = sorted(v for v in values if v is not None)
+    if not items:
+        return {'n': 0}
+    return dict(n=len(items), mean=sum(items) / len(items), max=items[-1],
+                **{f'p{p}': items[math.ceil(len(items)*p/100) - 1] for p in (50, 95, 99)})
+
+
+def covered(intervals, start, end):
+    cursor, total = start, 0.
+    for left, right in sorted(intervals):
+        if left >= end:
+            break
+        total += max(0., min(right, end) - max(cursor, left))
+        cursor = max(cursor, right)
+    return total
+
+
+def breakdown(start, end, spans, queue):
+    """Clip to dispatch through final response. Attribute each instant exactly once."""
+    if end <= start:
+        raise ValueError('final response must follow dispatch')
+    intervals = defaultdict(list)
+    intervals['queue'].extend((left, right) for left, right in queue)
+    for span in spans:
+        name = span['name']
+        if name in ('model.wait', 'tool.operation'):
+            phase = 'llm' if name == 'model.wait' else 'tool'
+        elif name.startswith('sandbox.') and (
+            span.get('operation') in LIFECYCLE.values()
+            or name in ('sandbox.tool.create', 'sandbox.runtime.create',
+                        'sandbox.tool.destroy', 'sandbox.runtime.destroy')
+        ):
+            phase = 'vm'
+        else:
+            continue
+        intervals[phase].append((span['start_unix_s'], span['end_unix_s']))
+    result = {'e2e': end-start, 'tool_operations': len(intervals['tool'])}
+    union, previous = [], 0.
+    for phase in PHASES:
+        union.extend(intervals[phase])
+        current = covered(union, start, end)
+        result[phase] = current-previous
+        previous = current
+    result['extra'] = max(0., end-start-previous)
+    return result
+
+
+def cohort(rows):
+    rows = list(rows)
+    if not rows:
+        return {'n': 0}
+    means = {key: sum(row[key] for row in rows)/len(rows)
+             for key in ('e2e', *PHASES, 'extra')}
+    return dict(n=len(rows), mean_seconds=means, extra_share=means['extra']/means['e2e'],
+                extra_share_by_task=distribution(r['extra']/r['e2e'] for r in rows),
+                e2e=distribution(r['e2e'] for r in rows),
+                tool_operations=sum(r['tool_operations'] for r in rows))
+
+
+def window(path, seconds):
+    opened = closed = last = None
+    with path.open('rb') as stream:
+        for line in stream:
+            last = line
+            if b'measurement_window_' not in line:
+                continue
+            event = json.loads(line)
+            if event['event'] == 'measurement_window_open':
+                if opened is not None:
+                    raise ValueError('expected a single arm and attempt')
+                opened = event
+            if event['event'] == 'measurement_window_closed':
+                closed = event
+    if opened is None:
+        raise ValueError('missing measurement window')
+    duration = seconds if seconds is not None else opened['measurement_window_seconds']
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError('a closed window and positive finite duration are required')
+    if closed is None:
+        # Historical operator aborts lack a close event. Only audit an explicit
+        # prefix covered by the stream and never treat it as a finished run.
+        if seconds is None or int(json.loads(last)['wall_time_ns'])/1e9 < opened['origin_unix_s']+seconds:
+            raise ValueError('missing closed window or insufficient evidence for requested prefix')
+        closed = dict(actual_observed_seconds=seconds, reason='missing_close', cutoff_reached=None)
+    observed = min(closed['actual_observed_seconds'], duration)
+    if observed <= 0:
+        raise ValueError('empty measurement window')
+    return dict(origin=opened['origin_unix_s'], seconds=observed, requested=duration,
+                close_reason=closed['reason'], cutoff_reached=closed['cutoff_reached'],
+                offered=sum(s['scheduled_offset_seconds'] <= observed for s in opened['offered_schedule']))
+
+
+def inflight(starts, ends, origin, cutoff):
+    # An Agent counts from runnable through its final response or explicit failure,
+    # including all intermediate checkpointed periods.
+    changes = Counter(starts.values())
+    changes.subtract(ends[sid] for sid in starts if sid in ends)
+    series, active, peak, area, last = [], 0, 0, 0., origin
+    for t, delta in sorted(changes.items()):
+        area += active*(t-last)
+        active += delta
+        peak = max(peak, active)
+        series.append((t-origin, active))
+        last = t
+    area += active*(cutoff-last)
+    return dict(peak=peak, at_cutoff=active, mean=area/(cutoff-origin), series=series)
+
+
+def swap_summary(operations, model):
+    overlap, stages, tiers = {}, defaultdict(list), defaultdict(list)
+    for kind in ('checkpoint', 'restore'):
+        total = hidden = 0.
+        for item in operations[kind]:
+            begin, end = item['start'], item['end']
+            total += end-begin
+            hidden += covered(model[item['session']], begin, end)
+            tiers[kind+'.'+item['role']+'.'+item['tier']].append(item['service'])
+            for key, value in item['stages'].items():
+                if isinstance(value, (float, int)):
+                    stages[kind+'.'+key].append(value)
+        overlap[kind] = dict(operation_s=total, overlapped_s=hidden,
+                             share=hidden/total if total else None)
+    keys = ('session', 'role', 'generation')
+    restores = {tuple(v[k] for k in keys): v for v in operations['restore']}
+    if len(restores) != len(operations['restore']):
+        raise ValueError('duplicate restore generation')
+    released, matched, pairs = [], [], []
+    for ck in operations['checkpoint']:
+        r = restores.get(tuple(ck[k] for k in keys))
+        drop = ck['victim'].get('local_anon_drop_bytes')
+        populated = ck['victim'].get('after', {}).get('populated')
+        if drop is not None:
+            released.append(drop/2**20)
+        idle = None if r is None else r['start'] - ck['end']
+        if idle is not None:
+            if idle < 0:
+                raise ValueError('restore before checkpoint completion')
+            matched.append(idle)
+        pairs.append(dict(session=ck['session'], role=ck['role'], tier=ck['tier'],
+                          generation=ck['generation'], after_populated=populated,
+                          checkpoint_s=ck['service'], local_anon_drop_bytes=drop,
+                          restore_s=r['service'] if r else None, released_s=idle))
+    return dict(
+        service={k: distribution(v['service'] for v in values) for k, values in operations.items()},
+        by_role_tier={k: distribution(v) for k, v in tiers.items()},
+        stages={k: distribution(v) for k, v in stages.items()}, overlap=overlap,
+        victim_empty=sum(p['after_populated'] == 0 for p in pairs),
+        local_anon_drop_mib=distribution(released), matched_release_s=distribution(matched),
+        matched_local_gib_seconds=sum(max(0, p['local_anon_drop_bytes'])*p['released_s']/2**30
+                                     for p in pairs if p['released_s'] is not None
+                                     and p['local_anon_drop_bytes'] is not None),
+        shorter_than_second=sum(t < 1. for t in matched),
+        longer_than_roundtrip=sum(p['released_s'] > p['checkpoint_s']+p['restore_s']
+                                  for p in pairs if p['released_s'] is not None),
+        unmatched_at_cutoff=len(pairs)-len(matched), pairs=pairs)
+
+
+def analyze(events, bounds):
+    origin = bounds['origin']
+    cutoff = origin + bounds['seconds']
+    counts, workload = Counter(), Counter()
+    excluded, valid, affected = set(), set(), set()
+    dispatch, cases, ends, terminal, runnable, spans = {}, {}, {}, {}, {}, {}
+    queues, timings, operations = defaultdict(list), defaultdict(list), defaultdict(list)
+    forecast, requests, response, model = {}, {}, {}, defaultdict(list)
+    responses, errors, anomalies = {}, [], Counter()
+    for e in events:
+        name, sid = e['event'], e.get('session_id')
+        t = int(e['wall_time_ns'])/1e9
+        key = (sid, e.get('request_id'))
+        if name == 'session_timing':
+            # Final timing is flushed after cleanup, possibly beyond the cutoff.
+            spans[sid] = e['time_spans']
+        if name == 'model_response_ready':
+            mono = int(e['monotonic_time_ns'])/1e9
+            response[key] = t+(e.get('response_received_monotonic_s', mono)-mono)
+        if name == 'final_response_observed':
+            if origin <= e['observed_unix_s'] <= cutoff:
+                ends[sid] = e['observed_unix_s']
+        if name in LIFECYCLE:
+            lt = e.get('lifecycle_timing') or {}
+            kind = LIFECYCLE[name]
+            start, end = lt.get('started_unix_s', t-e['service_seconds']), lt.get('completed_unix_s', t)
+            if start < cutoff < end:
+                anomalies['spans_cutoff.'+kind] += 1
+            if not origin <= start <= end <= cutoff:
+                continue
+            if lt.get('status', 'ok') != 'ok':
+                anomalies['failed.'+kind] += 1
+                continue
+            operations[kind].append(dict(
+                session=sid, role=e.get('role'), tier=e.get('snapshot_tier') or lt.get('tier_from') or 'unknown',
+                generation=lt.get('snapshot_generation'), service=e['service_seconds'],
+                start=start, end=end, stages=lt.get('stage_seconds') or {}, victim=lt.get('victim_memory') or {}))
+            if kind == 'checkpoint':
+                affected.update((sid, request) for request in e.get('request_ids', []))
+            if kind == 'restore':
+                timings['restore_wait_total'].append(e['materialization_reservation_wait_seconds'])
+                a = e.get('restore_admission') or {}
+                if a.get('speculative') is False and 'granted_monotonic_s' in a:
+                    demand = a.get('promoted_monotonic_s') or a['started_monotonic_s']
+                    timings['restore_wait_after_demand'].append(max(0., a['granted_monotonic_s']-demand))
+        if not origin <= t <= cutoff:
+            continue
+        counts[name] += 1
+        if 'resource_queue_intervals' in e:
+            queues[sid].extend(e['resource_queue_intervals'])
+        if name.endswith('_gate_acquired') and 'wait_seconds' in e:
+            queues[sid].append((t-e['wait_seconds'], t))
+        if name == 'native_ssh_warmup_finished':
+            timings['ssh_warmup'].append(e['warmup_execution_seconds'])
+            if 'submitted_monotonic_s' in e:
+                offset = t-int(e['monotonic_time_ns'])/1e9
+                queues[sid].append((offset+e['submitted_monotonic_s'], offset+e['worker_started_monotonic_s']))
+        if name == 'session_dispatched':
+            dispatch[sid], cases[sid] = t, e['case_id']
+        elif name == 'agent_runnable':
+            runnable[sid] = t
+        elif name == 'session_complete':
+            if e['valid']:
+                valid.add(sid)
+            else:
+                anomalies['invalid_completion'] += 1
+        elif name == 'session_failed':
+            terminal[sid] = t
+        elif name in DIVERGENCES:
+            excluded.add(sid)
+            for item in e['divergences']:
+                workload[item.get('workload_reason') or name] += 1
+        elif name == 'model_wait_started':
+            requests[key] = e.get('request_started_at', t)
+        elif name == 'snapshot_response_timing':
+            responses[key] = e
+        elif name == 'runtime_restore_forecast':
+            forecast[key] = e
+        elif name == 'model_relay_reconnected' and key in forecast:
+            f = forecast.pop(key)
+            actual = (int(e['monotonic_time_ns'])-int(f['monotonic_time_ns']))/1e9
+            error = f['remaining_s']-actual
+            errors.append(error)
+            timings['runtime_ready'].append(actual)
+            timings['relay_command'].append(e['service_seconds'])
+            timings['pid_check'].append(e.get('pid_check_seconds'))
+
+    terminal.update(ends)
+    for key, start in requests.items():
+        sid = key[0]
+        model[sid].append((start, min(response.get(key, cutoff), terminal.get(sid, cutoff))))
+    rows = {}
+    for sid in sorted(valid & dispatch.keys() & ends.keys() & spans.keys()):
+        index = sid.rsplit('-', 1)[-1]
+        if index in rows:
+            raise ValueError('duplicate workload position')
+        row = breakdown(dispatch[sid], ends[sid], spans[sid], queues[sid])
+        row.update(session=sid, case=cases[sid], flagged=sid in excluded)
+        rows[index] = row
+    prewarm = [v for k, v in responses.items() if k in affected]
+    ready = [v for v in prewarm if v.get('prewarm_ready_before_response')]
+    timings['response_to_runtime_ready_affected'] = [
+        v['response_to_runtime_ready_seconds'] for v in prewarm]
+    timings['prewarm_ready_lead'] = [v['ready_lead_seconds'] for v in ready]
+    timings['runtime_eta_error'] = errors
+    timings['runtime_eta_absolute_error'] = [abs(v) for v in errors]
+    return dict(window=bounds, counts=dict(counts), anomalies=dict(anomalies),
+                flagged_workload_reasons=dict(workload), valid_missing_timing=sorted(
+                    valid-{r['session'] for r in rows.values()}),
+                completed=cohort(rows.values()),
+                unflagged=cohort(r for r in rows.values() if not r['flagged']),
+                inflight=inflight(runnable, terminal, origin, cutoff),
+                timings={k: distribution(v) for k, v in timings.items()},
+                affected_responses=len(prewarm),
+                affected_prewarm_started=sum(bool(v.get('prewarm_started')) for v in prewarm),
+                affected_ready_in_time=len(ready),
+                runtime_eta_under_by_over_5s=sum(v < -5 for v in errors),
+                runtime_eta_over_by_over_5s=sum(v > 5 for v in errors),
+                swap=swap_summary(operations, model), rows=rows)
+
+
+def paired(reference, current):
+    if abs(reference['window']['seconds']-current['window']['seconds']) > .001:
+        raise ValueError('paired reports need equal observation windows')
+    a, b = reference['rows'], current['rows']
+    common = sorted(a.keys() & b.keys())
+    if any(a[i]['case'] != b[i]['case'] for i in common):
+        raise ValueError('workload position maps to different cases')
+    ids = [i for i in common if not a[i]['flagged'] and not b[i]['flagged']]
+    return dict(positions=ids, reference=cohort(a[i] for i in ids),
+                current=cohort(b[i] for i in ids))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('events', type=Path, help='one arm JSONL, including final cleanup events')
+    parser.add_argument('--seconds', type=float, help='limit observation to a common prefix')
+    parser.add_argument('--reference', type=Path, help='prior report on the same workload and window')
+    parser.add_argument('--out', required=True, type=Path)
+    args = parser.parse_args()
+    bounds = window(args.events, args.seconds)
+    with args.events.open('rb') as stream:
+        report = analyze(map(json.loads, stream), bounds)
+    report['events'] = str(args.events)
+    if args.reference:
+        report['paired_unflagged'] = paired(json.loads(args.reference.read_text()), report)
+    with args.out.open('x', encoding='utf-8') as stream:
+        json.dump(report, stream, indent=2, allow_nan=False)
+        stream.write('\n')
+    print(json.dumps({k: report[k] for k in ('window', 'completed', 'unflagged', 'anomalies')}))
+
+
+if __name__ == '__main__':
+    main()
