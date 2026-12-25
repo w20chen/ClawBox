@@ -1,0 +1,26 @@
+# Full 1280 对照实验
+
+从同一份已经准备并通过输入核验的 Paper12 配置派生每组实验。只维护一份默认配置。生成器要求两组 `6A` 引擎、共享 SSD、CPU-KV、冷热分层、1280 个既定到达时间，禁止额外设置在途任务数上限。默认观测 900 秒，正式实验用 `--seconds 3600`。
+
+```bash
+python -m scripts.prepare_full1280_ablation \
+  --baseline "$prepared/baseline.yaml" --workload "$prepared/workload.yaml" \
+  --variant cold --seconds 900 --output "$trial/inputs"
+```
+
+新目录下的 `ablation.json` 记录输入和输出摘要。只生成配置，启动前仍要按实验流程核验模板共享、主机配置和资格回执。为各组分配独立运行目录。用 GPU 服务的两个实际输出目录复查引擎数、策略和反馈计数。
+
+| 组 | 对照 | 研究问题 |
+|---|---|---|
+| `full` | 共同起点 | 保留默认 CPU-KV、按 ETA 预热和短期返回 Tool 的热层增量 |
+| `resident` | `full` | 关闭换出和相关恢复操作，保留预测式 Tool 准入、共享借用和 CPU-KV，检验换出系统对吞吐与延迟的净影响 |
+| `no-cpu-feedback` | `full` | 关闭 CPU 至 GPU 的反馈和相应的 ETA 平滑，保留 GPU 至 CPU 的模型响应预测 |
+| `cold` | `full` | 所有私有增量落在 SSD，继续采集缺页历史，其他机制一致 |
+| `demand` | `cold` | 只在实际需求出现时恢复，仍用模型响应预测选择换出对象 |
+| `prefetch` | `cold` | 用历史预测并预取至多 4 MiB 的私有页面，同时观察预取本身的成本 |
+| `cold-no-history` | `cold` | 不采集原始增量的恢复缺页历史 |
+| `predictive` | `cold-no-history` | 允许空闲编码和按期限迁移，比较完整策略；只把实际提交并完成的编码记入覆盖率 |
+
+`tool_warm` 要求 ETA 预热。用 `cold` 对照 `demand` 可保持两侧的存储方式相同。压缩对象可能在 SSD、共享内存和本地压缩层之间迁移，因此 `predictive` 与 `cold-no-history` 的差值包含放置成本。还应检查编码跳过原因、编码占用 CPU 时间、每个新增对象的实际字节比、解码与等候时间。没有编码样本时，不据此判断压缩收益。
+
+用 `python -m clawbox.experiments.full1280_audit` 分析每个 arm 的事件日志。比较完成量、明确失败和负载缺证情况，再看共同完成任务的额外开销、恢复排队、响应至可用延迟以及提前驻留。等待与 VM 操作重叠只能说明时间关系。CPU-KV 的收益需结合关闭反馈后的实际吞吐、延迟、KV 行为及原生调度器接受次数判断。计时和历史对照详见[启动开销与换出核查](dec25-overhead-convergence.zh-CN.md)。
