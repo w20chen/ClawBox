@@ -332,6 +332,7 @@ def native_ssh_target(host: str, *, port: int = 22, user: str = "executor") -> s
 
 
 def native_tool_bridge_setup_command(*, restart: bool = False,
+                                     replay_testbed: bool = False,
                                      require_progress_events: bool = False,
                                      require_tool_progress_signals: bool = False,
                                      command_timeout_seconds: int = 300,
@@ -405,6 +406,19 @@ def native_tool_bridge_setup_command(*, restart: bool = False,
             f"PIP_INDEX_URL={shlex.quote(pypi_cache_index_url)} "
             f"PIP_TRUSTED_HOST={shlex.quote(pypi_host)} "
         )
+    # A nested login shell sources /etc/profile and can undo the testbed
+    # PATH exported by the replay launcher. Keep explicit interpreter paths
+    # and the original command intact. Resolve the guest PATH at login.
+    profile = 'export PYTHONHASHSEED=0'
+    if replay_testbed:
+        profile += (
+            '\nif [ -x /opt/conda/envs/testbed/bin/python3 ]; then\n'
+            '  case "${PATH-}:" in\n'
+            '    /opt/conda/envs/testbed/bin:*) ;;\n'
+            '    *) export PATH="/opt/conda/envs/testbed/bin${PATH:+:$PATH}" ;;\n'
+            '  esac\n'
+            'fi'
+        )
     return (
         "set -eu; "
         "bridge_listening() { awk '$2 ~ /:08AE$/ && $4 == \"0A\" "
@@ -415,7 +429,7 @@ def native_tool_bridge_setup_command(*, restart: bool = False,
         + kb_check
         + apt_proxy_setup
         + "mkdir -p /etc/profile.d; "
-        "printf 'export PYTHONHASHSEED=0\\n' > /etc/profile.d/clawbox-experiment.sh; "
+        f"printf '%s\\n' {shlex.quote(profile)} > /etc/profile.d/clawbox-experiment.sh; "
         "mkdir -p /run/clawbox-ssh; "
         "printf '%s' \"$CLAWBOX_TOOL_HOST_KEY_B64\" | base64 -d > /run/clawbox-ssh/host_key; "
         "printf '%s' \"$CLAWBOX_TOOL_AUTHORIZED_KEY_B64\" | base64 -d > /run/clawbox-ssh/authorized_key; "

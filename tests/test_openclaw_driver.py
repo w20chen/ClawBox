@@ -102,6 +102,28 @@ def test_tool_bootstrap_uses_the_same_python_hash_seed_for_record_and_replay():
     assert "PYTHONHASHSEED=0 " in command
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='Tool VM uses a POSIX login profile')
+@pytest.mark.parametrize('replay,installed', [(False, True), (True, False), (True, True)])
+def test_testbed_login_profile_preserves_the_replay_interpreter(tmp_path, replay, installed):
+    command = native_tool_bridge_setup_command(replay_testbed=replay, restart=True)
+    subprocess.run(['/bin/sh', '-n', '-c', command], check=True)
+    root = tmp_path / 'bin'
+    root.mkdir()
+    if installed:
+        (root / 'python3').symlink_to('/bin/true')
+    output = tmp_path / 'profile'
+    setup = command.split('mkdir -p /etc/profile.d; ', 1)[1].split('mkdir -p /run/clawbox-ssh;', 1)[0]
+    setup = setup.replace('/etc/profile.d/clawbox-experiment.sh', str(output))
+    setup = setup.replace('/opt/conda/envs/testbed/bin', str(root))
+    subprocess.run(['/bin/sh', '-ec', setup], check=True, env={'PATH': '/sbin'})
+    # A second sourcing must not duplicate the testbed prefix.
+    result = subprocess.check_output(
+        ['/bin/sh', '-euc', '. "$1"; . "$1"; echo "$PYTHONHASHSEED $PATH"', 'sh', str(output)],
+        text=True, env={'PATH': '/usr/bin:/bin'})
+    prefix = f'{root}:' if replay and installed else ''
+    assert result.strip() == f'0 {prefix}/usr/bin:/bin'
+
+
 @pytest.mark.parametrize('delay', [0, 1, 50])
 @pytest.mark.parametrize('restart', [False, True])
 def test_tool_bootstrap_passes_collector_delay_on_start_and_restart(delay, restart):

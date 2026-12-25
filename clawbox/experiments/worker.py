@@ -2727,6 +2727,8 @@ class ExperimentWorker:
             # so only post-restore generations need the synchronous identity
             # and readiness preflight before admission.
             route_cache = ToolRoute(setup_route)
+            replay_testbed = (arm.inference.backend.value in {'replay', 'serving_sim'}
+                              and arm.sandbox.workspace == '/testbed')
 
             def prepare_restored_tool(*, execution_id: str | None = None,
                                       request_id: str | None = None) -> None:
@@ -2742,6 +2744,7 @@ class ExperimentWorker:
                         candidate = executor.execute(
                             native_tool_bridge_setup_command(
                                 knowledge_environment=kb_env,
+                                replay_testbed=replay_testbed,
                                 require_progress_events=arm.policy.runtime_control.adaptive or admission_eta,
                                 require_tool_progress_signals=gpu_scheduler_bridge,
                                 restart=bridge_attempt in (2, 10, 20),
@@ -2930,7 +2933,8 @@ class ExperimentWorker:
                         + workspace_result.stderr[-1000:]
                     )
                 tool_bridge_result = executor.execute(native_tool_bridge_setup_command(
-                                                knowledge_environment=kb_env,
+                    knowledge_environment=kb_env,
+                    replay_testbed=replay_testbed,
                     restart=arm.execution.tool_runtime_overlay is not None,
                     require_progress_events=arm.policy.runtime_control.adaptive or admission_eta,
                     require_tool_progress_signals=gpu_scheduler_bridge,
