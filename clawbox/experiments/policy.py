@@ -2051,10 +2051,11 @@ class PolicyCoordinator:
                             raise AdmissionTimeout(f"placement head remains blocked for {session_id}")
                     else:
                         blocked_head_since = None
-                    # Admission stops below memory.max, so the kernel may never
-                    # experience pressure that would reclaim clean file cache.
+                    # Admission stops at either a charge budget or the local
+                    # free-memory floor, before kernel pressure necessarily
+                    # reclaims clean file cache. Handle both local blockers.
                     # Request real, cgroup-scoped reclamation before evicting VMs.
-                    if (at_head and "configured_memory_budget" in safety_reasons
+                    if (at_head and not _LOCAL_RESTORE_BLOCKERS.isdisjoint(safety_reasons)
                             and self.reclaim_cache is not None
                             and not self._cache_reclaim_running
                             and time.monotonic() - self._last_cache_reclaim >= 2.0):

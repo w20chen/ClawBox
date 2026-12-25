@@ -374,6 +374,32 @@ def test_unbounded_admission_waits_until_capacity_is_available() -> None:
     coordinator.release("restore", 4)
 
 
+@pytest.mark.parametrize('wait_class', ['restore', 'tool_admission'])
+@pytest.mark.parametrize('releases_memory', [True, False])
+def test_free_floor_reclaims_cache_even_below_configured_budget(
+    wait_class: str, releases_memory: bool,
+) -> None:
+    available = [2 * 1024**2]
+    calls = []
+    def reclaim():
+        calls.append(True)
+        if releases_memory:
+            available[0] = 20 * 1024**2
+    policy = PolicySpec(name='resident', admission='fixed', reclamation='resident',
+                        eviction='none', restore='none')
+    coordinator = PolicyCoordinator(policy, budget_mib=20, emergency_free_mib=4,
+                                    operation_headroom_mib=1, reclaim_cache=reclaim,
+                                    physical_sample=lambda: (5 * 1024**2, available[0]))
+    if releases_memory:
+        coordinator.acquire('waiting', 4, .5, wait_class=wait_class)
+        coordinator.release('waiting', 4, wait_class=wait_class)
+    else:
+        with pytest.raises(AdmissionTimeout):
+            coordinator.acquire('waiting', 4, .1, wait_class=wait_class)
+    assert calls == [True]
+    assert not coordinator.demand.claims
+
+
 def test_unsuccessful_cache_reclaim_does_not_invent_capacity() -> None:
     policy = PolicySpec(name="resident", admission="fixed", reclamation="resident",
                         eviction="none", restore="none")
