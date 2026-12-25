@@ -348,6 +348,68 @@ def test_restore_wakes_controller_and_rechecks_before_borrow():
     assert info['pressure_attempts'] == 0 and not c.demand.claims
 
 
+@pytest.mark.parametrize('tool_predecessor', [False, True])
+def test_restore_free_floor_deficit_is_reclaimed_without_skipping_fifo(tool_predecessor):
+    from clawbox.experiments.policy import AdmissionRequest, MIB
+    from clawbox.experiments.admission import DemandLedger
+    available = [2]
+    c = PolicyCoordinator(setup('amortized').policy, budget_mib=480, progress_budget_mib=500,
+                          demand_ledger=DemandLedger(sample=lambda: (700*MIB, 200*MIB), capacity=1000*MIB),
+                          emergency_free_mib=4, operation_headroom_mib=1,
+                          physical_sample=lambda: (100*MIB, available[0]*MIB))
+    head = object()
+    if tool_predecessor:
+        c._waiters.append(head)
+        c._waiter_requests[head] = AdmissionRequest('older-tool', 8*MIB, 'tool_admission', False)
+        c._waiter_events[head] = Event()
+        c._waiter_blockers[head] = ('emergency_free_memory',)
+        c._progress_waiters.add(head)
+    c.restore_pressure_event = Event()
+    with ThreadPoolExecutor(1) as pool:
+        result = pool.submit(c.restore, 'urgent', 3, lambda: .25, 2)
+        try:
+            assert c.restore_pressure_event.wait(1)
+            info = {}
+            assert c.blocked_restore(info) == 'urgent'
+            assert info['gap_bytes'] == 2*MIB
+            assert not result.done() and not c.demand.claims
+            if tool_predecessor:
+                assert c._waiters[0] is head
+            available[0] = 20
+            assert c.blocked_restore() is None
+        finally:
+            available[0] = 20
+            with c._condition:
+                if tool_predecessor:
+                    c._waiters.remove(head)
+                    c._waiter_requests.pop(head)
+                    c._waiter_blockers.pop(head)
+                    c._waiter_events.pop(head)
+                    c._progress_waiters.remove(head)
+                c._signal_admission_waiters_locked()
+        assert result.result(timeout=1)[0] == .25
+    assert not c.demand.claims
+
+
+@pytest.mark.parametrize('speculative,global_pressure', [(True, False), (False, True)])
+def test_restore_local_reclaim_does_not_treat_prewarm_or_global_pressure_as_local(speculative, global_pressure):
+    from clawbox.experiments.policy import AdmissionRequest, MIB
+    from clawbox.experiments.admission import DemandLedger
+    c = PolicyCoordinator(setup('amortized').policy, budget_mib=480, progress_budget_mib=500,
+                          demand_ledger=DemandLedger(
+                              sample=lambda: ((999 if global_pressure else 700)*MIB, 200*MIB),
+                              capacity=1000*MIB),
+                          emergency_free_mib=4, operation_headroom_mib=1,
+                          physical_sample=lambda: (100*MIB, 2*MIB))
+    ticket = object()
+    c._waiters.append(ticket)
+    c._waiter_requests[ticket] = AdmissionRequest('waiting', 3*MIB, 'restore', False,
+                                                 speculative=speculative)
+    c._waiter_events[ticket] = Event()
+    assert c.blocked_restore({}) is None
+    assert list(c._waiters) == [ticket] and not c.demand.claims
+
+
 def test_tool_release_wakes_other_waiters_while_pair_is_still_fenced():
     c = setup('always')
     state = c._sessions['session']

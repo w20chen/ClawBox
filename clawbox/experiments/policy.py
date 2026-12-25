@@ -27,6 +27,7 @@ _MEMORY_BLOCKERS = frozenset({
     'configured_memory_budget', 'global_memory_budget', 'emergency_free_memory',
     'host_free_floor', 'sustained_memory_congestion', 'resident_capacity_budget',
 })
+_LOCAL_RESTORE_BLOCKERS = frozenset({'configured_memory_budget', 'emergency_free_memory'})
 
 
 class Pausable(Protocol):
@@ -1530,7 +1531,9 @@ class PolicyCoordinator:
         charged = max(used, capacity) + incremental + self.operation_headroom_bytes
         reasons = []
         if admission_info is not None:
-            admission_info.update(local_used_bytes=used, checked_charge_bytes=charged,
+            admission_info.update(local_used_bytes=used, local_available_bytes=available,
+                                  emergency_free_bytes=self.emergency_free_bytes,
+                                  checked_charge_bytes=charged,
                                   checked_request_bytes=additional_bytes,
                                   pending_upper_bound=upper_bound_fits,
                                   operation_headroom_bytes=self.operation_headroom_bytes,
@@ -1908,6 +1911,11 @@ class PolicyCoordinator:
                 self._prewarm_pressure_tickets.add(ticket)
             if wait_class != "create" and not capacity_claim:
                 self._progress_waiters.add(ticket)
+            if restore_headroom and self.restore_pressure_event is not None:
+                # A demand restore can be behind a memory-blocked Tool. The
+                # controller revalidates physical pressure without moving its
+                # FIFO ticket or reserving estimated victim memory.
+                self.restore_pressure_event.set()
             recorded_safety_reasons: set[str] = set()
             if wait_class == "tool_admission":
                 self.max_admission_queue_depth = max(
@@ -2056,7 +2064,7 @@ class PolicyCoordinator:
                         # to syscall completion; actual usage is sampled below.
                         Thread(target=self._reclaim_cache, name="local-cache-reclaim",
                                daemon=True).start()
-                    first_local_block = 'configured_memory_budget' not in recorded_safety_reasons
+                    first_local_block = _LOCAL_RESTORE_BLOCKERS.isdisjoint(recorded_safety_reasons)
                     for reason in safety_reasons:
                         if reason not in recorded_safety_reasons:
                             recorded_safety_reasons.add(reason)
@@ -2066,7 +2074,8 @@ class PolicyCoordinator:
                             )
                     background_relief = (restore_headroom and can_attempt
                                          and self.restore_pressure_event is not None
-                                         and safety_reasons == ('configured_memory_budget',))
+                                         and bool(safety_reasons)
+                                         and set(safety_reasons) <= _LOCAL_RESTORE_BLOCKERS)
                     if background_relief and first_local_block:
                         self.restore_pressure_event.set()
                     if (at_head and not background_relief and not self.resident_capacity_accounting
@@ -2386,9 +2395,10 @@ class PolicyCoordinator:
         """Revalidate live LOCAL pressure before starting a background transfer."""
         with self.demand.progress_lock:
             ticket = next((t for t in self._waiters
-                           if self._waiter_blockers.get(t) == ('configured_memory_budget',)
-                           and self._waiter_requests[t].wait_class == 'restore'
-                           and not self._waiter_requests[t].speculative), None)
+                           if self._waiter_requests[t].wait_class == 'restore'
+                           and not self._waiter_requests[t].speculative
+                           and (self._waiter_requests[t].session_id, 'restore')
+                               not in self.demand.claims), None)
             if ticket is None:
                 return None
             request = self._waiter_requests[ticket]
@@ -2397,13 +2407,24 @@ class PolicyCoordinator:
         with self.demand.progress_lock:
             if self._waiter_requests.get(ticket) is not request:
                 return None
-            reasons = self._queued_pressure_locked(request, *sampled, info=info)
+            observation = {}
+            reasons = self._queued_pressure_locked(request, *sampled, info=observation)
             if self._waiter_requests.get(ticket) is not request:
                 return None
-            if reasons == ('configured_memory_budget',):
+            if info is not None:
+                info.update(observation)
+            # A restore can be behind a Tool blocked on the same free-memory
+            # floor. Reclaim the measured LOCAL deficit without changing FIFO
+            # order or crediting a victim until physical memory is released.
+            # Global pressure still follows the separate global controller.
+            if reasons and set(reasons) <= _LOCAL_RESTORE_BLOCKERS:
                 if info is not None:
                     info['ticket'] = ticket
-                    info['gap_bytes'] = info['checked_charge_bytes'] - info['effective_budget_bytes']
+                    info['gap_bytes'] = max(
+                        0,
+                        observation['checked_charge_bytes'] - observation['effective_budget_bytes'],
+                        observation['emergency_free_bytes'] - observation['local_available_bytes'],
+                    )
                 return request.session_id
             self._waiter_events[ticket].set()
             return None

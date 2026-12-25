@@ -1,0 +1,73 @@
+--- a/Cubelet/plugins/cube/internals/cgroup/handle/v2/manager.go
++++ b/Cubelet/plugins/cube/internals/cgroup/handle/v2/manager.go
+@@ -441,12 +441,10 @@
+ 	if err != nil {
+ 		return err
+ 	}
+-	done = workflow.BeginDestroyStage(ctx, "cgroup.reclaim_file_cache")
+-	err = h.reclaimFileCache(group)
+-	done(err)
+-	if err != nil {
+-		return err
+-	}
++	// The VM is gone, but shared file pages can remain charged here.
++	// memory.reclaim is optional and can block even for a small request.
++	// Let ordinary pressure reclaim these pages; parent physical accounting
++	// continues to include them. Never delay checkpoint publication on it.
+ 	done = workflow.BeginDestroyStage(ctx, "cgroup.reset_limits")
+ 	err = h.RemoveLimit(ctx, group)
+ 	done(err)
+--- a/Cubelet/plugins/cube/internals/cgroup/handle/v2/cleanup_timing_test.go
++++ b/Cubelet/plugins/cube/internals/cgroup/handle/v2/cleanup_timing_test.go
+@@ -33,10 +33,10 @@
+ 	if err := h.CleanForReuse(ctx, "/retired"); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if strings.Join(stages, ",") != "cgroup.clean_proc,cgroup.wait_empty,cgroup.reclaim_file_cache,cgroup.reset_limits" {
++	if strings.Join(stages, ",") != "cgroup.clean_proc,cgroup.wait_empty,cgroup.reset_limits" {
+ 		t.Fatal(stages)
+ 	}
+-	if data, err := os.ReadFile(filepath.Join(dir, "memory.reclaim")); err != nil || string(data) != "8192" {
++	if data, err := os.ReadFile(filepath.Join(dir, "memory.reclaim")); err != nil || string(data) != "" {
+ 		t.Fatal(string(data), err)
+ 	}
+ }
+--- /dev/null
++++ b/Cubelet/plugins/cube/internals/cgroup/handle/v2/no_forced_reclaim_test.go
+@@ -0,0 +1,36 @@
++package v2
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestReuseDoesNotForceFileReclaimOrEraseResidency(t *testing.T) {
++	h := &handler{root: t.TempDir()}
++	dir := filepath.Join(h.root, "retired")
++	if err := os.MkdirAll(filepath.Join(dir, "memory.reclaim"), 0700); err != nil {
++		t.Fatal(err)
++	}
++	// A directory rejects writes: the old cleanup would fail here. Physical
++	// file residency stays charged even though there is no surviving process.
++	for name, value := range map[string]string{
++		"cgroup.procs": "", "cgroup.events": "populated 0\n",
++		"memory.stat":    "file 12288\nshmem 4096\ninactive_file 12288\n",
++		"memory.current": "12288", "cpu.weight": "500",
++	} {
++		if err := os.WriteFile(filepath.Join(dir, name), []byte(value), 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if err := h.CleanForReuse(context.Background(), "/retired"); err != nil {
++		t.Fatal(err)
++	}
++	for name, want := range map[string]string{"memory.current": "12288", "cpu.weight": "100"} {
++		got, err := os.ReadFile(filepath.Join(dir, name))
++		if err != nil || string(got) != want {
++			t.Fatal(name, string(got), err)
++		}
++	}
++}

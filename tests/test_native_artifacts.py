@@ -313,6 +313,42 @@ def test_filesystem_call_allows_non_kb_clause_but_keeps_integrity_checks():
         )
 
 
+@pytest.mark.parametrize("fault", [None, "loss", "unhealthy", "tree", "mixed", "identity"])
+def test_non_kb_static_mismatch_preserves_integrity_and_ineligibility(fault):
+    execution_id, digest = "filesystem-static-mismatch", "c" * 64
+    bridge, cgroup, clause = _artifacts(execution_id, digest)
+    policy = _policy(execution_id, digest)
+    policy[0]["request"].update(operation="filesystem", runtime_trace_expected=False)
+    clause["collection_validity"] = "invalid"
+    clause["collector"] = {"health": "healthy"}
+    call = clause["calls"][0]
+    call.update(eligible_for_kb=False, clauses=[], invalid_reasons=[{
+        "kind": "unmatched_static_clause", "detail": "clause 0 bin='sh' argv=['/bin/sh', '-c', 'printf ok']",
+    }])
+    call.setdefault("provenance", {})["command_tree"] = {"status": "ok"}
+    if fault == "loss":
+        clause["telemetry_loss_total"]["total"] = 1
+    elif fault == "unhealthy":
+        clause["collector"]["health"] = "unavailable"
+    elif fault == "tree":
+        call["provenance"]["command_tree"]["status"] = "invalid"
+    elif fault == "mixed":
+        call["invalid_reasons"].append({"kind": "event_isolation_failure"})
+    elif fault == "identity":
+        call["tool_call_id"] = "another-execution"
+    kwargs = dict(bridge_records=bridge, cgroup_artifacts={execution_id: cgroup},
+                  clause_artifacts={execution_id: clause}, policy_records=policy,
+                  expected_session_id="session-a")
+    if fault is not None:
+        with pytest.raises(ValueError):
+            validate_native_tool_join(**kwargs)
+    else:
+        report = validate_native_tool_join(**kwargs)
+        assert report["non_kb_filesystem_execution_ids"] == [execution_id]
+        assert call["eligible_for_kb"] is False
+        assert clause["collection_validity"] == "invalid"
+
+
 def test_backend_maintenance_allows_declared_ineligible_cgroup_fallback():
     execution_id, digest = "maintenance-1", "b" * 64
     bridge, cgroup, clause = _artifacts(execution_id, digest)

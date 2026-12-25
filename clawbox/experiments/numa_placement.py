@@ -121,7 +121,9 @@ class SessionPlacement:
                 if fixed is not None else self._load_placement_gate
             )
             gate_started = time.monotonic()
-            if not gate.acquire(timeout=timeout):
+            with span('placement.arbitration_wait'):
+                acquired = gate.acquire(timeout=timeout)
+            if not acquired:
                 raise AdmissionTimeout(
                     f'NUMA placement arbitration timed out for {session_id}'
                 )

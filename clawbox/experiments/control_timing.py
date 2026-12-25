@@ -9,7 +9,8 @@ import time
 _state = local()
 _gc_intervals = deque(maxlen=512)
 _details_enabled = True
-_WAITS = {'admission.condition_wait', 'admission.eviction_wait', 'placement.cpu_capacity_wait'}
+_WAITS = {'admission.condition_wait', 'admission.eviction_wait',
+          'placement.cpu_capacity_wait', 'placement.arbitration_wait'}
 _LOCK_WAITS = {'admission.lock.acquire', 'admission.condition.reacquire',
                'admission.lifecycle_reacquire'}
 _LIGHT_STAGES = _WAITS | _LOCK_WAITS | {

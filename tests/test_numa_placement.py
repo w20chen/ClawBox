@@ -31,6 +31,31 @@ def scheduler(*, used=(0,0), cpu=(0.,0.), overcommit=1, capacity=20):
     return SessionPlacement(domains,cpu_overcommit=overcommit,monitor=monitor,emit=events.append),ledger,events
 
 
+@pytest.mark.parametrize('fixed', [None, 'n0'])
+def test_arbitration_wait_is_queue_in_light_timing(fixed):
+    from clawbox.experiments.control_timing import timing_details, trace_scope
+    placement, _, _ = scheduler()
+    gate = (placement._load_placement_gate if fixed is None
+            else placement._fixed_placement_gates[fixed])
+    permits = len(placement.domains) if fixed is None else 1
+    for _ in range(permits):
+        assert gate.acquire(blocking=False)
+    events = []
+    try:
+        with timing_details(False), trace_scope('session_placement_timing', events.append, 'queued'):
+            with pytest.raises(AdmissionTimeout, match='arbitration'):
+                placement.acquire('queued', vcpus=2, memory_mib=1, timeout=.05, fixed=fixed)
+    finally:
+        for _ in range(permits):
+            gate.release()
+    event = events[0]
+    assert event['resource_queue_wait_seconds'] >= .04
+    assert event['duration_seconds'] - event['resource_queue_wait_seconds'] < .04
+    assert event['resource_queue_intervals']
+    assert not placement.waiting
+    assert not placement.sessions
+
+
 @pytest.mark.parametrize('wait_class,queued_mib,expected_blocked,queue_reason', [
     ('restore', 1, True, 'fifo_predecessor'),
     ('create', 1, True, 'fifo_predecessor'),

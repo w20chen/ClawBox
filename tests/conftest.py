@@ -46,6 +46,15 @@ def paper(tmp_path, monkeypatch):
 
     root = Path(__file__).parents[1] / 'configs/experiments/full1280/paper12'
     baseline = read_document(root / 'baseline.yaml')
+    # Peer policies are explicit experiments; the deployment default uses
+    # shared storage. Keep their receipt/calibration contract covered here.
+    baseline['peer_storage'] = dict(
+        host_receipt='/data/clawbox-paper12-peer/receipt.json',
+        native_control_socket='/data/clawbox-paper12-peer/control/native.sock',
+        restore_calibration='/data/clawbox-paper12-peer/restore-calibration.json',
+    )
+    baseline['environment']['resources']['cold_snapshot_root'] = None
+    baseline['mechanisms']['placement']['resume_policy'] = 'cost-aware'
     raw = read_document(root / 'workload.yaml')
     raw['tasks']['cases'] = [dict(case_id=x, source='swe_rebench', source_reference=x) for x in ('a', 'b')]
     path = tmp_path / 'host.yaml'

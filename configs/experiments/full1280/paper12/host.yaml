@@ -4,13 +4,15 @@ node: 193.124.7.2
 compute_nodes:
 - node_id: node0
   numa_node: 0
-  cpus: 0-79
+  # Keep two local CPUs available to VMM/I/O control threads under guest load.
+  # Native control threads retain the NUMA-wide mask; guest vCPUs use this pool.
+  cpus: 0-77
   memory_gib: 500
   low_gib: 448
   high_gib: 480
 - node_id: node1
   numa_node: 1
-  cpus: 80-159
+  cpus: 80-157
   memory_gib: 500
   low_gib: 448
   high_gib: 480
@@ -20,7 +22,7 @@ warm_node: 2
 warm_gib: 100
 shared_borrow_percent: 100
 warm_root: /mnt/clawbox-pool
-# Generic host checks only. Peer SSD roots come from the applied receipt.
+# Shared SSD used by the stable baseline.
 cold_root: /data/clawbox-full1280-activeirq-20261107/cold
 cubelet_data_root: /data/cubelet
 output_root: /data/clawbox-results

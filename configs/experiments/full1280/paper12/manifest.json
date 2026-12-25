@@ -1,5 +1,5 @@
 {
-  "status": "requires-peer-setup-calibration-and-qualification",
+  "status": "shared-ssd-platform-qualified-full-replay-pending",
   "qualification_receipt": null,
   "host": "kunpeng",
   "creation_standard": "/home/weitianc/.config/clawbox/standards/creation-145-20261108/manifest.json",
@@ -10,9 +10,9 @@
   "simulator_tree": "4c8110134626e278b9e73c7dd19bc0ba0cad22d5",
   "snapshot_library_sha256": "8e60ef0abb3f6038a619a81eb862777661ab240ca780425484ee66ec4ba91612",
   "inputs_sha256": {
-    "baseline.yaml": "bcc049e7ab528e5595b4f8aac6ddf0d21d2a6c761279f5cfd4cd5bef7dbd6a1e",
+    "baseline.yaml": "6000448ce097b7567576577c2412b279dce0d3fa80c44382eef828bbe3d3f0b9",
     "workload.yaml": "5adc8ef4f8dc7f47bc64205a2d3c97b0d2bc7efb330246e9376c6fd4b5c30355",
-    "host.yaml": "bd5351b765093b421b0a70e5f22a0fff765dc3b628187ad41279c96f5b708694"
+    "host.yaml": "f3ade9d41e1282ba164e3e3ea1e5ed1a5abf9eaa57046093a25779a7d9af28b1"
   },
   "bundle_sha256": {
     "workload.json": "f69649e67501367e0c088e03b48bc6ae12f0189826843eddf6eb723619c2df22",
@@ -30,5 +30,13 @@
       "node0": "0-3",
       "node1": "80-83"
     }
-  }
+  },
+  "storage_topology": "shared-ssd",
+  "reserved_control_cpus": {
+    "node0": "78-79",
+    "node1": "158-159"
+  },
+  "platform_qualification_receipt": "/data/clawbox-stability-20261225/qualification.json",
+  "platform_qualification_scope": "capability_smoke",
+  "platform_qualification_concurrency": 128
 }

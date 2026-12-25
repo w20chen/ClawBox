@@ -617,14 +617,30 @@ def _validate_non_kb_clause(payload: dict[str, Any], execution_id: str) -> None:
         return
     reasons = call.get("invalid_reasons")
     no_exec_tree = (
-        validity == "invalid"
-        and call.get("eligible_for_kb") is False
-        and isinstance(reasons, list) and len(reasons) == 1
+        isinstance(reasons, list) and len(reasons) == 1
+        and isinstance(reasons[0], dict)
         and reasons[0].get("kind") == "analysis_failure"
         and "reason=no_exec_images" in str(reasons[0].get("detail") or "")
+    )
+    # Filesystem helpers never train a command model. A short shell helper can
+    # have a complete, correctly attributed event stream while its static
+    # clauses do not match an exec image (for example shell builtins). Keep
+    # that model limitation as ineligible telemetry, not an execution failure.
+    # Collector, identity, loss and command-tree integrity remain mandatory.
+    unmatched_static_tree = (
+        isinstance(reasons, list) and bool(reasons)
+        and all(isinstance(reason, dict)
+                and reason.get("kind") == "unmatched_static_clause"
+                for reason in reasons)
+        and ((call.get("provenance") or {}).get("command_tree") or {}).get("status") == "ok"
+    )
+    model_ineligible = (
+        validity == "invalid"
+        and call.get("eligible_for_kb") is False
+        and (no_exec_tree or unmatched_static_tree)
         and (payload.get("collector") or {}).get("health") == "healthy"
     )
-    if not no_exec_tree:
+    if not model_ineligible:
         raise ValueError(f"{execution_id}: non-KB clause telemetry has an unexpected invalid state")
 
 

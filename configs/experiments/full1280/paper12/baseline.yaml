@@ -23,11 +23,8 @@ llc_presets:
         min_overlap_seconds: 5
         min_misses_per_cpu_second: 4000000
         min_miss_ratio_gap: 0.1
-# Bind the two real SSD domains at compile time. No single-disk fallback.
-peer_storage:
-  host_receipt: /data/clawbox-paper12-peer/receipt.json
-  native_control_socket: /data/clawbox-paper12-peer/control/native.sock
-  restore_calibration: /data/clawbox-paper12-peer/restore-calibration.json
+# Stable deployment uses the qualified shared SSD. Peer storage remains an
+# explicit experiment requiring its own applied receipt and calibration.
 environment:
   runtime:
     template_id: tpl-7e62910bb5424adc92a8f364
@@ -55,13 +52,14 @@ environment:
     compute_nodes:
     - node_id: node0
       numa_node: 0
-      cpus: 0-79
+      # Leave CPUs 78-79 available to the native VM control/I/O threads.
+      cpus: 0-77
       memory_capacity_mib: 512000
       low_watermark_mib: 458752
       high_watermark_mib: 491520
     - node_id: node1
       numa_node: 1
-      cpus: 80-159
+      cpus: 80-157
       memory_capacity_mib: 512000
       low_watermark_mib: 458752
       high_watermark_mib: 491520
@@ -89,7 +87,7 @@ environment:
       restore_fault_history: true
       prefetch_profile: role
     warm_snapshot_root: /mnt/clawbox-pool
-    cold_snapshot_root: null
+    cold_snapshot_root: /data/clawbox-full1280-activeirq-20261107/cold
     local_numa_node: null
     local_memory_cgroup: /sys/fs/cgroup/cube_sandbox/sandbox
     warm_numa_node: 2
@@ -130,9 +128,9 @@ inference:
       persistence: final
       nofile: 65536
       startup_timeout_seconds: 600.0
-      tokenizer_dir: /var/tmp/clawbox-gpu-interop-20261113/huggingface/hub/models--Qwen--Qwen3.6-27B-FP8/snapshots/e89b16ebf1988b3d6befa7de50abc2d76f26eb09
-      cache_dir: /var/tmp/clawbox-gpu-interop-20261113/source-03/.sim-cache
-      hf_hub_cache: /var/tmp/clawbox-gpu-interop-20261113/huggingface/hub
+      tokenizer_dir: /home/weitianc/.cache/huggingface/hub/models--Qwen--Qwen3.6-27B-FP8/snapshots/e89b16ebf1988b3d6befa7de50abc2d76f26eb09
+      cache_dir: /data/clawbox-paper12-20261224-1538/sim-cache
+      hf_hub_cache: /home/weitianc/.cache/huggingface/hub
       # Dec 21 CPU-KV scheduling arm, with Paper12's standard 6A capacity.
       collaboration_policy: cpu-kv
       cpu_kv:
@@ -176,7 +174,7 @@ mechanisms:
     memory_protection: false
   placement:
     placement_cpu_overcommit: 1024.0
-    resume_policy: cost-aware
+    resume_policy: home
     migration_threshold_seconds: 0.25
     tool_call_cpu_policy: c0
     cpu_qos_policy: 'off'

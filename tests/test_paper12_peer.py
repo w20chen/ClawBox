@@ -85,7 +85,20 @@ def test_paper12_freezes_cpu_kv_pause_and_lending_with_standard_capacity(paper):
     assert eta.conditional and eta.p90 and eta.silent and eta.horizon == 5.
 
 
-def test_paper12_peer_defaults_freeze_without_external_inputs(paper):
+def test_paper12_shared_default_keeps_hot_cold_scheduling(paper):
+    _, workload, *_ = paper
+    baseline = BaselineConfig.model_validate(read_document(ROOT / 'baseline.yaml'))
+    spec = compile_configuration(baseline, workload)
+    assert spec.resources.snapshot_scheduling_storage is None
+    assert spec.resources.cold_snapshot_root == '/data/clawbox-full1280-activeirq-20261107/cold'
+    assert spec.execution.resume_policy == 'home'
+    assert [node.cpus for node in spec.resources.compute_nodes] == ['0-77', '80-157']
+    assert spec.policies[0].runtime_checkpoint == 'amortized'
+    assert spec.policies[0].gpu_prewarm == 'eta'
+    assert spec.resources.managed_snapshot.private_storage == 'tool_warm'
+
+
+def test_explicit_paper12_peer_settings_freeze_without_external_inputs(paper):
     baseline, workload, receipt, calibration = paper
     spec = compile_configuration(BaselineConfig.model_validate(baseline), workload)
     assert spec.execution.resume_policy == 'cost-aware'
