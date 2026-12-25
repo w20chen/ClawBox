@@ -829,13 +829,17 @@ class _RuntimeExecutor:
 
 
 class _TransientRuntimeExecutor(_RuntimeExecutor):
-    def __init__(self, stdout: str) -> None:
+    def __init__(self, stdout: str, banner_timeout: bool = False) -> None:
         super().__init__(stdout)
         self.attempts = 0
+        self.banner_timeout = banner_timeout
 
     def execute(self, command: str, _timeout: float) -> CommandResult:
         self.attempts += 1
         if self.attempts == 1:
+            if self.banner_timeout:
+                return CommandResult(255, "", "Connection timed out during banner exchange\r\n"
+                                     "Connection to 127.0.0.1 port 2222 timed out\r\n", 15.)
             raise ConnectionError("incomplete chunked read")
         return super().execute(command, _timeout)
 
@@ -885,7 +889,8 @@ def test_native_tool_artifact_collection_copies_raw_files_and_validates(tmp_path
     assert "__CBX_EXEC_1__" not in executor.commands[0]
 
 
-def test_native_tool_artifact_collection_retries_transport_only(tmp_path: Path) -> None:
+@pytest.mark.parametrize('banner_timeout', [False, True])
+def test_native_tool_artifact_collection_retries_transport_only(tmp_path: Path, banner_timeout) -> None:
     execution_id = "exec-1"
     digest = hashlib.sha256(b"printf ok").hexdigest()
     bridge, cgroup, clause = _artifacts(execution_id, digest)
@@ -899,7 +904,7 @@ def test_native_tool_artifact_collection_retries_transport_only(tmp_path: Path) 
         + base64.b64encode(raw).decode() + "\n"
         for name, raw in files.items()
     ) + "__CLAWBOX_ARTIFACT_END__\n"
-    executor = _TransientRuntimeExecutor(stdout)
+    executor = _TransientRuntimeExecutor(stdout, banner_timeout)
     collection = collect_and_validate_native_tool_artifacts(
         runtime_executor=executor,
         ssh=NativeSSHConfig(
@@ -912,6 +917,29 @@ def test_native_tool_artifact_collection_retries_transport_only(tmp_path: Path) 
 
     assert executor.attempts == 2
     assert collection.validation["artifact_collection_attempts"] == 2
+
+
+@pytest.mark.parametrize('code,out,err,attempts', [
+    (255, '', 'Connection timed out during banner exchange', 3),
+    (255, '', 'Host key verification failed.', 1),
+    (255, '', 'Permission denied (publickey).', 1),
+    (255, 'partial', 'Connection timed out during banner exchange', 1),
+    (1, '', 'Connection timed out during banner exchange', 1),
+])
+def test_native_export_banner_retry_is_bounded_and_fails_closed(tmp_path, code, out, err, attempts):
+    class Failed(_RuntimeExecutor):
+        def execute(self, command, timeout):
+            self.commands.append(command)
+            return CommandResult(code, out, err, .1)
+
+    executor = Failed('')
+    with pytest.raises(RuntimeError, match=f'failed with exit {code}'):
+        collect_and_validate_native_tool_artifacts(
+            runtime_executor=executor,
+            ssh=NativeSSHConfig("executor@tool.example:2222", "private", "public"),
+            session_id='session-a', output_dir=tmp_path, policy_records=[])
+    assert len(executor.commands) == attempts
+    assert len(set(executor.commands)) == 1
 
 
 def test_native_tool_artifact_collection_fails_closed_on_missing_cgroup(tmp_path: Path) -> None:

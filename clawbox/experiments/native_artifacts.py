@@ -883,6 +883,16 @@ def collect_and_validate_native_tool_artifacts(
                 time.sleep(min(0.1 * (2 ** (collection_attempt - 1)), 1.0))
             continue
         if candidate.exit_code != 0:
+            # OpenSSH can return a status instead of raising on an initial
+            # handshake timeout. Retry only this read-only final export. A
+            # banner timeout already costs 15s per attempt, so limit it to 3.
+            if (collection_attempt < 3 and candidate.exit_code == 255
+                    and not candidate.stdout
+                    and 'Connection timed out during banner exchange' in candidate.stderr.splitlines()):
+                with span('finalize.retry_sleep', attempt=collection_attempt,
+                          reason='ssh_banner_timeout'):
+                    time.sleep(0.1 * 2 ** (collection_attempt - 1))
+                continue
             raise RuntimeError(
                 f"Tool artifact collection failed with exit {candidate.exit_code}: "
                 f"{candidate.stderr[-2000:]}"
