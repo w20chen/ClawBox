@@ -115,13 +115,30 @@ def test_testbed_login_profile_preserves_the_replay_interpreter(tmp_path, replay
     setup = command.split('mkdir -p /etc/profile.d; ', 1)[1].split('mkdir -p /run/clawbox-ssh;', 1)[0]
     setup = setup.replace('/etc/profile.d/clawbox-experiment.sh', str(output))
     setup = setup.replace('/opt/conda/envs/testbed/bin', str(root))
-    subprocess.run(['/bin/sh', '-ec', setup], check=True, env={'PATH': '/sbin'})
+    login = tmp_path / 'bash_profile'
+    setup = setup.replace('/root/.bash_profile', str(login))
+    def configure():
+        subprocess.run(['/bin/sh', '-ec', setup], check=True, env={'PATH': '/usr/bin:/bin'})
+    configure()
+    assert not login.exists()
+    login.write_text('export PATH=/custom/bin\n')
+    configure()
+    assert login.read_text() == 'export PATH=/custom/bin\n'
+    standard = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+    login.write_text('export PATH=' + standard + '\nexport KEEP_ME=yes')
+    configure()
+    configure()
+    assert login.read_text().count('. ' + str(output)) == int(replay)
     # A second sourcing must not duplicate the testbed prefix.
     result = subprocess.check_output(
         ['/bin/sh', '-euc', '. "$1"; . "$1"; echo "$PYTHONHASHSEED $PATH"', 'sh', str(output)],
         text=True, env={'PATH': '/usr/bin:/bin'})
     prefix = f'{root}:' if replay and installed else ''
     assert result.strip() == f'0 {prefix}/usr/bin:/bin'
+    nested = subprocess.check_output(
+        ['/bin/sh', '-euc', '. "$1"; . "$2"; echo "$KEEP_ME $PATH"', 'sh', str(output), str(login)],
+        text=True, env={'PATH': '/usr/bin:/bin'})
+    assert nested.strip() == f'yes {prefix}{standard}'
 
 
 @pytest.mark.parametrize('delay', [0, 1, 50])

@@ -410,6 +410,7 @@ def native_tool_bridge_setup_command(*, restart: bool = False,
     # PATH exported by the replay launcher. Keep explicit interpreter paths
     # and the original command intact. Resolve the guest PATH at login.
     profile = 'export PYTHONHASHSEED=0'
+    login_setup = ''
     if replay_testbed:
         profile += (
             '\nif [ -x /opt/conda/envs/testbed/bin/python3 ]; then\n'
@@ -418,6 +419,16 @@ def native_tool_bridge_setup_command(*, restart: bool = False,
             '    *) export PATH="/opt/conda/envs/testbed/bin${PATH:+:$PATH}" ;;\n'
             '  esac\n'
             'fi'
+        )
+        # Some SWE images install a root login profile that resets PATH
+        # *after* /etc/profile.d runs. Preserve its other lines and avoid
+        # creating a new file that would mask .profile on other images.
+        login_setup = (
+            "if [ -f /root/.bash_profile ] && [ ! -L /root/.bash_profile ] && "
+            "grep -Fqx 'export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' "
+            "/root/.bash_profile && "
+            "! grep -Fqx '. /etc/profile.d/clawbox-experiment.sh' /root/.bash_profile; then "
+            "printf '\\n%s\\n' '. /etc/profile.d/clawbox-experiment.sh' >> /root/.bash_profile; fi; "
         )
     return (
         "set -eu; "
@@ -430,7 +441,8 @@ def native_tool_bridge_setup_command(*, restart: bool = False,
         + apt_proxy_setup
         + "mkdir -p /etc/profile.d; "
         f"printf '%s\\n' {shlex.quote(profile)} > /etc/profile.d/clawbox-experiment.sh; "
-        "mkdir -p /run/clawbox-ssh; "
+        + login_setup
+        + "mkdir -p /run/clawbox-ssh; "
         "printf '%s' \"$CLAWBOX_TOOL_HOST_KEY_B64\" | base64 -d > /run/clawbox-ssh/host_key; "
         "printf '%s' \"$CLAWBOX_TOOL_AUTHORIZED_KEY_B64\" | base64 -d > /run/clawbox-ssh/authorized_key; "
         "chmod 600 /run/clawbox-ssh/host_key /run/clawbox-ssh/authorized_key; "
