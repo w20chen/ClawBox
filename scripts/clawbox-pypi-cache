@@ -50,7 +50,31 @@ wait_http() {
   for attempt in {1..30}; do
     if curl --noproxy '*' --fail --silent --max-time 2 "http://$bind_address:$port/+status" >/dev/null; then
       echo "$container HTTP endpoint is ready"
-      return 0
+      # A healthy cache listener can still return 502 for every cache miss if
+      # its configured upstream proxy has stopped. Probe from its own network
+      # namespace and environment before declaring it ready for real replay.
+      if docker exec "$container" python -c '
+import json, sys, urllib.error, urllib.request
+base = sys.argv[1]
+for index in ("root/replay", "root/pypi"):
+    try:
+        request = urllib.request.Request(base + index, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(request, timeout=10) as response:
+            upstream = json.load(response)["result"]["mirror_url"]
+        break
+    except urllib.error.HTTPError as error:
+        if error.code != 404:
+            raise
+else:
+    raise RuntimeError("no configured replay or PyPI mirror")
+with urllib.request.urlopen(upstream.rstrip("/") + "/pip/", timeout=10) as response:
+    assert response.status == 200 and response.read(1024)
+' "http://$bind_address:$port/"; then
+        echo "$container upstream package index is reachable"
+        return 0
+      fi
+      echo "cache listener is ready but upstream access failed; inspect the container proxy settings before running replay" >&2
+      return 1
     fi
     sleep 1
   done
@@ -69,7 +93,8 @@ case "$action" in
       current_network=$(docker inspect --format '{{.HostConfig.NetworkMode}}' "$container")
       current_env=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$container")
       if { [[ $network_host == true && $current_network != host ]]; } ||
-         { [[ -n $upstream_proxy ]] && ! grep -Fxq "HTTPS_PROXY=$upstream_proxy" <<< "$current_env"; }; then
+         { [[ -n $upstream_proxy ]] && ! grep -Fxq "HTTPS_PROXY=$upstream_proxy" <<< "$current_env"; } ||
+         { [[ -z $upstream_proxy ]] && grep -Eiq '^(https?_proxy|all_proxy)=.+' <<< "$current_env"; }; then
         echo "$container is running with different proxy/network settings. Stop it, retain it under a backup name, then start with the same --data-root and reviewed settings." >&2
         exit 1
       fi

@@ -22,6 +22,7 @@ with (root/'docker.jsonl').open('a') as f:f.write(json.dumps(args)+'\\n')
 if args[0]=='ps' and (root/'running').exists():print('clawbox-pypi-cache')
 elif args[0]=='run':(root/'running').touch();print('fixture-container')
 elif args[0]=='inspect':print('host' if 'NetworkMode' in args[2] else 'HTTPS_PROXY=http://127.0.0.1:8118')
+elif args[0]=='exec' and (root/'upstream-down').exists():sys.exit(1)
 ''')
     docker.chmod(0o755)
     curl = bin_dir / 'curl'
@@ -46,6 +47,15 @@ elif args[0]=='inspect':print('host' if 'NetworkMode' in args[2] else 'HTTPS_PRO
     assert 'HTTPS_PROXY=http://127.0.0.1:8118' in runs[0]
     assert 'CLAWBOX_PYPI_BIND_ADDRESS=192.0.2.1' in runs[0]
     assert str(tmp_path/'cache/data')+':/data' in runs[0]
+    direct = command.copy()
+    index = direct.index('--upstream-proxy')
+    del direct[index:index+2]
+    rejected = subprocess.run(direct, env=env, capture_output=True, text=True)
+    assert rejected.returncode == 1 and 'backup name' in rejected.stderr
+    (tmp_path/'upstream-down').touch()
+    rejected = subprocess.run(command, env=env, capture_output=True, text=True)
+    assert rejected.returncode == 1 and 'upstream access failed' in rejected.stderr
+    (tmp_path/'upstream-down').unlink()
     command[command.index('http://127.0.0.1:8118')] = 'http://127.0.0.1:8119'
     rejected = subprocess.run(command, env=env, capture_output=True, text=True)
     assert rejected.returncode == 1 and 'backup name' in rejected.stderr
