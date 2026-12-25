@@ -253,6 +253,7 @@ def test_return_keeps_reservation_for_residual_remote_pages(tmp_path):
     with pytest.raises(RuntimeError, match='already using shared'):
         b.borrow('sandbox-abc', 60)
     assert not b.return_local('sandbox-abc').reservation_released
+    (leaf/'cgroup.events').write_text('populated 1\n')
     with pytest.raises(RuntimeError, match='reservation retained'):
         b.release_destroyed('sandbox-abc')
     (leaf/'memory.numa_stat').write_text('active_anon N0=80 N1=0\n')
@@ -395,7 +396,7 @@ def test_post_write_failure_keeps_capacity_until_verified_cleanup(tmp_path):
     assert pool.borrowed_bytes == 0
 
 
-def test_removed_leaf_releases_only_at_parent_pre_borrow_baseline(tmp_path):
+def test_removed_leaf_settles_residual_charge_above_pre_borrow_baseline(tmp_path):
     cgroup, leaf, proc = make_tree(tmp_path)
     pool = WarmSnapshotPool(128, borrow_capacity_bytes=64)
 
@@ -413,18 +414,11 @@ def test_removed_leaf_releases_only_at_parent_pre_borrow_baseline(tmp_path):
         'active_anon N0=80 N1=50\n'
     )
     (cgroup / 'memory.current').write_text('130')
-    with pytest.raises(RuntimeError, match='pre-borrow baseline'):
-        borrower.release_destroyed('sandbox-abc')
-    assert pool.borrowed_bytes == 60
-
-    # N1=30 was already present before this VM borrowed. It must not poison
-    # later qualification runs or be charged to this destroyed VM.
-    (cgroup / 'memory.numa_stat').write_text(
-        'active_anon N0=80 N1=30\n'
-    )
-    (cgroup / 'memory.current').write_text('110')
     borrower.release_destroyed('sandbox-abc')
     assert pool.borrowed_bytes == 0
+    assert pool.accounted_bytes == 50
+    pool.observe_shared_live(30)
+    assert pool.accounted_bytes == 30
 
 
 def test_destroy_cleanup_waits_for_delayed_cgroup_removal(tmp_path):
@@ -441,6 +435,7 @@ def test_destroy_cleanup_waits_for_delayed_cgroup_removal(tmp_path):
         cleanup_timeout_seconds=0.5,
     )
     borrower.borrow('sandbox-abc', 60)
+    (leaf/'cgroup.events').write_text('populated 1\n')
 
     def remove_leaf():
         time.sleep(0.05)
@@ -453,9 +448,11 @@ def test_destroy_cleanup_waits_for_delayed_cgroup_removal(tmp_path):
     assert pool.borrowed_bytes == 0
 
 
-def test_destroy_cleanup_uses_privileged_reclaim_for_empty_leaf(tmp_path):
+@pytest.mark.parametrize('resident_headroom', [None, 10])
+def test_destroy_cleanup_keeps_unreclaimable_cache_without_waiting(tmp_path, resident_headroom):
     cgroup, leaf, proc = make_tree(tmp_path)
-    pool = WarmSnapshotPool(128, borrow_capacity_bytes=64)
+    pool = WarmSnapshotPool(128, borrow_capacity_bytes=128,
+                            borrow_resident_headroom_bytes=resident_headroom)
     (leaf / 'memory.reclaim').write_text('')
     writes = []
 
@@ -465,11 +462,7 @@ def test_destroy_cleanup_uses_privileged_reclaim_for_empty_leaf(tmp_path):
             path.write_text(value)
             path.with_name(path.name + '.effective').write_text(value)
         elif path.name == 'memory.reclaim':
-            # Model the kernel reclaiming the destroyed VM's remote cache.
-            (leaf / 'memory.numa_stat').write_text(
-                'active_anon N0=50 N1=0\n'
-            )
-            (leaf / 'memory.current').write_text('50')
+            raise AssertionError('destroy must not reclaim a reusable pooled leaf')
 
     borrower = SandboxNumaBorrower(
         cgroup, local_node=0, shared_node=1, shared_pool=pool,
@@ -477,11 +470,39 @@ def test_destroy_cleanup_uses_privileged_reclaim_for_empty_leaf(tmp_path):
     )
     borrower.borrow('sandbox-abc', 60)
     (leaf / 'memory.numa_stat').write_text('active_anon N0=50 N1=30\n')
+    (cgroup / 'memory.numa_stat').write_text('active_file N0=0 N1=90\n')
+    writes.clear()
 
     borrower.release_destroyed('sandbox-abc')
 
-    assert (leaf / 'memory.reclaim', '30') in writes
+    assert writes == []
     assert pool.borrowed_bytes == 0
+    assert pool.accounted_bytes == 90
+    assert pool.borrow_headroom_bytes == 38 - (resident_headroom or 0)
+    assert borrower.borrowed() == ()
+    assert 'sandbox-abc' not in borrower._leaf_cache
+    # Only a later physical observation can make these bytes available.
+    pool.observe_shared_live(20)
+    assert pool.accounted_bytes == 20
+
+
+@pytest.mark.parametrize('removed', [False, True])
+def test_destroy_missing_parent_sample_retains_reservation(tmp_path, removed):
+    root, leaf, proc = make_tree(tmp_path)
+    pool = WarmSnapshotPool(128, borrow_capacity_bytes=64)
+    def write(path, value):
+        path.write_text(value)
+        path.with_name(path.name + '.effective').write_text(value)
+    borrower = SandboxNumaBorrower(root, local_node=0, shared_node=1,
+        shared_pool=pool, proc_root=proc, cgroup_mount=tmp_path/'sys/fs/cgroup', writer=write)
+    borrower.borrow('sandbox-abc', 60)
+    if removed:
+        shutil.rmtree(leaf)
+    (root/'memory.numa_stat').unlink()
+    with pytest.raises(FileNotFoundError):
+        borrower.release_destroyed('sandbox-abc')
+    assert pool.borrowed_bytes == 60
+    assert borrower.borrowed() == ('sandbox-abc',)
 
 
 def test_borrow_failure_rolls_back_capacity(tmp_path: Path) -> None:
@@ -579,8 +600,8 @@ def test_busy_shared_rebind_defers_borrow_without_reserving(tmp_path):
         thread.join(2)
 
 
-@pytest.mark.parametrize('operation', ['borrow', 'return', 'reclaim', 'incomplete'])
-def test_slow_vm_operation_does_not_block_other_vm_placement(tmp_path, operation):
+@pytest.mark.parametrize('operation', ['borrow', 'return', 'destroy', 'incomplete'])
+def test_slow_vm_operation_does_not_block_other_vm_placement(tmp_path, monkeypatch, operation):
     from clawbox.experiments.numa_borrow import NumaRebindIncomplete
     root, leaf, proc = make_tree(tmp_path)
     other = root / '43'
@@ -606,17 +627,21 @@ def test_slow_vm_operation_does_not_block_other_vm_placement(tmp_path, operation
         writer=write)
     borrower.pin_local('sandbox-abc', verified_cgroup=leaf)
     borrower.pin_local('sandbox-other', verified_cgroup=other)
-    if operation in {'return', 'reclaim'}:
+    if operation in {'return', 'destroy'}:
         borrower.borrow('sandbox-abc', 60)
-    if operation == 'reclaim':
-        (leaf / 'memory.reclaim').write_text('')
-        (leaf / 'memory.numa_stat').write_text('active_anon N0=50 N1=30\n')
+    if operation == 'destroy':
+        original = borrower._shared_usage
+        def blocked_parent_sample(path):
+            entered.set()
+            assert release.wait(5), 'test did not release the parent observation'
+            return original(path)
+        monkeypatch.setattr(borrower, '_shared_usage', blocked_parent_sample)
     should_block = True
 
     def slow_operation():
         if operation == 'return':
             return borrower.return_local('sandbox-abc')
-        if operation == 'reclaim':
+        if operation == 'destroy':
             return borrower.release_destroyed('sandbox-abc')
         return borrower.borrow('sandbox-abc', 60)
 

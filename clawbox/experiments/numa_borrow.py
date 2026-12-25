@@ -638,48 +638,21 @@ class SandboxNumaBorrower:
                             line.split()
                             for line in (leaf / "cgroup.events").read_text().splitlines()
                         )
-                        if events.get("populated") == "1" and self._leaf_reassigned(leaf, sandbox_id):
-                            # Cube can reassign the leaf before DELETE returns.
-                            # Never reclaim or wait on the replacement VM.
-                            self.checkpoint_destroyed(sandbox_id)
-                            return
-                        # A destroyed VM can leave a small amount of reclaimable
-                        # file cache charged to its now-empty cgroup. Ask the
-                        # kernel to reclaim it, then keep residency authoritative.
-                        if events.get("populated") == "0":
-                            reclaim = leaf / "memory.reclaim"
-                            if reclaim.exists():
-                                try:
-                                    shared = self._usage(leaf)[1]
-                                    if shared:
-                                        # memory.reclaim is root-owned on the
-                                        # production cgroup.  It accepts a byte
-                                        # amount (this kernel rejects "max").
-                                        self.writer(reclaim, str(shared))
-                                except (OSError, RuntimeError, ValueError):
-                                    pass
-                        if (
-                            events.get("populated") != "0"
-                            or self._usage(leaf)[1] != 0
-                        ):
+                        if (events.get("populated") != "0"
+                                and not (events.get("populated") == "1"
+                                         and self._leaf_reassigned(leaf, sandbox_id))):
                             raise RuntimeError(
                                 f"shared reservation retained: VM {sandbox_id} "
-                                "still has processes or shared pages; reclaim its "
-                                "cgroup and retry cleanup"
+                                "has no verified empty or reassigned cgroup; "
+                                "confirm native destruction and retry cleanup"
                             )
-                    else:
-                        parent_shared_after = self._shared_usage(self.cgroup_root)
-                        if parent_shared_after > entry.parent_shared_bytes_before:
-                            raise RuntimeError(
-                                "shared reservation retained: removed VM cgroup "
-                                f"{leaf} has no per-VM residency evidence and parent "
-                                "shared residency remains above its pre-borrow baseline "
-                                f"({parent_shared_after} > "
-                                f"{entry.parent_shared_bytes_before})"
-                            )
-                    self.shared_pool.release_borrow(sandbox_id)
-                    with self._lock:
-                        self._borrowed.pop(sandbox_id)
+                    # An empty, removed, or positively reassigned leaf proves
+                    # the old VM absent. Residual cache may still be mapped by
+                    # other VMs and cannot necessarily be reclaimed. Settle it
+                    # against a fresh parent sample, as checkpoint destruction
+                    # already does; never credit those bytes as physically free
+                    # or write to a pooled leaf that can be reassigned now.
+                    self.checkpoint_destroyed(sandbox_id)
                     return
             except (FileNotFoundError, RuntimeError):
                 if time.monotonic() >= deadline:
