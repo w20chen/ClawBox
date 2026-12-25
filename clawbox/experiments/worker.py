@@ -3617,7 +3617,8 @@ class ExperimentWorker:
                 restored_charge_bytes=lifecycle.charge_sample())
         if cost_key is not None:
             coordinator.observe_restore_cost(session_id, role, cost_key,
-                max(elapsed, time.monotonic() - resume_started - reservation_wait), reservation_wait)
+                max(elapsed, time.monotonic() - resume_started - reservation_wait), reservation_wait,
+                promoted_at=admission_info.get('promoted_monotonic_s'))
         events.write({"event": "sandbox_restored", "session_id": session_id,
                       "role": role, "service_seconds": elapsed,
                       "materialization_reservation_mib": reservation_mib,

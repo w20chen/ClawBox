@@ -75,7 +75,8 @@ class ModelWait:
             return
         started = time.time()
         resume_started_monotonic = time.monotonic()
-        runtime_forecast = self.session.coordinator.runtime_restore_forecast(self.session_id)
+        runtime_forecast = self.session.coordinator.runtime_restore_forecast(
+            self.session_id, speculative=speculative)
         if runtime_forecast is not None:
             eta = runtime_forecast['remaining_s']
             self.events.write({'event': 'runtime_restore_forecast', 'session_id': self.session_id,
@@ -127,6 +128,7 @@ class ModelWait:
         self.session.coordinator.observe_restore_ready(
             self.session_id, 'runtime', ready_at - ready_started_monotonic,
             total_seconds=ready_at - resume_started_monotonic,
+            speculative=speculative, ready_at=ready_at,
         )
         self.signals.publish('runtime.ready', turn_id=max(1, self.signals.turn))
         if self.session_binding is not None:

@@ -391,23 +391,35 @@ class PolicyCoordinator:
         return (role, getattr(vm, 'template', ''), getattr(vm, 'configured_memory_bytes', 0),
                 getattr(vm, 'snapshot_compression', 'none'), getattr(tier, 'value', tier) or 'cold')
 
-    def observe_restore_cost(self, session_id, role, key, service_seconds, queue_seconds):
+    def observe_restore_cost(self, session_id, role, key, service_seconds, queue_seconds,
+                             *, promoted_at=None):
         if self.snapshot_costs is not None:
             self.snapshot_costs.observe(key, 'restore', service_seconds)
             self.snapshot_costs.observe(key, 'queue', queue_seconds)
             with self._condition:
-                self._restore_cost_keys[session_id, role] = key
+                self._restore_cost_keys[session_id, role] = key, promoted_at
 
-    def observe_restore_ready(self, session_id, role, seconds, *, total_seconds=None):
+    def observe_restore_ready(self, session_id, role, seconds, *, total_seconds=None,
+                              speculative=False, ready_at=None):
         if self.snapshot_costs is not None:
             with self._condition:
-                key = self._restore_cost_keys.pop((session_id, role), None)
-            if key is not None:
+                pending = self._restore_cost_keys.pop((session_id, role), None)
+            if pending is not None:
+                key, promoted_at = pending
                 self.snapshot_costs.observe(key, 'ready', seconds)
                 if role == 'runtime' and total_seconds is not None:
+                    # Speculative admission may wait at HIGH until the model
+                    # returns. Only the interval after ticket promotion is a
+                    # sample of demand latency. Both clocks are monotonic.
+                    if speculative:
+                        self.snapshot_costs.observe(key, 'runtime_prewarm_total', total_seconds)
+                        if (promoted_at is None or ready_at is None
+                                or not 0 <= ready_at - promoted_at <= total_seconds):
+                            return
+                        total_seconds = ready_at - promoted_at
                     self.snapshot_costs.observe(key, 'runtime_total', total_seconds)
 
-    def runtime_restore_forecast(self, session_id: str) -> dict | None:
+    def runtime_restore_forecast(self, session_id: str, *, speculative=False) -> dict | None:
         """Remaining Runtime queue, restore and post-restore readiness at publication."""
         with self._condition:
             state = self._sessions.get(session_id)
@@ -418,14 +430,21 @@ class PolicyCoordinator:
             key = self.snapshot_cost_key(session_id, 'runtime')
             estimates = {op: self.snapshot_costs.estimate(key, op)
                          for op in ('queue', 'restore', 'ready')}
-            contended = any(request.wait_class == 'restore'
+            contended = any(request.wait_class == 'restore' and (speculative or not request.speculative)
                             for request in self._waiter_requests.values())
-            eta, samples = self.snapshot_costs.runtime_eta(key, contended=contended)
+            eta, samples = self.snapshot_costs.runtime_eta(
+                key, contended=contended, speculative=speculative)
+            if not samples and not speculative and self.snapshot_costs.runtime_eta(
+                    key, contended=False, speculative=True)[1]:
+                # A first demand can follow a long series of preparations.
+                # Their queue includes waiting for the model, not just memory.
+                estimates['queue'] = (self.policy.snapshot_timing.initial_queue_seconds, 0)
             budget = sum(value[0] for value in estimates.values())
             return {'remaining_s': budget if eta is None else eta,
                     'estimator': ('component_budget' if eta is None else
                                   'runtime_total_p75' if contended else 'runtime_total_p50'),
                     'runtime_total_samples': samples, 'component_budget_s': budget,
+                    'speculative': speculative,
                     'restore_queued': contended,
                     'target': 'runtime.ready', 'role': 'runtime', 'tier': key[-1],
                     'seconds': {op: value[0] for op, value in estimates.items()},

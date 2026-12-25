@@ -204,6 +204,39 @@ def test_runtime_eta_uses_completed_totals_and_current_restore_contention():
     assert c.runtime_restore_forecast('session')['estimator'] == 'component_budget'
 
 
+def test_runtime_eta_distinguishes_speculative_queue_and_time_after_promotion():
+    from clawbox.experiments.policy import AdmissionRequest
+    c = coordinator(runtime_snapshot=True, snapshot_timing=timing(initial_queue_seconds=4))
+    waiting(c)
+    c._sessions['session'].runtime_lifecycle.resident = False
+    key = c.snapshot_cost_key('session', 'runtime')
+
+    def observe(total, promoted_at=None, speculative=True):
+        c.observe_restore_cost('session', 'runtime', key, .5, total-.75, promoted_at=promoted_at)
+        c.observe_restore_ready('session', 'runtime', .25, total_seconds=total,
+                                speculative=speculative, ready_at=100.)
+
+    observe(50.)
+    assert c.runtime_restore_forecast('session', speculative=True)['remaining_s'] == 50.
+    initial = c.runtime_restore_forecast('session')
+    assert initial['runtime_total_samples'] == 0 and initial['remaining_s'] == 4.75
+    observe(30., promoted_at=99.)
+    observe(20., promoted_at=50.)  # stale timestamp, outside this restore
+    observe(10., promoted_at=101.)
+    demand = c.runtime_restore_forecast('session')
+    assert demand['remaining_s'] == 1. and demand['runtime_total_samples'] == 1
+    assert demand['speculative'] is False
+    observe(3., speculative=False)
+    c._waiter_requests[object()] = AdmissionRequest('pre', 1, 'restore', False, speculative=True)
+    assert c.runtime_restore_forecast('session')['remaining_s'] == 1.
+    pre = c.runtime_restore_forecast('session', speculative=True)
+    assert pre['speculative'] and pre['remaining_s'] == 30. and pre['runtime_total_samples'] == 4
+    c._waiter_requests[object()] = AdmissionRequest('post', 1, 'restore', False)
+    assert c.runtime_restore_forecast('session')['remaining_s'] == 3.
+    assert c.snapshot_costs.estimate(key, 'queue')[1] == 5
+    assert c.snapshot_costs.estimate(key, 'ready')[1] == 5
+
+
 def test_runtime_forecast_uses_configured_prior_and_declines_missing_or_resident():
     c = coordinator()
     waiting(c)

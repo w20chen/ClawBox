@@ -90,6 +90,7 @@ def test_agent_time_includes_swap_and_ignores_future_cleanup():
     assert report['swap']['overlap']['restore']['share'] == .5
     assert report['timings']['restore_wait_after_demand']['mean'] == 1.
     assert report['timings']['runtime_eta_error']['mean'] == -2.
+    assert report['runtime_eta_by_admission']['unspecified']['absolute_error']['mean'] == 2.
     assert report['affected_responses'] == 1
     assert not paired(report, report)['positions']
     prefix = analyze(events, dict(origin=10., seconds=9.))
@@ -99,6 +100,20 @@ def test_agent_time_includes_swap_and_ignores_future_cleanup():
     assert prefix['inflight']['at_cutoff'] == 1
     with pytest.raises(ValueError, match='equal'):
         paired(report, prefix)
+
+
+def test_eta_audit_keeps_initial_admission_class_until_relay_readiness():
+    stream = [
+        event('runtime_restore_forecast', 1., request_id='a', remaining_s=9., speculative=True),
+        event('runtime_restore_forecast', 2., request_id='b', remaining_s=1., speculative=False),
+        event('model_relay_reconnected', 3.5, request_id='b', service_seconds=.1),
+        event('model_relay_reconnected', 8., request_id='a', service_seconds=.1),
+        event('runtime_restore_forecast', 9., request_id='c', remaining_s=10., speculative=True),
+    ]
+    eta = analyze(stream, dict(origin=0., seconds=10.))['runtime_eta_by_admission']
+    assert eta['prewarm']['observed']['n'] == 1 and eta['prewarm']['predicted']['mean'] == 9.
+    assert eta['prewarm']['absolute_error']['mean'] == 2.
+    assert eta['demand']['absolute_error']['mean'] == .5
 
 
 def test_storage_counts_physical_increments_and_executed_prefetch_in_window():

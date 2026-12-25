@@ -34,3 +34,11 @@ python -m scripts.prepare_full1280_ablation \
 用 `--gpu-root "$arm/gpu-service"` 同时分析两个模拟集群的输出。报告按各集群的时钟原点对齐测量窗口，限实时倍率、无变速预热的实验。窗口内发送的请求按是否在截止前结束分组。调度等待、首 token 延迟、KV 命中和抢占统计只使用窗口内发送且完成的请求。KV 比例按 prompt token 加权。服务进程整个生命周期的反馈计数另列在 `lifetime_counts`，可能包含收尾阶段的反馈。CPU 侧 `agent_tools.per_second` 仅计窗口内明确标为 `agent-tool` 的 `tool_completed` 事件，排除后台维护。
 
 用 `--native-phases "$trial/candidate-native-phases.jsonl"` 复查原生快照长尾。使用同一次实验独占 Cube 服务期间采集、覆盖收尾阶段的日志。`native.phases` 以各阶段开始时刻落在窗口内为准。每个阶段的 `seconds` 包括失败和跨窗结束的耗时，`ok_in_window` 仅包含截止前成功的耗时。各阶段嵌套，耗时不能相加。`checkpoint_requests` 按 prepare 和 total 的请求 ID 并集计数。`exceptions` 追踪失败、跨窗结束和单边记录，缺失的结束记录没有耗时。两个阶段均未落盘的请求不能由该日志识别，应结合上层调用日志复核。
+
+### Runtime 恢复时间预测
+
+预恢复在普通内存水位下排队，模型返回后可以使用按需恢复的预留空间。用同一个历史分布估算两者会把提前等待错算到模型返回之后。900 秒中位数预测对照中，按模型返回时间复核的 45 次返回后启动的恢复，平均预测 8.60 秒，实测 0.97 秒。该对照使用修复前实现。
+
+预测器按发起时的准入类型分别记录从申请到 Runtime relay 和进程身份验证完成的总耗时。预恢复转为按需恢复时，完整耗时记入预恢复历史，只有提升票据后到就绪的部分进入按需历史。预恢复排队不会单独提高按需恢复的预测分位。保留按节点、容量、模板、编码和存储层区分的样本窗口。没有按需样本且已有预恢复历史时，排队分量回到配置的初值。初始化估计与各阶段的观测成本仍单独记录。
+
+报告中的 `runtime_eta_by_admission` 按发布预测时的类型统计，旧日志缺少标记时归入 `unspecified`。该项只计窗口内配对到 relay 重连的预测。用 `response_to_runtime_ready_affected` 观察模型返回后实际暴露的延迟，用 `restore_wait_after_demand` 观察其中的准入等待。三项起止点不同，不能相加。

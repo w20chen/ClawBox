@@ -314,6 +314,7 @@ def analyze(events, bounds):
     queues, timings, operations = defaultdict(list), defaultdict(list), defaultdict(list)
     forecast, requests, response, model = {}, {}, {}, defaultdict(list)
     responses, errors, anomalies = {}, [], Counter()
+    eta_samples = defaultdict(list)
     storage_events = defaultdict(list)
     agent_tools = 0
     for e in events:
@@ -397,6 +398,8 @@ def analyze(events, bounds):
             actual = (int(e['monotonic_time_ns'])-int(f['monotonic_time_ns']))/1e9
             error = f['remaining_s']-actual
             errors.append(error)
+            kind = {True: 'prewarm', False: 'demand', None: 'unspecified'}[f.get('speculative')]
+            eta_samples[kind].append((f['remaining_s'], actual))
             timings['runtime_ready'].append(actual)
             timings['relay_command'].append(e['service_seconds'])
             timings['pid_check'].append(e.get('pid_check_seconds'))
@@ -428,6 +431,11 @@ def analyze(events, bounds):
                 unflagged=cohort(r for r in rows.values() if not r['flagged']),
                 inflight=inflight(runnable, terminal, origin, cutoff),
                 timings={k: distribution(v) for k, v in timings.items()},
+                runtime_eta_by_admission={
+                    kind: dict(predicted=distribution(p for p, _ in samples),
+                               observed=distribution(o for _, o in samples),
+                               absolute_error=distribution(abs(p-o) for p, o in samples))
+                    for kind, samples in eta_samples.items()},
                 affected_responses=len(prewarm),
                 affected_prewarm_started=sum(bool(v.get('prewarm_started')) for v in prewarm),
                 affected_ready_in_time=len(ready),

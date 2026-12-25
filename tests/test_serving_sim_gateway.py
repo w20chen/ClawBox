@@ -907,7 +907,8 @@ def test_forecast_pressure_rechecks_coalesce_across_sessions_in_the_same_domain(
 
 
 @pytest.mark.parametrize('with_estimate', [False, True])
-def test_worker_runtime_restore_publishes_runtime_cost_then_ready(with_estimate):
+@pytest.mark.parametrize('speculative', [False, True])
+def test_worker_runtime_restore_publishes_runtime_cost_then_ready(with_estimate, speculative):
     from clawbox.experiments.spec import SnapshotTimingSpec
     timing = SnapshotTimingSpec(initial_checkpoint_seconds=1., initial_restore_seconds=3., initial_queue_seconds=2.,
                                prewarm_memory_budget_mib=32) if with_estimate else None
@@ -916,13 +917,14 @@ def test_worker_runtime_restore_publishes_runtime_cost_then_ready(with_estimate)
     env.signals.publish = lambda kind, **fields: sent.append((kind, fields))
     try:
         with env.wait_lock:
-            env.restore_runtime_locked({'request_id': 'request'}, phase='response')
+            env.restore_runtime_locked({'request_id': 'request'}, phase='response', speculative=speculative)
         assert restored == ['runtime']
         assert [kind for kind, _ in sent] == (
             ['runtime.restore_eta', 'runtime.ready'] if with_estimate else ['runtime.ready'])
         if with_estimate:
             assert sent[0][1]['remaining_s'] == 5.
             diagnostic = next(e for e in events if e['event'] == 'runtime_restore_forecast')
+            assert diagnostic['speculative'] is speculative
             assert diagnostic['seconds'] == {'queue': 2., 'restore': 3., 'ready': 0.}
     finally:
         executor.close()

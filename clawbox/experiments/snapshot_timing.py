@@ -39,10 +39,12 @@ class SnapshotCostModel:
     def _quantile(self, values: list[float]) -> float:
         return values[math.ceil(len(values) * self.spec.quantile) - 1]
 
-    def runtime_eta(self, key: tuple, *, contended: bool) -> tuple[float | None, int]:
-        """Predict one complete restore through relay readiness, in this domain."""
+    def runtime_eta(self, key: tuple, *, contended: bool,
+                    speculative: bool = False) -> tuple[float | None, int]:
+        """Predict time through relay readiness for the same admission class."""
+        operation = 'runtime_prewarm_total' if speculative else 'runtime_total'
         with self._lock:
-            values = sorted(self._samples.get(self._sample_key(key, 'runtime_total'), ()))
+            values = sorted(self._samples.get(self._sample_key(key, operation), ()))
         if not values:
             return None, 0
         # A waiting restore is current evidence of contention. Avoid adding
