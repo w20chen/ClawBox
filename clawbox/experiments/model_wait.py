@@ -298,8 +298,12 @@ class ModelWait:
                 (self.session_id, "gpu_prewarm", request_id), self.prewarm_pair_from_gpu, event,
             )
         if not should_prewarm and decision.get("should_recheck_pressure"):
+            # Pressure and victim selection belong to the memory domain, not
+            # the signaling session. Share the same trailing-edge scan used by
+            # model-start notifications instead of enqueueing one global scan
+            # for every session whose forecast changes.
             self.policy_events.submit_coalesced(
-                (self.session_id, "gpu_pressure"), self.pause_for_model_wait, event,
+                (self.session.coordinator, "memory-pressure"), self.pause_for_model_wait, event,
             )
 
     def before_model_response_ready(self, step: int | None, message: dict[str, Any],

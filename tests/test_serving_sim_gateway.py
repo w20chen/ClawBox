@@ -871,6 +871,41 @@ def worker_prewarm_environment(*, reclaim="gpu_aware_pressure", runtime_snapshot
     return environment, restored, events, executor
 
 
+def test_forecast_pressure_rechecks_coalesce_across_sessions_in_the_same_domain(monkeypatch):
+    from dataclasses import replace
+    first, _, _, executor = worker_prewarm_environment()
+    second, _, _, unused = worker_prewarm_environment()
+    unused.close()
+    second.policy_events = executor
+    entered, release = Event(), Event()
+    calls = []
+
+    def check_first():
+        calls.append('first')
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(3)
+        return None
+
+    monkeypatch.setattr(first.session.coordinator, 'blocked_demand_pressure', check_first)
+    monkeypatch.setattr(second.session.coordinator, 'blocked_demand_pressure', lambda: calls.append('second'))
+    for env in (first, second):
+        monkeypatch.setattr(env.session.coordinator, 'observe_gpu_signal',
+                            lambda *args: {'should_recheck_pressure': True, 'should_log': False})
+    try:
+        executor.submit_coalesced((first.session.coordinator, 'memory-pressure'), first.pause_for_model_wait, {})
+        assert entered.wait(1)
+        for i in range(100):
+            replace(first, session_id=f'session-{i}').on_model_signal({'request_id': str(i), 'event': 'response_forecast'})
+        second.on_model_signal({'request_id': 'independent', 'event': 'response_forecast'})
+        assert executor.metrics()['active_keys'] == 2
+    finally:
+        release.set()
+        executor.close()
+    assert calls.count('first') == 2  # running scan plus the final updated edge
+    assert calls.count('second') == 1
+
+
 @pytest.mark.parametrize('with_estimate', [False, True])
 def test_worker_runtime_restore_publishes_runtime_cost_then_ready(with_estimate):
     from clawbox.experiments.spec import SnapshotTimingSpec
