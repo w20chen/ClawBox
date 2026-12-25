@@ -293,9 +293,14 @@ def test_model_response_after_commit_before_resource_refresh(tmp_path):
         tool_prewarm_gate=Lock(), prewarm_stopping=Event(), arm_cancel=None,
         progress_event=lambda *a: None, restore=None, reconnect_relay=None,
         observe_openclaw_agent_pid=None, prepare_restored_tool=None)
-    wait.prepare_model_response(1, {}, dict(request_id='request', request_started_at=1, model_generated_at=2))
+    from clawbox.experiments.control_timing import timing_details
+    with timing_details(False):
+        wait.before_model_response_ready(1, {}, dict(request_id='request', request_started_at=1, model_generated_at=2))
     assert binding.domain.coordinator._sessions['session'].response_ready
     assert any(e['event'] == 'snapshot_response_timing' for e in events)
+    response = next(e for e in events if e['event'] == 'model_response_timing')
+    assert response['control_stage_seconds']['model_response.snapshot_outcome'] >= 0
+    assert 'spans' not in response
 
 
 @pytest.mark.parametrize('abandoned', [False, True])

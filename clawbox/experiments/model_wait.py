@@ -8,7 +8,7 @@ import time
 from typing import Any, Callable
 
 from .admission import cancellable_admission
-from .control_timing import timed_lock, trace_scope
+from .control_timing import span, timed_lock, trace_scope
 from .measurements import _record_time_span
 from .policy import PolicyEventExecutor
 from .scheduler_signals import SchedulerSignals
@@ -321,8 +321,9 @@ class ModelWait:
         # refreshes SessionResources. Snapshot and publish against its owner.
         with binding.lock if binding else nullcontext():
             owner = binding.domain.coordinator if binding else self.session.coordinator
-            snapshot_outcome = (owner.snapshot_wait_outcome(self.session_id, request_id)
-                                if self.session.arm.policy.snapshot_timing is not None else {})
+            with span('model_response.snapshot_outcome'):
+                snapshot_outcome = (owner.snapshot_wait_outcome(self.session_id, request_id)
+                                    if self.session.arm.policy.snapshot_timing is not None else {})
         if self.policy_events.preparation is not None:
             self.policy_events.preparation.cancel((self.session_id, request_id))
         # Publish generation before waiting for the lifecycle lock.

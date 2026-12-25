@@ -159,6 +159,26 @@ def test_light_timing_retains_resource_wait_without_gc_or_detail_payload():
     assert event['preparation_seconds'] <= event['duration_seconds']
 
 
+def test_light_timing_attributes_control_work_without_counting_it_as_queue():
+    from clawbox.experiments.control_timing import timing_details, trace_scope
+    events = []
+    with timing_details(False), trace_scope('completion', events.append, 's'):
+        with span('sampler.stop'):
+            with span('sampler.fault_counters'):
+                sum(range(100))
+        with span('model_response.snapshot_outcome'):
+            with span('admission.lock.acquire'):
+                pass
+    event = events[0]
+    assert event['resource_queue_wait_seconds'] == 0
+    assert event['resource_queue_intervals'] == []
+    assert 'spans' not in event
+    stages = event['control_stage_seconds']
+    assert stages['sampler.stop'] >= stages['sampler.fault_counters'] >= 0
+    assert stages['model_response.snapshot_outcome'] >= stages['admission.lock.acquire'] >= 0
+    assert stages.keys() == event['control_stage_cpu_seconds'].keys()
+
+
 def test_light_resource_wait_excludes_nested_lock_reacquisition_once():
     from clawbox.experiments.control_timing import _resource_wait_seconds, _resource_wait_intervals
     records = [dict(stage=stage,start_ns=a,end_ns=b) for stage,a,b in (

@@ -13,7 +13,14 @@ _WAITS = {'admission.condition_wait', 'admission.eviction_wait',
           'placement.cpu_capacity_wait', 'placement.arbitration_wait'}
 _LOCK_WAITS = {'admission.lock.acquire', 'admission.condition.reacquire',
                'admission.lifecycle_reacquire'}
-_LIGHT_STAGES = _WAITS | _LOCK_WAITS | {
+_LIGHT_SUMMARIES = _LOCK_WAITS | {
+    'model_response.snapshot_outcome', 'model_response.lifecycle.wait',
+    'reservation.wait', 'reservation_idle_check.wait', 'lifecycle_idle.wait',
+    'reservation_idle.wait', 'sampler.stop', 'sampler.join',
+    'sampler.final_sample', 'sampler.fault_counters', 'lifecycle.complete',
+    'prediction.update', 'admission.release', 'cpu.release',
+}
+_LIGHT_STAGES = _WAITS | _LIGHT_SUMMARIES | {
     'callback', 'prepare.total', 'model_response.lifecycle.wait',
 }
 
@@ -185,6 +192,18 @@ def trace_scope(event, emit, session_id, **identity):
                  started_unix_s + (b-clock_anchor_ns)/1e9] for a,b in waits
             ],
         }
+        # Keep compact critical-path attribution in normal runs. These are
+        # implementation costs, not resource Queue; nested stages must not be
+        # added together when calculating the end-to-end residual.
+        stage_seconds = {}
+        stage_cpu_seconds = {}
+        for record in records:
+            name = record['stage']
+            if name in _LIGHT_SUMMARIES:
+                stage_seconds[name] = stage_seconds.get(name, 0.) + (record['end_ns'] - record['start_ns']) / 1e9
+                stage_cpu_seconds[name] = stage_cpu_seconds.get(name, 0.) + record['thread_cpu_ns'] / 1e9
+        summary['control_stage_seconds'] = stage_seconds
+        summary['control_stage_cpu_seconds'] = stage_cpu_seconds
         if event == 'model_response_timing':
             summary['lifecycle_lock_wait_seconds'] = sum(
                 (s['end_ns'] - s['start_ns']) / 1e9 for s in records
