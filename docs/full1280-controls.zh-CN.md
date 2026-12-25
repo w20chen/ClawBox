@@ -30,3 +30,5 @@ python -m scripts.prepare_full1280_ablation \
 - `zstd.stored_to_increment` 用已提交的 zstd 对象实际分配字节总和除以对应私有增量的数据字节总和。分母排除稀疏空洞和原始对象。没有可用分母时记为 null。索引和块对齐会令小对象的比值超过 1。
 - `objects` 和 `transitions` 分别记录初始放置与后续迁移。原生冷热增量的直接写入另见 `swap.by_role_tier`。编码线程 CPU 时间与恢复或清理等待编码的时间分别见 `encode_cpu_seconds` 和 `wait_seconds`。
 - 对照 `prefetch_planned_bytes` 与 `restore_faults` 的实际预取范围、读取字节、缺页次数和服务时间。按 Runtime 和 Tool 各自的采样量解读。没有采样的组不能当作零缺页，实际读取的页面也可能没有再次使用。
+
+用 `--gpu-root "$arm/gpu-service"` 同时分析两个模拟集群的输出。报告按各集群的时钟原点对齐测量窗口，限实时倍率、无变速预热的实验。窗口内发送的请求按是否在截止前结束分组。调度等待、首 token 延迟、KV 命中和抢占统计只使用窗口内发送且完成的请求。KV 比例按 prompt token 加权。服务进程整个生命周期的反馈计数另列在 `lifetime_counts`，可能包含收尾阶段的反馈。CPU 侧 `agent_tools.per_second` 仅计窗口内明确标为 `agent-tool` 的 `tool_completed` 事件，排除后台维护。

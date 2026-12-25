@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from clawbox.experiments.full1280_audit import analyze, breakdown, paired, window
+from clawbox.experiments.full1280_audit import analyze, breakdown, gpu_summary, paired, window
 
 
 def event(name, t, **kwargs):
@@ -100,6 +100,49 @@ def test_storage_counts_physical_increments_and_executed_prefetch_in_window():
     prefix = analyze(events, dict(origin=1., seconds=1.))['storage']
     assert prefix['submitted'] == 1 and prefix['ready_seconds']['n'] == 0
     assert prefix['zstd']['stored_to_increment'] is None and prefix['restore_faults'] == {}
+
+
+def test_count_only_in_window_agent_tools_and_native_workload_reasons():
+    report = analyze([
+        event('tool_completed', 2., execution_scope='agent-tool'),
+        event('tool_completed', 2., execution_scope='backend-maintenance'),
+        event('tool_completed', 2.),
+        event('tool_completed', 6., execution_scope='agent-tool'),
+        event('replay_workload_unverified', 3., divergences=[
+            dict(reason='failure_outcome_changed', workload_assessment=dict(
+                workload_reason='test_workload_counts_changed'))]),
+    ], dict(origin=1., seconds=4.))
+    assert report['agent_tools'] == {'completed': 1, 'per_second': .25}
+    assert report['flagged_workload_reasons'] == {'test_workload_counts_changed': 1}
+
+
+def test_gpu_summary_excludes_cutoff_and_separates_lifetime_counters(tmp_path):
+    bounds = dict(origin=100., seconds=10.)
+    for i in range(2):
+        path = tmp_path / 'clusters' / str(i) / 'output'
+        path.mkdir(parents=True)
+        cfg = dict(layout=[{}]*6, collaboration_policy='cpu-kv')
+        (path/'config.json').write_text(json.dumps(cfg))
+        validity = dict(clock=dict(wall_epoch0=99.+i, k=1., v0=2.),
+                        collaboration=dict(counts={'native_runtime_delay_applied': 1}))
+        (path/'validity.json').write_text(json.dumps(validity))
+        kv = dict(first_scheduled=4.5, preempt_wait_s=.05, preemptions=1, local_tokens=3,
+                  cached_tokens=5+i, prompt_tokens=10+i)
+        (path/'realized.json').write_text(json.dumps([
+            dict(t_send=1., finish=4.), dict(t_send=13., finish=None),
+            dict(t_send=4., first_token=5., finish=8., kv=kv, output_tokens=20),
+            dict(t_send=9., finish=16.), dict(t_send=19., finish=22.)]))
+    gpu = gpu_summary(tmp_path, bounds)
+    assert gpu['submitted'] == 5 and gpu['completed'] == 2 and gpu['incomplete'] == 3
+    assert gpu['scheduling_wait']['mean'] == .5
+    assert gpu['time_to_first_token']['mean'] == 1.
+    assert gpu['preemptions'] == 2 and gpu['output_tokens'] == 40
+    assert gpu['cached_share'] == 11/21 and gpu['local_share'] == 6/21
+    assert gpu['clusters'][1]['lifetime_counts']['native_runtime_delay_applied'] == 1
+    cfg['layout'].pop()
+    (path/'config.json').write_text(json.dumps(cfg))
+    with pytest.raises(ValueError, match='six engines'):
+        gpu_summary(tmp_path, bounds)
 
 
 def test_window_does_not_invent_observation_time(tmp_path):

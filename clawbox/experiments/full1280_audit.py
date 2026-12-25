@@ -209,6 +209,53 @@ def storage_summary(events):
         restore_faults=faults)
 
 
+def gpu_summary(root: Path, bounds):
+    """Read joined, real-time simulator output for the same wall-clock window."""
+    clusters = sorted(root.glob('clusters/*/output'))
+    if len(clusters) != 2:
+        raise ValueError('expected two Full 1280 clusters')
+    start, end = bounds['origin'], bounds['origin'] + bounds['seconds']
+    settings, queued, ttft, delays = [], [], [], []
+    submitted = completed = output = prompts = cached = local = preemptions = 0
+    for path in clusters:
+        config = json.loads((path/'config.json').read_text())
+        validity = json.loads((path/'validity.json').read_text())
+        clock = validity['clock']
+        if clock['k'] != 1 or clock.get('warmup_k') is not None:
+            raise ValueError('expected unscaled clock with no warmup')
+        offset = clock['wall_epoch0'] - clock['v0']
+        if len(config['layout']) != 6:
+            raise ValueError('expected six engines per cluster')
+        settings.append(dict(cluster=path.parent.name, engines=len(config['layout']),
+                             policy=config['collaboration_policy'],
+                             lifetime_counts=validity.get('collaboration', {}).get('counts')))
+        for row in json.loads((path/'realized.json').read_text()):
+            sent = row['t_send']
+            if not start <= offset + sent <= end:
+                continue
+            submitted += 1
+            if row.get('finish') is None or offset + row['finish'] > end:
+                continue
+            kv = row['kv']
+            completed += 1
+            queued.append(kv['first_scheduled'] - sent)
+            ttft.append(row['first_token'] - sent)
+            delays.append(kv['preempt_wait_s'])
+            preemptions += kv['preemptions']
+            prompts += kv['prompt_tokens']
+            cached += kv['cached_tokens']
+            local += kv['local_tokens']
+            output += row['output_tokens']
+    if settings[0]['policy'] != settings[1]['policy']:
+        raise ValueError('inconsistent collaboration policies')
+    return dict(clusters=settings, submitted=submitted, completed=completed,
+                incomplete=submitted-completed, scheduling_wait=distribution(queued),
+                time_to_first_token=distribution(ttft), preemptions=preemptions,
+                preempt_wait=distribution(delays), prompt_tokens=prompts, cached_tokens=cached,
+                local_tokens=local, cached_share=cached/prompts if prompts else None,
+                local_share=local/prompts if prompts else None, output_tokens=output)
+
+
 def analyze(events, bounds):
     origin = bounds['origin']
     cutoff = origin + bounds['seconds']
@@ -219,6 +266,7 @@ def analyze(events, bounds):
     forecast, requests, response, model = {}, {}, {}, defaultdict(list)
     responses, errors, anomalies = {}, [], Counter()
     storage_events = defaultdict(list)
+    agent_tools = 0
     for e in events:
         name, sid = e['event'], e.get('session_id')
         t = int(e['wall_time_ns'])/1e9
@@ -258,6 +306,8 @@ def analyze(events, bounds):
         if not origin <= t <= cutoff:
             continue
         counts[name] += 1
+        if name == 'tool_completed' and e.get('execution_scope') == 'agent-tool':
+            agent_tools += 1
         if name.startswith(('snapshot_lineage_encode_', 'snapshot_object_')) or name in (
                 'snapshot_hot_prefetch_planned', 'restore_fault_sample'):
             storage_events[name].append(e)
@@ -284,7 +334,9 @@ def analyze(events, bounds):
         elif name in DIVERGENCES:
             excluded.add(sid)
             for item in e['divergences']:
-                workload[item.get('workload_reason') or name] += 1
+                evidence = item.get('workload_assessment') or {}
+                workload[evidence.get('workload_reason') or item.get('workload_reason')
+                         or item.get('reason') or name] += 1
         elif name == 'model_wait_started':
             requests[key] = e.get('request_started_at', t)
         elif name == 'snapshot_response_timing':
@@ -320,6 +372,7 @@ def analyze(events, bounds):
     timings['runtime_eta_error'] = errors
     timings['runtime_eta_absolute_error'] = [abs(v) for v in errors]
     return dict(window=bounds, counts=dict(counts), anomalies=dict(anomalies),
+                agent_tools=dict(completed=agent_tools, per_second=agent_tools/bounds['seconds']),
                 flagged_workload_reasons=dict(workload), valid_missing_timing=sorted(
                     valid-{r['session'] for r in rows.values()}),
                 completed=cohort(rows.values()),
@@ -350,6 +403,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('events', type=Path, help='one arm JSONL, including final cleanup events')
     parser.add_argument('--seconds', type=float, help='limit observation to a common prefix')
+    parser.add_argument('--gpu-root', type=Path, help='matching finalized gpu-service directory')
     parser.add_argument('--reference', type=Path, help='prior report on the same workload and window')
     parser.add_argument('--out', required=True, type=Path)
     args = parser.parse_args()
@@ -357,6 +411,8 @@ def main():
     with args.events.open('rb') as stream:
         report = analyze(map(json.loads, stream), bounds)
     report['events'] = str(args.events)
+    if args.gpu_root:
+        report['gpu'] = gpu_summary(args.gpu_root, bounds)
     if args.reference:
         report['paired_unflagged'] = paired(json.loads(args.reference.read_text()), report)
     with args.out.open('x', encoding='utf-8') as stream:
