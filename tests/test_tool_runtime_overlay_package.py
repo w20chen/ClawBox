@@ -44,7 +44,7 @@ def test_bind_uses_destination_path_without_changing_experiment(tmp_path):
     source = ROOT / "configs/experiments/full1280/paper12/baseline.yaml"
     original = source.read_bytes()
     expected = yaml.safe_load(original)
-    expected["execution"]["tool_runtime_overlay"].update(path=str(archive.resolve()), sha256=digest)
+    expected["execution"]["tool_runtime_overlay"] = dict(path=str(archive.resolve()), sha256=digest)
     output = tmp_path / "new.yaml"
     package["bind_archive"](archive, source, output)
     assert yaml.safe_load(output.read_bytes()) == expected

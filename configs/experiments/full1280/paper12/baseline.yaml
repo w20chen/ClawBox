@@ -38,10 +38,10 @@ environment:
     preflight_command: null
     allow_internet_access: true
   sandbox:
-    template_id: tpl-97a81027d4c3412a8e11b8ae
+    template_id: tpl-5759bdb176884b928b073523
     template_alias: null
-    source_image_reference: 127.0.0.1:5000/clawbox/lab-sandbox@sha256:537aea2c0ae60686e8992eccf3fb22b43d328507bda2ebe47045ea63210a4c1d
-    image_digest: sha256:537aea2c0ae60686e8992eccf3fb22b43d328507bda2ebe47045ea63210a4c1d
+    source_image_reference: 127.0.0.1:5000/clawbox/collector-prewarmed@sha256:7cca043d91b55e1ef1db9aa9981a3252cb1e5a3558172523dbd1e2b6c872b560
+    image_digest: sha256:7cca043d91b55e1ef1db9aa9981a3252cb1e5a3558172523dbd1e2b6c872b560
     architecture: arm64
     vcpu: 2
     memory_mib: 3072
@@ -55,16 +55,16 @@ environment:
       # Leave CPUs 78-79 available to the native VM control/I/O threads.
       cpus: 0-77
       memory_capacity_mib: 512000
-      low_watermark_mib: 458752
-      high_watermark_mib: 491520
+      low_watermark_mib: 385024
+      high_watermark_mib: 393216
     - node_id: node1
       numa_node: 1
       cpus: 80-157
       memory_capacity_mib: 512000
-      low_watermark_mib: 458752
-      high_watermark_mib: 491520
+      low_watermark_mib: 475136
+      high_watermark_mib: 483328
     target_node: 193.124.7.2
-    pool_memory_budget_mib: 983040
+    pool_memory_budget_mib: 876544
     cubelet_storage_root: /data/cubelet/storage
     cube_cow_headroom_per_vm_mib: 144
     shared_memory_borrow_limit_mib: 102400
@@ -107,13 +107,13 @@ inference:
     openclaw_tool_home: /root
     runtime_startup_timeout_seconds: 300
     runtime_completion_notifications: true
-    serving_sim_catalog_manifest: /data/clawbox-e2e-async-20261202/gpu-bundle/manifest.json
+    serving_sim_catalog_manifest: /data/clawbox-full1280-validation-20261225/inputs/gpu-bundle/manifest.json
     serving_sim_diagnostic_interval_seconds: 5.0
     serving_sim_diagnostic_detail: compact
     qualification_simulator_cluster_count: 2
     serving_sim_launch:
       venv: /mnt/clawbox-cube/clawbox-full1280-clawtune-20261122/sim-venv-ab16142
-      trace_catalog: /data/clawbox-e2e-async-20261202/gpu-bundle/catalog.json
+      trace_catalog: /data/clawbox-full1280-validation-20261225/inputs/gpu-bundle/catalog.json
       # One process per cluster. 240 and 241 are SMT siblings on kunpeng.
       cpu_affinity: [240, 242, 244, 246, 248, 250, 252, 254]
       cores: 8
@@ -145,14 +145,15 @@ inference:
     policy_ssh_preload: true
 evidence:
   prediction_artifact: /data/clawbox-e2e-commit-20261201/ClawTune/seeds/bootstrap-v2
-  template_base_sharing_artifact: /data/clawbox-e2e-collector-sync-20261203/qualification/template-base-sharing.json
+  template_base_sharing_artifact: /data/clawbox-full1280-validation-20261225/template-base-sharing.json
 measurement:
   memory_sample_interval_seconds: 1.0
   stabilization_seconds: 1.0
   observe_predictions: false
 mechanisms:
   admission:
-    startup_headroom_mib: 256
+    # New pairs leave room for restore. Existing work still uses the regular safety checks.
+    startup_headroom_mib: 16640
     admission_margin_mib: 256
     restore_growth_margin_mib: 256
     static_tool_memory_mib: 4
@@ -288,6 +289,5 @@ execution:
   replay_tool_timeout_multiplier: 4.0
   memory_log_interval_seconds: 1.0
   kb_observation_mode: sync
-  tool_runtime_overlay:
-    path: /home/weitianc/.config/clawbox/standards/tool-progress-fae15ef/overlay.tgz
-    sha256: 288c8a5412e5e080bb4c71036dbe3009e4a6d7fd24dc5a1bb797de4af5d9e0b8
+  # The collector is part of the verified Tool templates.
+  tool_runtime_overlay: null

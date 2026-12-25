@@ -27,6 +27,12 @@ def test_paper12_inputs_and_host_are_consistent():
     assert len(arrivals) == 1280 and arrivals == sorted(arrivals)
     assert arrivals[0] == 0 and arrivals[-1] < 900
     resources = baseline['environment']['resources']
+    assert resources['pool_memory_budget_mib'] == sum(
+        node['high_watermark_mib'] for node in resources['compute_nodes'])
+    assert baseline['execution']['tool_runtime_overlay'] is None
+    assert baseline['environment']['sandbox']['image_digest'] == manifest['collector_image_digest']
+    assert [node['high_watermark_mib'] - baseline['mechanisms']['admission']['startup_headroom_mib']
+            for node in resources['compute_nodes']] == [368*1024-256, 456*1024-256]
     for role, key in [('runtime', 'runtime_template'), ('sandbox', 'tool_template')]:
         assert baseline['environment'][role]['template_id'] == host[key] == manifest[key]
     assert resources['target_node'] == host['node']
@@ -108,7 +114,7 @@ def test_explicit_paper12_peer_settings_freeze_without_external_inputs(paper):
     assert spec.policies[0].snapshot_timing.initial_queue_seconds == 4.0
     assert spec.resources.managed_snapshot.private_storage == 'tool_warm'
     assert spec.resources.cold_snapshot_root is None
-    assert [node.low_watermark_mib for node in spec.resources.compute_nodes] == [448*1024]*2
+    assert [node.low_watermark_mib for node in spec.resources.compute_nodes] == [376*1024, 464*1024]
     storage = spec.resources.snapshot_scheduling_storage
     assert storage.local_roots == receipt['storage']['local_roots']
     assert storage.restore_costs.provenance == calibration['provenance']

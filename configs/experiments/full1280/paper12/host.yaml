@@ -1,5 +1,5 @@
 runtime_template: tpl-7e62910bb5424adc92a8f364
-tool_template: tpl-97a81027d4c3412a8e11b8ae
+tool_template: tpl-5759bdb176884b928b073523
 node: 193.124.7.2
 compute_nodes:
 - node_id: node0
@@ -8,14 +8,14 @@ compute_nodes:
   # Native control threads retain the NUMA-wide mask; guest vCPUs use this pool.
   cpus: 0-77
   memory_gib: 500
-  low_gib: 448
-  high_gib: 480
+  low_gib: 376
+  high_gib: 384
 - node_id: node1
   numa_node: 1
   cpus: 80-157
   memory_gib: 500
-  low_gib: 448
-  high_gib: 480
+  low_gib: 464
+  high_gib: 472
 cube_source: /home/weitianc/clawbox-hostkb-20261101/native-memory-reclaim-verified-v2/CubeSandbox
 warm: true
 warm_node: 2

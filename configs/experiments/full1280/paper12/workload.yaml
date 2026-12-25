@@ -2,7 +2,7 @@ kind: clawbox-workload
 name: gpu-full1280-e2e-reuse-9e8faf1-20261201
 tasks:
   source: swe_rebench
-  input: /data/clawbox-e2e-async-20261202/gpu-bundle/workload.json
+  input: /data/clawbox-full1280-validation-20261225/inputs/gpu-bundle/workload.json
   repetitions: 1
   cases: []
   session_assignment: round_robin

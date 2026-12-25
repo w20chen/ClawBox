@@ -201,7 +201,13 @@ def test_archived_full1280_c0_transition_preserved_shared_conditions():
         assert restore['prewarm'] == 'eta'
         assert restore['timing']['prewarm_forecast'] == 'pressure'
         assert restore['timing']['admission_mode'] == 'queued'
-        assert overlay == shared['execution']['tool_runtime_overlay']
+        if preset == PRESET:
+            assert overlay == shared['execution']['tool_runtime_overlay']
+        else:
+            # Paper12 carries the same collector in the image.
+            assert shared['execution']['tool_runtime_overlay'] is None
+            assert shared['environment']['sandbox']['source_image_reference'].startswith(
+                '127.0.0.1:5000/clawbox/collector-prewarmed@sha256:')
         for key in ('template_id', 'source_image_reference', 'image_digest'):
             assert shared['environment']['runtime'][key] == runtime[key]
     assert current == old

@@ -1,22 +1,22 @@
 {
-  "status": "shared-ssd-platform-qualified-full-replay-pending",
-  "qualification_receipt": null,
+  "status": "shared-ssd-prewarmed-900s-screened",
+  "qualification_receipt": "/data/clawbox-study-headroom-h-900/qualification.json",
   "host": "kunpeng",
   "creation_standard": "/home/weitianc/.config/clawbox/standards/creation-145-20261108/manifest.json",
   "clawtune_revision": "fae15ef1e99129203b7786fa457dfa2d801c97f1",
   "runtime_template": "tpl-7e62910bb5424adc92a8f364",
-  "tool_template": "tpl-97a81027d4c3412a8e11b8ae",
+  "tool_template": "tpl-5759bdb176884b928b073523",
   "simulator_upstream_revision": "ab16142d9835052d5966f3c19679ce6d22789004",
-  "simulator_tree": "4c8110134626e278b9e73c7dd19bc0ba0cad22d5",
+  "simulator_tree": "49937d9fa079b6a1ae027946198938b0044644c3",
   "snapshot_library_sha256": "8e60ef0abb3f6038a619a81eb862777661ab240ca780425484ee66ec4ba91612",
   "inputs_sha256": {
-    "baseline.yaml": "96ddcb3d0959743d16dfb3f725abbc5a75d3634efb6b9df206256da9a3da6aac",
-    "workload.yaml": "5adc8ef4f8dc7f47bc64205a2d3c97b0d2bc7efb330246e9376c6fd4b5c30355",
-    "host.yaml": "f3ade9d41e1282ba164e3e3ea1e5ed1a5abf9eaa57046093a25779a7d9af28b1"
+    "baseline.yaml": "e6f6f4bb5e6b8f1367024a67bd0b403cb4be9e4685f9afc533f492d67c55c9d9",
+    "workload.yaml": "d756bc440c388a7fff54a357a9fb730e67a8efbe65afec4820d1cd0811ad9d27",
+    "host.yaml": "722f03038547c0126a399a56c74af1fb312613f6ba7f1ae1992657f5308d9bbf"
   },
   "bundle_sha256": {
-    "workload.json": "f69649e67501367e0c088e03b48bc6ae12f0189826843eddf6eb723619c2df22",
-    "manifest.json": "38b4b66fe5cf388fa5949ac0706c7af220975d7141089ea772d09ec575d9c607",
+    "workload.json": "b1c82dc58ea9e10389723cc347ccc4c3ff2edd485a42abdcd04361ec66acd849",
+    "manifest.json": "da08956a2b5720a8896157c2f3daf86e320c142a6593a92ef3321e889df060e1",
     "catalog.json": "4ec7c587e772ef8206493e05b0ad03ee113ad6cffde3998123266856c8e5c29f"
   },
   "peer_plan_targets": {
@@ -38,5 +38,9 @@
   },
   "platform_qualification_receipt": "/data/clawbox-stability-20261225/qualification.json",
   "platform_qualification_scope": "capability_smoke",
-  "platform_qualification_concurrency": 128
+  "platform_qualification_concurrency": 128,
+  "collector_image_digest": "sha256:7cca043d91b55e1ef1db9aa9981a3252cb1e5a3558172523dbd1e2b6c872b560",
+  "qualification_receipt_sha256": "68ad404d9fcac9c603c9e4a3b1a5c9159cca15c0c9eaa96e4b67171c9cc90354",
+  "template_base_sharing_sha256": "bbf301c43a3190406090341b5b08a5e598d2ea56c07b6dd47ba1ad22c0436591",
+  "screened_revision": "136fe84c8b941037dd8a02325aed6ea7f5622f00"
 }
