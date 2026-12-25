@@ -24,3 +24,9 @@ python -m scripts.prepare_full1280_ablation \
 `tool_warm` 要求 ETA 预热。用 `cold` 对照 `demand` 可保持两侧的存储方式相同。压缩对象可能在 SSD、共享内存和本地压缩层之间迁移，因此 `predictive` 与 `cold-no-history` 的差值包含放置成本。还应检查编码跳过原因、编码占用 CPU 时间、每个新增对象的实际字节比、解码与等候时间。没有编码样本时，不据此判断压缩收益。
 
 用 `python -m clawbox.experiments.full1280_audit` 分析每个 arm 的事件日志。比较完成量、明确失败和负载缺证情况，再看共同完成任务的额外开销、恢复排队、响应至可用延迟以及提前驻留。等待与 VM 操作重叠只能说明时间关系。CPU-KV 的收益需结合关闭反馈后的实际吞吐、延迟、KV 行为及原生调度器接受次数判断。计时和历史对照详见[启动开销与换出核查](dec25-overhead-convergence.zh-CN.md)。
+
+报告中 `storage` 按观测窗口内的实际事件汇总。窗口末尾提交的工作可能在窗口外才完成。比较时应同时给出提交、跳过、完成、失败和取消样本数。
+
+- `zstd.stored_to_increment` 用已提交的 zstd 对象实际分配字节总和除以对应私有增量的数据字节总和。分母排除稀疏空洞和原始对象。没有可用分母时记为 null。索引和块对齐会令小对象的比值超过 1。
+- `objects` 和 `transitions` 分别记录初始放置与后续迁移。原生冷热增量的直接写入另见 `swap.by_role_tier`。编码线程 CPU 时间与恢复或清理等待编码的时间分别见 `encode_cpu_seconds` 和 `wait_seconds`。
+- 对照 `prefetch_planned_bytes` 与 `restore_faults` 的实际预取范围、读取字节、缺页次数和服务时间。按 Runtime 和 Tool 各自的采样量解读。没有采样的组不能当作零缺页，实际读取的页面也可能没有再次使用。

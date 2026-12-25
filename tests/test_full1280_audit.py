@@ -67,6 +67,41 @@ def test_agent_time_includes_swap_and_ignores_future_cleanup():
         paired(report, prefix)
 
 
+def test_storage_counts_physical_increments_and_executed_prefetch_in_window():
+    events = [
+        event('snapshot_lineage_encode_skipped', 2., reason='encoder_busy'),
+        event('snapshot_lineage_encode_submitted', 2.),
+        event('snapshot_object_committed', 3., encoding='zstd', tier='ssd',
+              encode_cpu_seconds=.25, data_bytes=512, logical_bytes=8192, stored_bytes=128),
+        event('snapshot_object_committed', 3., encoding='zstd', tier='shared_compressed',
+              encode_cpu_seconds=.25, data_bytes=128, logical_bytes=8192, stored_bytes=192),
+        event('snapshot_object_committed', 3., encoding='raw', tier='shared_raw',
+              encode_cpu_seconds=.05, data_bytes=128, logical_bytes=8192, stored_bytes=128),
+        event('snapshot_lineage_encode_ready', 3., service_seconds=1.),
+        event('snapshot_object_tier_changed', 4., tier_from='ssd', tier_to='shared_compressed'),
+        event('snapshot_lineage_encode_wait', 5., reason='restore', wait_seconds=.25),
+        event('snapshot_lineage_encode_wait', 5., reason='release', wait_seconds=.75),
+        event('snapshot_hot_prefetch_planned', 6., planned_bytes=8192, planning_s=.5),
+        event('restore_fault_sample', 7., role='tool', attached_layers=1, demand_faults=3,
+              demand_service_s=.04, demand_read_bytes=12288, prefetch_ranges=1,
+              prefetch_service_s=.01, prefetch_read_bytes=4096),
+        event('snapshot_lineage_encode_failed', 9.),
+    ]
+    result = analyze(events, dict(origin=1., seconds=7.))['storage']
+    assert result['skipped'] == {'encoder_busy': 1}
+    assert result['ready_seconds']['n'] == result['submitted'] == 1
+    assert result['failed'] == 0
+    assert result['zstd'] == dict(objects=2, data_bytes=640, stored_bytes=320, stored_to_increment=.5)
+    assert result['encode_cpu_seconds'] == pytest.approx(.55)
+    assert result['wait_seconds']['restore']['mean'] == .25
+    assert result['transitions'] == {'ssd->shared_compressed': 1}
+    assert result['prefetch_planned_bytes']['mean'] == 8192
+    assert result['restore_faults']['tool']['prefetch_read_bytes']['mean'] == 4096
+    prefix = analyze(events, dict(origin=1., seconds=1.))['storage']
+    assert prefix['submitted'] == 1 and prefix['ready_seconds']['n'] == 0
+    assert prefix['zstd']['stored_to_increment'] is None and prefix['restore_faults'] == {}
+
+
 def test_window_does_not_invent_observation_time(tmp_path):
     events = tmp_path/'events.jsonl'
     opened = event('measurement_window_open', 0., origin_unix_s=0., measurement_window_seconds=900.,

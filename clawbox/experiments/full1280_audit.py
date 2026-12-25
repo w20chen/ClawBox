@@ -171,6 +171,44 @@ def swap_summary(operations, model):
         unmatched_at_cutoff=len(pairs)-len(matched), pairs=pairs)
 
 
+def storage_summary(events):
+    """Measure work observed inside the window, including failed and skipped work."""
+    commits = events['snapshot_object_committed']
+    encoded = [r for r in commits if r['encoding'] == 'zstd']
+    data = sum(r['data_bytes'] for r in encoded)
+    stored = sum(r['stored_bytes'] for r in encoded)
+    ready = events['snapshot_lineage_encode_ready']
+    waits = events['snapshot_lineage_encode_wait']
+    plans = events['snapshot_hot_prefetch_planned']
+    samples = events['restore_fault_sample']
+    faults = {}
+    for role in sorted({r['role'] for r in samples}):
+        group = [r for r in samples if r['role'] == role]
+        faults[role] = dict(
+            samples=len(group), with_layers=sum(r['attached_layers'] > 0 for r in group),
+            with_prefetch=sum(r['prefetch_ranges'] > 0 for r in group),
+            **{key: distribution(r[key] for r in group) for key in (
+                'demand_faults', 'demand_service_s', 'demand_read_bytes',
+                'prefetch_ranges', 'prefetch_service_s', 'prefetch_read_bytes')})
+    return dict(
+        skipped=dict(Counter(r['reason'] for r in events['snapshot_lineage_encode_skipped'])),
+        submitted=len(events['snapshot_lineage_encode_submitted']),
+        failed=len(events['snapshot_lineage_encode_failed']),
+        cancelled=len(events['snapshot_lineage_encode_cancelled']),
+        ready_seconds=distribution(r['service_seconds'] for r in ready),
+        wait_seconds={why: distribution(r['wait_seconds'] for r in waits if r['reason'] == why)
+                      for why in sorted({r['reason'] for r in waits})},
+        objects=dict(Counter(f"{r['tier']}.{r['encoding']}" for r in commits)),
+        encode_cpu_seconds=sum(r['encode_cpu_seconds'] for r in commits),
+        zstd=dict(objects=len(encoded), data_bytes=data, stored_bytes=stored,
+                  stored_to_increment=stored/data if data else None),
+        transitions=dict(Counter(f"{r['tier_from']}->{r['tier_to']}"
+                                 for r in events['snapshot_object_tier_changed'])),
+        prefetch_planned_bytes=distribution(r['planned_bytes'] for r in plans),
+        prefetch_planning_seconds=distribution(r['planning_s'] for r in plans),
+        restore_faults=faults)
+
+
 def analyze(events, bounds):
     origin = bounds['origin']
     cutoff = origin + bounds['seconds']
@@ -180,6 +218,7 @@ def analyze(events, bounds):
     queues, timings, operations = defaultdict(list), defaultdict(list), defaultdict(list)
     forecast, requests, response, model = {}, {}, {}, defaultdict(list)
     responses, errors, anomalies = {}, [], Counter()
+    storage_events = defaultdict(list)
     for e in events:
         name, sid = e['event'], e.get('session_id')
         t = int(e['wall_time_ns'])/1e9
@@ -219,6 +258,9 @@ def analyze(events, bounds):
         if not origin <= t <= cutoff:
             continue
         counts[name] += 1
+        if name.startswith(('snapshot_lineage_encode_', 'snapshot_object_')) or name in (
+                'snapshot_hot_prefetch_planned', 'restore_fault_sample'):
+            storage_events[name].append(e)
         if 'resource_queue_intervals' in e:
             queues[sid].extend(e['resource_queue_intervals'])
         if name.endswith('_gate_acquired') and 'wait_seconds' in e:
@@ -289,7 +331,7 @@ def analyze(events, bounds):
                 affected_ready_in_time=len(ready),
                 runtime_eta_under_by_over_5s=sum(v < -5 for v in errors),
                 runtime_eta_over_by_over_5s=sum(v > 5 for v in errors),
-                swap=swap_summary(operations, model), rows=rows)
+                swap=swap_summary(operations, model), storage=storage_summary(storage_events), rows=rows)
 
 
 def paired(reference, current):
