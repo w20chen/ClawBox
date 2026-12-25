@@ -124,7 +124,46 @@ ENTRYPOINT [\"/usr/local/bin/cube-tool-entrypoint.sh\"]
 """
 
 
-def retire_replaced_template(record: dict[str, Any], template_api, not_found_error) -> None:
+class SnapshotDependencyError(RuntimeError):
+    """A caller-owned snapshot still needs this template's RAM."""
+
+
+STORE_LOCK = Path("/run/clawbox-snapshot-store.lock")
+
+
+def check_template_dependencies(template_id: str, roots: list[Path]) -> None:
+    """Check the same external references that Cubelet includes in page GC."""
+    if not roots:
+        raise ValueError("template retirement requires all active --snapshot-root directories")
+    volume = f"tpl-{template_id}-memory"
+
+    def fail(error):
+        raise error
+
+    for root in roots:
+        if not root.is_absolute() or not root.is_dir():
+            raise ValueError(f"missing or relative snapshot root: {root}")
+        for directory, _, files in os.walk(root, onerror=fail):
+            for name in files:
+                if not name.endswith((".lineage.json", ".crash-rollback.json")):
+                    continue
+                path = Path(directory) / name
+                doc = json.loads(path.read_text(encoding="utf-8"))
+                if name.endswith(".lineage.json"):
+                    if doc.get("schema_version") not in (1, 2):
+                        raise ValueError(f"unknown lineage schema: {path}")
+                    targets = (layer.get("external_path") for layer in doc["layers"])
+                else:
+                    targets = (item["path"] for item in doc["objects"])
+                for target in targets:
+                    if target and volume in Path(target).parts:
+                        raise SnapshotDependencyError(
+                            f"{template_id} is referenced by {path}, preserving template"
+                        )
+
+
+def retire_replaced_template(record: dict[str, Any], template_api, not_found_error, *,
+                             snapshot_roots: list[Path]) -> None:
     """Delete only the recorded old template after verifying its replacement."""
     if record.get("old_template_retired_at"):
         return
@@ -143,7 +182,13 @@ def retire_replaced_template(record: dict[str, Any], template_api, not_found_err
         return
     if old.image_info != record["old_image"]:
         raise RuntimeError("old template image changed; refusing retirement")
-    template_api.delete(old_id)
+    # The API checks its own inventory, but an interrupted run can leave
+    # external lineage files after its sandbox disappears. Exclude concurrent
+    # managed snapshot workers through the final API operation.
+    with STORE_LOCK.open("rb") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        check_template_dependencies(old_id, snapshot_roots)
+        template_api.delete(old_id)
     record["old_template_retired_at"] = time.time()
 
 
@@ -242,6 +287,10 @@ def parse_args() -> argparse.Namespace:
         help="delete each recorded old template through CubeSandbox after its replacement is READY; preserve Docker images",
     )
     parser.add_argument(
+        "--snapshot-root", type=Path, action="append", default=[],
+        help="local Cubelet snapshot root to check before retirement, repeat for all active tiers",
+    )
+    parser.add_argument(
         "--reregister-case", action="append", default=[], metavar="CASE_ID",
         help=(
             "register a new immutable template for this already-completed case "
@@ -266,6 +315,8 @@ def main() -> int:
         raise SystemExit("--batch-size must be zero or positive")
     if args.minimum_free_gib <= 0:
         raise SystemExit("--minimum-free-gib must be positive")
+    if args.retire_replaced_templates and not args.snapshot_root:
+        raise SystemExit("--retire-replaced-templates requires --snapshot-root for all active tiers")
     workload = json.loads(args.workload.read_text(encoding="utf-8"))
     # SWE-Rebench task sources are ordinarily a top-level list.  Retain the
     # older {"tasks": [...]} package form for generated corpora, and emit the
@@ -351,7 +402,8 @@ def main() -> int:
 
     def retire(record: dict[str, Any]) -> None:
         if args.retire_replaced_templates:
-            retire_replaced_template(record, Template, TemplateNotFoundError)
+            retire_replaced_template(record, Template, TemplateNotFoundError,
+                                     snapshot_roots=args.snapshot_root)
             save(record["case_id"], record)
 
     def target_tag(case_id: str) -> str:

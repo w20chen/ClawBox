@@ -42,18 +42,29 @@ def record():
                 old_image="old-image", new_image="new-image")
 
 
-def test_retirement_and_resume_keep_replacement():
+@pytest.fixture
+def snapshot_roots(tmp_path, monkeypatch):
+    guard = tmp_path / "store.lock"
+    guard.touch()
+    monkeypatch.setattr(module, "STORE_LOCK", guard)
+    roots = [tmp_path / "warm", tmp_path / "cold"]
+    for root in roots:
+        root.mkdir()
+    return roots
+
+
+def test_retirement_and_resume_keep_replacement(snapshot_roots):
     api, state = Templates(), record()
-    module.retire_replaced_template(state, api, Missing)
+    module.retire_replaced_template(state, api, Missing, snapshot_roots=snapshot_roots)
     assert api.deleted == ["old"] and "new" in api.items
     assert state["old_template_retired_at"] > 0
-    module.retire_replaced_template(state, api, Missing)
-    module.retire_replaced_template(record(), api, Missing)
+    module.retire_replaced_template(state, api, Missing, snapshot_roots=snapshot_roots)
+    module.retire_replaced_template(record(), api, Missing, snapshot_roots=snapshot_roots)
     assert api.deleted == ["old"]
 
 
 @pytest.mark.parametrize("change", ["same-id", "unfinished", "not-ready", "new-image", "old-image"])
-def test_retirement_rejects_unverified_replacement(change):
+def test_retirement_rejects_unverified_replacement(change, snapshot_roots):
     api, state = Templates(), record()
     if change == "same-id":
         state["new_template_id"] = "old"
@@ -66,11 +77,11 @@ def test_retirement_rejects_unverified_replacement(change):
     else:
         api.items["old"].image_info = "unexpected-image"
     with pytest.raises(RuntimeError):
-        module.retire_replaced_template(state, api, Missing)
+        module.retire_replaced_template(state, api, Missing, snapshot_roots=snapshot_roots)
     assert api.deleted == []
 
 
-def test_api_refusal_does_not_claim_retirement():
+def test_api_refusal_does_not_claim_retirement(snapshot_roots):
     api, state = Templates(), record()
 
     def refuse(key):
@@ -78,9 +89,43 @@ def test_api_refusal_does_not_claim_retirement():
 
     api.delete = refuse
     with pytest.raises(RuntimeError, match="still in use"):
-        module.retire_replaced_template(state, api, Missing)
+        module.retire_replaced_template(state, api, Missing, snapshot_roots=snapshot_roots)
     assert "old_template_retired_at" not in state
     assert "old" in api.items and "new" in api.items
+
+
+@pytest.mark.parametrize("tier,rollback", [(0, True), (1, False)])
+def test_external_dependency_survives_api_inventory_cleanup(snapshot_roots, tier, rollback):
+    api, state = Templates(), record()
+    leaf = snapshot_roots[tier] / "orphan"
+    leaf.mkdir()
+    target = "/objects/volumes/tpl-old-memory/tpl-old-memory"
+    if rollback:
+        path = leaf / "tool.mem.crash-rollback.json"
+        doc = {"objects": [{"category": "lineage_layer", "path": target}]}
+    else:
+        path = leaf / "tool.mem.lineage.json"
+        doc = {"schema_version": 2, "layers": [{"external_path": target}]}
+    path.write_text(json.dumps(doc))
+    with pytest.raises(module.SnapshotDependencyError, match="referenced"):
+        module.retire_replaced_template(state, api, Missing, snapshot_roots=snapshot_roots)
+    assert not api.deleted and "old_template_retired_at" not in state
+    path.write_text(json.dumps(doc).replace("old-memory", "old2-memory"))
+    module.retire_replaced_template(state, api, Missing, snapshot_roots=snapshot_roots)
+    assert api.deleted == ["old"]
+
+
+def test_retirement_requires_idle_store_and_readable_roots(snapshot_roots):
+    import fcntl
+    api, state = Templates(), record()
+    with module.STORE_LOCK.open("rb") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        with pytest.raises(BlockingIOError):
+            module.retire_replaced_template(state, api, Missing, snapshot_roots=snapshot_roots)
+    snapshot_roots[1].rmdir()
+    with pytest.raises(ValueError, match="snapshot root"):
+        module.retire_replaced_template(state, api, Missing, snapshot_roots=snapshot_roots)
+    assert not api.deleted
 
 
 def local_record():
