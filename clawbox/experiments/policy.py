@@ -1942,6 +1942,13 @@ class PolicyCoordinator:
                             restore_headroom = True
                             self._waiter_requests[ticket] = replace(
                                 self._waiter_requests[ticket], speculative=False)
+                            if self.restore_pressure_event is not None:
+                                # Promotion can follow an already recorded local
+                                # blocker, or wait behind a blocked Tool. Neither
+                                # path necessarily emits the first-block wakeup.
+                                # Recheck pressure for this new demand without
+                                # moving its ticket or crediting future release.
+                                self.restore_pressure_event.set()
                             if admission_info is not None:
                                 admission_info.update(speculative=False, promoted_on_response=True,
                                                       promoted_monotonic_s=time.monotonic())

@@ -349,7 +349,8 @@ def test_restore_wakes_controller_and_rechecks_before_borrow():
 
 
 @pytest.mark.parametrize('tool_predecessor', [False, True])
-def test_restore_free_floor_deficit_is_reclaimed_without_skipping_fifo(tool_predecessor):
+@pytest.mark.parametrize('speculative', [False, True])
+def test_restore_free_floor_deficit_is_reclaimed_without_skipping_fifo(tool_predecessor, speculative):
     from clawbox.experiments.policy import AdmissionRequest, MIB
     from clawbox.experiments.admission import DemandLedger
     available = [2]
@@ -365,9 +366,27 @@ def test_restore_free_floor_deficit_is_reclaimed_without_skipping_fifo(tool_pred
         c._waiter_blockers[head] = ('emergency_free_memory',)
         c._progress_waiters.add(head)
     c.restore_pressure_event = Event()
+    if speculative:
+        c.register('urgent', VM())
+        c.begin_model_wait('urgent', 'request')
     with ThreadPoolExecutor(1) as pool:
-        result = pool.submit(c.restore, 'urgent', 3, lambda: .25, 2)
+        result = pool.submit(c.restore, 'urgent', 3, lambda: .25, 3,
+                             speculative=speculative)
         try:
+            if speculative:
+                deadline = time.monotonic() + 1
+                blocked = False
+                while time.monotonic() < deadline:
+                    with c._condition:
+                        blocked = any(
+                            r.session_id == 'urgent' and ticket in c._waiter_blockers
+                            for ticket, r in c._waiter_requests.items())
+                    if blocked:
+                        break
+                    time.sleep(.005)
+                assert blocked, 'prewarm did not reach admission pressure'
+                assert not c.restore_pressure_event.is_set()
+                c.complete_model_wait('urgent', 'request')
             assert c.restore_pressure_event.wait(1)
             info = {}
             assert c.blocked_restore(info) == 'urgent'
