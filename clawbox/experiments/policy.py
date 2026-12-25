@@ -852,7 +852,11 @@ class PolicyCoordinator:
             and remaining <= lead)
 
     def snapshot_wait_outcome(self, session_id: str, wait_id: str) -> dict:
-        with self._condition:
+        # This constant-time read precedes response delivery. Use the same
+        # bounded progress entrance as complete_model_wait, so bookkeeping
+        # cannot put the response behind every pending admission check.
+        # ProgressLock owns the same mutex; state access remains serialized.
+        with self.demand.progress_lock:
             state = self._sessions[session_id]
             wait = state.model_waits.get(wait_id)
             if wait is None:

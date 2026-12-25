@@ -716,3 +716,52 @@ def test_queued_mode_still_rejects_expired_forecast_and_lifecycle_transition(mon
     now[0] += 3
     assert c.prewarm_plan('session', 'request') is None
     assert not c.wait_for_gpu_prewarm('session', 'request', claim=True)
+
+
+@pytest.mark.parametrize("present", [True, False])
+def test_response_outcome_does_not_queue_behind_ordinary_admission(present: bool) -> None:
+    from threading import Thread
+    from test_admission_lock import queued
+
+    c = coordinator()
+    waiting(c)
+    if not present:
+        c.complete_model_wait("session", "request")
+    results = []
+    lock = c.demand.progress_lock.lock
+    release_check, response_done = Event(), Event()
+
+    def slow_check():
+        with c._condition:
+            release_check.wait(3)
+
+    def deliver_response():
+        results.append(c.snapshot_wait_outcome("session", "request"))
+        response_done.set()
+
+    check = Thread(target=slow_check)
+    response = Thread(target=deliver_response)
+    try:
+        with c._condition:
+            check.start()
+            queued(lock, 1, 0)
+            response.start()
+            deadline = time.monotonic() + 2
+            count = 0
+            while time.monotonic() < deadline:
+                with lock._guard:
+                    count = len(lock._normal) + len(lock._progress)
+                if count == 2:
+                    break
+                time.sleep(.001)
+            assert count == 2
+        assert response_done.wait(1), "response bookkeeping queued behind slow admission"
+        assert bool(results[0]) == present
+    finally:
+        release_check.set()
+        check.join(3)
+        if response.ident is not None:
+            response.join(3)
+    assert not check.is_alive() and not response.is_alive()
+    c.complete_model_wait("session", "request")
+    assert "request" not in c._sessions["session"].model_waits
