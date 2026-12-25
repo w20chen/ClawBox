@@ -55,10 +55,12 @@ PennyLane 原始依赖安装命令在新镜像与修复后的缓存上成功完�
 
 后台流程已于 2026-12-25 21:19:34（北京时间）通过 `nohup` 启动，初始 PID 为 `3825603`，目录为 `/data/clawbox-prewarmed-20261225`。运行代码固定为 `a653dff`，清单核验 754 个文件无差异。执行顺序为：更新 502 个任务模板、重新准备 CPU/GPU 回放清单、重做模板共享证据、执行 128 并发能力检查，再运行原始 1280 任务到达序列的前 600 秒。当前启动记录表示模板准备已开始，不表示实验阶段或性能验收已完成。
 
-模板准备使用 8 个并发 worker、每批 16 个任务、512 GiB 剩余磁盘空间下限，保留旧模板和已发布镜像；仅移除本次构建且已确认推送、模板 READY 的本地镜像标签。准备过程保存逐任务状态，可在失败原因解决后继续。各前置阶段失败即停止，不混用旧资格凭据；正式仓库默认配置在新资产尚未全部验证前保留 overlay。候选配置在独立准备目录生成，避免再增加一套长期并存的仓库配置。
+模板准备使用 8 个并发 worker、每批 16 个任务、512 GiB 剩余磁盘空间下限。首批 16 个替换模板准备期间，根文件系统可用空间约从 3853.5 GiB 降至 3570 GiB；按此规模保留整套重复副本会超过现有空间。因此采用逐个替换：新模板 READY、镜像摘要和内核绑定匹配后，通过现有 Cube API 退役对应旧模板；API 检查活跃引用并清理底层资产，不直接删除后端文件。退役前保存原始任务、新旧模板完整回执，并实际读取校验新旧 registry manifest 的 SHA256；保留已发布的不可变镜像。另只移除本次构建且已确认推送、模板 READY 的本地镜像标签。
+
+刷新和退役分别使用独立锁及状态文件，避免并发改写同一状态；准备过程可在失败原因解决后继续。各前置阶段失败即停止，不混用旧资格凭据。候选配置在独立目录生成，避免再增加一套长期并存的仓库配置。迁移期间旧回放清单保留已退役的模板 ID 用于审查，不能直接拿旧清单启动新实验；后续使用流程生成的新 baseline/workload。恢复旧部署需要从保留的镜像重新注册模板并重做绑定凭据，不能声称旧配置仍可直接回退。
 
 重新准备回放清单调用现有 `prepare_serving_sim` 流程，核验原始 format-5 和 CPU replay 的 SHA256，并重新绑定替换后的模板及预测输入。三个试点的重新准备已通过：`trace_id`、GPU trace SHA256、模型调用数和记录时长与原清单相同。整个任务清单只允许模板、镜像及对应部署元数据变化；到达序列、命令、任务工作区和资源额度不变。
 
-后台流程、输入核验和报告脚本位于上述目录的 `pipeline.sh`、`prepare-inputs.py`、`watch.py`、`finalize.py`，其 SHA256 保存在 `pipeline-scripts.sha256`。进度查看 `status.log` 与 `full/collector-update-state.json`；正式短实验 ID 为 `paper12-shared-prewarmed-20261225`。结束后写入 `short-comparison.json` 和 `goal-assessment.json`，与 `284efe2` 相同 600 秒前缀比较；无已知负载问题的子集排除 harmful 和 unverified 两类事件。结果不会自动宣告版本验收或提升正式配置。
+后台流程、输入核验和报告脚本位于上述目录的 `pipeline.sh`、`prepare-inputs.py`、`watch.py`、`finalize.py`，其 SHA256 保存在 `pipeline-scripts.sha256`。磁盘替换策略和脚本 SHA256 见 `retirement-policy.json`，逐模板退役回执见 `template-retirement/`，后台跟随日志见 `retirement-follow.log`。进度查看 `status.log` 与 `full/collector-update-state.json`；正式短实验 ID 为 `paper12-shared-prewarmed-20261225`。结束后写入 `short-comparison.json` 和 `goal-assessment.json`，与 `284efe2` 相同 600 秒前缀比较；无已知负载问题的子集排除 harmful 和 unverified 两类事件。结果不会自动宣告版本验收或提升正式配置。
 
 主要证据：上述目录的 `source-verification.json`、`regression-tests.log`、`native-cleanup-tests.log`、`pilot-*-smoke.json`、`*-dependency-ssh.json`、`dependency-comparison.json`、`pilot-input-check/input-verification.json`、`launch-receipt.json`；上一轮目录的 `short-comparison.json`、`extra-breakdown.json`、`warmup-cache-audit.json`、`warmup-bridge-audit.json`、`owned-orphan-cleanup.json`。保留紧凑证据和必要原始日志。
