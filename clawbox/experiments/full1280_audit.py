@@ -269,6 +269,9 @@ def storage_summary(events):
     ready = events['snapshot_lineage_encode_ready']
     waits = events['snapshot_lineage_encode_wait']
     plans = events['snapshot_hot_prefetch_planned']
+    observations = events['snapshot_hot_prefetch_observed']
+    sampled = sum(r['sampled_planned_pages'] for r in observations)
+    used = sum(r['used_prefetched_pages'] for r in observations)
     samples = events['restore_fault_sample']
     faults = {}
     for role in sorted({r['role'] for r in samples}):
@@ -294,6 +297,10 @@ def storage_summary(events):
         transitions=dict(Counter(f"{r['tier_from']}->{r['tier_to']}"
                                  for r in events['snapshot_object_tier_changed'])),
         prefetch_planned_bytes=distribution(r['planned_bytes'] for r in plans),
+        prefetch_planned_read_bytes=distribution(r['planned_read_bytes'] for r in plans
+                                                 if 'planned_read_bytes' in r),
+        prefetch_sampled=dict(observations=len(observations), sampled=sampled, used=used,
+                              unused=sampled-used, hit_rate=used/sampled if sampled else None),
         prefetch_planning_seconds=distribution(r['planning_s'] for r in plans),
         restore_faults=faults)
 
@@ -453,7 +460,7 @@ def analyze(events, bounds):
         if name == 'tool_completed' and e.get('execution_scope') == 'agent-tool':
             agent_tools += 1
         if name.startswith(('snapshot_lineage_encode_', 'snapshot_object_')) or name in (
-                'snapshot_hot_prefetch_planned', 'restore_fault_sample'):
+                'snapshot_hot_prefetch_planned', 'snapshot_hot_prefetch_observed', 'restore_fault_sample'):
             storage_events[name].append(e)
         if 'resource_queue_intervals' in e:
             queues[sid].extend(e['resource_queue_intervals'])

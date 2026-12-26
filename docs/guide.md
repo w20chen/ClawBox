@@ -1296,9 +1296,12 @@ in NUMA physical free-memory observations.
 
 The standard hot-page policy groups observations by ClawTune's normalized Tool
 command head, samples the first eligible window of each category, and then uses
-the configured interval. It prefetches authoritative private pages from the same
-64 KiB storage block as a selected hot page while staying within
-`hot_prefetch_mib`. There is no separate mode or model to configure.
+the configured interval. For a small trial set `hot_prefetch_mib: 1` and
+compare with zero under the same storage and fault history settings. One MiB
+allows up to 16 full 64 KiB block reads per restore. The pager processes all
+selected ranges from one block together, even when another layer owns a page
+in the middle. Compare planning time, planned block bytes, native read bytes,
+demand faults and restore latency. Use a new run ID and repeat qualification.
 
 After a run, produce the Tool-category evidence table directly from its immutable
 event log:

@@ -1,6 +1,7 @@
 """Resolve native guest addresses to their newest incremental snapshot layer."""
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass
 import heapq
 from pathlib import Path
@@ -25,8 +26,7 @@ def layer_path(snapshot: Path, layer: Mapping[str, Any]) -> Path:
     return Path(str(snapshot) + ".layers") / str(layer["name"])
 
 
-def authoritative_ranges(snapshot: Path, document: dict) -> list[FileRange]:
-    """Resolve overlapping layers once before looking up candidate GPAs."""
+def _validated_intervals(snapshot: Path, document: dict):
     sidecar = Path(str(snapshot) + ".lineage.json")
     logical = document.get("logical_bytes")
     layers = document.get("layers")
@@ -35,8 +35,6 @@ def authoritative_ranges(snapshot: Path, document: dict) -> list[FileRange]:
             or not isinstance(layers, list) or not layers):
         raise RuntimeError(f"invalid native RAM lineage for page preparation: {sidecar}")
 
-    intervals = []
-    boundaries = set()
     validated = set()
     for layer_index in range(len(layers) - 1, -1, -1):
         layer = layers[layer_index]
@@ -62,8 +60,43 @@ def authoritative_ranges(snapshot: Path, document: dict) -> list[FileRange]:
                     # backing file's logical length.
                     or offset + length > logical):
                 raise RuntimeError(f"invalid or unaligned lineage range in {sidecar}")
-            intervals.append((gpa, gpa + length, layer_index, path, offset))
-            boundaries.update((gpa, gpa + length))
+            yield gpa, gpa + length, layer_index, path, offset
+
+
+def page_lookup(snapshot: Path, document: dict):
+    """Index native runs newest first without flattening every dirty page."""
+    layers = {}
+    for start, end, index, path, offset in _validated_intervals(snapshot, document):
+        if index not in layers:
+            layers[index] = ([], [])
+        starts, runs = layers[index]
+        if runs and start < runs[-1][0]:
+            # Unordered or overlapping runs in the same layer need the
+            # general sweep's tie breaking. Native ordered runs skip it.
+            ranges = authoritative_ranges(snapshot, document)
+            layers = {None: ([r.gpa for r in ranges],
+                             [(r.gpa + r.length, r.layer_index, r.path, r.offset - r.gpa)
+                              for r in ranges])}
+            break
+        starts.append(start)
+        runs.append((end, index, path, offset - start))
+
+    def lookup(gpa):
+        for starts, runs in layers.values():
+            position = bisect_right(starts, gpa) - 1
+            if position >= 0:
+                end, index, path, shift = runs[position]
+                if gpa < end:
+                    return index, path, gpa + shift
+        return None
+
+    return lookup
+
+
+def authoritative_ranges(snapshot: Path, document: dict) -> list[FileRange]:
+    """Resolve overlapping layers once before looking up candidate GPAs."""
+    intervals = list(_validated_intervals(snapshot, document))
+    boundaries = {edge for item in intervals for edge in item[:2]}
 
     # Sweep ownership once, O(ranges log ranges). Repeatedly rebuilding an
     # interval union is quadratic for the fragmented dirty layers seen at scale.

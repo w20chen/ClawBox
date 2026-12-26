@@ -523,7 +523,7 @@ def test_pinned_object_blocks_ssd_transition_and_targeted_cache_release(store, m
     assert calls == []
 
 
-def test_prefetch_selects_frequent_pages_with_exact_budget(store):
+def test_prefetch_charges_full_reads_even_for_one_hot_page(store):
     from types import SimpleNamespace
     service, disk, _ = store
     record = register(service, disk, data=b'A'*(2*65536))
@@ -537,9 +537,15 @@ def test_prefetch_selects_frequent_pages_with_exact_budget(store):
         profile_source=lambda *_: 'vm_history', register_prefetch=lambda *a, **k: None,
         close=lambda:None)
     vm = SimpleNamespace(_replica_memory_path=str(snapshot), sandbox_id='vm')
+    plans = []
+    service.emit = plans.append
     service.prefetch(vm, 8192)
+    assert json.loads(Path(str(snapshot)+'.managed-hot.json').read_text()) == []
+    assert plans[-1]['planned_read_bytes'] == 0
+    service.prefetch(vm, 65536)
     hints = json.loads(Path(str(snapshot)+'.managed-hot.json').read_text())
-    assert hints == [[65536,8192]]
+    assert hints == [[65536,65536]]
+    assert plans[-1]['planned_read_bytes'] == 65536
     service.clear_prefetch(vm)
     assert not Path(str(snapshot)+'.managed-hot.json').exists()
 
@@ -564,7 +570,7 @@ def test_prefetch_includes_unencoded_private_increment_but_not_template(store):
         profile_source=lambda *_: 'vm_history', register_prefetch=lambda *a, **k: None,
         close=lambda: None)
     vm = SimpleNamespace(_replica_memory_path=str(snapshot), sandbox_id='raw-vm')
-    service.prefetch(vm, 8192)
+    service.prefetch(vm, 65536)
     assert json.loads(Path(str(snapshot)+'.managed-hot.json').read_text()) == [[4096, 4096]]
 
 
@@ -586,13 +592,21 @@ def test_prefetch_respects_split_blocks_and_checks_template_once(store, monkeypa
         ])))
     checked = []
     monkeypatch.setattr(managed_snapshot, 'source_key', lambda p: checked.append(p) or 'base')
-    service.tracker = SimpleNamespace(profile=lambda *_: {0: 1, 4096: 1, 8192: 4},
+    service.tracker = SimpleNamespace(profile=lambda *_: {0: 1, 4096: 1, 8192: 4, 12288: 2},
         profile_source=lambda *_: 'vm_history', register_prefetch=lambda *a, **k: None,
         close=lambda: None)
     vm = SimpleNamespace(_replica_memory_path=str(snapshot), sandbox_id='vm')
     service.prefetch(vm, 65536)
     assert checked == [template]
     assert json.loads(Path(str(snapshot)+'.managed-hot.json').read_text()) == [[8192,4096],[16384,8192]]
+    plans = []
+    service.emit = plans.append
+    service.prefetch(vm, 131072)
+    # Reading in GPA order would cause three physical reads instead of two.
+    assert json.loads(Path(str(snapshot)+'.managed-hot.json').read_text()) == [
+        [8192, 4096], [16384, 8192], [12288, 4096]]
+    assert plans[-1]['planned_read_bytes'] == 131072
+    assert plans[-1]['planned_bytes'] == 16384
 
 
 def test_restore_faults_use_authoritative_offsets_and_isolate_roles(store):
@@ -613,22 +627,22 @@ def test_restore_faults_use_authoritative_offsets_and_isolate_roles(store):
     vm = SimpleNamespace(role='runtime', template='t', sandbox_id='r', _replica_memory_path=str(snapshot))
     trace = Path(str(private)+'.fault-window')
     for _ in range(2):
-        service.prefetch(vm, 4096)
+        service.prefetch(vm, 65536)
         with trace.open('r+b') as f:
             f.write(struct.pack('=QQ',1,4097))
         service.observe_restore_faults(vm)
         assert not trace.exists()
     hints = Path(str(snapshot)+'.managed-hot.json')
-    service.prefetch(vm, 4096)
-    assert json.loads(hints.read_text()) == [[135168,4096]]
+    service.prefetch(vm, 65536)
+    assert json.loads(hints.read_text()) == [[131072,8192]]
     service.clear_prefetch(vm)
     service.prefetch_profile = 'generic'
-    service.prefetch(vm, 4096)
+    service.prefetch(vm, 65536)
     assert json.loads(hints.read_text()) == []
     service.clear_prefetch(vm)
     service.prefetch_profile = 'role'
     vm.role = 'tool'
-    service.prefetch(vm, 4096)
+    service.prefetch(vm, 65536)
     assert json.loads(hints.read_text()) == []
     service.clear_prefetch(vm)
 

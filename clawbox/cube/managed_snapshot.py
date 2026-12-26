@@ -19,7 +19,7 @@ import subprocess
 import time
 import uuid
 
-from .snapshot_lineage import authoritative_ranges, layer_path
+from .snapshot_lineage import layer_path, page_lookup
 
 BLOCK = 65536
 ALIGN = 4096
@@ -1177,11 +1177,6 @@ class SnapshotStore:
         path = vm._replica_memory_path
         if not path:
             return
-        from bisect import bisect_right
-        # Demand restore already reads/decodes a full 64 KiB object block. Once
-        # one historically hot 4 KiB page selects that block, materialize the
-        # other authoritative private pages from the same block while budget
-        # remains; this adds no storage read or decode operation.
         snapshot = Path(path)
         document = json.loads(Path(str(snapshot)+'.lineage.json').read_text())
         learned = {}
@@ -1192,75 +1187,64 @@ class SnapshotStore:
             learned = {page: hits for page, hits in frequencies.items() if hits >= 2}
             if learned:
                 hot = dict(Counter(hot) + Counter(learned))
-        # Query each layer's identity at most once. Both passes must see
-        # the same authoritative owner, even across a block split by a delta.
-        ranges = authoritative_ranges(snapshot, document) if hot and budget_bytes else ()
-        starts = [item.gpa for item in ranges]
+        # The pager retains one decoded block. Group even disjoint GPA hints
+        # for the same open layer and file block together so no intervening
+        # read can evict it. Charge the full read, including unused pages.
+        lookup = page_lookup(snapshot, document) if hot else None
         private = {}
-
-        def locate(gpa):
-            if type(gpa) is not int or gpa < 0 or gpa % ALIGN:
-                raise ValueError('candidate GPAs must be nonnegative chunk-aligned integers')
-            index = bisect_right(starts, gpa) - 1
-            if index < 0:
-                return None
-            item = ranges[index]
-            if gpa >= item.gpa + item.length:
-                return None
-            if item.layer_index not in private:
-                layer = document['layers'][item.layer_index]
-                private[item.layer_index] = (not layer.get('external_path') or layer.get('managed')
-                                              or source_key(item.path) in self.records)
-            if private[item.layer_index]:
-                return item.path, item.offset + gpa - item.gpa
-            return None
-
         blocks = {}
         private_hot_pages = set()
-        expanded_gpas = set()
-        if ranges:
-            for gpa in hot:
-                location = locate(gpa)
-                if location is None:
-                    continue
-                source, offset = location
-                private_hot_pages.add(gpa)
-                blocks.setdefault((source, offset // BLOCK), [])
-                first = gpa - offset % BLOCK
-                expanded_gpas.update(range(max(0, first), first + BLOCK, ALIGN))
-        for gpa in sorted(expanded_gpas):
-            location = locate(gpa)
+        for gpa, weight in hot.items():
+            if type(gpa) is not int or gpa < 0 or gpa % ALIGN:
+                raise ValueError('candidate GPAs must be nonnegative chunk-aligned integers')
+            location = lookup(gpa)
             if location is None:
                 continue
-            source, offset = location
-            pages = blocks.get((source, offset // BLOCK))
-            if pages is not None:
-                pages.append(gpa)
-        ranked = sorted(blocks.values(), key=lambda pages: (
-            -sum(hot.get(gpa, 0) for gpa in pages) / len(pages), pages[0]))
+            index, source, offset = location
+            if index not in private:
+                layer = document['layers'][index]
+                private[index] = (not layer.get('external_path') or layer.get('managed')
+                                  or source_key(source) in self.records)
+            if not private[index]:
+                continue
+            private_hot_pages.add(gpa)
+            key = (index, offset // BLOCK)
+            if key not in blocks:
+                blocks[key] = Counter()
+            blocks[key][gpa - offset % BLOCK] += weight
+
+        # Rank accumulated evidence per read, then expand only the winners.
+        # An intervening newer delta can own a hole in an older block.
         selected_pages = set()
-        selected_blocks = 0
-        loaded = 0
-        for pages in ranked:
-            remaining = budget_bytes-loaded
-            if len(pages)*ALIGN <= remaining:
-                chosen = pages
-                selected_blocks += 1
-            else:
-                # Tiny experimental budgets still retain the old exact-page
-                # behavior instead of producing an empty plan.
-                chosen = sorted(pages, key=lambda gpa: (-hot.get(gpa, 0), gpa))[
-                    :remaining//ALIGN]
-            selected_pages.update(chosen)
-            loaded += len(chosen)*ALIGN
-            if loaded >= budget_bytes:
-                break
         selected = []
-        for gpa in sorted(selected_pages):
-            if selected and selected[-1][0]+selected[-1][1] == gpa:
-                selected[-1] = (selected[-1][0], selected[-1][1]+ALIGN)
-            else:
-                selected.append((gpa, ALIGN))
+        selected_blocks = read_bytes = 0
+        logical = document['logical_bytes']
+        for key in sorted(blocks, key=lambda k: (-blocks[k].total(), k)):
+            cost = min(BLOCK, logical - key[1] * BLOCK)
+            if cost > budget_bytes - read_bytes:
+                continue
+            pages = set()
+            for first in blocks[key]:
+                for gpa in range(max(0, first), first + cost, ALIGN):
+                    location = lookup(gpa)
+                    if location and (location[0], location[2] // BLOCK) == key:
+                        pages.add(gpa)
+            # Aliased GPAs can consume more VM memory than the read itself.
+            remaining = budget_bytes // ALIGN - len(selected_pages)
+            if len(pages) > remaining:
+                pages = sorted(pages, key=lambda g: (-hot.get(g, 0), g))[:remaining]
+            selected_pages.update(pages)
+            selected_blocks += 1
+            read_bytes += cost
+            runs = []
+            for gpa in sorted(pages):
+                if runs and runs[-1][0] + runs[-1][1] == gpa:
+                    runs[-1] = (runs[-1][0], runs[-1][1] + ALIGN)
+                else:
+                    runs.append((gpa, ALIGN))
+            selected.extend(runs)
+            if read_bytes == budget_bytes or len(selected_pages) * ALIGN == budget_bytes:
+                break
         atomic_json(Path(path+'.managed-hot.json'), selected)
         if self.restore_fault_history:
             self._arm_fault_windows(vm, snapshot, document['layers'])
@@ -1278,7 +1262,8 @@ class SnapshotStore:
                        planned_pages=len(selected_pages),
                        predicted_planned_pages=len(predicted_pages),
                        spatial_prefetch_pages=len(selected_pages-private_hot_pages),
-                       planned_bytes=loaded, budget_bytes=budget_bytes))
+                       planned_bytes=len(selected_pages)*ALIGN, planned_read_bytes=read_bytes,
+                       budget_bytes=budget_bytes))
 
     def clear_prefetch(self, vm):
         for trace, _ in self._fault_windows.pop(vm.sandbox_id, []):

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from clawbox.cube.snapshot_lineage import authoritative_ranges
+from clawbox.cube.snapshot_lineage import authoritative_ranges, page_lookup
 
 
 def _lineage(snapshot: Path, layers: list[dict], logical: int) -> None:
@@ -63,3 +63,23 @@ def test_invalid_layer_range_is_rejected(tmp_path):
     with pytest.raises(RuntimeError, match='invalid or unaligned'):
         authoritative_ranges(tmp_path / 'guest', dict(schema_version=2, logical_bytes=4096,
             layers=[dict(external_path=str(backing), ranges=[dict(gpa=0, offset=4096, length=4096)])]))
+
+
+@pytest.mark.parametrize("unordered", [True, False])
+def test_sparse_lookup_agrees_with_full_sweep(tmp_path, unordered):
+    page = 4096
+    logical = 64 * page
+    layers = []
+    for i in range(5):
+        path = tmp_path / str(i)
+        path.write_bytes(bytes(logical))
+        runs = [dict(gpa=(128+j)*page, length=page, offset=(63-j)*page)
+                for j in range(i, 64, i+2)]
+        layers.append(dict(external_path=str(path), ranges=runs[::-1] if unordered else runs))
+    doc = dict(schema_version=2, logical_bytes=logical, layers=layers)
+    lookup = page_lookup(tmp_path / "vm", doc)
+    expected = {r.gpa + delta: (r.layer_index, r.path, r.offset + delta)
+                for r in authoritative_ranges(tmp_path / "vm", doc)
+                for delta in range(0, r.length, page)}
+    for gpa in range(0, 200*page, page):
+        assert lookup(gpa) == expected.get(gpa)

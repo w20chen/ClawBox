@@ -203,7 +203,9 @@ def test_storage_counts_physical_increments_and_executed_prefetch_in_window():
         event('snapshot_object_tier_changed', 4., tier_from='ssd', tier_to='shared_compressed'),
         event('snapshot_lineage_encode_wait', 5., reason='restore', wait_seconds=.25),
         event('snapshot_lineage_encode_wait', 5., reason='release', wait_seconds=.75),
-        event('snapshot_hot_prefetch_planned', 6., planned_bytes=8192, planning_s=.5),
+        event('snapshot_hot_prefetch_planned', 6., planned_bytes=8192, planned_read_bytes=65536,
+              planning_s=.5),
+        event('snapshot_hot_prefetch_observed', 6.5, sampled_planned_pages=2, used_prefetched_pages=1),
         event('restore_fault_sample', 7., role='tool', attached_layers=1, demand_faults=3,
               demand_service_s=.04, demand_read_bytes=12288, prefetch_ranges=1,
               prefetch_service_s=.01, prefetch_read_bytes=4096),
@@ -218,9 +220,12 @@ def test_storage_counts_physical_increments_and_executed_prefetch_in_window():
     assert result['wait_seconds']['restore']['mean'] == .25
     assert result['transitions'] == {'ssd->shared_compressed': 1}
     assert result['prefetch_planned_bytes']['mean'] == 8192
+    assert result['prefetch_planned_read_bytes']['mean'] == 65536
+    assert result['prefetch_sampled'] == dict(observations=1, sampled=2, used=1, unused=1, hit_rate=.5)
     assert result['restore_faults']['tool']['prefetch_read_bytes']['mean'] == 4096
     prefix = analyze(events, dict(origin=1., seconds=1.))['storage']
     assert prefix['submitted'] == 1 and prefix['ready_seconds']['n'] == 0
+    assert prefix['prefetch_sampled']['hit_rate'] is None
     assert prefix['zstd']['stored_to_increment'] is None and prefix['restore_faults'] == {}
 
 

@@ -251,6 +251,40 @@ def test_raw_fault_window_skips_gaps_and_prefetched_pages(library, root):
     assert ns > 0 and pre_ns > 0
 
 
+def test_split_prefetch_reads_each_layer_block_once(library, root):
+    lib = library
+    traces, objects = [], []
+    view = mmap.mmap(-1, 65536, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    addr = C.addressof(C.c_char.from_buffer(view))
+    pager = lib.cb_pager_create()
+    assert pager, lib.cb_store_error()
+    try:
+        for name in ('A', 'B'):
+            source = root / name
+            source.write_bytes(name.encode() * 65536)
+            trace = root / (name + '.fault-window')
+            trace.write_bytes(bytes(lib.cb_fault_window_bytes()))
+            traces.append(trace)
+            obj = lib.cb_store_open_raw(os.fsencode(source))
+            assert obj, lib.cb_store_error()
+            objects.append(obj)
+        # Same split and hint order as the planning regression test.
+        for index, gpa, length in [(0, 8192, 4096), (0, 16384, 8192), (1, 12288, 4096)]:
+            assert lib.cb_pager_map(pager, objects[index], addr+gpa, gpa, length) == 0
+        for gpa, length in [(8192, 4096), (16384, 8192), (12288, 4096)]:
+            assert lib.cb_pager_prefetch(pager, addr+gpa, length) == 0
+        assert lib.cb_pager_start(pager) == 0
+        assert view[8192:24576] == b'A'*4096 + b'B'*4096 + b'A'*8192
+        for trace in traces:
+            counts = memoryview(trace.read_bytes()).cast('Q')[1024:]
+            assert counts[0] == 0 and counts[5] == 65536
+    finally:
+        lib.cb_pager_close(pager)
+        view.close()
+        for obj in objects:
+            lib.cb_store_close(obj)
+
+
 def test_adjacent_generations_prefetch_fault_and_recheckpoint(library, root):
     lib = library
     page = 4096
