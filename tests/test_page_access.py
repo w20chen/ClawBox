@@ -66,6 +66,35 @@ def test_discovers_gpa_ranges_and_storage_tier(tmp_path):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Linux pagemap fixture")
+def test_native_sparse_mappings_share_one_offset_index_per_scan(tmp_path, monkeypatch):
+    from clawbox.experiments import page_access
+
+    page, pid, hva, proc, cgroup, snapshot = _fixture(tmp_path)
+    layer = Path(str(snapshot) + ".layers") / "000000.mem"
+    (proc / str(pid) / "maps").write_text("")
+    config = tmp_path / "store.json"
+    config.write_text(json.dumps({"registry": str(tmp_path)}))
+    (tmp_path / f"vm-{pid}.json").write_text(json.dumps([
+        dict(source=str(layer), hva=hva + i * 2 * page, offset=off, length=page)
+        for i, off in enumerate([page, 0])
+    ]))
+    indexes = []
+    original = page_access._intersections
+
+    def record_index(entry, **kwargs):
+        indexes.append(kwargs["starts"])
+        return original(entry, **kwargs)
+
+    monkeypatch.setattr(page_access, "_intersections", record_index)
+    ranges, pids = discover_virtual_ranges(
+        cgroup=cgroup, snapshot=snapshot, proc_root=proc, config_path=config)
+    assert pids == [pid]
+    assert [(r.gpa, r.hva, r.length) for r in ranges] == [
+        (page, hva + 2 * page, page), (2 * page, hva, page)]
+    assert len(indexes) == 2 and indexes[0] is indexes[1]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux pagemap fixture")
 def test_counts_accessed_sampling_windows_without_per_page_event_log(tmp_path):
     page, pid, hva, proc, cgroup, snapshot = _fixture(tmp_path)
     ranges, pids = discover_virtual_ranges(

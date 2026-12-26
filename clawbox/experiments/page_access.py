@@ -182,11 +182,9 @@ def _intersections(
     layer_name: str,
     layer_tier: str | None,
     ranges: list[_LineageRange],
-    starts: list[int] | None = None,
+    starts: list[int],
 ) -> Iterable[_VirtualRange]:
     file_end = entry.offset + entry.end - entry.start
-    if starts is None:
-        starts = [item.file_offset for item in ranges]
     cursor = max(0, bisect_right(starts, entry.offset) - 1)
     while cursor < len(ranges):
         item = ranges[cursor]
@@ -245,17 +243,25 @@ def discover_virtual_ranges(
             registry = Path(json.loads(config_path.read_text())['registry'])
             mappings = registry/f'vm-{pid}.json'
             if mappings.exists():
+                # Thousands of anonymous VMAs can refer to the same sparse
+                # private layer. Resolve each path once per registry read.
+                sources = {}
                 for item in json.loads(mappings.read_text()):
-                    stat = Path(item['source']).stat()
-                    layer = layout.get((stat.st_dev, stat.st_ino))
+                    source = item['source']
+                    if source not in sources:
+                        stat = Path(source).stat()
+                        sources[source] = stat.st_dev, stat.st_ino
+                    device, inode = sources[source]
+                    layer = layout.get((device, inode))
                     if layer is None:
                         continue
                     index, name, tier, ranges = layer
                     # Reuse file-offset intersection math for native anonymous ranges.
                     entry = _MapEntry(item['hva'], item['hva']+item['length'],
-                                      item['offset'], stat.st_dev, stat.st_ino, str(item['source']))
+                                      item['offset'], device, inode, source)
                     selected = list(_intersections(entry, pid=pid, layer_index=index,
-                        layer_name=name, layer_tier=tier, ranges=ranges))
+                        layer_name=name, layer_tier=tier, ranges=ranges,
+                        starts=starts_by_inode[(device, inode)]))
                     found.extend(selected)
                     matched |= bool(selected)
         if matched:

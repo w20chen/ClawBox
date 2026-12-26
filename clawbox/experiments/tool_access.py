@@ -579,7 +579,7 @@ class BackgroundAccessHistory:
 A window completed before arming finishes is discarded. Such a sample cannot
 represent the tool's accesses. Keep the previous valid profile instead.
 """
-    def __init__(self, tracker, emit):
+    def __init__(self, tracker, emit, *, post_restore_only=False):
         from concurrent.futures import ThreadPoolExecutor
         self.tracker, self.emit = tracker, emit
         self._lock = RLock()
@@ -588,6 +588,9 @@ represent the tool's accesses. Keep the previous valid profile instead.
         self._limit = tracker.spec.access_max_windows
         self._closed = False
         self._coverage = Counter()
+        # Native fault history bootstraps the first restore. In that mode
+        # spend page-idle work only on the first valid post-restore window.
+        self._pending = WeakKeyDictionary() if post_restore_only else None
         self._executor = ThreadPoolExecutor(max_workers=self._limit, thread_name_prefix='snapshot-observe')
 
     def begin(self, vm, execution_id, cgroup, profile_key=None):
@@ -605,6 +608,9 @@ represent the tool's accesses. Keep the previous valid profile instead.
                     window['profile_keys'].add(profile_key)
                 return
             self._coverage['windows_seen'] += 1
+            if self._pending is not None and self._pending.get(vm) != vm._generation:
+                self._coverage['outside_restore_window'] += 1
+                return
             if self._busy >= self._limit:
                 self._coverage['capacity_skipped'] += 1
                 self.emit(dict(event='snapshot_tool_access_skipped', sandbox_id=vm.sandbox_id,
@@ -648,6 +654,9 @@ represent the tool's accesses. Keep the previous valid profile instead.
             begun = False
             with self._lock:
                 self._coverage['sampled' if valid else 'discarded'] += 1
+                if (valid and self._pending is not None
+                        and self._pending.get(vm) == window['generation']):
+                    del self._pending[vm]
                 if not completed:
                     self._coverage['time_bounded'] += 1
         except Exception as exc:
@@ -692,6 +701,9 @@ represent the tool's accesses. Keep the previous valid profile instead.
         self.tracker.register_prefetch(vm, pages, predicted_pages=predicted_pages,
                                        profile_key=profile_key,
                                        profile_source=profile_source)
+        if self._pending is not None and vm.role == 'tool':
+            with self._lock:
+                self._pending[vm] = vm._generation
 
     def check(self):
         self.tracker.check()

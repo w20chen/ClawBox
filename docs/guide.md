@@ -1128,7 +1128,16 @@ run also skips Tool page sampling. Check `managed_snapshot_started.tool_access_s
 and `snapshot_tool_access` events. For a cold start there is no history.
 For a same-budget comparison set `prefetch_profile: generic` to use only
 the VM's access history. The default `role` also uses available Tool keys
-and per-role/template fault history when enabled. Rebuild the native library
+and per-role/template fault history when enabled. With both `role` and
+`restore_fault_history: true`, Tool page-idle tracking waits for a restore.
+It samples the first valid Tool window per restore, including a cold start
+with no hints. Skips due to capacity and discarded windows allow a retry.
+Use `snapshot_access_coverage.outside_restore_window` to count windows left
+out by this rule. Check `snapshot_hot_prefetch_planned.planning_cpu_s` for
+planner thread CPU time and `planning_s` for elapsed time. Requalify with a
+new run ID after changing the controller. The sampling change alone needs
+no host apply, image rebuild or retraining. To enable native fault traces
+on an older library, rebuild the native library
 with `bash scripts/build-snapshot-store.sh OUTPUT` in a new directory and point
 `managed_snapshot.library` to its `libclawbox-snapshot.so`. The library must
 support both raw and packed traces, including the compressed qualification steps.

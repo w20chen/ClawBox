@@ -173,11 +173,7 @@ time.sleep(600)
             ready = vm.sandbox.commands.run('for i in $(seq 1 300); do test -s /tmp/clawbox-managed-witness && exit 0; sleep 0.1; done; exit 1', timeout=35)
             if ready.exit_code:
                 raise RuntimeError('RAM witness startup timed out')
-            if role == 'tool' and hasattr(store, 'tracker'):
-                store.tracker.begin(vm, 'witness', cgroup)
             expected = digest('USR1')
-            if role == 'tool' and hasattr(store, 'tracker'):
-                store.tracker.finish(vm, 'witness')
             # Force the production skip path once. The unencoded private
             # increment must still use the direct-I/O userfaultfd pager;
             # original template pages retain their shared file mapping.
@@ -207,10 +203,17 @@ time.sleep(600)
                 raise RuntimeError(
                     f'raw COLD checkpoint retained {raw_cached_before} page-cache bytes')
             vm.restore()
-            actual = digest('USR1')
+            cgroup = locate_cgroup(vm.sandbox_id, Path(spec.resources.local_memory_cgroup))
+            observe = role == 'tool' and hasattr(store, 'tracker')
+            if observe:
+                store.tracker.begin(vm, 'witness', cgroup)
+            try:
+                actual = digest('USR1')
+            finally:
+                if observe:
+                    store.tracker.finish(vm, 'witness')
             if actual != expected:
                 raise RuntimeError(f'{role} raw direct-I/O RAM digest mismatch')
-            cgroup = locate_cgroup(vm.sandbox_id, Path(spec.resources.local_memory_cgroup))
             mappings = [store.registry/f'vm-{process}.json'
                 for process in (cgroup/'cgroup.procs').read_text().split()
                 if (store.registry/f'vm-{process}.json').exists()]

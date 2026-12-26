@@ -1213,11 +1213,12 @@ class SnapshotStore:
                        window_seconds=.1):
         from types import SimpleNamespace
         from clawbox.experiments.tool_access import ToolAccessHistory, LinuxAccessBackend, BackgroundAccessHistory
+        post_restore = self.restore_fault_history and self.prefetch_profile == 'role'
         tracker = ToolAccessHistory(SimpleNamespace(access_history_steps=3,
-            access_sample_every=sample_every, access_max_windows=max_windows,
+            access_sample_every=1 if post_restore else sample_every, access_max_windows=max_windows,
             access_window_seconds=window_seconds), self.emit,
             backend=LinuxAccessBackend(Path(storage)/'xfs', max_pages=sample_pages))
-        self.tracker = BackgroundAccessHistory(tracker, self.emit)
+        self.tracker = BackgroundAccessHistory(tracker, self.emit, post_restore_only=post_restore)
 
     def _arm_fault_windows(self, vm, snapshot, layers):
         import fcntl
@@ -1308,6 +1309,7 @@ class SnapshotStore:
                     layers = json.loads(Path(path+'.lineage.json').read_text())['layers']
                     self._arm_fault_windows(vm, Path(path), layers)
             return
+        cpu_started = time.thread_time()
         if self.prefetch_profile == 'generic':
             profile_key = None
         hot = self.tracker.profile(vm, profile_key)
@@ -1419,6 +1421,7 @@ class SnapshotStore:
                                        profile_source=profile_source)
         self.emit(dict(event='snapshot_hot_prefetch_planned', sandbox_id=vm.sandbox_id,
                        prefetch_profile=self.prefetch_profile, planning_s=time.monotonic()-started,
+                       planning_cpu_s=time.thread_time()-cpu_started,
                        role=getattr(vm, 'role', None), restore_fault_pages=len(selected_pages.intersection(learned)),
                        tool_profile_key=profile_key, profile_source=profile_source,
                        hot_pages=len(candidates), private_hot_pages=len(private_hot_pages),

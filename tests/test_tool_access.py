@@ -349,6 +349,53 @@ def test_background_sampling_never_blocks_execution_and_discards_late_arm():
     assert not history._windows and not history._references
 
 
+def test_fault_backed_sampling_only_consumes_one_valid_window_per_restore():
+    from clawbox.experiments.tool_access import BackgroundAccessHistory
+
+    history, backend, events = tracker()
+    history.spec.access_max_windows = 1
+    history.spec.access_window_seconds = .01
+    vm = VM()
+    backend.rows[vm] = [(4096, 10)]
+    sampled = Event()
+
+    def emit(row):
+        events.append(row)
+        if row['event'] == 'snapshot_access_coverage':
+            sampled.set()
+
+    def sample(name):
+        sampled.clear()
+        background.begin(vm, name, None)
+        assert sampled.wait(2)
+        background.finish(vm, name)
+
+    background = BackgroundAccessHistory(history, emit, post_restore_only=True)
+    try:
+        background.begin(vm, 'created', None)
+        background.finish(vm, 'created')
+        assert not background._windows
+        vm._generation = 1
+        background.register_prefetch(vm, set())
+        sample('cold')
+        background.begin(vm, 'same', None, 'different-command')
+        background.finish(vm, 'same')
+        assert not background._windows
+        vm._generation = 2
+        background.register_prefetch(vm, {4096})
+        # A failed scan leaves the plan eligible for a later observation.
+        del backend.rows[vm]
+        sample('failed')
+        backend.rows[vm] = [(4096, 10)]
+        sample('retry')
+        assert background._coverage['outside_restore_window'] == 2
+        assert background._coverage['failed'] == 1
+        observed = [r for r in events if r['event'] == 'snapshot_hot_prefetch_observed']
+        assert [(r['generation'], r['planned_pages']) for r in observed] == [(1, 0), (2, 1)]
+    finally:
+        background.close()
+
+
 def test_background_generation_change_discards_sample():
     from clawbox.experiments.tool_access import BackgroundAccessHistory
     history, backend, events = tracker()
