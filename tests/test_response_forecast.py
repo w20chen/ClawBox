@@ -125,6 +125,38 @@ def test_one_stalled_stream_does_not_extrapolate_a_slow_rate():
     assert records[-1]['rate_s_per_token'] == .1
 
 
+def test_completed_streams_calibrate_bursts_without_changing_simulated_timing():
+    observer, service, call, records, _ = setup()
+    state = service.active['r']
+    state['record'] = {'first_token': 0.}
+    service.sim.t = 2.7
+    call.n_out = 10
+    call.n_preempt = 1
+    service.completed(call)
+    call.n_preempt = 0
+    state['disconnected'] = True
+    service.completed(call)
+    assert not observer.completed_rates['A0']
+    state['disconnected'] = False
+    for i in range(4):
+        call.job = f'done-{i}'
+        service.completed(call)
+    call.job = 'next'
+    for service.sim.t, call.n_out in [(3., 1), (3.5, 6)]:
+        service.sim.on_output_token(call, 1)
+    assert records[-1]['rate_s_per_token'] == pytest.approx(.2)
+    assert records[-1]['remaining_s'] == pytest.approx(1.)
+    assert (service.sim.t, call.n_out) == (3.5, 6)
+    # No compounding in the live-rate history. Stale completions expire.
+    assert observer.rates['A0'][-1] == (3.5, .1)
+    service.sim.t = 34.
+    observer.rates['A0'].append((34., .1))
+    observer.queue_delays['A0'].extend([(34., .1)]*4)
+    native(service, 'queued', est_wait_s=1.)
+    assert records[-1]['rate_s_per_token'] == .1
+    assert not observer.completed_rates['A0']
+
+
 def test_recovered_decode_does_not_price_a_stall_into_every_token():
     _, service, call, records, _ = setup()
     for t, n in [(0., 1), (3., 2), (3.5, 7)]:

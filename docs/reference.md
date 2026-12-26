@@ -1564,7 +1564,12 @@ adds a length. The replay engine retains recorded lengths to stop generation.
 Decode ETA multiplies remaining tokens by observed seconds per token and adds
 the modeled return delay. The rate requires two progress observations and is
 capped at the median of up to 128 recent engine observations in the configured
-rate window. Queue ETA uses that engine median and adds the native prefill wait,
+rate window. Queue ETA starts with that engine median. For both phases, average
+this live estimate with the median seconds per token from the last 32 successful
+unpreempted responses on the same engine within 30 seconds. This requires four
+such responses with at least eight tokens each. The sample runs from first token
+to completion and excludes the first token from the divisor. Without a live rate
+the ETA remains unknown. Queue ETA adds the native prefill wait,
 capped by the median of the last 32 observed queue-to-first-token delays within
 30 seconds on the same engine (at least four). Both waits discount elapsed time.
 These history limits are fixed estimator internals. Prefill admission clears that estimate. Full prefill progress prediction

@@ -2467,6 +2467,9 @@ complete response. Hot-page preparation runs at restore; GPU phase events do not
 `response_forecast` protocol 2 estimates remaining tokens from completed responses
 in the same cluster. It favors similar previous-turn lengths and uses only samples
 longer than the current generated prefix. A new service starts with empty history.
+For engines with sufficient recent completions, it averages the live seconds
+per token with the median observed over complete, uninterrupted decodes. This
+keeps a short burst of tokens from advancing restore too far under pressure.
 During cold start or with too few long samples the ETA is unknown. The simulator
 still replays the recorded output length internally. The ETA targets native complete-response
 readiness, including the simulator's return delay, excluding HTTP delivery and CPU

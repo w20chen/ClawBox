@@ -83,6 +83,7 @@ class ResponseForecaster:
         self.requests = {}
         self.history = LengthHistory()
         self.rates = defaultdict(lambda: deque(maxlen=128))
+        self.completed_rates = defaultdict(lambda: deque(maxlen=32))
         self.queue_delays = defaultdict(lambda: deque(maxlen=32))
         self.publish = service.feed.publish
 
@@ -116,6 +117,14 @@ class ResponseForecaster:
         elif left is None:
             reason = 'insufficient_completed_responses'
         else:
+            # A forecast is triggered by progress. During contention, a short
+            # burst can look much faster than sustained generation. Give each
+            # recent completed stream one vote regardless of its token count.
+            samples_by_time = self.completed_rates[event['engine_id']]
+            while samples_by_time and samples_by_time[0][0] < event['t'] - 30.:
+                samples_by_time.popleft()
+            if len(samples_by_time) >= 4:
+                rate = (rate + median(v for _, v in samples_by_time)) / 2
             remaining = wait + left * rate + self.service.sim.client_return_s(call)
             early_s = remaining - (left - early) * rate
         self._emit(event, phase, remaining, reason=reason,
@@ -226,6 +235,11 @@ class ResponseForecaster:
             state = self.service.active[call.request_id]
             if not call.aborted and not state.get('disconnected') and call.n_out > 0:
                 self.history.complete(call.job, call.n_out)
+                if call.n_out >= 8 and not call.n_preempt:
+                    first = state['record'].get('first_token')
+                    if first is not None and sim.t > first:
+                        self.completed_rates[call.engine.engine_id].append(
+                            (sim.t, (sim.t-first)/(call.n_out-1)))
         self.service.completed = on_completed
         # Native decode-span optimization also calls on_output_token. Observe it
         # without flushing spans or inserting events into the simulated heap.
