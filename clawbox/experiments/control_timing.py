@@ -1,4 +1,6 @@
 """Per-callback monotonic spans, buffered until after critical sections exit."""
+from array import array
+from bisect import bisect_right
 from contextlib import contextmanager
 from collections import deque
 from functools import wraps
@@ -98,15 +100,51 @@ def span(name, **attributes):
 
 
 class _Records(deque):
-    def __init__(self):
+    def __init__(self, parent=None):
         super().__init__(maxlen=8192)
         self.dropped = 0
         self.detailed = _details_enabled
+        self.parent = parent
+        self.early_waits = []
+        self.early_locks = {}
+        self.early_totals = {}
 
     def append(self, item):
         if len(self) == self.maxlen:
             self.dropped += 1
+            old = self[0]
+            if self.parent is not None:
+                # capture_spans forwards its remaining tail at scope exit.
+                self.parent.append(old)
+            else:
+                name = old['stage']
+                if name in _WAITS or name == 'prepare.total':
+                    self.early_waits.append(old)
+                if name in _LOCK_WAITS:
+                    # A containing wait can close much later. Keep only two
+                    # timestamps per lock until its overlap can be decided.
+                    if name not in self.early_locks:
+                        self.early_locks[name] = array('q')
+                    self.early_locks[name].extend((old['start_ns'], old['end_ns']))
+                if name in _LIGHT_SUMMARIES:
+                    totals = self.early_totals.setdefault(name, [0, 0])
+                    totals[0] += old['end_ns'] - old['start_ns']
+                    totals[1] += old['thread_cpu_ns']
         super().append(item)
+
+    def queue_records(self):
+        if not self.dropped:
+            return self
+        records = self.early_waits + list(self)
+        waits = _merged_intervals((s['start_ns'], s['end_ns']) for s in records if s['stage'] in _WAITS)
+        ends = [b for a, b in waits]
+        for name, timestamps in self.early_locks.items():
+            it = iter(timestamps)
+            for start, end in zip(it, it):
+                i = bisect_right(ends, start)
+                if i < len(waits) and waits[i][0] < end:
+                    records.append(dict(stage=name, start_ns=start, end_ns=end))
+        return records
 
 
 def _merged_intervals(intervals):
@@ -152,7 +190,7 @@ def _resource_wait_seconds(records, start, end):
 def capture_spans():
     """Capture a lifecycle stage, also retaining it in an enclosing callback."""
     previous = getattr(_state, 'records', None)
-    records = _state.records = _Records()
+    records = _state.records = _Records(previous)
     try:
         yield records
     finally:
@@ -177,7 +215,8 @@ def trace_scope(event, emit, session_id, **identity):
     finally:
         _state.records = previous
         root_span = records[-1]
-        waits = _resource_wait_intervals(records, root_span['start_ns'], root_span['end_ns'])
+        accounting = records.queue_records()
+        waits = _resource_wait_intervals(accounting, root_span['start_ns'], root_span['end_ns'])
         summary = {
             'started_unix_s': started_unix_s,
             'completed_unix_s': time.time(),
@@ -195,8 +234,8 @@ def trace_scope(event, emit, session_id, **identity):
         # Keep compact critical-path attribution in normal runs. These are
         # implementation costs, not resource Queue; nested stages must not be
         # added together when calculating the end-to-end residual.
-        stage_seconds = {}
-        stage_cpu_seconds = {}
+        stage_seconds = {name: v[0]/1e9 for name, v in records.early_totals.items()}
+        stage_cpu_seconds = {name: v[1]/1e9 for name, v in records.early_totals.items()}
         for record in records:
             name = record['stage']
             if name in _LIGHT_SUMMARIES:
@@ -205,35 +244,32 @@ def trace_scope(event, emit, session_id, **identity):
         summary['control_stage_seconds'] = stage_seconds
         summary['control_stage_cpu_seconds'] = stage_cpu_seconds
         if event == 'model_response_timing':
-            summary['lifecycle_lock_wait_seconds'] = sum(
-                (s['end_ns'] - s['start_ns']) / 1e9 for s in records
-                if s['stage'] == 'model_response.lifecycle.wait'
-            )
+            summary['lifecycle_lock_wait_seconds'] = stage_seconds.get('model_response.lifecycle.wait', 0.)
         # Queueing behind another admission or an ongoing eviction is not
         # proof of a memory shortage. Retain that distinction without full spans.
         wait_groups = {}
-        for record in records:
+        for record in accounting:
             if record['stage'] not in _WAITS:
                 continue
             reason = '+'.join(sorted(record.get('reasons', ()))) or record['stage']
             wait_groups.setdefault(reason, []).append(record)
-        locks = [s for s in records if s['stage'] in _LOCK_WAITS]
+        locks = [s for s in accounting if s['stage'] in _LOCK_WAITS]
         summary['queue_wait_seconds_by_reason'] = {
             reason: _resource_wait_seconds([*waits, *locks], root_span['start_ns'], root_span['end_ns'])
             for reason, waits in wait_groups.items()
         }
-        prepare = next((s for s in records if s['stage']=='prepare.total'), None)
+        prepare = next((s for s in accounting if s['stage']=='prepare.total'), None)
         if prepare is not None:
             summary['preparation_seconds'] = (prepare['end_ns']-prepare['start_ns'])/1e9
             summary['preparation_resource_queue_wait_seconds'] = _resource_wait_seconds(
-                records, prepare['start_ns'], prepare['end_ns'])
+                accounting, prepare['start_ns'], prepare['end_ns'])
         if records.detailed:
             summary.update(spans=list(records), gc_intervals=[
                 s for s in tuple(_gc_intervals)
                 if s['end_ns'] >= root_span['start_ns'] and s['start_ns'] <= root_span['end_ns']])
         emit({'event': event, 'session_id': session_id, **identity,
               'status': status, 'timing_details': records.detailed,
-              'dropped_spans': records.dropped, **summary})
+              'dropped_spans': records.dropped, 'resource_queue_accounting_complete': True, **summary})
 
 
 @contextmanager

@@ -156,6 +156,16 @@ def test_agent_time_includes_swap_and_ignores_future_cleanup():
     assert report['runtime_eta_by_admission']['unspecified']['absolute_error']['mean'] == 2.
     assert report['affected_responses'] == 1
     assert not paired(report, report)['positions']
+    timing = event('session_placement_timing', 10.5, dropped_spans=133)
+    for complete in (False, True):
+        if complete:
+            timing['resource_queue_accounting_complete'] = True
+        reviewed = analyze([timing, *events], dict(origin=10., seconds=15.))
+        evidence = reviewed['queue_evidence']
+        assert evidence['dropped_details'] == {'session_placement_timing': 133}
+        assert evidence['without_reported_truncation']['n'] == int(complete)
+        assert evidence['affected_completed_positions'] == ([] if complete else ['0001'])
+        assert reviewed['completed'] == report['completed']
     prefix = analyze(events, dict(origin=10., seconds=9.))
     assert prefix['swap']['unmatched_at_cutoff'] == 1
     assert prefix['swap']['matched_local_gib_seconds'] == 0

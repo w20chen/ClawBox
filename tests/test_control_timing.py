@@ -136,6 +136,46 @@ def test_bounded_trace_retains_root_and_reports_missing_spans():
     assert events[0]['spans'][-1]['stage'] == 'callback'
 
 
+@pytest.mark.parametrize('details', [True, False])
+def test_overflow_preserves_arbitration_queue_and_intersecting_locks(details, monkeypatch):
+    from itertools import count
+    from clawbox.experiments import control_timing as timing
+    ticks = count(0, 1000000)
+    monkeypatch.setattr(timing.time, 'monotonic_ns', lambda: next(ticks))
+    events = []
+    with timing.timing_details(details), timing.trace_scope('session_placement_timing', events.append, 's'):
+        with timing.capture_spans():
+            with span('prepare.total'):
+                with span('placement.arbitration_wait'):
+                    with span('admission.condition.reacquire'):
+                        with span('admission.lock.acquire'):
+                            pass
+            with span('admission.condition_wait', reasons=['fifo_predecessor']):
+                with span('admission.lifecycle_reacquire'):
+                    pass
+                # The nested lock falls out of the detail buffer before the wait closes.
+                for _ in range(8300):
+                    with span('sampler.stop'):
+                        pass
+            for _ in range(8300):
+                with span('admission.lock.acquire'):
+                    pass
+        with span('placement.cpu_capacity_wait'):
+            pass
+    e, = events
+    assert e['resource_queue_accounting_complete'] and e['dropped_spans'] > 8200
+    assert ('spans' in e) == details
+    if details:
+        assert len(e['spans']) == 8192
+    assert e['preparation_resource_queue_wait_seconds'] == pytest.approx(.002)
+    assert e['queue_wait_seconds_by_reason'] == pytest.approx({
+        'placement.arbitration_wait': .002, 'fifo_predecessor': 16.602, 'placement.cpu_capacity_wait': .001})
+    assert e['resource_queue_wait_seconds'] == pytest.approx(16.605)
+    assert len(e['resource_queue_intervals']) == 5
+    assert e['control_stage_seconds']['admission.lock.acquire'] == pytest.approx(8.301)
+    assert e['control_stage_seconds']['sampler.stop'] == pytest.approx(8.3)
+
+
 def test_light_timing_retains_resource_wait_without_gc_or_detail_payload():
     import gc
     from clawbox.experiments.control_timing import monitor_gc, timing_details, trace_scope

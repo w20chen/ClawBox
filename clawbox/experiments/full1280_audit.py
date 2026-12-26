@@ -399,6 +399,7 @@ def analyze(events, bounds):
     cutoff = origin + bounds['seconds']
     counts, workload = Counter(), Counter()
     excluded, valid, affected, request_failures = set(), set(), set(), set()
+    incomplete_queue, dropped_details = set(), Counter()
     dispatch, cases, ends, terminal, runnable, spans = {}, {}, {}, {}, {}, {}
     queues, timings, operations = defaultdict(list), defaultdict(list), defaultdict(list)
     forecast, requests, response, pair_ready, model = {}, {}, {}, {}, defaultdict(list)
@@ -445,6 +446,10 @@ def analyze(events, bounds):
         if not origin <= t <= cutoff:
             continue
         counts[name] += 1
+        if e.get('dropped_spans'):
+            dropped_details[name] += e['dropped_spans']
+            if not e.get('resource_queue_accounting_complete'):
+                incomplete_queue.add(sid)
         if name == 'tool_completed' and e.get('execution_scope') == 'agent-tool':
             agent_tools += 1
         if name.startswith(('snapshot_lineage_encode_', 'snapshot_object_')) or name in (
@@ -516,7 +521,12 @@ def analyze(events, bounds):
     timings['prewarm_ready_lead'] = [v['ready_lead_seconds'] for v in ready]
     timings['runtime_eta_error'] = errors
     timings['runtime_eta_absolute_error'] = [abs(v) for v in errors]
+    uncertain = [p for p, row in rows.items() if row['session'] in incomplete_queue]
     return dict(window=bounds, counts=dict(counts), anomalies=dict(anomalies),
+                queue_evidence=dict(dropped_details=dict(dropped_details),
+                                    affected_completed_positions=uncertain,
+                                    without_reported_truncation=cohort(
+                                        row for row in rows.values() if row['session'] not in incomplete_queue)),
                 request_failure_sessions=sorted(request_failures),
                 agent_tools=dict(completed=agent_tools, per_second=agent_tools/bounds['seconds']),
                 flagged_workload_reasons=dict(workload), valid_missing_timing=sorted(

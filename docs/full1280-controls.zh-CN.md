@@ -56,3 +56,5 @@ python -m scripts.prepare_full1280_ablation \
 `completed.extra_share` 按所有完成会话的总额外秒数除以总 E2E 秒数。另看每任务比例的分布、平均额外秒数和去掉排队时间后的比例 `extra_share_excluding_queue`，防止排队加长掩盖额外成本。`mean_extra_between` 按相邻的模型等待和工具操作定位剩余间隙，剔除其中的资源排队和 VM 操作，分母含该类间隙为零的任务。首尾边界使用 dispatch 和 final response。这些位置只能说明时间花在哪两次操作之间，无法确定根因。
 
 `early_residency` 从 `gpu_pair_prewarm_ready` 计至 CPU 收到对应模型响应、会话结束或截止，取最早时间。单个会话的重叠区间求并，记录同时提前就绪的沙箱对数、峰值、时间加权均值和截止值。这包括尚未收到响应的时间。它无法反映只有 Runtime 就绪的阶段、恢复过程或实际驻留字节。已返回的受影响请求另看 `prewarm_ready_lead`。
+
+旧版每次控制回调只保留最后 8192 条计时明细。长时间等待放置可能挤掉较早的排队证据，导致 Queue 被低估、额外时间被高估。旧实验保留原始计量，另列 `queue_evidence.affected_completed_positions` 和排除这类会话后的 `without_reported_truncation`。不要把整个放置耗时充作排队。新版继续限制明细长度，另行保留资源等待区间、锁区间和控制阶段累计值。即使有明细溢出，只要区间会计完整，仍标记 `resource_queue_accounting_complete`。锁重获时间从资源等待中扣除。
