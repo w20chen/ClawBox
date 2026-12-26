@@ -510,14 +510,17 @@ static int populate(struct pager *p,struct mapping *m,uintptr_t address,uintptr_
         p->decoded_object=m->object;p->decoded_offset=block;
     }
     uint64_t cursor=first;
-    /* Before resume the selected pages form a contiguous missing range.
-     * A partially populated block falls back to the per-page path. */
-    if(exact && last-first>4096) {
+    /* The common demand fault fills one complete private range, just like
+     * a prefetch. UFFDIO_COPY never replaces present pages. A previously
+     * prefetched or guest-written page can split the range: finish the
+     * missing suffix page by page, preserving every present page. */
+    if(last-first>4096) {
         struct uffdio_copy range={.dst=m->address+first-m->offset,
             .src=(uintptr_t)p->decoded+first-block,.len=last-first};
         if(!ioctl(p->fd,UFFDIO_COPY,&range))cursor=last;
         else if(errno!=EEXIST && errno!=EAGAIN)
-            return fail("userfault prefetch failed: %s",strerror(errno));
+            return fail("userfault range copy failed: %s",strerror(errno));
+        else if(range.copy>0)cursor+=range.copy;
     }
     for(;cursor<last;cursor+=4096) {
         struct uffdio_copy copy={.dst=m->address+cursor-m->offset,

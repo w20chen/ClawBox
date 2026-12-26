@@ -251,6 +251,39 @@ def test_raw_fault_window_skips_gaps_and_prefetched_pages(library, root):
     assert ns > 0 and pre_ns > 0
 
 
+@pytest.mark.parametrize('packed', [False, True])
+@pytest.mark.parametrize('present', [0, 7, 15])
+def test_demand_range_preserves_modified_prefetch_and_fills_holes(library, root, packed, present):
+    page = 4096
+    data = b''.join(bytes([i+1])*page for i in range(16))
+    lib = library
+    if packed:
+        obj = lib.cb_store_open(os.fsencode(pack(lib, root, data)))
+    else:
+        source = root/'increment'
+        source.write_bytes(data)
+        obj = lib.cb_store_open_raw(os.fsencode(source))
+    assert obj, lib.cb_store_error()
+    view = mmap.mmap(-1, len(data), flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    addr = C.addressof(C.c_char.from_buffer(view))
+    pager = lib.cb_pager_create()
+    assert pager, lib.cb_store_error()
+    try:
+        assert lib.cb_pager_map(pager, obj, addr, 0, len(data)) == 0
+        offset = present*page
+        assert lib.cb_pager_prefetch(pager, addr+offset, page) == 0
+        view[offset:offset+page] = b'x'*page
+        assert lib.cb_pager_start(pager) == 0
+        # First fault after the pre-existing page exercises a short copy.
+        fault = (present+1) % 16 * page
+        assert view[fault] == data[fault]
+        assert view[:] == data[:offset] + b'x'*page + data[offset+page:]
+    finally:
+        lib.cb_pager_close(pager)
+        view.close()
+        lib.cb_store_close(obj)
+
+
 def test_split_prefetch_reads_each_layer_block_once(library, root):
     lib = library
     traces, objects = [], []
