@@ -9,6 +9,7 @@ from collections import Counter, deque
 from contextlib import ExitStack, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
+from heapq import nsmallest
 import ctypes as C
 from dataclasses import dataclass, asdict, replace
 from threading import BoundedSemaphore, Condition, RLock, Event, Thread, local
@@ -1251,6 +1252,7 @@ class SnapshotStore:
             return
         from bisect import bisect_right
         pages = set()
+        anchors = {} if hasattr(self, 'tracker') and self.prefetch_profile == 'role' else None
         attached = 0
         counters = [0] * 8
         packed = 0
@@ -1274,10 +1276,16 @@ class SnapshotStore:
                     i = bisect_right(offsets, offset) - 1
                     if i < 0 or offset >= offsets[i] + spans[i][1] or offset % ALIGN:
                         raise RuntimeError('invalid private snapshot fault offset')
-                    pages.add(spans[i][2] + offset - offsets[i])
+                    gpa = spans[i][2] + offset - offsets[i]
+                    pages.add(gpa)
+                    if anchors is not None:
+                        # The guest address of the file block need not be 64 KiB
+                        # aligned. Keep a real faulting address as the hint.
+                        anchors.setdefault(gpa - offset % BLOCK, gpa)
         if pages:
             with self.lock:
-                self._boot_history.setdefault((vm.role, vm.template), deque(maxlen=8)).append(pages)
+                if anchors:
+                    self._boot_history.setdefault((vm.role, vm.template), deque(maxlen=8)).append(anchors)
                 if self.private_storage == 'predictive':
                     self._boot_read_bytes.append(counters[2]+counters[5])
         self.emit(dict(event='restore_fault_sample', sandbox_id=vm.sandbox_id, role=vm.role,
@@ -1310,21 +1318,33 @@ class SnapshotStore:
         snapshot = Path(path)
         document = json.loads(Path(str(snapshot)+'.lineage.json').read_text())
         learned = {}
+        recurring = 0
         if self.restore_fault_history and self.prefetch_profile == 'role':
             with self.lock:
                 history = tuple(self._boot_history.get((vm.role, vm.template), ()))
-            frequencies = Counter(page for sample in history for page in sample)
-            learned = {page: hits for page, hits in frequencies.items() if hits >= 2}
-            if learned:
-                hot = dict(Counter(hot) + Counter(learned))
+            # The first fault anywhere in a block can populate its siblings.
+            # Count independent restores, even when different pages faulted
+            # first. Resolve the most recent real fault for each promising
+            # block. Some hot blocks can be absent in the new generation.
+            if len(history) >= 2:
+                votes = Counter()
+                latest = {}
+                for sample in history:
+                    votes.update(sample.keys())
+                    latest.update(sample)
+                recurring = sum(n >= 2 for n in votes.values())
+                limit = 4 * ((budget_bytes + BLOCK - 1) // BLOCK)
+                learned = {latest[k]: (k, n) for k, n in votes.most_common(limit) if n >= 2}
         # The pager retains one decoded block. Group even disjoint GPA hints
         # for the same open layer and file block together so no intervening
         # read can evict it. Charge the full read, including unused pages.
-        lookup = page_lookup(snapshot, document) if hot else None
+        lookup = page_lookup(snapshot, document) if hot or learned else None
         private = {}
         blocks = {}
+        weights = {}
         private_hot_pages = set()
-        for gpa, weight in hot.items():
+        candidates = hot.keys() | learned.keys() if learned else hot
+        for gpa in candidates:
             if type(gpa) is not int or gpa < 0 or gpa % ALIGN:
                 raise ValueError('candidate GPAs must be nonnegative chunk-aligned integers')
             location = lookup(gpa)
@@ -1337,11 +1357,19 @@ class SnapshotStore:
                                   or source_key(source) in self.records)
             if not private[index]:
                 continue
-            private_hot_pages.add(gpa)
             key = (index, offset // BLOCK)
+            weight = hot.get(gpa, 0)
+            first = gpa - offset % BLOCK
+            prior = learned.get(gpa)
+            if prior and prior[0] == first:
+                weight += prior[1]
+            if not weight:
+                continue
+            private_hot_pages.add(gpa)
             if key not in blocks:
-                blocks[key] = Counter()
-            blocks[key][gpa - offset % BLOCK] += weight
+                blocks[key] = set()
+            blocks[key].add(first)
+            weights[key] = weights.get(key, 0) + weight
 
         # Rank accumulated evidence per read, then expand only the winners.
         # An intervening newer delta can own a hole in an older block.
@@ -1349,7 +1377,13 @@ class SnapshotStore:
         selected = []
         selected_blocks = read_bytes = 0
         logical = document['logical_bytes']
-        for key in sorted(blocks, key=lambda k: (-blocks[k].total(), k)):
+        def rank(k):
+            return -weights[k], k
+        # Full-sized reads all cost the same. With a short final block the
+        # complete order is needed to find candidates fitting a residual budget.
+        ranked = (nsmallest(budget_bytes // BLOCK, weights, key=rank)
+                  if logical % BLOCK == 0 else sorted(weights, key=rank))
+        for key in ranked:
             cost = min(BLOCK, logical - key[1] * BLOCK)
             if cost > budget_bytes - read_bytes:
                 continue
@@ -1362,7 +1396,8 @@ class SnapshotStore:
             # Aliased GPAs can consume more VM memory than the read itself.
             remaining = budget_bytes // ALIGN - len(selected_pages)
             if len(pages) > remaining:
-                pages = sorted(pages, key=lambda g: (-hot.get(g, 0), g))[:remaining]
+                pages = sorted(pages, key=lambda g: (
+                    -hot.get(g, 0) - learned.get(g, (None, 0))[1], g))[:remaining]
             selected_pages.update(pages)
             selected_blocks += 1
             read_bytes += cost
@@ -1386,8 +1421,9 @@ class SnapshotStore:
                        prefetch_profile=self.prefetch_profile, planning_s=time.monotonic()-started,
                        role=getattr(vm, 'role', None), restore_fault_pages=len(selected_pages.intersection(learned)),
                        tool_profile_key=profile_key, profile_source=profile_source,
-                       hot_pages=len(hot), private_hot_pages=len(private_hot_pages),
-                       candidate_storage_blocks=len(blocks),
+                       hot_pages=len(candidates), private_hot_pages=len(private_hot_pages),
+                       candidate_storage_blocks=len(weights),
+                       recurring_fault_blocks=recurring,
                        fully_selected_storage_blocks=selected_blocks,
                        planned_pages=len(selected_pages),
                        predicted_planned_pages=len(predicted_pages),

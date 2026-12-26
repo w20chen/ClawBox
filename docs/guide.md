@@ -1117,7 +1117,10 @@ the direct build above with `private_storage: raw`, `tool_warm` or `predictive` 
 Requalify and use a new run ID. No host apply, image build or retraining is
 required. Check `restore_fault_sample` for attached layers and observed pages,
 then `snapshot_hot_prefetch_planned.restore_fault_pages` for pages selected
-on later restores. With `hot_prefetch_mib: 0`, native fault observation stays enabled when
+on later restores. The planner counts reuse once per restore and storage block,
+even when the first fault moves between pages. It verifies the most recent
+fault address against the current layer before using that evidence.
+With `hot_prefetch_mib: 0`, native fault observation stays enabled when
 requested. Tool page sampling, profile learning and prefetch planning are skipped.
 This control measures the whole prefetch strategy including sampling. A resident
 run also skips Tool page sampling. Check `managed_snapshot_started.tool_access_sampling`

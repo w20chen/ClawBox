@@ -47,7 +47,7 @@ def _validated_intervals(snapshot: Path, document: dict):
                 raise RuntimeError(f"missing or truncated lineage layer for page preparation: {path}")
             validated.add(path)
         for item in layer.get("ranges") or []:
-            if not isinstance(item, Mapping):
+            if type(item) is not dict and not isinstance(item, Mapping):
                 raise RuntimeError(f"invalid lineage range in {sidecar}")
             gpa, offset, length = item.get("gpa"), item.get("offset"), item.get("length")
             if (type(gpa) is not int or type(offset) is not int or type(length) is not int
@@ -65,29 +65,41 @@ def _validated_intervals(snapshot: Path, document: dict):
 
 def page_lookup(snapshot: Path, document: dict):
     """Index native runs newest first without flattening every dirty page."""
-    layers = {}
+    layers = []
+    current = None
     for start, end, index, path, offset in _validated_intervals(snapshot, document):
-        if index not in layers:
-            layers[index] = ([], [])
-        starts, runs = layers[index]
-        if runs and start < runs[-1][0]:
+        if index != current:
+            # Keep one integer index per span. The validated document already
+            # contains offsets and lengths, shared with fault-window setup.
+            current = index
+            starts = []
+            layers.append((index, path, starts, document['layers'][index]['ranges']))
+        elif start < previous_end:
             # Unordered or overlapping runs in the same layer need the
             # general sweep's tie breaking. Native ordered runs skip it.
             ranges = authoritative_ranges(snapshot, document)
-            layers = {None: ([r.gpa for r in ranges],
-                             [(r.gpa + r.length, r.layer_index, r.path, r.offset - r.gpa)
-                              for r in ranges])}
-            break
+            boundaries = [r.gpa for r in ranges]
+
+            def swept(gpa):
+                position = bisect_right(boundaries, gpa) - 1
+                if position >= 0:
+                    r = ranges[position]
+                    if gpa < r.gpa + r.length:
+                        return r.layer_index, r.path, r.offset + gpa - r.gpa
+                return None
+
+            return swept
         starts.append(start)
-        runs.append((end, index, path, offset - start))
+        previous_end = end
 
     def lookup(gpa):
-        for starts, runs in layers.values():
+        for index, path, starts, runs in layers:
             position = bisect_right(starts, gpa) - 1
             if position >= 0:
-                end, index, path, shift = runs[position]
-                if gpa < end:
-                    return index, path, gpa + shift
+                distance = gpa - starts[position]
+                run = runs[position]
+                if distance < run['length']:
+                    return index, path, run['offset'] + distance
         return None
 
     return lookup

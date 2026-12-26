@@ -720,6 +720,37 @@ def test_prefetch_respects_split_blocks_and_checks_template_once(store, monkeypa
     assert plans[-1]['planned_bytes'] == 16384
 
 
+def test_prefetch_learns_repeated_blocks_across_distinct_faults(store):
+    from types import SimpleNamespace
+    service, disk, _ = store
+    service.restore_fault_history = True
+    snap = disk/'history'
+    layers = Path(str(snap)+'.layers')
+    layers.mkdir()
+    (layers/'private').write_bytes(bytes(131072))
+    Path(str(snap)+'.lineage.json').write_text(json.dumps(dict(
+        schema_version=2, logical_bytes=131072, layers=[dict(name='private',
+        ranges=[dict(offset=0, gpa=4096, length=131072)])])))
+    service.tracker = SimpleNamespace(profile=lambda *_: {}, profile_source=lambda *_: 'vm_history',
+        register_prefetch=lambda *a, **k: None, close=lambda:None)
+    vm = SimpleNamespace(role='runtime', template='t', sandbox_id='r', _replica_memory_path=str(snap))
+    # Multiple faults during one restore must not count as independent reuse.
+    # The second block starts at a GPA that is not block aligned.
+    import struct
+    for offsets in [(0,4096,8192,65536), (126976,)]:
+        service.prefetch(vm, 65536)
+        with (layers/'private.fault-window').open('r+b') as f:
+            f.write(struct.pack('=Q'+'Q'*len(offsets),1,*(offset+1 for offset in offsets)))
+        service.observe_restore_faults(vm)
+    plans = []
+    service.emit = plans.append
+    service.prefetch(vm, 65536)
+    assert json.loads(Path(str(snap)+'.managed-hot.json').read_text()) == [[69632,65536]]
+    assert plans[-1]['recurring_fault_blocks'] == 1
+    assert plans[-1]['planned_read_bytes'] == 65536
+    service.clear_prefetch(vm)
+
+
 def test_restore_faults_use_authoritative_offsets_and_isolate_roles(store):
     import struct
     from types import SimpleNamespace
