@@ -57,4 +57,15 @@ python -m scripts.prepare_full1280_ablation \
 
 `early_residency` 从 `gpu_pair_prewarm_ready` 计至 CPU 收到对应模型响应、会话结束或截止，取最早时间。单个会话的重叠区间求并，记录同时提前就绪的沙箱对数、峰值、时间加权均值和截止值。这包括尚未收到响应的时间。它无法反映只有 Runtime 就绪的阶段、恢复过程或实际驻留字节。已返回的受影响请求另看 `prewarm_ready_lead`。
 
-旧版每次控制回调只保留最后 8192 条计时明细。长时间等待放置可能挤掉较早的排队证据，导致 Queue 被低估、额外时间被高估。旧实验保留原始计量，另列 `queue_evidence.affected_completed_positions` 和排除这类会话后的 `without_reported_truncation`。不要把整个放置耗时充作排队。新版继续限制明细长度，另行保留资源等待区间、锁区间和控制阶段累计值。即使有明细溢出，只要区间会计完整，仍标记 `resource_queue_accounting_complete`。锁重获时间从资源等待中扣除。
+旧版每次控制回调只保留最后 8192 条计时明细。长时间等待放置可能挤掉较早的排队证据，导致 Queue 被低估、额外时间被高估。旧实验保留原始计量，另列 `queue_evidence.affected_completed_positions` 和排除这类会话后的 `without_reported_truncation`。不要把整个放置耗时充作排队。新版继续限制明细长度，另行保留资源等待区间、锁区间和控制阶段累计值。即使有明细溢出，只要资源等待区间记录完整，仍标记 `resource_queue_accounting_complete`。锁重获时间从资源等待中扣除。
+
+### 长窗口的负载变化
+
+```bash
+python -m scripts.report_full1280_windows "$trial/report.json" \
+  --width 900 --owner PennyLaneAI --out "$trial/windows.json"
+```
+
+输入为前述 `full1280_audit` 的报告，事件路径可以用 `--events` 指定。只分析已到截止点且实际派发数量与计划相符的窗口。每段按事件发生时间统计完成量和 Agent 工具吞吐，最后一段含截止点。以资源准入至工具完成之间的时间段计算平均同时使用工具的会话数，未结束的截到会话终点或观察期末，同会话并行工具不重复计数。这一指标包括工具进程等待和控制时间，不能折算为 CPU 使用率。`owner_tool_mean` 按 case ID 双下划线前的仓库所有者分组。没有事件的计数可按零读取。
+
+`mean_time_to_final_or_cutoff_s` 对所有派发会话计算从派发到最终响应的平均秒数，无响应者只计至截止。仅比较输入、派发和测量时长相同且没有明确失败的实验。这一指标保留未完成任务已经花掉的时间，无法推断它们将来的完成时间。
