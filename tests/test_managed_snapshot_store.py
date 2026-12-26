@@ -730,6 +730,38 @@ def test_restore_faults_use_authoritative_offsets_and_isolate_roles(store):
     service.clear_prefetch(vm)
 
 
+def test_packed_history_pins_current_container_and_releases_on_abort(store):
+    from types import SimpleNamespace
+    service, disk, _ = store
+    service.restore_fault_history = True
+    snapshot = disk/'restore'
+    layers = Path(str(snapshot)+'.layers')
+    layers.mkdir()
+    record = register(service, layers, name='private')
+    template = disk/'template'
+    template.write_bytes(bytes(4096))
+    ranges = [dict(offset=0, gpa=0, length=4096)]
+    Path(str(snapshot)+'.lineage.json').write_text(json.dumps(dict(layers=[
+        dict(external_path=str(template), ranges=ranges), dict(name='private', ranges=ranges)])))
+    vm = SimpleNamespace(sandbox_id='r', role='runtime', template='t', _replica_memory_path=str(snapshot))
+    events = []
+    service.emit = events.append
+    for tier in ('shared_compressed', 'ssd'):
+        service.prefetch(vm, 0)
+        trace = Path(record.container+'.fault-window')
+        assert trace.is_file() and not Path(str(template)+'.fault-window').exists()
+        assert not service.transition(record, tier)
+        if tier == 'shared_compressed':
+            handle = service.native.lib.cb_store_open(os.fsencode(record.container))
+            assert handle
+            service.native.lib.cb_store_close(handle)
+            service.observe_restore_faults(vm)
+            assert events[-1]['packed_layers'] == events[-1]['attached_layers'] == 1
+        service.clear_prefetch(vm)
+        assert not trace.exists()
+        assert service.transition(record, tier)
+
+
 def test_prefetch_expands_one_hot_page_within_the_same_storage_block(store):
     from types import SimpleNamespace
     service, disk, _ = store

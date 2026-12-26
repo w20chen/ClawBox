@@ -6,7 +6,7 @@ on the native mapping path. Restores allocate private local VM memory in C.
 from __future__ import annotations
 
 from collections import Counter, deque
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 import ctypes as C
@@ -306,11 +306,13 @@ class SnapshotStore:
             domains = {n.node_id: n.numa_node for n in compute}
             if set(domains) != set(storage.local_roots) or len(set(nodes)) != len(domains):
                 raise ValueError('predictive peer storage needs a distinct NUMA node per SSD')
-        if settings.restore_fault_history and (
-                not hasattr(C.CDLL(settings.library), 'cb_fault_window_bytes')
-                or C.CDLL(settings.library).cb_fault_window_bytes() != 1030 * 8):
-            raise RuntimeError('restore_fault_history requires rebuilding the configured library '
-                               'with bash scripts/build-snapshot-store.sh OUTPUT')
+        if settings.restore_fault_history:
+            lib = C.CDLL(settings.library)
+            if (not hasattr(lib, 'cb_packed_fault_window_bytes')
+                    or lib.cb_packed_fault_window_bytes() != 1032 * 8
+                    or lib.cb_fault_window_bytes() != 1030 * 8):
+                raise RuntimeError('restore_fault_history requires rebuilding the configured library '
+                                   'with bash scripts/build-snapshot-store.sh OUTPUT')
         result = cls(library=settings.library, root=Path(artifact_root)/suffix,
             shared_root=Path(resources.warm_snapshot_root)/suffix,
             cold_root=None if peer else Path(resources.cold_snapshot_root)/suffix,
@@ -1186,18 +1188,32 @@ class SnapshotStore:
         self.tracker = BackgroundAccessHistory(tracker, self.emit)
 
     def _arm_fault_windows(self, vm, snapshot, layers):
-        # A private layer belongs to one VM. Never put tracking files beside
-        # an external base or change the immutable contents of the layer.
+        import fcntl
         windows = []
-        self._fault_windows[vm.sandbox_id] = windows
-        for layer in layers:
-            if layer.get('external_path') or not layer.get('ranges'):
-                continue
-            source = layer_path(snapshot, layer)
-            path = Path(str(source) + '.fault-window')
-            with path.open('xb') as f:
+        with ExitStack() as cleanup:
+            for layer in layers:
+                if not layer.get('ranges'):
+                    continue
+                source = layer_path(snapshot, layer)
+                key = managed_key(source) if self.private_storage == 'predictive' else None
+                if key is not None:
+                    # Pin the published container until the VM has opened it.
+                    # A concurrent copy can finish but cannot switch descriptors.
+                    lease = cleanup.enter_context((self.registry/(key+'.lease')).open('rb'))
+                    fcntl.flock(lease, fcntl.LOCK_SH)
+                    with self.lock:
+                        source = Path(self.records[key].container)
+                    size = self.native.lib.cb_packed_fault_window_bytes()
+                elif layer.get('external_path'):
+                    continue  # Never put a trace beside a shared template.
+                else:
+                    size = self.native.lib.cb_fault_window_bytes()
+                path = Path(str(source) + '.fault-window')
+                with path.open('xb') as f:
+                    cleanup.callback(path.unlink, missing_ok=True)
+                    f.truncate(size)
                 windows.append((path, layer['ranges']))
-                f.truncate(self.native.lib.cb_fault_window_bytes())
+            self._fault_windows[vm.sandbox_id] = windows, cleanup.pop_all()
 
     def observe_restore_faults(self, vm):
         if not self.restore_fault_history:
@@ -1205,15 +1221,17 @@ class SnapshotStore:
         from bisect import bisect_right
         pages = set()
         attached = 0
-        counters = [0] * 6
-        windows = self._fault_windows.pop(vm.sandbox_id, [])
-        try:
+        counters = [0] * 8
+        packed = 0
+        windows, cleanup = self._fault_windows.pop(vm.sandbox_id, ([], ExitStack()))
+        with cleanup:
             for path, ranges in windows:
                 # Offset+1 leaves zero as the sentinel for unused entries.
                 words = memoryview(path.read_bytes()).cast('Q')
                 if not words[0]:
                     continue  # the layer can be completely superseded
                 attached += 1
+                packed += len(words) == 1032
                 spans = sorted((r['offset'], r['length'], r['gpa']) for r in ranges)
                 offsets = [r[0] for r in spans]
                 for i, value in enumerate(words[1024:]):
@@ -1226,14 +1244,12 @@ class SnapshotStore:
                     if i < 0 or offset >= offsets[i] + spans[i][1] or offset % ALIGN:
                         raise RuntimeError('invalid private snapshot fault offset')
                     pages.add(spans[i][2] + offset - offsets[i])
-        finally:
-            for path, _ in windows:
-                path.unlink(missing_ok=True)
         if pages:
             with self.lock:
                 self._boot_history.setdefault((vm.role, vm.template), deque(maxlen=8)).append(pages)
         self.emit(dict(event='restore_fault_sample', sandbox_id=vm.sandbox_id, role=vm.role,
-                       private_layers=len(windows), attached_layers=attached, pages=len(pages),
+                       private_layers=len(windows), attached_layers=attached, packed_layers=packed,
+                       pages=len(pages), demand_decode_s=counters[6]/1e9, prefetch_decode_s=counters[7]/1e9,
                        demand_faults=counters[0], demand_service_s=counters[1]/1e9,
                        demand_read_bytes=counters[2], prefetch_ranges=counters[3],
                        prefetch_service_s=counters[4]/1e9, prefetch_read_bytes=counters[5]))
@@ -1347,8 +1363,9 @@ class SnapshotStore:
                        budget_bytes=budget_bytes))
 
     def clear_prefetch(self, vm):
-        for trace, _ in self._fault_windows.pop(vm.sandbox_id, []):
-            trace.unlink(missing_ok=True)
+        pending = self._fault_windows.pop(vm.sandbox_id, None)
+        if pending is not None:
+            pending[1].close()
         path = vm._replica_memory_path
         if path:
             Path(path+'.managed-hot.json').unlink(missing_ok=True)

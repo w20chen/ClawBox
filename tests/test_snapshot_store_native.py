@@ -254,13 +254,18 @@ def test_private_faults_hot_prefetch_and_vm_isolation(library,root,compressed):
         for view in views:view.close()
         lib.cb_store_close(obj)
 
-def test_raw_fault_window_skips_gaps_and_prefetched_pages(library, root):
+@pytest.mark.parametrize('packed', [False, True])
+def test_fault_window_skips_gaps_and_prefetched_pages(library, root, packed):
     lib = library
-    path = root/'delta'
-    path.write_bytes(b'A'*65536 + b'B'*65536)
-    trace = root/'delta.fault-window'
-    trace.write_bytes(bytes(lib.cb_fault_window_bytes()))
-    obj = lib.cb_store_open_raw(os.fsencode(path))
+    data = b'A'*65536 + b'B'*65536
+    if packed:
+        path = pack(lib, root, data)
+    else:
+        path = root/'delta'
+        path.write_bytes(data)
+    trace = Path(str(path)+'.fault-window')
+    trace.write_bytes(bytes(lib.cb_packed_fault_window_bytes() if packed else lib.cb_fault_window_bytes()))
+    obj = (lib.cb_store_open if packed else lib.cb_store_open_raw)(os.fsencode(path))
     assert obj, lib.cb_store_error()
     pager = lib.cb_pager_create()
     assert pager, lib.cb_store_error()
@@ -279,8 +284,11 @@ def test_raw_fault_window_skips_gaps_and_prefetched_pages(library, root):
         view.close()
         lib.cb_store_close(obj)
     assert list(memoryview(trace.read_bytes()).cast('Q')[:3]) == [1, 65537, 0]
-    demand, ns, read, prefetch, pre_ns, pre_read = memoryview(trace.read_bytes()).cast('Q')[1024:]
-    assert (demand, read, prefetch, pre_read) == (1, 65536, 1, 65536)
+    demand, ns, read, prefetch, pre_ns, pre_read, *decode = memoryview(trace.read_bytes()).cast('Q')[1024:]
+    size = 4096 if packed else 65536
+    assert (demand, read, prefetch, pre_read) == (1, size, 1, size)
+    if packed:
+        assert len(decode) == 2 and 0 < decode[0] <= ns and 0 < decode[1] <= pre_ns
     assert ns > 0 and pre_ns > 0
 
 

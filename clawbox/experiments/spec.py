@@ -811,8 +811,6 @@ class ManagedSnapshotSpec(StrictFrozenModel):
     def ordered_watermarks(self):
         if self.encoded_placement == 'ssd' and self.private_storage != 'predictive':
             raise ValueError('encoded_placement=ssd requires predictive private storage')
-        if self.restore_fault_history and self.private_storage == 'predictive':
-            raise ValueError('restore_fault_history requires raw or tool_warm private increments')
         if self.tool_warm_target_mib is not None and self.private_storage != 'tool_warm':
             raise ValueError('tool_warm_target_mib requires managed_snapshot.private_storage=tool_warm')
         if self.tool_return_history and self.private_storage != 'tool_warm':

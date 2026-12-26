@@ -1110,7 +1110,7 @@ private reads. Checkpoint publication still discards the written file's cache.
 Qualification verifies the observed behavior using real restores.
 
 To also learn the initial private working set of Runtime and Tool VMs, use
-the direct build above with `private_storage: raw` or `tool_warm` and set
+the direct build above with `private_storage: raw`, `tool_warm` or `predictive` and set
 `restore_fault_history: true` in the same section. The default is false.
 Requalify and use a new run ID. No host apply, image build or retraining is
 required. Check `restore_fault_sample` for attached layers and observed pages,
@@ -1123,8 +1123,14 @@ and `snapshot_tool_access` events. For a cold start there is no history.
 For a same-budget comparison set `prefetch_profile: generic` to use only
 the VM's access history. The default `role` also uses available Tool keys
 and per-role/template fault history when enabled. Rebuild the native library
-for the expanded fault trace. Compare planning, prefetch and demand service
-seconds separately from end-to-end restore latency.
+with `bash scripts/build-snapshot-store.sh OUTPUT` in a new directory and point
+`managed_snapshot.library` to its `libclawbox-snapshot.so`. The library must
+support both raw and packed traces, including the compressed qualification steps.
+For a compressed restore check `restore_fault_sample.packed_layers` before
+interpreting read savings. Read counters include aligned block payloads, excluding
+the index. Zero blocks require no payload read. The two decode counters are
+already included in their corresponding service seconds. Report planning,
+prefetch and demand service separately from end-to-end restore latency.
 
 For the placement comparison, return to the direct library and direct reads,
 set `private_storage: tool_warm` and enable timed ETA prewarming. A Tool with a

@@ -22,6 +22,8 @@ int cb_store_foreground_end(void);
 void *cb_store_open(const char *);
 /* Optional per-layer demand fault window, including its attachment marker. */
 int cb_fault_window_bytes(void);
+/* Packed layers additionally record demand and prefetch decode time. */
+int cb_packed_fault_window_bytes(void);
 /* Open an unencoded sparse private increment. Disk-backed files use the same
    direct-I/O pager as packed objects; tmpfs remains an explicit memory tier. */
 void *cb_store_open_raw(const char *);

@@ -345,6 +345,7 @@ done:
     free(bytes);return rc;
 }
 
+static int attach_fault_window(struct object *o,const char *source);
 void *cb_store_open(const char *container) {
     struct object *o=calloc(1,sizeof(*o));void *head=buffer(CB_STORE_ALIGN);
     if(!o||!head) {free(o);free(head);fail("snapshot open allocation failed");return NULL;}
@@ -370,6 +371,7 @@ void *cb_store_open(const char *container) {
             ||(e->encoding==BLOCK_RAW && e->bytes!=length)) {fail("invalid snapshot block index");goto error;}
     }
     o->size=h.logical_size;o->blocks=h.blocks;o->data_offset=h.data_offset;
+    if(attach_fault_window(o,container))goto error;
     free(head);return o;
 error:free(head);cb_store_close(o);return NULL;
 }
@@ -378,9 +380,13 @@ error:free(head);cb_store_close(o);return NULL;
 /* One attachment marker, 1023 sampled offsets and counters covering ALL
  * populate calls until the host samples the window at VM verification. */
 enum { DEMAND_COUNT=1024, DEMAND_NS, DEMAND_READ, PREFETCH_COUNT, PREFETCH_NS,
-       PREFETCH_READ, FAULT_WORDS };
+       PREFETCH_READ, FAULT_WORDS, DEMAND_DECODE=FAULT_WORDS, PREFETCH_DECODE, PACKED_WORDS };
 #define FAULT_BYTES (FAULT_WORDS * sizeof(uint64_t))
 int cb_fault_window_bytes(void) { return FAULT_BYTES; }
+int cb_packed_fault_window_bytes(void) { return PACKED_WORDS*sizeof(uint64_t); }
+static size_t trace_size(const struct object *o) {
+    return o->raw_source?cb_fault_window_bytes():cb_packed_fault_window_bytes();
+}
 static uint64_t monotonic_ns(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC,&t);
@@ -402,35 +408,42 @@ void *cb_store_open_raw(const char *source) {
         fail("raw snapshot must be a nonempty 4 KiB aligned regular file");goto error;
     }
     o->size=st.st_size;o->blocks=(o->size+CB_STORE_BLOCK-1)/CB_STORE_BLOCK;
+    o->raw_source=1;
+    if(attach_fault_window(o,source))goto error;
+    return o;
+error:cb_store_close(o);return NULL;
+}
+static int attach_fault_window(struct object *o,const char *source) {
+    struct stat st;
+    size_t size=trace_size(o);
     char *trace=NULL;
-    if(asprintf(&trace,"%s.fault-window",source)<0){fail("fault trace path");goto error;}
+    if(asprintf(&trace,"%s.fault-window",source)<0)return fail("fault trace path");
     int fd=open(trace,O_CLOEXEC|O_NOFOLLOW|O_RDWR);
     int err=errno;
     free(trace);
     if(fd>=0){
-        if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_size!=FAULT_BYTES||st.st_nlink!=1){
-            close(fd);fail("invalid snapshot fault window");goto error;
+        if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_size!=(off_t)size||st.st_nlink!=1){
+            close(fd);return fail("invalid snapshot fault window");
         }
-        void *buf=mmap(NULL,FAULT_BYTES,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+        void *buf=mmap(NULL,size,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
         close(fd);
-        if(buf==MAP_FAILED){fail("map fault window: %s",strerror(errno));goto error;}
+        if(buf==MAP_FAILED)return fail("map fault window: %s",strerror(errno));
         o->faults=buf;
         atomic_store(&o->faults[0],1);
-    }else if(err!=ENOENT){fail("open fault window: %s",strerror(err));goto error;}
-    o->raw_source=1;return o;
-error:cb_store_close(o);return NULL;
+    }else if(err!=ENOENT)return fail("open fault window: %s",strerror(err));
+    return 0;
 }
 uint64_t cb_store_size(void *handle){return ((struct object *)handle)->size;}
 void cb_store_close(void *handle) {
     struct object *o=handle;if(!o)return;
     if(o->source>=0)close(o->source);
-    if(o->faults)munmap(o->faults,FAULT_BYTES);
+    if(o->faults)munmap(o->faults,trace_size(o));
     free(o->index);free(o);
 }
 /* Immutable source, no shared decoded cache and no global lock. Each VM owns
  * its anonymous restored pages; the fd pins its source until restore teardown. */
-int cb_store_read(void *handle,uint64_t offset,uint64_t length,void *destination) {
-    struct object *o=handle;
+static int read_blocks(struct object *o,uint64_t offset,uint64_t length,void *destination,
+                       _Atomic uint64_t *decode_ns) {
     if(!o||offset>o->size||length>o->size-offset)return fail("read outside snapshot");
     unsigned char raw[CB_STORE_BLOCK] __attribute__((aligned(CB_STORE_ALIGN)));
     unsigned char encoded[CB_STORE_BLOCK] __attribute__((aligned(CB_STORE_ALIGN)));
@@ -450,7 +463,9 @@ int cb_store_read(void *handle,uint64_t offset,uint64_t length,void *destination
                 if(read_full(o->source,encoded,aligned(e->bytes),e->offset))return -1;
                 if(e->encoding==BLOCK_RAW)memcpy(raw,encoded,bytes);
                 else {
+                    uint64_t start_ns=decode_ns?monotonic_ns():0;
                     size_t n=ZSTD_decompress(raw,sizeof(raw),encoded,e->bytes);
+                    if(decode_ns)atomic_fetch_add_explicit(decode_ns,monotonic_ns()-start_ns,memory_order_relaxed);
                     if(ZSTD_isError(n)||n!=bytes)return fail("corrupt compressed snapshot block");
                 }
             }
@@ -461,6 +476,9 @@ int cb_store_read(void *handle,uint64_t offset,uint64_t length,void *destination
         destination=(char *)destination+n;offset+=n;length-=n;
     }
     return 0;
+}
+int cb_store_read(void *handle,uint64_t offset,uint64_t length,void *destination) {
+    return read_blocks(handle,offset,length,destination,NULL);
 }
 void *cb_pager_create(void) {
     struct pager *p=calloc(1,sizeof(*p));if(!p){fail("pager allocation failed");return NULL;}
@@ -547,8 +565,14 @@ static int populate(struct pager *p,struct mapping *m,uintptr_t address,uintptr_
     if(last>m->offset+m->length)last=m->offset+m->length;
     if(p->decoded_object!=m->object || p->decoded_offset!=block) {
         uint64_t bytes=m->object->size-block;if(bytes>CB_STORE_BLOCK)bytes=CB_STORE_BLOCK;
-        if(cb_store_read(m->object,block,bytes,p->decoded))return -1;
-        if(metrics)atomic_fetch_add_explicit(&metrics[exact?PREFETCH_READ:DEMAND_READ],bytes,memory_order_relaxed);
+        _Atomic uint64_t *decode=metrics&&!m->object->raw_source?
+            &metrics[exact?PREFETCH_DECODE:DEMAND_DECODE]:NULL;
+        if(read_blocks(m->object,block,bytes,p->decoded,decode))return -1;
+        if(metrics) {
+            /* Count aligned payload reads. A zero block has no payload. */
+            if(!m->object->raw_source)bytes=aligned(m->object->index[block/CB_STORE_BLOCK].bytes);
+            atomic_fetch_add_explicit(&metrics[exact?PREFETCH_READ:DEMAND_READ],bytes,memory_order_relaxed);
+        }
         p->decoded_object=m->object;p->decoded_offset=block;
     }
     uint64_t cursor=first;

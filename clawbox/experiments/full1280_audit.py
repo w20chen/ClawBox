@@ -329,6 +329,9 @@ def storage_summary(events):
         faults[role] = dict(
             samples=len(group), with_layers=sum(r['attached_layers'] > 0 for r in group),
             with_prefetch=sum(r['prefetch_ranges'] > 0 for r in group),
+            with_packed_layers=sum(r.get('packed_layers', 0) > 0 for r in group),
+            demand_decode_s=distribution(r['demand_decode_s'] for r in group if 'demand_decode_s' in r),
+            prefetch_decode_s=distribution(r['prefetch_decode_s'] for r in group if 'prefetch_decode_s' in r),
             **{key: distribution(r[key] for r in group) for key in (
                 'demand_faults', 'demand_service_s', 'demand_read_bytes',
                 'prefetch_ranges', 'prefetch_service_s', 'prefetch_read_bytes')})

@@ -311,7 +311,8 @@ def test_storage_counts_physical_increments_and_executed_prefetch_in_window():
         event('snapshot_hot_prefetch_observed', 6.5, sampled_planned_pages=2, used_prefetched_pages=1),
         event('restore_fault_sample', 7., role='tool', attached_layers=1, demand_faults=3,
               demand_service_s=.04, demand_read_bytes=12288, prefetch_ranges=1,
-              prefetch_service_s=.01, prefetch_read_bytes=4096),
+              prefetch_service_s=.01, prefetch_read_bytes=4096, packed_layers=1,
+              demand_decode_s=.002, prefetch_decode_s=.001),
         event('snapshot_lineage_encode_failed', 9.),
     ]
     result = analyze(events, dict(origin=1., seconds=7.))['storage']
@@ -329,6 +330,9 @@ def test_storage_counts_physical_increments_and_executed_prefetch_in_window():
     assert result['prefetch_planned_read_bytes']['mean'] == 65536
     assert result['prefetch_sampled'] == dict(observations=1, sampled=2, used=1, unused=1, hit_rate=.5)
     assert result['restore_faults']['tool']['prefetch_read_bytes']['mean'] == 4096
+    assert result['restore_faults']['tool']['with_packed_layers'] == 1
+    assert result['restore_faults']['tool']['demand_decode_s']['mean'] == .002
+    assert result['restore_faults']['tool']['prefetch_decode_s']['mean'] == .001
     prefix = analyze(events, dict(origin=1., seconds=1.))['storage']
     assert prefix['submitted'] == 1 and prefix['ready_seconds']['n'] == 0
     assert prefix['prefetch_sampled']['hit_rate'] is None
