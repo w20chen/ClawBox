@@ -218,7 +218,7 @@ def test_async_lineage_returns_before_pack_and_restore_waits(store, monkeypatch)
         return original(*args, **kwargs)
 
     monkeypatch.setattr(service.native, 'pack', pack)
-    assert service.register_lineage_async(head, owner='vm',
+    assert service.register_lineage_async(head, owner='vm', owned_bytes=65536,
         next_use=time.monotonic()+1000, next_use_expires_at=time.monotonic()+30)
     assert entered.wait(5)
     assert source.read_bytes() == b'A'*65536
@@ -250,7 +250,8 @@ def test_cancel_in_flight_pack_while_checkpoint_still_holds_priority(store, reas
     before = set(service.cold.iterdir())
     with ThreadPoolExecutor(1) as callers:
         with service.foreground_checkpoint():
-            assert service.register_lineage_async(head, owner='vm', next_use=time.monotonic()+600)
+            assert service.register_lineage_async(head, owner='vm', owned_bytes=65536,
+                                                  next_use=time.monotonic()+600)
             deadline = time.monotonic()+5
             while set(service.cold.iterdir()) == before:
                 assert time.monotonic() < deadline
@@ -263,7 +264,7 @@ def test_cancel_in_flight_pack_while_checkpoint_still_holds_priority(store, reas
     assert service.owners['vm'] == {parent.object_id}
     assert service.pending == 0 and not service._lineage_pins
     assert any(e['event']=='snapshot_lineage_encode_wait' and e['status']=='cancelled' for e in events)
-    assert not service._lineage_service_seconds
+    assert not service._encode_seconds_per_byte
     service.check()
 
 
@@ -295,8 +296,8 @@ def test_async_lineage_admission_skips_unprofitable_and_busy_work(store, monkeyp
     service.emit = events.append
     now = time.monotonic()
     head, _ = lineage('accepted')
-    assert service.register_lineage_async(head, owner='accepted',
-        next_use=now+1000, next_use_expires_at=now+30)
+    assert service.register_lineage_async(head, owner='accepted', owned_bytes=32768,
+        next_use=now+10, next_use_expires_at=now+30)
     assert one_active.wait(5)
 
     skipped = {}
@@ -308,7 +309,7 @@ def test_async_lineage_admission_skips_unprofitable_and_busy_work(store, monkeyp
     }.items():
         head, source = lineage(owner)
         skipped[owner] = (source, source.read_bytes())
-        assert not service.register_lineage_async(head, owner=owner, **placement)
+        assert not service.register_lineage_async(head, owner=owner, owned_bytes=1024**3, **placement)
         assert service.wait_lineage(owner, cancel_if_queued=True) == []
 
     assert calls == 1
@@ -339,7 +340,7 @@ def test_async_lineage_failure_is_reported_and_raw_source_survives(store, monkey
     monkeypatch.setattr(service.native, 'pack', lambda *a, **k: (_ for _ in ()).throw(
         RuntimeError('encode failed')
     ))
-    assert service.register_lineage_async(head, owner='vm',
+    assert service.register_lineage_async(head, owner='vm', owned_bytes=65536,
         next_use=time.monotonic()+1000, next_use_expires_at=time.monotonic()+30)
     with pytest.raises(RuntimeError, match='encode failed'):
         service.wait_lineage('vm')
@@ -479,6 +480,33 @@ def test_restore_or_revised_deadline_during_copy_keeps_original(store, monkeypat
     assert record.tier == 'ssd' and Path(record.container).exists()
     assert not list(service.shared.iterdir()) and service.pending == 0
     assert any(e.get('reason') == race and e['moved_bytes'] > 0 for e in events)
+
+
+def test_encoding_prices_private_bytes_and_observed_slowdown(store):
+    service, disk, _ = store
+    events = []
+    service.emit = events.append
+    def skip(size):
+        assert not service.register_lineage_async(
+            disk/'unused', owner='vm', owned_bytes=size, next_use=time.monotonic()+1)
+        return events[-1]
+    assert skip(0)['reason'] == 'no_private_blocks'
+    assert skip(128*1024**2)['estimated_service_seconds'] == 2
+    service._encode_seconds_per_byte.extend([1/(32*1024**2)] * 4)
+    assert skip(128*1024**2)['estimated_service_seconds'] == 4
+    assert skip(64*1024**2)['estimated_service_seconds'] == 2
+
+
+def test_promotion_accounts_for_partial_reads_and_stalled_copies(store):
+    service, disk, _ = store
+    record = register(service, disk, data=os.urandom(1024**2))
+    deadline = time.monotonic()+.8
+    assert service._promotion_due(record, deadline)
+    service._boot_read_bytes.extend([65536]*4)
+    assert not service._promotion_due(record, deadline)
+    service._boot_read_bytes.clear()
+    service._promotion_seconds_per_byte.extend([.05/1024**2]*4)
+    assert not service._promotion_due(record, deadline)
 
 
 def test_promotion_needs_time_space_and_positive_copy_benefit(store):
@@ -823,7 +851,8 @@ def test_peer_raw_store_needs_no_global_disk(monkeypatch, enabled, budget, expec
         try:
             assert len(attached) == expected
             assert service.cold is None
-            assert not service.register_lineage_async('unused', owner='vm', next_use=time.monotonic()+600)
+            assert not service.register_lineage_async('unused', owner='vm', owned_bytes=65536,
+                                                      next_use=time.monotonic()+600)
         finally:
             service.close()
         assert all((root/'cold').is_dir() for root in roots.values())
@@ -872,7 +901,8 @@ def test_peer_export_fences_active_encoder_and_pins_each_node(tmp_path, monkeypa
             layers.mkdir()
             (layers/'delta').write_bytes(b'Z'*65536)
             Path(str(snap)+'.lineage.json').write_text(json.dumps(dict(layers=[dict(name='delta')])))
-            assert store.register_lineage_async(snap, owner=owner, home_node=1, next_use=time.monotonic()+800)
+            assert store.register_lineage_async(snap, owner=owner, owned_bytes=65536,
+                                                home_node=1, next_use=time.monotonic()+800)
             assert started.wait(5)
             with ThreadPoolExecutor(1) as pool:
                 job = pool.submit(export)

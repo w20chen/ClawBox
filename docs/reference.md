@@ -764,8 +764,13 @@ private anonymous VM pages charged to compute-node running memory.
 
 With `predictive`, checkpoint completes at durable native-lineage publication. Managed block encoding
 uses one background worker only when a fresh next-use forecast leaves enough time
-for the initial 180-second service estimate or the recent successful p90, and the
-worker is idle. Unknown, stale, near-use and busy cases record
+for the estimated service and the worker is idle. Work is the allocated bytes
+of owned layers with a 16 MiB minimum for setup. The estimate uses p90 seconds
+per byte from the last 32 completed jobs, capped in speed at 64 MiB/s until
+four samples and at the SSD restore rate throughout. New encoded objects start
+on SSD. With next-use placement, the store also checks the recent p75 copy cost
+and caps potential read savings at the median sampled private restore bytes
+when each history has at least four samples. Unknown, stale, near-use and busy cases record
 `snapshot_lineage_encode_skipped` and retain the durable raw SSD increment instead
 of queueing work. Restore or release cancels queued or active background work.
 The request wakes the encoder even during a foreground checkpoint and discards

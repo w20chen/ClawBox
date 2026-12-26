@@ -1032,7 +1032,9 @@ may compress and publish its private layers on one bounded background worker.
 While any native checkpoint is writing, that worker yields at 64 KiB block
 boundaries and resumes after the foreground checkpoint wave. Encoding is accepted
 only when the worker is idle and a fresh return forecast leaves at least the
-initial 180-second cost estimate or the recent measured p90. Other increments
+estimated service time for the allocated private layers. The first estimate
+uses 64 MiB/s, then the worker learns the 90th percentile of time per byte
+from up to 32 completed jobs including foreground stalls. Other increments
 remain as durable raw SSD snapshots. Restore and teardown interrupt unpublished
 packing at the next block boundary, including when the worker is waiting for a
 checkpoint. A commit already publishing its source tag finishes first. Rebuild
@@ -1312,8 +1314,9 @@ Cost estimates use sparse data blocks and actual encoded object sizes, plus
 recent measured operation-queue delay, rather than the full guest address space.
 Unknown and distant returns start on SSD. Placement checks coalesce forecast
 updates at `placement_interval_seconds`; an object is considered for memory when
-promotion plus restore reaches its return window. Promotion stays within HIGH and
-is skipped when the observed uncached SSD time saved cannot repay the copy.
+promotion plus restore reaches its return window. Promotion stays within HIGH.
+Check the measured copy time and private bytes read during restores. Large
+objects stay on SSD when the estimated read savings cannot repay the copy.
 
 Inspect `snapshot_access_coverage` for observed windows, valid samples, capacity
 skips and discarded samples. `snapshot_storage_usage` reports shared/local

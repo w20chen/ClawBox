@@ -102,7 +102,7 @@ def exercise(stack, disk, warm, peer, tier, read=_read, fail=False):
     Path(str(mem)+'.lineage.json').write_text(json.dumps(
         dict(layers=[dict(name=str(i)) for i in range(len(data))])))
     owner = ('test', 'tool')
-    assert store.register_lineage_async(mem, owner=owner, home_node=nodes[src],
+    assert store.register_lineage_async(mem, owner=owner, home_node=nodes[src], owned_bytes=sum(map(len, data)),
                                         next_use=time.monotonic()+1000)
     records = store.wait_lineage(owner)
     assert len(records) == 2 and store.transition(records[0], 'ssd' if tier == 'mixed' else tier)

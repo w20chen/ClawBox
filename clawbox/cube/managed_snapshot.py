@@ -29,7 +29,11 @@ CODEC_CONCURRENCY = 4
 # compete with four simultaneous full-memory scans and SSD writers. Work is
 # skipped instead of queued when the encoder or predicted idle window is short.
 BACKGROUND_ENCODE_CONCURRENCY = 1
-INITIAL_BACKGROUND_ENCODE_SECONDS = 180.0
+# Fixed setup includes walking sparse extents, writing the index and fsync.
+# Normalize by at least one small increment so tiny objects cannot poison
+# the service estimate for the next multi-GiB checkpoint.
+MIN_ENCODE_WORK = 16 * 1024**2
+INITIAL_ENCODE_RATE = 64 * 1024**2
 CONFIG_PATH = Path('/run/clawbox-snapshot-store.json')
 
 
@@ -395,7 +399,9 @@ class SnapshotStore:
         )
         self._pending_lineages = {}
         self._lineage_active_owner = None
-        self._lineage_service_seconds = deque(maxlen=32)
+        self._encode_seconds_per_byte = deque(maxlen=32)
+        self._promotion_seconds_per_byte = deque(maxlen=16)
+        self._boot_read_bytes = deque(maxlen=32)
         self._lineage_accepting = True
         self._lineage_error = None
         self._lineage_pins = {}
@@ -494,8 +500,17 @@ class SnapshotStore:
     def _promotion_estimate(self, record):
         """Return transfer bytes and seconds for explicit tier promotion."""
         stored = allocated(record.container)
-        return dict(stored=stored, copy_seconds=stored/self.reclaim_rate,
-                    saved_seconds=stored/self.restore_rate)
+        with self.lock:
+            copies = sorted(self._promotion_seconds_per_byte)
+            reads = sorted(self._boot_read_bytes)
+        # A restore faults only a fraction of a large object. Even assuming
+        # all measured private reads hit this object, can the copy pay off?
+        useful = min(stored, reads[len(reads)//2]) if len(reads) >= 4 else stored
+        cost = stored/self.reclaim_rate
+        if len(copies) >= 4:
+            cost = max(cost, copies[(3*len(copies)-1)//4] * max(stored, 1024**2))
+        return dict(stored=stored, copy_seconds=cost,
+                    saved_seconds=useful/self.restore_rate)
 
     def _promotion_due(self, record, deadline, *, copied=False):
         estimate = self._promotion_estimate(record)
@@ -503,9 +518,9 @@ class SnapshotStore:
         # tick so a small object does not miss its entire opportunity.
         remaining = deadline-time.monotonic()
         return (record.tier == 'ssd' and estimate['saved_seconds'] > estimate['copy_seconds']
-                and (0. if copied else estimate['copy_seconds']) < remaining <= max(
-                    self._cost(estimate['stored'], record.data_bytes),
-                    self._placement_interval + estimate['copy_seconds']))
+                and (0. if copied else estimate['copy_seconds']) < remaining <=
+                self._placement_interval + max(self._cost(estimate['stored'], record.data_bytes),
+                                               estimate['copy_seconds']))
 
     @property
     def used(self):
@@ -624,7 +639,9 @@ class SnapshotStore:
                 raw = remaining is not None and remaining < self._cost(data, data)
                 candidates = []
                 cold_is_safe = remaining is None or remaining > self._cost(upper, data)
-                if cold_is_safe or self.encoded_placement == 'ssd':
+                # Background work must not strand a whole raw object in RAM
+                # when the forecast shortens while earlier layers are packed.
+                if _stop is not None or cold_is_safe or self.encoded_placement == 'ssd':
                     candidates.append(('ssd', upper))
                 else:
                     if raw and self._fits('shared_raw', upper, home_node):
@@ -760,6 +777,9 @@ class SnapshotStore:
                                 deadline = self._deadline(record.object_id)
                                 if deadline is None or not self._promotion_due(record, deadline, copied=True):
                                     abort = 'forecast_changed'
+                                with self.lock:
+                                    self._promotion_seconds_per_byte.append(
+                                        (time.monotonic()-started) / max(moved, 1024**2))
                             try:
                                 fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
                             except BlockingIOError:
@@ -844,7 +864,7 @@ class SnapshotStore:
                 self.collect()
                 raise
 
-    def register_lineage_async(self, snapshot, *, owner, **placement):
+    def register_lineage_async(self, snapshot, *, owner, owned_bytes, **placement):
         """Compact a durable native lineage without extending checkpoint time.
 
         Until publication completes the native files remain authoritative and
@@ -861,9 +881,14 @@ class SnapshotStore:
             previous = self._pending_lineages.get(owner)
             if previous is not None:
                 raise RuntimeError('snapshot owner already has pending encoding')
-            samples = sorted(self._lineage_service_seconds)
-            estimate = (samples[max(0, (9*len(samples)+9)//10-1)]
-                        if samples else INITIAL_BACKGROUND_ENCODE_SECONDS)
+            # Only owned, allocated layers are packed. Never price the
+            # template, an external ancestor, or the sparse address space.
+            work = max(owned_bytes, MIN_ENCODE_WORK)
+            samples = sorted(self._encode_seconds_per_byte)
+            cost = samples[(9*len(samples)-1)//10] if samples else 0.
+            if len(samples) < 4:
+                cost = max(cost, 1/INITIAL_ENCODE_RATE)
+            estimate = work * max(cost, 1/self.restore_rate)
             deadline = placement.get('next_use')
             expiry = placement.get('next_use_expires_at')
             remaining = None if deadline is None else deadline-submitted
@@ -873,6 +898,8 @@ class SnapshotStore:
                 reason = 'raw_only'
             elif expiry is not None and expiry <= submitted:
                 reason = 'next_use_stale'
+            elif not owned_bytes:
+                reason = 'no_private_blocks'
             elif remaining < estimate:
                 reason = 'idle_window_too_short'
             elif self._lineage_active_owner is not None:
@@ -881,7 +908,7 @@ class SnapshotStore:
                 reason = None
             if reason is not None:
                 event = dict(event='snapshot_lineage_encode_skipped', owner=repr(owner),
-                    snapshot=str(snapshot), reason=reason,
+                    snapshot=str(snapshot), reason=reason, owned_bytes=owned_bytes,
                     estimated_service_seconds=estimate,
                     next_use_remaining_seconds=max(0., remaining) if remaining is not None else None,
                     forecast_expires_in_seconds=(max(0., expiry-submitted)
@@ -940,7 +967,7 @@ class SnapshotStore:
                 return
             records = done.result()
             with self.lock:
-                self._lineage_service_seconds.append(service_seconds)
+                self._encode_seconds_per_byte.append(service_seconds/work)
             self.emit(dict(event='snapshot_lineage_encode_ready', owner=repr(owner),
                            snapshot=str(snapshot), queue_seconds=queue_seconds,
                            service_seconds=service_seconds, total_seconds=elapsed,
@@ -948,7 +975,7 @@ class SnapshotStore:
 
         future.add_done_callback(completed)
         self.emit(dict(event='snapshot_lineage_encode_submitted', owner=repr(owner),
-                       snapshot=str(snapshot),
+                       snapshot=str(snapshot), owned_bytes=owned_bytes,
                        concurrency=BACKGROUND_ENCODE_CONCURRENCY,
                        estimated_service_seconds=estimate,
                        next_use_remaining_seconds=max(0., remaining)))
@@ -1142,7 +1169,11 @@ class SnapshotStore:
         import fcntl
         with self._operation():
             with self.lock:
-                candidates = list(self.records.items())
+                # Most objects remain referenced. Exclude these before
+                # acquiring per-object locks (a migration may be in flight).
+                # Recheck the rest under their lock before unlinking.
+                referenced = set().union(*self.owners.values(), *self._lineage_pins.values())
+                candidates = [(k, r) for k, r in self.records.items() if k not in referenced]
             for key, record in candidates:
                 with self._object_lock(key):
                     with self.lock:
@@ -1247,6 +1278,8 @@ class SnapshotStore:
         if pages:
             with self.lock:
                 self._boot_history.setdefault((vm.role, vm.template), deque(maxlen=8)).append(pages)
+                if self.private_storage == 'predictive':
+                    self._boot_read_bytes.append(counters[2]+counters[5])
         self.emit(dict(event='restore_fault_sample', sandbox_id=vm.sandbox_id, role=vm.role,
                        private_layers=len(windows), attached_layers=attached, packed_layers=packed,
                        pages=len(pages), demand_decode_s=counters[6]/1e9, prefetch_decode_s=counters[7]/1e9,

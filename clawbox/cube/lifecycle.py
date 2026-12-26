@@ -176,6 +176,7 @@ class CubeSandboxLifecycle:
         if hasattr(store, 'register_lineage_async'):
             accepted = store.register_lineage_async(
                 path, owner=owner, home_node=self.snapshot_home_node, **forecast,
+                owned_bytes=manifest['allocated_bytes'],
             )
             return {**manifest, 'snapshot_backend': 'idle-private-increments-v2',
                     'native_staging_bytes': manifest['allocated_bytes'],
