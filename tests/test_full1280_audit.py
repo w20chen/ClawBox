@@ -259,6 +259,37 @@ def test_eta_audit_keeps_initial_admission_class_until_relay_readiness():
     assert eta['demand']['absolute_error']['mean'] == .5
 
 
+def test_runtime_queue_eta_requires_one_restore_and_matching_relay_in_window():
+    def forecast(t, rid, speculative=True):
+        return event('runtime_restore_forecast', t, request_id=rid, remaining_s=9.,
+                     speculative=speculative, seconds={'queue': 2.})
+
+    def restore(t, role='runtime'):
+        return event('sandbox_restored', t, role=role, service_seconds=.1,
+                     lifecycle_timing={'snapshot_generation': t},
+                     materialization_reservation_wait_seconds=.5,
+                     restore_admission={'speculative': False})
+
+    def relay(t, rid):
+        return event('model_relay_reconnected', t, request_id=rid, service_seconds=.1)
+
+    events = [
+        forecast(1, 'a'), restore(2, 'tool'), restore(3), relay(4, 'a'),
+        forecast(5, 'b', False), restore(6), relay(7, 'b'),
+        forecast(8, 'c'), forecast(9, 'd'), restore(10), relay(11, 'd'), relay(12, 'c'),
+        forecast(13, 'e'), restore(14), restore(15), relay(16, 'e'),
+        forecast(17, 'f'), restore(18), relay(19, 'f'),
+    ]
+    result = analyze(events, dict(origin=0., seconds=18.5))['runtime_queue_eta']
+    assert result['matched'] == 2
+    assert result['unmatched'] == dict(forecasts=4, restores=4, relays=3)
+    for kind in ('prewarm', 'demand'):
+        group = result['by_admission'][kind]
+        assert group['predicted']['mean'] == 2.
+        assert group['observed']['mean'] == .5
+        assert group['error']['mean'] == group['absolute_error']['mean'] == 1.5
+
+
 def test_storage_counts_physical_increments_and_executed_prefetch_in_window():
     events = [
         event('snapshot_lineage_encode_skipped', 2., reason='encoder_busy'),

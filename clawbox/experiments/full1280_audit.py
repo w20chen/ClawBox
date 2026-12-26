@@ -536,6 +536,57 @@ def gpu_summary(root: Path, bounds):
                 local_share=local/prompts if prompts else None, output_tokens=output)
 
 
+def runtime_queue_summary(streams):
+    """Price only the reservation wait between forecast and relay readiness.
+
+    Runtime restores are serialized per session by the model wait lock. The
+    restore event lacks a request ID. Reject overlapping attempts instead of
+    giving one wait to multiple forecasts.
+    """
+    counts = Counter()
+    samples = defaultdict(list)
+    for stream in streams.values():
+        outstanding = Counter()
+        current = None
+        waits = []
+        for e in stream:
+            name = e['event']
+            rid = e.get('request_id')
+            if name == 'runtime_restore_forecast':
+                counts['forecasts'] += 1
+                current = e if not outstanding and rid is not None else None
+                outstanding[rid] += 1
+                waits = []
+            elif name == 'sandbox_restored':
+                counts['restores'] += 1
+                if current is not None:
+                    waits.append(e)
+            else:
+                counts['relays'] += 1
+                if outstanding[rid]:
+                    outstanding[rid] -= 1
+                    if not outstanding[rid]:
+                        del outstanding[rid]
+                f, current = current, None
+                if f is None or rid != f['request_id'] or len(waits) != 1:
+                    continue
+                restore = waits[0]
+                predicted = f.get('seconds', {}).get('queue')
+                stamps = [int(x['monotonic_time_ns']) for x in (f, restore, e)]
+                if predicted is None or not stamps[0] < stamps[1] < stamps[2]:
+                    continue
+                kind = {True: 'prewarm', False: 'demand', None: 'unspecified'}[f.get('speculative')]
+                samples[kind].append((predicted, restore['materialization_reservation_wait_seconds']))
+                counts['matched'] += 1
+    groups = {kind: dict(predicted=distribution(p for p, _ in values),
+                         observed=distribution(o for _, o in values),
+                         error=distribution(p-o for p, o in values),
+                         absolute_error=distribution(abs(p-o) for p, o in values))
+              for kind, values in samples.items()}
+    return dict(matched=counts['matched'], by_admission=groups,
+                unmatched={k: counts[k]-counts['matched'] for k in ('forecasts', 'restores', 'relays')})
+
+
 def analyze(events, bounds):
     origin = bounds['origin']
     cutoff = origin + bounds['seconds']
@@ -547,6 +598,7 @@ def analyze(events, bounds):
     forecast, requests, response, pair_ready, model = {}, {}, {}, {}, defaultdict(list)
     responses, errors, anomalies = {}, [], Counter()
     eta_samples = defaultdict(list)
+    runtime_streams = defaultdict(list)
     storage_events = defaultdict(list)
     warm_samples, store_samples = [], []
     first_checkpoint = None
@@ -599,6 +651,9 @@ def analyze(events, bounds):
         if not origin <= t <= cutoff:
             continue
         counts[name] += 1
+        if name in ('runtime_restore_forecast', 'model_relay_reconnected') or (
+                name == 'sandbox_restored' and e.get('role') == 'runtime'):
+            runtime_streams[sid].append(e)
         if name == 'memory_sample':
             used = e.get('warm_allocated_bytes')
             external = e.get('warm_external_allocated_bytes')
@@ -708,6 +763,7 @@ def analyze(events, bounds):
                 inflight=inflight(runnable, terminal, origin, cutoff),
                 early_residency=early_residency(pair_ready, response, terminal, origin, cutoff),
                 timings={k: distribution(v) for k, v in timings.items()},
+                runtime_queue_eta=runtime_queue_summary(runtime_streams),
                 runtime_eta_by_admission={
                     kind: dict(predicted=distribution(p for p, _ in samples),
                                observed=distribution(o for _, o in samples),

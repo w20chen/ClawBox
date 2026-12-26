@@ -58,6 +58,8 @@ python -m scripts.prepare_full1280_ablation \
 
 报告中的 `runtime_eta_by_admission` 按发布预测时的类型统计，旧日志缺少标记时归入 `unspecified`。该项只计窗口内配对到 relay 重连的预测。用 `response_to_runtime_ready_affected` 观察模型返回后实际暴露的延迟，用 `restore_wait_after_demand` 观察其中的准入等待。三项起止点不同，不能相加。
 
+`runtime_queue_eta` 单独检验排队分量，单位为秒。它要求同一会话的一次预测与同请求的 relay 重连之间恰好有一次 Runtime 恢复，且三个事件均在窗内、单调时钟严格递增。重叠预测、缺失或重复恢复均不配对。按发布时的预恢复或需求恢复分组，比较 `seconds.queue` 与实际的 `materialization_reservation_wait_seconds`。`error` 为预测减实测，正值表示高估。`unmatched` 分列未匹配的预测、恢复和重连数。
+
 ### 执行证据和遥测
 
 用 `--tool-artifacts "$arm/tool-artifacts"` 读取同一轮的原生 `validation.json`。逐个核对完成会话的时间线、策略层和 Runtime 记录的操作数量，以及回执中的唯一执行 ID、关联率、重复和路由错误。这些计数包括维护调用。窗口内 Agent 工具吞吐另按执行范围计算。
