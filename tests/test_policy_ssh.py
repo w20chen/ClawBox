@@ -850,6 +850,19 @@ def test_replay_testbed_path_preserves_payload_and_other_launchers(monkeypatch):
         assert visible == f'export PATH={prefix}/usr/bin:/bin CLAWTUNE_EXECUTION_ID=exec-test{locale}\n{payload}'
 
 
+@pytest.mark.parametrize('path', ['PATH=/opt/conda/envs/testbed/bin:/usr/bin ', ''])
+def test_system_python_replay_keeps_install_and_explicit_test_command_intact(monkeypatch, path):
+    payload = 'python3 -m pip install pytest && /usr/bin/python3 -m pytest -q'
+    launcher = 'env ' + path + 'CLAWTUNE_EXECUTION_ID=exec-test /bin/sh -c ' + shlex.quote(payload)
+    monkeypatch.setenv('CLAWBOX_REPLAY_TESTBED', '1')
+    monkeypatch.setenv('CLAWBOX_REPLAY_SYSTEM_PATH', '/usr/bin:/bin')
+    result = policy_ssh._collector_visible_launcher(launcher, 'exec-test')
+    assignments, original = result.split('\n')
+    assert 'PATH=/usr/bin:/bin' in assignments.split()
+    assert 'conda' not in assignments and original == payload
+    assert policy_ssh._collector_visible_launcher(launcher, 'other') == launcher
+
+
 def test_cancellation_keeps_ssh_alive_until_remote_cleanup(monkeypatch):
     handlers = {}
     events = []

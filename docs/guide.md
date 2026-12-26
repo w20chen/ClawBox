@@ -1740,6 +1740,23 @@ packages and a separate `dist/package.json` use Node's normal resolution.
 Set `false` for a resolver comparison. Changes need a new run ID, without
 host apply, image rebuild, or retraining.
 
+For a recorded `/testbed` case, check which interpreter installed the
+dependencies and which ran the tests. If the recording shows that bare
+`python3` resolved to `/usr/bin/python3`, and replay instead installs into
+Conda before a system Python test, list the exact case ID in the baseline.
+
+```yaml
+execution:
+  replay_system_python_cases: [example-case]
+```
+
+Replace `example-case` with a case from the workload. Use the same list for
+all arms. Verify that the Tool image has the recorded system Python version.
+Run validation and qualification again, then use a fresh run ID. Check the
+install and test results in the actual replay. Qualification can sample
+other cases or stop before the install. Leave the list empty for the
+usual Conda testbed environment.
+
 Recorded replay defaults to `execution.runtime_workdir_validation: root_once`.
 It performs the original remote check on first use of a direct fixed root such
 as `/testbed`, then reuses a successful result in that SSH backend. This removes

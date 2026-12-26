@@ -237,6 +237,29 @@ def test_case_template_has_no_network_override_and_freezes_with_baseline_policy(
         WorkloadConfig.model_validate(w)
 
 
+def test_system_python_is_explicit_per_replay_case_and_survives_freeze(tmp_path):
+    b, w = documents()
+    assert not compile_pair(b, w).execution.replay_system_python_cases
+    b['execution']['replay_system_python_cases'] = ['marker']
+    with pytest.raises(ValueError, match='known /testbed cases'):
+        compile_pair(b, w)
+    b['environment']['sandbox']['workspace'] = '/testbed'
+    b['inference']['configuration']['qualification_case_limit'] = 1
+    w['tasks']['cases'].append(dict(w['tasks']['cases'][0], case_id='second'))
+    for ids in (['marker'], ['second']):
+        b['execution']['replay_system_python_cases'] = ids
+        spec = compile_pair(b, w)
+        for name, candidate, expected in [
+            ('run', spec, ids), ('smoke', qualification_spec(spec), [i for i in ids if i == 'marker'])
+        ]:
+            path = tmp_path / (name + '.yaml')
+            path.write_text(dump_experiment(candidate), encoding='utf-8')
+            assert expand_matrix(load_experiment(path))[0].execution.replay_system_python_cases == tuple(expected)
+    b['execution']['replay_system_python_cases'] = ['missing']
+    with pytest.raises(ValueError, match='known /testbed cases'):
+        compile_pair(b, w)
+
+
 def test_qualification_active_cap_roundtrips_without_mutating_formal_workload(tmp_path):
     b, w = documents()
     w['submission'].update(concurrency_levels=[4], max_active_sessions=3)

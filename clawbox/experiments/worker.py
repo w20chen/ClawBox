@@ -2729,6 +2729,7 @@ class ExperimentWorker:
             route_cache = ToolRoute(setup_route)
             replay_testbed = (arm.inference.backend.value in {'replay', 'serving_sim'}
                               and arm.sandbox.workspace == '/testbed')
+            system_python = arm.case.case_id in arm.execution.replay_system_python_cases
 
             def prepare_restored_tool(*, execution_id: str | None = None,
                                       request_id: str | None = None) -> None:
@@ -2745,6 +2746,7 @@ class ExperimentWorker:
                             native_tool_bridge_setup_command(
                                 knowledge_environment=kb_env,
                                 replay_testbed=replay_testbed,
+                                replay_system_python=system_python,
                                 require_progress_events=arm.policy.runtime_control.adaptive or admission_eta,
                                 require_tool_progress_signals=gpu_scheduler_bridge,
                                 restart=bridge_attempt in (2, 10, 20),
@@ -2935,6 +2937,7 @@ class ExperimentWorker:
                 tool_bridge_result = executor.execute(native_tool_bridge_setup_command(
                     knowledge_environment=kb_env,
                     replay_testbed=replay_testbed,
+                    replay_system_python=system_python,
                     restart=arm.execution.tool_runtime_overlay is not None,
                     require_progress_events=arm.policy.runtime_control.adaptive or admission_eta,
                     require_tool_progress_signals=gpu_scheduler_bridge,
@@ -3088,6 +3091,7 @@ class ExperimentWorker:
                                 "runtime_trace_flush_span_start": arm.execution.runtime_trace_flush_span_start,
                                 "runtime_fast_module_resolution": arm.execution.runtime_fast_module_resolution,
                                 "runtime_workdir_validation": arm.execution.runtime_workdir_validation,
+                                "replay_system_python": system_python,
                                 "runtime_signal_validation": arm.execution.runtime_signal_validation,
                                 "runtime_node_compile_cache": arm.execution.runtime_node_compile_cache,
                                 "retain_tool_resource_timelines": (

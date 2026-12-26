@@ -102,6 +102,18 @@ def test_tool_bootstrap_uses_the_same_python_hash_seed_for_record_and_replay():
     assert "PYTHONHASHSEED=0 " in command
 
 
+def test_system_interpreter_selected_only_for_testbed_replay():
+    with pytest.raises(ValueError, match='requires a recorded /testbed'):
+        native_tool_bridge_setup_command(replay_system_python=True)
+    for restart in (True, False):
+        command = native_tool_bridge_setup_command(replay_testbed=True, restart=restart,
+                                                   replay_system_python=True)
+        assert 'test -x /usr/bin/python3' in command and 'export PATH=/usr/bin:' in command
+        assert '/opt/conda/envs/testbed/bin' not in command
+        if os.name == 'posix':
+            subprocess.run(['/bin/sh', '-n', '-c', command], check=True)
+
+
 @pytest.mark.skipif(os.name != 'posix', reason='Tool VM uses a POSIX login profile')
 @pytest.mark.parametrize('replay,installed', [(False, True), (True, False), (True, True)])
 def test_testbed_login_profile_preserves_the_replay_interpreter(tmp_path, replay, installed):
@@ -445,10 +457,12 @@ def test_openclaw_runner_uses_native_ssh_for_all_workspace_tools(
             return CommandResult(0, "", "", 0.01)
 
     monkeypatch.setenv("OPENCLAW_API_KEY", "secret")
+    system_python = gateway_mode == 'replay' and workspace == '/testbed' and diagnostic_artifacts
     result = run_openclaw(
         prompt="Create /workspace/result.txt", session_id="session-a",
         configuration={"base_url": "http://model.test/v1", "model": "test-model",
                        "openclaw_exec_yield_ms": 120000, "repository": "repo-a",
+                       "replay_system_python": system_python,
                        "runtime_trace_flush_span_start": diagnostic_artifacts,
                        **({'clawtune_console_mode': 'verbose'} if diagnostic_artifacts else {}),
                        "runtime_node_compile_cache": diagnostic_artifacts,
@@ -491,6 +505,8 @@ def test_openclaw_runner_uses_native_ssh_for_all_workspace_tools(
     assert f"CLAWBOX_REPLAY_NO_AUTO_COMPACTION={int(gateway_mode == 'replay')} " in patch_command
     assert f"CLAWBOX_REPLAY_NO_REMOTE_SKILLS={int(gateway_mode == 'replay')} " in patch_command
     assert f"CLAWBOX_REPLAY_TESTBED={int(gateway_mode == 'replay' and workspace == '/testbed')} " in patch_command
+    assert ('CLAWBOX_REPLAY_SYSTEM_PATH=/usr/bin:' in patch_command) == system_python
+    assert result['replay_system_python'] == system_python
     allowed = [name for name in TOOL_VM_TOOLS if name != "process" or gateway_mode != "replay"]
     assert config["tools"]["allow"] == [*allowed, *RUNTIME_LOCAL_TOOLS]
     assert config["tools"]["sandbox"]["tools"]["allow"] == allowed

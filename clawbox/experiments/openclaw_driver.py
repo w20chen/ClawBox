@@ -25,6 +25,7 @@ from .openclaw_module_resolver import OPENCLAW_MODULE_RESOLVER
 
 
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SYSTEM_PATH = '/usr/bin:/usr/local/bin:/bin:/usr/sbin:/usr/local/sbin:/sbin'
 
 # Workspace and process tools cross the native SSH boundary. Retrieval and
 # agent-memory tools remain inside the Runtime VM and must not be instrumented
@@ -333,6 +334,7 @@ def native_ssh_target(host: str, *, port: int = 22, user: str = "executor") -> s
 
 def native_tool_bridge_setup_command(*, restart: bool = False,
                                      replay_testbed: bool = False,
+                                     replay_system_python: bool = False,
                                      require_progress_events: bool = False,
                                      require_tool_progress_signals: bool = False,
                                      command_timeout_seconds: int = 300,
@@ -411,8 +413,10 @@ def native_tool_bridge_setup_command(*, restart: bool = False,
     # and the original command intact. Resolve the guest PATH at login.
     profile = 'export PYTHONHASHSEED=0'
     login_setup = ''
+    if replay_system_python and not replay_testbed:
+        raise ValueError('system Python requires a recorded /testbed replay')
     if replay_testbed:
-        profile += (
+        profile += f'\nexport PATH={_SYSTEM_PATH}' if replay_system_python else (
             '\nif [ -x /opt/conda/envs/testbed/bin/python3 ]; then\n'
             '  case "${PATH-}:" in\n'
             '    /opt/conda/envs/testbed/bin:*) ;;\n'
@@ -432,7 +436,9 @@ def native_tool_bridge_setup_command(*, restart: bool = False,
         )
     return (
         "set -eu; "
-        "bridge_listening() { awk '$2 ~ /:08AE$/ && $4 == \"0A\" "
+        + ("test -x /usr/bin/python3 || { echo 'Selected replay needs /usr/bin/python3 in the Tool image' >&2; exit 1; }; "
+           if replay_system_python else "")
+        + "bridge_listening() { awk '$2 ~ /:08AE$/ && $4 == \"0A\" "
         "{ found=1 } END { exit !found }' /proc/net/tcp; }; "
         + progress_check
         + tool_progress_signal_check
@@ -618,6 +624,9 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
     completion_notify_file = f"{launcher_dir}/runtime-complete.py"
     policy_audit_file = f"{home}/logs/policy-ssh.jsonl"
     replay_mode = getattr(getattr(model_gateway, "gateway", None), "mode", None) in {"replay", "serving_sim"}
+    system_python = configuration.get('replay_system_python', False)
+    if system_python and not (replay_mode and ssh.workspace_root == '/testbed'):
+        raise ValueError('system Python requires a recorded /testbed replay')
     subagents = bool(configuration.get('subagents', False))
     if subagents and (replay_mode or not configuration.get('host_live')):
         raise ValueError('subagents require live API execution and host-live prediction')
@@ -656,6 +665,7 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
         f"CLAWBOX_REPLAY_NO_AUTO_COMPACTION={int(replay_mode)} "
         f"CLAWBOX_REPLAY_NO_REMOTE_SKILLS={int(replay_mode)} "
         f"CLAWBOX_REPLAY_TESTBED={int(replay_mode and ssh.workspace_root == '/testbed')} "
+        f"CLAWBOX_REPLAY_SYSTEM_PATH={_SYSTEM_PATH if system_python else ''} "
         f"CLAWBOX_REAL_SSH={shlex.quote(real_ssh)} "
         "CLAWBOX_POLICY_REQUIRE_ENVELOPE=1 "
         f"CLAWBOX_RUNTIME_PREDICTION_FILE={shlex.quote(prediction_file)} "
@@ -1540,6 +1550,7 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
             "checkpoint_model_relay": checkpoint_relay,
             "policy_ssh_preload": preload_enabled,
             "runtime_workdir_validation": workdir_validation,
+            "replay_system_python": system_python,
             "runtime_signal_validation": signal_validation,
             "policy_ssh_control_persist_seconds": control_persist_seconds,
             "clawtune_console_mode": console_mode,

@@ -131,9 +131,12 @@ def _collector_visible_launcher(command: str, execution_id: str) -> str:
         # Python 3.6 in older tasks cannot decode non-ASCII -c payloads
         # under the VM's default C locale. Leave numeric and time formats alone.
         assignments.append('LC_CTYPE=C.UTF-8')
+        system_path = os.environ.get('CLAWBOX_REPLAY_SYSTEM_PATH')
         for index, word in enumerate(assignments):
             if word.startswith('PATH='):
-                assignments[index] = 'PATH=/opt/conda/envs/testbed/bin:' + word[5:]
+                assignments[index] = 'PATH=' + (system_path or '/opt/conda/envs/testbed/bin:' + word[5:])
+        if system_path and not any(word.startswith('PATH=') for word in assignments):
+            assignments.append('PATH=' + system_path)
     return 'export ' + ' '.join(shlex.quote(word) for word in assignments) + '\n' + words[-1]
 
 

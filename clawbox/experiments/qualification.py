@@ -927,6 +927,8 @@ def qualification_spec(spec: ExperimentSpec, *, concurrency: int | None = None) 
         **({"session_assignment": SessionAssignment.SINGLE_CASE} if len(cases) == 1 else {}),
     })
     execution_updates = {
+        "replay_system_python_cases": tuple(case.case_id for case in cases
+                                            if case.case_id in spec.execution.replay_system_python_cases),
         # Run each selected case once unless an explicit parallel bound asks
         # for more sessions. This does not prove full-corpus or target density.
         "concurrency_levels": (max(level, len(cases)),),

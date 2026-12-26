@@ -267,6 +267,8 @@ class InferenceSpec(StrictFrozenModel):
             'runtime_trace_flush_span_start': 'execution.runtime_trace_flush_span_start',
             'runtime_fast_module_resolution': 'execution.runtime_fast_module_resolution',
             'runtime_workdir_validation': 'execution.runtime_workdir_validation',
+            'replay_system_python_cases': 'execution.replay_system_python_cases',
+            'replay_system_python': 'execution.replay_system_python_cases',
             'runtime_signal_validation': 'execution.runtime_signal_validation',
             'runtime_node_compile_cache': 'execution.runtime_node_compile_cache',
             'policy_http_loop': 'execution.policy_http_loop',
@@ -571,6 +573,7 @@ class ExecutionSpec(StrictFrozenModel):
     runtime_trace_flush_span_start: bool = Field(default=False, strict=True)
     runtime_fast_module_resolution: bool = Field(default=True, strict=True)
     runtime_workdir_validation: Literal['per_call', 'root_once'] = 'root_once'
+    replay_system_python_cases: tuple[str, ...] = ()
     runtime_signal_validation: Literal['python', 'compiled'] = 'compiled'
     runtime_node_compile_cache: bool = Field(default=False, strict=True)
     # Successful sessions normally retain only compact sidecar client timing.
@@ -1225,6 +1228,14 @@ class ExperimentSpec(StrictFrozenModel):
         cases = self.workload.cases or load_workload_cases(self.workload)
         if len({case.case_id for case in cases}) != len(cases):
             raise ValueError("workload.cases case_id values must be unique")
+        if selected := self.execution.replay_system_python_cases:
+            if self.inference.backend not in (InferenceBackend.REPLAY, InferenceBackend.SERVING_SIM):
+                raise ValueError('execution.replay_system_python_cases requires recorded replay')
+            supported = {case.case_id for case in cases
+                         if (case.sandbox or self.sandbox).workspace == '/testbed'}
+            if invalid := set(selected) - supported:
+                raise ValueError('execution.replay_system_python_cases requires known /testbed cases: '
+                                 + ', '.join(sorted(invalid)))
         if self.workload.session_assignment is SessionAssignment.UNIQUE:
             required = max(self.execution.concurrency_levels)
             if len(cases) < required:
