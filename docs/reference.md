@@ -765,7 +765,12 @@ uses one background worker only when a fresh next-use forecast leaves enough tim
 for the initial 180-second service estimate or the recent successful p90, and the
 worker is idle. Unknown, stale, near-use and busy cases record
 `snapshot_lineage_encode_skipped` and retain the durable raw SSD increment instead
-of queueing work. Restore waits only when accepted encoding is already running.
+of queueing work. Restore or release cancels queued or active background work.
+The request wakes the encoder even during a foreground checkpoint and discards
+unpublished output at a 64 KiB boundary. An outstanding I/O or final publication
+can still delay restore. Completed layers and referenced parents stay valid.
+Only completed jobs update the service estimate. A peer export still waits for
+active packing to finish. The native library must support interruptible packing.
 The native codec controller still allows four independent foreground or placement
 operations. The source layer is tagged and its redundant raw blocks released only
 after the managed object is complete.

@@ -9,6 +9,10 @@
 int cb_store_pack(const char *, const char *, int);
 /* Returns 1 (and removes partial output) if allocated bytes exceed limit. */
 int cb_store_pack_limit(const char *, const char *, int, uint64_t);
+/* A caller-owned, zero-initialized word belongs to one background job.
+   Cancellation returns 2 and removes unpublished output. */
+int cb_store_pack_interruptible(const char *, const char *, int, uint64_t, unsigned *);
+int cb_store_cancel_pack(unsigned *);
 int cb_store_repack(const char *, const char *, int);
 int cb_store_copy(const char *, const char *);
 /* Background packing yields at 64 KiB boundaries while a native checkpoint

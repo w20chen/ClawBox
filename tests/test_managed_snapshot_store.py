@@ -233,6 +233,40 @@ def test_async_lineage_returns_before_pack_and_restore_waits(store, monkeypatch)
     assert os.getxattr(source, 'user.clawbox.object').decode() == records[0].object_id
 
 
+@pytest.mark.parametrize('reason', ['restore', 'release'])
+def test_cancel_in_flight_pack_while_checkpoint_still_holds_priority(store, reason):
+    service, disk, _ = store
+    head = disk/'checkpoint'
+    layers = Path(str(head)+'.layers')
+    layers.mkdir()
+    source = layers/'delta'
+    source.write_bytes(b'R'*65536)
+    parent = register(service, disk)
+    service.owners['vm'] = {parent.object_id}
+    Path(str(head)+'.lineage.json').write_text(json.dumps(dict(layers=[
+        dict(name='delta'), dict(name='base', external_path=parent.source)])))
+    events = []
+    service.emit = events.append
+    before = set(service.cold.iterdir())
+    with ThreadPoolExecutor(1) as callers:
+        with service.foreground_checkpoint():
+            assert service.register_lineage_async(head, owner='vm', next_use=time.monotonic()+600)
+            deadline = time.monotonic()+5
+            while set(service.cold.iterdir()) == before:
+                assert time.monotonic() < deadline
+                time.sleep(.002)
+            waiting = callers.submit(service.wait_lineage, 'vm', cancel_if_queued=True, reason=reason)
+            assert waiting.result(timeout=2) == [parent]
+            assert set(service.cold.iterdir()) == before
+    assert source.read_bytes() == b'R'*65536
+    assert 'user.clawbox.object' not in os.listxattr(source)
+    assert service.owners['vm'] == {parent.object_id}
+    assert service.pending == 0 and not service._lineage_pins
+    assert any(e['event']=='snapshot_lineage_encode_wait' and e['status']=='cancelled' for e in events)
+    assert not service._lineage_service_seconds
+    service.check()
+
+
 def test_async_lineage_admission_skips_unprofitable_and_busy_work(store, monkeypatch):
     service, disk, _ = store
     original = service.native.pack

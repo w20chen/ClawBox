@@ -178,6 +178,10 @@ def bind_memory(node):
             raise OSError(C.get_errno(), 'restore allocation policy')
 
 
+class _PackCancelled(Exception):
+    """The caller still owns its original private increment."""
+
+
 class NativeStore:
     def __init__(self, library):
         self.path = str(Path(library).resolve(strict=True))
@@ -186,8 +190,11 @@ class NativeStore:
         self.lib.cb_store_pack.argtypes = [C.c_char_p, C.c_char_p, C.c_int]
         try:
             self.lib.cb_store_pack_limit.argtypes = [C.c_char_p, C.c_char_p, C.c_int, C.c_uint64]
+            self.lib.cb_store_pack_interruptible.argtypes = [
+                C.c_char_p, C.c_char_p, C.c_int, C.c_uint64, C.POINTER(C.c_uint)]
+            self.lib.cb_store_cancel_pack.argtypes = [C.POINTER(C.c_uint)]
         except AttributeError as exc:
-            raise RuntimeError('snapshot library lacks bounded packing; rebuild with '
+            raise RuntimeError('snapshot library lacks interruptible bounded packing; rebuild with '
                 'bash scripts/build-snapshot-store.sh OUTPUT, install the matching library, '
                 'and run experiment qualify before launch') from exc
         self.lib.cb_store_copy.argtypes = [C.c_char_p, C.c_char_p]
@@ -219,9 +226,12 @@ class NativeStore:
         if result:
             raise RuntimeError(self.lib.cb_store_error().decode())
 
-    def pack(self, source, destination, compress, node=-1, limit=0):
+    def pack(self, source, destination, compress, node=-1, limit=0, stop=None):
         with bind_memory(node):
-            result = self.lib.cb_store_pack_limit(os.fsencode(source), os.fsencode(destination), compress, limit)
+            result = self.lib.cb_store_pack_interruptible(
+                os.fsencode(source), os.fsencode(destination), compress, limit, stop)
+            if result == 2:
+                raise _PackCancelled
             if result == 1:
                 return False
             self.check(result)
@@ -568,7 +578,7 @@ class SnapshotStore:
                        if r.tier == 'local_compressed' and r.home_node == home_node)
             return max(0, self.local_capacity-used-self.local_pending[home_node])
 
-    def register(self, source, *, home_node=None, next_use=None, _pin=None):
+    def register(self, source, *, home_node=None, next_use=None, _pin=None, _stop=None):
         path = Path(source)
         with self._operation():
             source_identity = source_key(path)
@@ -620,7 +630,7 @@ class SnapshotStore:
                         with self._allocation(tier, limit, home_node):
                             with self._codec():
                                 packed = self.native.pack(
-                                    path, target, tier != 'shared_raw', node, limit=limit)
+                                    path, target, tier != 'shared_raw', node, limit=limit, stop=_stop)
                             if not packed:
                                 target.unlink(missing_ok=True)
                                 continue
@@ -630,6 +640,10 @@ class SnapshotStore:
                                 str(path.resolve()), home_node, next_use, data)
                             if tier == 'ssd':
                                 release_file_cache(target)
+                            if _stop is not None:
+                                self.native.verify(target, size)
+                                if _stop.value:
+                                    raise _PackCancelled
                             publication_lock = self._object_lock(key)
                             publication_lock.acquire()
                             lease_path.touch()
@@ -673,7 +687,7 @@ class SnapshotStore:
                         raise
                 if record is None:
                     raise RuntimeError('snapshot encoding exceeded sparse data bound')
-                if (not tier.startswith('shared_') and next_use is not None
+                if (_stop is None and not tier.startswith('shared_') and next_use is not None
                         and self._promotion_due(record, next_use)):
                     self._promote(record, next_use)
                 self.emit(dict(event='snapshot_object_committed', **asdict(record),
@@ -733,7 +747,7 @@ class SnapshotStore:
                     return True
 
     def register_lineage(self, snapshot, *, owner=None, next_use_expires_at=None,
-                         next_use_revision=0, **placement):
+                         next_use_revision=0, _job=None, **placement):
         with self._operation():
             # Publish before slow I/O. Later forecast revisions must survive commit.
             if owner is not None:
@@ -758,7 +772,16 @@ class SnapshotStore:
                                 deadline, expiry = self.forecasts[owner]
                             placement['next_use'] = (deadline if expiry is None
                                                      or expiry > time.monotonic() else None)
-                        result.append(self.register(source, _pin=token, **placement))
+                        # A cancel only discards the uncommitted object. Keep
+                        # scanning to pin tagged parents and earlier commits.
+                        if _job is not None and _job['stop'].value:
+                            _job['cancelled'] = True
+                            continue
+                        try:
+                            result.append(self.register(source, _pin=token,
+                                _stop=_job['stop'] if _job is not None else None, **placement))
+                        except _PackCancelled:
+                            _job['cancelled'] = True
                     # Untagged external files are original templates, never converted.
                     elif len(key) == 32 and '-' not in key:
                         raise RuntimeError(
@@ -769,7 +792,8 @@ class SnapshotStore:
                     self._lineage_pins.pop(token, None)
                 if owner is not None:
                     self.collect()
-                self.make_room(0)
+                if _job is None:
+                    self.make_room(0)
                 return result
             except BaseException:
                 with self.lock:
@@ -824,11 +848,15 @@ class SnapshotStore:
                 self.emit(event)
                 return False
             self._lineage_active_owner = owner
-            timing = {}
+            timing = dict(stop=C.c_uint(0), cancelled=False)
 
             def encode():
                 timing['started'] = time.monotonic()
-                return self.register_lineage(snapshot, owner=owner, **placement)
+                cpu = time.thread_time()
+                try:
+                    return self.register_lineage(snapshot, owner=owner, _job=timing, **placement)
+                finally:
+                    timing['cpu_seconds'] = time.thread_time()-cpu
 
             try:
                 future = self._lineage_pool.submit(encode)
@@ -849,11 +877,13 @@ class SnapshotStore:
             with self.lock:
                 if self._lineage_active_owner == owner:
                     self._lineage_active_owner = None
-            if done.cancelled():
+            if done.cancelled() or (done.exception() is None and timing['cancelled']):
                 self.emit(dict(event='snapshot_lineage_encode_cancelled',
                                owner=repr(owner), snapshot=str(snapshot),
+                               reason=timing.get('reason', 'queued'),
+                               cpu_seconds=timing.get('cpu_seconds', 0.),
                                queue_seconds=queue_seconds,
-                               service_seconds=0., total_seconds=elapsed))
+                               service_seconds=service_seconds, total_seconds=elapsed))
                 return
             error = done.exception()
             if error is not None:
@@ -890,10 +920,18 @@ class SnapshotStore:
         started = time.monotonic()
         status = 'ok'
         try:
-            if cancel_if_queued and pending['future'].cancel():
+            if cancel_if_queued and not pending['future'].done():
+                job = pending['timing']
+                job['reason'] = reason
+                if pending['future'].cancel():
+                    status = 'cancelled'
+                    return []
+                if reason in ('restore', 'release'):
+                    self.native.check(self.native.lib.cb_store_cancel_pack(job['stop']))
+            records = pending['future'].result()
+            if pending['timing']['cancelled']:
                 status = 'cancelled'
-                return []
-            return pending['future'].result()
+            return records
         except BaseException:
             status = 'error'
             raise

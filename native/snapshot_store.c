@@ -122,18 +122,32 @@ int cb_store_foreground_end(void) {
     }
     return 0;
 }
-static int wait_for_foreground(void) {
+static int cancelled(unsigned *stop) {
+    return stop && __atomic_load_n(stop,__ATOMIC_ACQUIRE);
+}
+int cb_store_cancel_pack(unsigned *stop) {
+    if(!stop)return fail("missing pack cancellation word");
+    int error=pthread_mutex_lock(&foreground_lock);
+    if(error)return fail("snapshot cancellation lock: %s",strerror(error));
+    __atomic_store_n(stop,1,__ATOMIC_RELEASE);
+    error=pthread_cond_broadcast(&foreground_idle);
+    int unlock=pthread_mutex_unlock(&foreground_lock);
+    if(error || unlock)return fail("snapshot cancellation wake: %s",strerror(error?error:unlock));
+    return 0;
+}
+static int wait_for_foreground(unsigned *stop) {
+    if(cancelled(stop))return 2;
     if(!atomic_load_explicit(&foreground_operations,memory_order_acquire))return 0;
     int error=pthread_mutex_lock(&foreground_lock);
     if(error)return fail("snapshot foreground lock: %s",strerror(error));
-    while(atomic_load_explicit(&foreground_operations,memory_order_acquire)) {
+    while(!cancelled(stop) && atomic_load_explicit(&foreground_operations,memory_order_acquire)) {
         error=pthread_cond_wait(&foreground_idle,&foreground_lock);
         if(error)break;
     }
     int unlock=pthread_mutex_unlock(&foreground_lock);
     if(error)return fail("snapshot foreground wait: %s",strerror(error));
     if(unlock)return fail("snapshot foreground unlock: %s",strerror(unlock));
-    return 0;
+    return cancelled(stop)?2:0;
 }
 /* Snapshot objects in tmpfs are the explicitly budgeted memory tiers.  Every
  * disk-backed private object bypasses the host page cache so COLD cannot turn
@@ -153,7 +167,8 @@ static int tier_fd(const char *path,int flags) {
     }
     return fd;
 }
-static int pack_file(const char *source,const char *destination,int compress,int repack,uint64_t limit) {
+static int pack_file(const char *source,const char *destination,int compress,int repack,uint64_t limit,
+                     unsigned *stop) {
     int in=-1,out=-1,rc=-1; void *raw=NULL,*encoded=NULL,*metadata=NULL;
     struct entry *old_index=NULL; void *old_payload=NULL;
     struct stat stat; struct header h={0};
@@ -190,7 +205,8 @@ static int pack_file(const char *source,const char *destination,int compress,int
     size_t tail=h.logical_size%CB_STORE_BLOCK;
     uint64_t tail_zero_hash=tail?checksum(raw,tail):zero_hash;
     for(uint64_t i=0;i<h.blocks;i++) {
-        if(wait_for_foreground())goto done;
+        int wait=wait_for_foreground(stop);
+        if(wait){rc=wait;goto done;}
         uint64_t start=i*CB_STORE_BLOCK;size_t length=h.logical_size-start<CB_STORE_BLOCK?h.logical_size-start:CB_STORE_BLOCK;
         if(repack) {
             struct entry *e=&old_index[i];
@@ -243,7 +259,8 @@ static int pack_file(const char *source,const char *destination,int compress,int
         cursor+=aligned(size);
     }
     if(!compress && ftruncate(out,h.data_offset+h.logical_size)){fail("raw snapshot size failed");goto done;}
-    if(wait_for_foreground())goto done;
+    int wait=wait_for_foreground(stop);
+    if(wait){rc=wait;goto done;}
     if(write_full(out,metadata,h.data_offset,0)||fsync(out)) {fail("snapshot commit failed: %s",strerror(errno));goto done;}
     rc=0;
 done:
@@ -252,13 +269,17 @@ done:
     free(raw);free(encoded);free(metadata);free(old_index);free(old_payload);return rc;
 }
 int cb_store_pack(const char *source,const char *destination,int compress) {
-    return pack_file(source,destination,compress,0,0);
+    return pack_file(source,destination,compress,0,0,NULL);
 }
 int cb_store_pack_limit(const char *source,const char *destination,int compress,uint64_t limit) {
-    return pack_file(source,destination,compress,0,limit);
+    return pack_file(source,destination,compress,0,limit,NULL);
+}
+int cb_store_pack_interruptible(const char *source,const char *destination,int compress,
+                                uint64_t limit,unsigned *stop) {
+    return pack_file(source,destination,compress,0,limit,stop);
 }
 int cb_store_repack(const char *source,const char *destination,int compress) {
-    return pack_file(source,destination,compress,1,0);
+    return pack_file(source,destination,compress,1,0,NULL);
 }
 
 int cb_store_copy(const char *source,const char *destination) {
@@ -268,12 +289,12 @@ int cb_store_copy(const char *source,const char *destination) {
     if(fstat(in,&st)||st.st_size<=0||st.st_size%CB_STORE_ALIGN){fail("invalid packed file size");goto done;}
     out=tier_fd(destination,O_WRONLY|O_CREAT|O_EXCL);if(out<0)goto done;
     for(uint64_t offset=0;offset<(uint64_t)st.st_size;) {
-        if(wait_for_foreground())goto done;
+        if(wait_for_foreground(NULL))goto done;
         size_t n=(uint64_t)st.st_size-offset;if(n>1024*1024)n=1024*1024;
         if(read_full(in,bytes,n,offset)||write_full(out,bytes,n,offset))goto done;
         offset+=n;
     }
-    if(wait_for_foreground())goto done;
+    if(wait_for_foreground(NULL))goto done;
     if(fsync(out)){fail("packed copy commit: %s",strerror(errno));goto done;}
     rc=0;
 done:

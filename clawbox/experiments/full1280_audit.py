@@ -267,6 +267,7 @@ def storage_summary(events):
     data = sum(r['data_bytes'] for r in encoded)
     stored = sum(r['stored_bytes'] for r in encoded)
     ready = events['snapshot_lineage_encode_ready']
+    cancelled = events['snapshot_lineage_encode_cancelled']
     waits = events['snapshot_lineage_encode_wait']
     plans = events['snapshot_hot_prefetch_planned']
     observations = events['snapshot_hot_prefetch_observed']
@@ -286,7 +287,9 @@ def storage_summary(events):
         skipped=dict(Counter(r['reason'] for r in events['snapshot_lineage_encode_skipped'])),
         submitted=len(events['snapshot_lineage_encode_submitted']),
         failed=len(events['snapshot_lineage_encode_failed']),
-        cancelled=len(events['snapshot_lineage_encode_cancelled']),
+        cancelled=len(cancelled),
+        cancelled_by_reason=dict(Counter(r.get('reason', 'unspecified') for r in cancelled)),
+        cancelled_cpu_seconds=distribution(r['cpu_seconds'] for r in cancelled if 'cpu_seconds' in r),
         ready_seconds=distribution(r['service_seconds'] for r in ready),
         wait_seconds={why: distribution(r['wait_seconds'] for r in waits if r['reason'] == why)
                       for why in sorted({r['reason'] for r in waits})},

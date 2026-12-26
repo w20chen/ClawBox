@@ -1029,8 +1029,12 @@ While any native checkpoint is writing, that worker yields at 64 KiB block
 boundaries and resumes after the foreground checkpoint wave. Encoding is accepted
 only when the worker is idle and a fresh return forecast leaves at least the
 initial 180-second cost estimate or the recent measured p90. Other increments
-remain as durable raw SSD snapshots; they are not queued behind the worker.
-Restore waits only for accepted work that is already running. Inspect
+remain as durable raw SSD snapshots. Restore and teardown interrupt unpublished
+packing at the next block boundary, including when the worker is waiting for a
+checkpoint. A commit already publishing its source tag finishes first. Rebuild
+the native library with `bash scripts/build-snapshot-store.sh "$PWD/build/direct" direct`,
+point `managed_snapshot.library` to the new `libclawbox-snapshot.so` and qualify
+before starting a new run. Inspect `snapshot_lineage_encode_cancelled`,
 `snapshot_lineage_encode_submitted`, `snapshot_lineage_encode_skipped`,
 `snapshot_lineage_encode_ready` and `snapshot_lineage_encode_wait` to distinguish
 accepted compaction, raw fallback and residual restore waiting.
