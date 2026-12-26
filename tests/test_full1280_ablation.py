@@ -4,6 +4,7 @@ import pytest
 import yaml
 
 from clawbox.experiments.configuration import load_configuration, resolved_documents
+from clawbox.experiments.spec import ManagedSnapshotSpec
 from scripts.prepare_full1280_ablation import REFERENCE, derive, generate
 
 ROOT = Path(__file__).parents[1] / 'configs/experiments/full1280/paper12'
@@ -51,8 +52,12 @@ def test_paired_storage_controls_change_only_one_dimension(inputs):
         return result
     assert with_storage('full', private_storage='raw') == with_storage('cold')
     assert with_storage('cold', hot_prefetch_mib=4) == with_storage('prefetch')
+    assert with_storage('cold', hot_prefetch_mib=1) == with_storage('prefetch-small')
     assert with_storage('cold', restore_fault_history=False) == with_storage('cold-no-history')
     assert with_storage('cold-no-history', private_storage='predictive') == with_storage('predictive')
+    assert with_storage('predictive', encoded_placement='ssd') == with_storage('encode-ssd')
+    with pytest.raises(ValueError, match='requires predictive'):
+        ManagedSnapshotSpec(private_storage='raw', encoded_placement='ssd')
     assert b['environment']['resources']['managed_snapshot']['private_storage'] == 'tool_warm'
 
 

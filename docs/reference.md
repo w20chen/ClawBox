@@ -723,6 +723,7 @@ Under `environment.resources.managed_snapshot`:
 | --- | --- | --- |
 | `library` | `/usr/local/lib/clawbox/libclawbox-snapshot.so` | Native codec and per-VM private missing-page handler |
 | `private_storage` | `predictive` | Forecast-gated background encoding. `raw` keeps raw SSD increments. `tool_warm` places eligible raw Tool increments directly on shared tmpfs, falling back to SSD without spilling peers. Requires tiered snapshots, GPU forecasts and ETA prewarm with timing. Both raw modes bypass background encoding. |
+| `encoded_placement` | `next-use` | With `predictive`, use the estimated restore dispatch time to place and move encoded objects. Set `ssd` only with `predictive` to keep all automatically encoded objects on disk. Explicit tier checks during qualification still exercise each tier. Requalify with a new run ID. No new image, host apply or retraining. |
 | `tool_warm_seconds` | 30 seconds | Positive maximum estimated wait until restore dispatch for `tool_warm`. Uses earliest fresh response minus pair preparation lead, including queue time. Missing or expired forecasts use SSD by default. |
 | `tool_return_history` | `false` | Only for `tool_warm`. When no valid forecast exists, use the last 32 observed Tool pause-to-restore gaps in this run. Require at least four observations and a strict majority within `tool_warm_seconds` to request WARM. Outstanding pauses are absent from this estimate. |
 | `raw_restore_io` | `direct` | `buffered` requires `private_storage: raw` and a separate library built with `bash scripts/build-snapshot-store.sh OUTPUT_DIR buffered`. Only raw private restore reads use Linux page cache. Direct is the default build. |
@@ -781,10 +782,12 @@ quarter of capacity), pending allocations and borrowing use one budget. Local
 compressed capacity is reserved per compute node. Running readers pin snapshot
 sources; pressure reclaims only unpinned idle storage, ordered by return forecast
 and transfer/restore feasibility. Unknown and distant returns favor SSD. An SSD
-object becomes eligible for memory only when its promotion-plus-restore estimate
-reaches the return deadline. Promotion is skipped when its uncached SSD read time
-is no greater than the full-object copy time. Capacity failures propagate; this
-policy never reclaims executing VM pages.
+object becomes eligible for promotion when its remaining time falls within the
+larger of the copy-plus-restore estimate and one placement tick plus copy time.
+The deadline must still allow the copy. Estimated SSD read time must exceed
+copy time. These estimates use configured rates. A reader arriving during
+copy can pin the original. A conflicting lease or an expired forecast discards
+the unpublished copy. The watermarks include competing shared-pool use.
 
 Publication tries bounded memory output directly. Same-encoding tier moves copy
 compressed bytes. Admission can replace later-use objects below HIGH; forecast

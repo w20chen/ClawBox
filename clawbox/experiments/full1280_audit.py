@@ -268,6 +268,8 @@ def storage_summary(events):
     stored = sum(r['stored_bytes'] for r in encoded)
     ready = events['snapshot_lineage_encode_ready']
     cancelled = events['snapshot_lineage_encode_cancelled']
+    moves = events['snapshot_object_tier_changed']
+    aborted = events['snapshot_object_move_aborted']
     waits = events['snapshot_lineage_encode_wait']
     plans = events['snapshot_hot_prefetch_planned']
     observations = events['snapshot_hot_prefetch_observed']
@@ -297,8 +299,14 @@ def storage_summary(events):
         encode_cpu_seconds=sum(r['encode_cpu_seconds'] for r in commits),
         zstd=dict(objects=len(encoded), data_bytes=data, stored_bytes=stored,
                   stored_to_increment=stored/data if data else None),
-        transitions=dict(Counter(f"{r['tier_from']}->{r['tier_to']}"
-                                 for r in events['snapshot_object_tier_changed'])),
+        transitions=dict(Counter(f"{r['tier_from']}->{r['tier_to']}" for r in moves)),
+        aborted_moves=dict(Counter(r['reason'] for r in aborted)),
+        movement={kind: dict(samples=len(group),
+                             measured=sum('moved_bytes' in r for r in group),
+                             bytes=sum(r.get('moved_bytes', 0) for r in group),
+                             cpu_seconds=sum(r.get('cpu_seconds', 0.) for r in group),
+                             elapsed_seconds=sum(r.get('seconds', 0.) for r in group))
+                  for kind, group in [('published', moves), ('aborted', aborted)]},
         prefetch_planned_bytes=distribution(r['planned_bytes'] for r in plans),
         prefetch_planned_read_bytes=distribution(r['planned_read_bytes'] for r in plans
                                                  if 'planned_read_bytes' in r),

@@ -506,6 +506,10 @@ class CubeSandboxLifecycle:
         return (self.role == 'tool'
                 and getattr(self.managed_snapshot_store, 'private_storage', None) == 'tool_warm')
 
+    @property
+    def uses_encoded_storage(self):
+        return getattr(self.managed_snapshot_store, 'private_storage', None) == 'predictive'
+
     def _managed_checkpoint_tier(self):
         if self.uses_tool_warm:
             with self._snapshot_next_use_lock:

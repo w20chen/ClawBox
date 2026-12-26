@@ -17,9 +17,10 @@ python -m scripts.prepare_full1280_ablation \
 | `no-cpu-feedback` | `full` | 关闭 CPU 至 GPU 的反馈和相应的 ETA 平滑，保留 GPU 至 CPU 的模型响应预测 |
 | `cold` | `full` | 所有私有增量落在 SSD，继续采集缺页历史，其他机制一致 |
 | `demand` | `cold` | 只在实际需求出现时恢复，仍用模型响应预测选择换出对象 |
-| `prefetch` | `cold` | 用历史预测并预取至多 4 MiB 的私有页面，同时观察预取本身的成本 |
+| `prefetch-small`、`prefetch` | `cold` | 分别给每次恢复 1、4 MiB 的读块与装页预算，保留缺页历史 |
 | `cold-no-history` | `cold` | 不采集原始增量的恢复缺页历史 |
-| `predictive` | `cold-no-history` | 允许空闲编码和按期限迁移，比较完整策略；只把实际提交并完成的编码记入覆盖率 |
+| `encode-ssd` | `cold-no-history` | 保持 SSD 放置、关闭缺页历史与页预取，单独启用预测式后台压缩 |
+| `predictive` | `encode-ssd` | 在同样的编码策略上增加按预计恢复发起时间择层和迁移 |
 
 `tool_warm` 要求 ETA 预热。用 `cold` 对照 `demand` 可保持两侧的存储方式相同。压缩对象可能在 SSD、共享内存和本地压缩层之间迁移，因此 `predictive` 与 `cold-no-history` 的差值包含放置成本。还应检查编码跳过原因、编码占用 CPU 时间、每个新增对象的实际字节比、解码与等候时间。没有编码样本时，不据此判断压缩收益。
 
@@ -29,6 +30,7 @@ python -m scripts.prepare_full1280_ablation \
 
 - `zstd.stored_to_increment` 用已提交的 zstd 对象实际分配字节总和除以对应私有增量的数据字节总和。分母排除稀疏空洞和原始对象。没有可用分母时记为 null。索引和块对齐会令小对象的比值超过 1。
 - `objects` 和 `transitions` 分别记录初始放置与后续迁移。原生冷热增量的直接写入另见 `swap.by_role_tier`。编码线程 CPU 时间与恢复或清理等待编码的时间分别见 `encode_cpu_seconds` 和 `wait_seconds`。
+- `movement` 分列已发布和放弃的目标对象分配字节、CPU 秒与耗时。只有 `measured` 覆盖的事件有字节和时间记录。分配量不含读取源文件的 I/O。`aborted_moves` 区分读者抢先和预测改变。`cancelled_by_reason`、`cancelled_cpu_seconds` 可核对取消编码的原因和已花费的线程时间。
 - `prefetch_planned_bytes` 统计要装入的页面，`prefetch_planned_read_bytes` 统计按层和文件偏移去重的读块预算。每块按 64 KiB 或文件尾块实际长度扣除，同一块被新层切开的多个范围连续下发。预算不含元数据和按需缺页。按 Runtime 和 Tool 分别核对 `restore_faults` 的实际读取字节、缺页次数和服务时间。`prefetch_sampled` 只计算后续采样覆盖页面的命中和未命中，未采到的页面无法判断是否浪费。无样本时命中率为空。
 
 用 `--gpu-root "$arm/gpu-service"` 同时分析两个模拟集群的输出。报告按各集群的时钟原点对齐测量窗口，限实时倍率、无变速预热的实验。窗口内发送的请求按是否在截止前结束分组。调度等待、首 token 延迟、KV 命中和抢占统计只使用窗口内发送且完成的请求。KV 比例按 prompt token 加权。服务进程整个生命周期的反馈计数另列在 `lifetime_counts`，可能包含收尾阶段的反馈。CPU 侧 `agent_tools.per_second` 仅计窗口内明确标为 `agent-tool` 的 `tool_completed` 事件，排除后台维护。

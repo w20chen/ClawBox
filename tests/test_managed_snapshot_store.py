@@ -420,7 +420,7 @@ def test_earlier_snapshot_replaces_later_one_below_high_watermark(store):
     assert service.used < service.capacity*service.high
     new = register(service, disk, 'new', os.urandom(3*1024**2))
     service.owners['new'] = {new.object_id}
-    service.update_next_use('new', time.monotonic(), time.monotonic()+5, revision=1)
+    service.update_next_use('new', time.monotonic()+.5, time.monotonic()+5, revision=1)
     service.rebalance()
     assert old.tier == 'ssd' and new.tier == 'shared_compressed'
     assert service.pool.accounted_bytes <= service.capacity
@@ -453,7 +453,55 @@ def test_updated_forecast_promotes_parked_snapshot(store):
     record = register(service, disk)
     assert record.tier == 'ssd'
     service.owners['vm'] = {record.object_id}
-    service.update_next_use('vm', time.monotonic(), time.monotonic()+5, revision=1)
+    service.update_next_use('vm', time.monotonic()+.5, time.monotonic()+5, revision=1)
+    service.rebalance()
+    assert record.tier == 'shared_compressed'
+
+
+@pytest.mark.parametrize('race', ['reader', 'forecast_changed'])
+def test_restore_or_revised_deadline_during_copy_keeps_original(store, monkeypatch, race):
+    service, disk, _ = store
+    record = register(service, disk)
+    service.owners['vm'] = {record.object_id}
+    service.update_next_use('vm', time.monotonic()+.7, time.monotonic()+5)
+    events = []
+    service.emit = events.append
+    original = service.native.copy
+    with (service.registry/(record.object_id+'.lease')).open('rb') as lease:
+        def race_copy(*args):
+            if race == 'reader':
+                fcntl.flock(lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            else:
+                service.update_next_use('vm', None, None)
+            original(*args)
+        monkeypatch.setattr(service.native, 'copy', race_copy)
+        service.rebalance()
+    assert record.tier == 'ssd' and Path(record.container).exists()
+    assert not list(service.shared.iterdir()) and service.pending == 0
+    assert any(e.get('reason') == race and e['moved_bytes'] > 0 for e in events)
+
+
+def test_promotion_needs_time_space_and_positive_copy_benefit(store):
+    service, disk, _ = store
+    record = register(service, disk, data=os.urandom(1024**2))
+    service.owners['vm'] = {record.object_id}
+    now = time.monotonic()
+    service.update_next_use('vm', now, now+10)
+    service.rebalance()
+    assert record.tier == 'ssd'
+    service.update_next_use('vm', now+.8, now+10)
+    service.pool.reserve_borrow('other', 5*1024**2)
+    service.rebalance()
+    assert record.tier == 'ssd'
+    service.pool.release_borrow('other')
+    service.encoded_placement = 'ssd'
+    service.rebalance()
+    assert record.tier == 'ssd'
+    service.encoded_placement = 'next-use'
+    service.reclaim_rate = service.restore_rate
+    service.rebalance()
+    assert record.tier == 'ssd'
+    service.reclaim_rate *= 2
     service.rebalance()
     assert record.tier == 'shared_compressed'
 
@@ -466,9 +514,10 @@ def test_background_placement_coalesces_nonblocking_updates(store):
     promoted = Event()
     service.emit = lambda event: promoted.set() if event.get('tier_to') == 'shared_compressed' else None
     service._placement_interval = .01
+    service._cost = lambda *_: 1.
     service.start(disk/'config.json', lock_path=disk/'store.lock')
     for revision in range(1, 101):
-        service.update_next_use('vm', time.monotonic(), time.monotonic()+5, revision=revision)
+        service.update_next_use('vm', time.monotonic()+.5, time.monotonic()+5, revision=revision)
     assert promoted.wait(3)
     service.check()
     assert service._forecast_revisions['vm'] == 100
@@ -539,7 +588,7 @@ def test_page_cache_observation_does_not_replace_explicit_promotion(store, monke
     service, disk, _ = store
     record = register(service, disk, data=os.urandom(1024**2))
     service.owners['vm'] = {record.object_id}
-    service.update_next_use('vm', time.monotonic(), time.monotonic()+5, revision=1)
+    service.update_next_use('vm', time.monotonic()+.5, time.monotonic()+5, revision=1)
     monkeypatch.setattr(module, 'file_resident_bytes', lambda _: module.allocated(record.container))
     service.rebalance()
     assert record.tier == 'shared_compressed'

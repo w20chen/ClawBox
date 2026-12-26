@@ -1039,6 +1039,12 @@ before starting a new run. Inspect `snapshot_lineage_encode_cancelled`,
 `snapshot_lineage_encode_ready` and `snapshot_lineage_encode_wait` to distinguish
 accepted compaction, raw fallback and residual restore waiting.
 
+To isolate compression, compare `cold-no-history` with `encode-ssd` using
+`python -m scripts.prepare_full1280_ablation`. Then compare `encode-ssd` with
+`predictive` to enable tier placement. Use a fresh output directory and run
+ID per variant, requalify and check actual moves and abandoned copies in the
+storage report. The same native library and guest templates serve all three.
+
 Compression writes directly into a reserved memory tier when it fits. A bounded
 attempt that runs out of space is discarded before trying the next tier. SSD
 fallback remains available when memory cannot hold the object; moving compressed

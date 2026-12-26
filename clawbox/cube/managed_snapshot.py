@@ -328,6 +328,7 @@ class SnapshotStore:
             metrics_interval=settings.metrics_interval_seconds,
             placement_interval=settings.placement_interval_seconds)
         result.private_storage = settings.private_storage
+        result.encoded_placement = settings.encoded_placement
         result.tool_warm_seconds = settings.tool_warm_seconds
         result.tool_return_history = settings.tool_return_history
         result.restore_fault_history = settings.restore_fault_history
@@ -345,6 +346,7 @@ class SnapshotStore:
                  placement_interval=1., peer_nodes=None, peer_cold_roots=None):
         self.native = NativeStore(library)
         self.private_storage = 'predictive'
+        self.encoded_placement = 'next-use'
         self.tool_return_history = False
         self.restore_fault_history = False
         self.prefetch_profile = 'role'
@@ -490,9 +492,15 @@ class SnapshotStore:
         return dict(stored=stored, copy_seconds=stored/self.reclaim_rate,
                     saved_seconds=stored/self.restore_rate)
 
-    def _promotion_due(self, record, deadline):
+    def _promotion_due(self, record, deadline, *, copied=False):
         estimate = self._promotion_estimate(record)
-        return deadline-time.monotonic() <= self._cost(estimate['stored'], record.data_bytes)
+        # Aim to finish copying before restore admission. Include one placement
+        # tick so a small object does not miss its entire opportunity.
+        remaining = deadline-time.monotonic()
+        return (record.tier == 'ssd' and estimate['saved_seconds'] > estimate['copy_seconds']
+                and (0. if copied else estimate['copy_seconds']) < remaining <= max(
+                    self._cost(estimate['stored'], record.data_bytes),
+                    self._placement_interval + estimate['copy_seconds']))
 
     @property
     def used(self):
@@ -607,7 +615,7 @@ class SnapshotStore:
                 raw = remaining is not None and remaining < self._cost(data, data)
                 candidates = []
                 cold_is_safe = remaining is None or remaining > self._cost(upper, data)
-                if cold_is_safe:
+                if cold_is_safe or self.encoded_placement == 'ssd':
                     candidates.append(('ssd', upper))
                 else:
                     if raw and self._fits('shared_raw', upper, home_node):
@@ -687,7 +695,8 @@ class SnapshotStore:
                         raise
                 if record is None:
                     raise RuntimeError('snapshot encoding exceeded sparse data bound')
-                if (_stop is None and not tier.startswith('shared_') and next_use is not None
+                if (self.encoded_placement == 'next-use' and _stop is None
+                        and not tier.startswith('shared_') and next_use is not None
                         and self._promotion_due(record, next_use)):
                     self._promote(record, next_use)
                 self.emit(dict(event='snapshot_object_committed', **asdict(record),
@@ -696,7 +705,7 @@ class SnapshotStore:
                                shared_bytes=self.used))
                 return record
 
-    def transition(self, record, tier):
+    def transition(self, record, tier, *, forecast=False):
         import fcntl
         if tier not in {'ssd', 'shared_raw', 'shared_compressed', 'local_compressed'}:
             raise ValueError('unknown snapshot tier')
@@ -714,6 +723,11 @@ class SnapshotStore:
                         fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
                         return False
+                    # The object lock serializes writers. Keep the original
+                    # readable throughout the copy and only exclude readers
+                    # while switching the descriptor. A new restore wins.
+                    fcntl.flock(lease, fcntl.LOCK_UN)
+                    started, cpu = time.monotonic(), time.thread_time()
                     estimate = (record.data_bytes+index_bytes(record.logical_bytes)
                                 if tier == 'shared_raw' else allocated(record.container))
                     if not self._fits(tier, estimate, record.home_node):
@@ -730,6 +744,24 @@ class SnapshotStore:
                                                        tier != 'shared_raw', node)
                             if tier == 'ssd':
                                 release_file_cache(target)
+                            self.native.verify(target, record.logical_bytes)
+                            moved = allocated(target)
+                            abort = None
+                            if forecast:
+                                deadline = self._deadline(record.object_id)
+                                if deadline is None or not self._promotion_due(record, deadline, copied=True):
+                                    abort = 'forecast_changed'
+                            try:
+                                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            except BlockingIOError:
+                                abort = 'reader'
+                            if abort:
+                                self.emit(dict(event='snapshot_object_move_aborted',
+                                    object_id=record.object_id, reason=abort,
+                                    moved_bytes=moved, cpu_seconds=time.thread_time()-cpu,
+                                    seconds=time.monotonic()-started))
+                                target.unlink()
+                                return False
                             updated = replace(record, container=str(target.resolve()), tier=tier,
                                               encoding='raw' if tier == 'shared_raw' else 'zstd')
                             atomic_json(self.registry/(record.object_id+'.json'), asdict(updated))
@@ -743,6 +775,8 @@ class SnapshotStore:
                         raise
                     self.emit(dict(event='snapshot_object_tier_changed',
                                    object_id=record.object_id, tier_from=previous_tier,
+                                   moved_bytes=moved, cpu_seconds=time.thread_time()-cpu,
+                                   seconds=time.monotonic()-started,
                                    tier_to=tier, shared_bytes=self.used))
                     return True
 
@@ -975,7 +1009,7 @@ class SnapshotStore:
             amount = estimate['stored']
             if amount > int(self.capacity*self.high)-self.workspace:
                 return False
-            if deadline-time.monotonic() > self._cost(amount, record.data_bytes):
+            if not self._promotion_due(record, deadline):
                 return False
             # Avoid displacing other snapshots for an object already in use.
             with (self.registry/(record.object_id+'.lease')).open('r+b') as lease:
@@ -985,25 +1019,25 @@ class SnapshotStore:
                     return False
         self.make_room(amount, incoming_deadline=deadline, deadlines=deadlines, victims=victims,
                        blocked=blocked)
-        if self.used+amount > self.capacity*self.high:
+        if self.capacity-self.headroom()+amount > self.capacity*self.high:
             return False
-        return self.transition(record, 'shared_compressed')
+        return self.transition(record, 'shared_compressed', forecast=deadlines is not None)
 
     def rebalance(self):
         """Earlier valid forecasts may replace later idle backing objects."""
+        if self.encoded_placement == 'ssd':
+            return
         with self._operation(), self._placement_lock:
             deadlines = self._deadlines()
             with self.lock:
                 records = list(self.records.values())
             victims = sorted((r for r in records if r.tier.startswith('shared_')),
                              key=lambda r: deadlines.get(r.object_id, float('inf')), reverse=True)
-            candidates = [(deadlines.get(r.object_id), r) for r in records
-                          if not r.tier.startswith('shared_')]
+            candidates = [(deadlines[r.object_id], r) for r in records
+                          if r.tier == 'ssd' and r.object_id in deadlines]
             blocked = set()
-            for deadline, record in sorted(candidates,
-                    key=lambda item: item[0] if item[0] is not None else float('inf')):
-                if deadline is not None:
-                    self._promote(record, deadline, deadlines=deadlines, victims=victims, blocked=blocked)
+            for deadline, record in sorted(candidates, key=lambda item: item[0]):
+                self._promote(record, deadline, deadlines=deadlines, victims=victims, blocked=blocked)
             self.make_room(0, deadlines=deadlines)
 
     def storage_usage(self):
@@ -1053,10 +1087,12 @@ class SnapshotStore:
         with self._operation(), self._placement_lock:
             def over_capacity():
                 return self.pool is not None and self.pool.accounted_bytes > self.pool.capacity_bytes
+            def pressure_bytes():
+                return self.capacity-self.headroom()
             def enough():
                 return (self.headroom() >= amount and not over_capacity()
-                        and (incoming_deadline is None or self.used+amount <= self.capacity*self.high))
-            if enough() and self.used <= self.capacity*self.high:
+                        and (incoming_deadline is None or pressure_bytes()+amount <= self.capacity*self.high))
+            if enough() and pressure_bytes() <= self.capacity*self.high:
                 return 0
             before = self.used
             if blocked is None:
@@ -1082,11 +1118,11 @@ class SnapshotStore:
                     continue
                 if record.tier == 'shared_raw':
                     self.transition(record, 'shared_compressed')
-                if not enough() or (incoming_deadline is None and self.used > self.capacity*self.low):
+                if not enough() or (incoming_deadline is None and pressure_bytes() > self.capacity*self.low):
                     if not self.transition(record, 'local_compressed'):
                         if not self.transition(record, 'ssd'):
                             blocked.add(record.object_id)
-                if enough() and (incoming_deadline is not None or self.used <= self.capacity*self.low):
+                if enough() and (incoming_deadline is not None or pressure_bytes() <= self.capacity*self.low):
                     break
             return max(0, before-self.used)
 

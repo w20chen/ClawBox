@@ -689,7 +689,8 @@ class PolicyCoordinator:
             result["should_prewarm"] = due and not wait.gpu_prewarm_complete
             result["prewarm_trigger"] = "response_forecast" if due else None
             pair_remaining = self._pair_response_remaining(state, now)
-            if getattr(state.lifecycle, 'uses_tool_warm', False):
+            if (getattr(state.lifecycle, 'uses_tool_warm', False)
+                    or getattr(state.lifecycle, 'uses_encoded_storage', False)):
                 # Protection from eviction does not erase the storage deadline.
                 # Estimate the next restore dispatch, including the pair's queue.
                 times = [self._gpu_response_remaining(w, now) for w in state.model_waits.values()]

@@ -23,8 +23,10 @@ REFERENCE = {
     'cold': 'full',
     'demand': 'cold',
     'prefetch': 'cold',
+    'prefetch-small': 'cold',
     'cold-no-history': 'cold',
-    'predictive': 'cold-no-history',
+    'encode-ssd': 'cold-no-history',
+    'predictive': 'encode-ssd',
 }
 
 
@@ -70,12 +72,14 @@ def derive(baseline, workload, variant, seconds):
         elif variant == 'demand':
             mechanisms['restore']['prewarm'] = 'off'
             mechanisms['restore']['timing']['runtime_respect_prewarm'] = False
-        elif variant == 'prefetch':
-            storage['hot_prefetch_mib'] = 4
-        elif variant in ('cold-no-history', 'predictive'):
+        elif variant in ('prefetch', 'prefetch-small'):
+            storage['hot_prefetch_mib'] = 4 if variant == 'prefetch' else 1
+        elif variant in ('cold-no-history', 'encode-ssd', 'predictive'):
             storage['restore_fault_history'] = False
-            if variant == 'predictive':
+            if variant != 'cold-no-history':
                 storage['private_storage'] = 'predictive'
+            if variant == 'encode-ssd':
+                storage['encoded_placement'] = 'ssd'
     compile_configuration(BaselineConfig.model_validate(b), WorkloadConfig.model_validate(w))
     return b, w
 

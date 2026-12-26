@@ -783,6 +783,7 @@ class ManagedSnapshotSpec(StrictFrozenModel):
     """Idle snapshot policy; restored pages belong to VM running-memory budgets."""
     library: str = '/usr/local/lib/clawbox/libclawbox-snapshot.so'
     private_storage: Literal['predictive', 'raw', 'tool_warm'] = 'predictive'
+    encoded_placement: Literal['next-use', 'ssd'] = 'next-use'
     tool_warm_seconds: float = Field(default=30., gt=0, allow_inf_nan=False)
     tool_return_history: bool = False
     raw_restore_io: Literal['direct', 'buffered'] = 'direct'
@@ -804,6 +805,8 @@ class ManagedSnapshotSpec(StrictFrozenModel):
 
     @model_validator(mode='after')
     def ordered_watermarks(self):
+        if self.encoded_placement == 'ssd' and self.private_storage != 'predictive':
+            raise ValueError('encoded_placement=ssd requires predictive private storage')
         if self.restore_fault_history and self.private_storage == 'predictive':
             raise ValueError('restore_fault_history requires raw or tool_warm private increments')
         if self.tool_return_history and self.private_storage != 'tool_warm':

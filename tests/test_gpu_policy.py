@@ -660,7 +660,8 @@ def test_next_use_deadline_is_age_adjusted_and_published_to_both_vms(monkeypatch
     assert state.runtime_lifecycle.next_use[-1][0] is None
 
 
-def test_tool_warm_publishes_preparation_time_even_if_protected(monkeypatch):
+@pytest.mark.parametrize('storage', ['uses_tool_warm', 'uses_encoded_storage'])
+def test_storage_publishes_preparation_time_even_if_protected(monkeypatch, storage):
     from clawbox.experiments.spec import SnapshotTimingSpec
     monkeypatch.setattr('clawbox.experiments.policy.time.monotonic', lambda: 100.)
     c = coordinator(snapshot_next_use_residency=True, snapshot_timing=SnapshotTimingSpec(
@@ -668,7 +669,7 @@ def test_tool_warm_publishes_preparation_time_even_if_protected(monkeypatch):
         initial_queue_seconds=3, prewarm_memory_budget_mib=4096))
     waiting(c)
     vm = c._sessions['session'].lifecycle
-    vm.uses_tool_warm = True
+    setattr(vm, storage, True)
     signal(c, remaining_s=20, signal_sequence=1)
     assert vm.next_use[-1][0] == 109.5
     signal(c, remaining_s=.1, signal_sequence=2)

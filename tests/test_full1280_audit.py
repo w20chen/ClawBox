@@ -201,6 +201,8 @@ def test_storage_counts_physical_increments_and_executed_prefetch_in_window():
               encode_cpu_seconds=.05, data_bytes=128, logical_bytes=8192, stored_bytes=128),
         event('snapshot_lineage_encode_ready', 3., service_seconds=1.),
         event('snapshot_object_tier_changed', 4., tier_from='ssd', tier_to='shared_compressed'),
+        event('snapshot_object_move_aborted', 4.5, reason='reader', moved_bytes=4096,
+              cpu_seconds=.001, seconds=.01),
         event('snapshot_lineage_encode_wait', 5., reason='restore', wait_seconds=.25),
         event('snapshot_lineage_encode_wait', 5., reason='release', wait_seconds=.75),
         event('snapshot_hot_prefetch_planned', 6., planned_bytes=8192, planned_read_bytes=65536,
@@ -219,6 +221,9 @@ def test_storage_counts_physical_increments_and_executed_prefetch_in_window():
     assert result['encode_cpu_seconds'] == pytest.approx(.55)
     assert result['wait_seconds']['restore']['mean'] == .25
     assert result['transitions'] == {'ssd->shared_compressed': 1}
+    assert result['aborted_moves'] == dict(reader=1)
+    assert result['movement']['aborted']['bytes'] == 4096
+    assert result['movement']['published']['measured'] == 0
     assert result['prefetch_planned_bytes']['mean'] == 8192
     assert result['prefetch_planned_read_bytes']['mean'] == 65536
     assert result['prefetch_sampled'] == dict(observations=1, sampled=2, used=1, unused=1, hit_rate=.5)
