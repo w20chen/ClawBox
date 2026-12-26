@@ -62,6 +62,35 @@ def test_queue_and_runtime_windows_roll_on_every_observation():
     assert model.runtime_eta(key, contended=True, speculative=True) == (None, 0)
 
 
+def test_victim_costs_track_shared_queue_and_tier_specific_service():
+    model = SnapshotCostModel(timing(sample_window=3, quantile=.5))
+    cold = ('tool', 'a', 3072, 'zstd', 'cold')
+    warm = (*cold[:-1], 'warm')
+    for seconds in (1., 8., 0., 3., 4.):
+        for op in ('checkpoint', 'restore', 'ready', 'queue'):
+            model.observe(cold, op, seconds)
+            for key in (cold, warm):
+                ck, resume, queue = model.reclaim_costs(key)
+                assert ck == model.estimate(key, 'checkpoint')[0]
+                assert resume == sum(model.estimate(key, name)[0] for name in ('restore', 'ready'))
+                assert queue == model.queue_estimate(key)[0]
+
+
+def test_prewarm_during_response_lock_wait_is_not_hidden():
+    c = coordinator()
+    waiting(c)
+    wait = c._sessions['session'].model_waits['request']
+    wait.prewarm_started_at = 4.
+    wait.prewarm_ready_at = 7.
+    wait.gpu_response_observed_monotonic_s = 6.
+    wait.gpu_response_estimate_s = 2.
+    outcome = c.complete_model_wait('session', 'request', response_at=5.)
+    assert outcome['preparation_overlap_seconds'] == 1.
+    assert outcome['prewarm_started'] and not outcome['prewarm_ready_before_response']
+    assert outcome['ready_lead_seconds'] is outcome['last_forecast_error_seconds'] is None
+    assert c.complete_model_wait('session', 'request', response_at=8.) == {}
+
+
 def test_storage_and_reclaim_price_pair_once_and_expire_together(monkeypatch):
     c = coordinator(snapshot_next_use_residency=True)
     waiting(c)
@@ -829,7 +858,7 @@ def test_response_outcome_does_not_queue_behind_ordinary_admission(present: bool
             release_check.wait(3)
 
     def deliver_response():
-        results.append(c.snapshot_wait_outcome("session", "request"))
+        results.append(c.complete_model_wait("session", "request", response_at=time.monotonic()))
         response_done.set()
 
     check = Thread(target=slow_check)

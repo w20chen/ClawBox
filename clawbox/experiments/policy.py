@@ -465,6 +465,13 @@ class PolicyCoordinator:
             if not reclaim and vm.resident and not state.eviction_in_progress:
                 continue
             key = self.snapshot_cost_key(state.session_id, role)
+            if reclaim:
+                # Victim scans and storage deadlines only need the two totals.
+                ck, resume, wait = self.snapshot_costs.reclaim_costs(key)
+                checkpoint += ck
+                restore += resume
+                queue += wait
+                continue
             values = {op: self.snapshot_costs.estimate(key, op)
                       for op in ('checkpoint', 'restore', 'ready')}
             queue_cost, samples, median = self.snapshot_costs.queue_estimate(key)
@@ -478,16 +485,19 @@ class PolicyCoordinator:
                               'seconds': {k: v[0] for k, v in values.items()},
                               'samples': {k: v[1] for k, v in values.items()}})
         lead = restore + queue + config.safety_margin_seconds
-        return {'checkpoint_seconds': checkpoint, 'restore_seconds': restore,
-                'queue_seconds': queue, 'queue_median_sum_seconds': queue_medians,
-                'margin_seconds': config.safety_margin_seconds,
-                'lead_seconds': lead, 'reservation_mib': memory_mib, 'estimates': estimates,
-                'reclaim_threshold_seconds': max(self.policy.gpu_reclaim_min_remaining_seconds,
+        result = {'lead_seconds': lead,
+                  'reclaim_threshold_seconds': max(self.policy.gpu_reclaim_min_remaining_seconds,
                     # Admission congestion is endogenous to memory pressure. It
                     # advances restore preparation, but must not make that same
                     # pressure suppress the idle reclaim needed to relieve it.
                     checkpoint + restore + config.safety_margin_seconds
                     + config.minimum_released_seconds)}
+        if not reclaim:
+            result.update(checkpoint_seconds=checkpoint, restore_seconds=restore,
+                          queue_seconds=queue, queue_median_sum_seconds=queue_medians,
+                          margin_seconds=config.safety_margin_seconds,
+                          reservation_mib=memory_mib, estimates=estimates)
+        return result
 
     def prewarm_plan(self, session_id: str, wait_id: str) -> dict | None:
         """Read-only scheduling probe. Actual claims revalidate before restore."""
@@ -898,24 +908,21 @@ class PolicyCoordinator:
             return remaining <= timing.safety_margin_seconds
         return remaining <= self._snapshot_budget(state)['lead_seconds']
 
-    def snapshot_wait_outcome(self, session_id: str, wait_id: str) -> dict:
-        # This constant-time read precedes response delivery. Use the same
-        # bounded progress entrance as complete_model_wait, so bookkeeping
-        # cannot put the response behind every pending admission check.
-        # ProgressLock owns the same mutex; state access remains serialized.
-        with self.demand.progress_lock:
-            state = self._sessions[session_id]
-            wait = state.model_waits.get(wait_id)
-            if wait is None:
-                return {}
-            now = time.monotonic()
+    @staticmethod
+    def _snapshot_wait_outcome(wait: ModelWait, now: float) -> dict:
+        with span('model_response.snapshot_outcome'):
+            # Preparation can finish while the response is waiting for the
+            # admission lock. Only count overlap up to actual receipt.
+            started = wait.prewarm_started_at is not None and wait.prewarm_started_at <= now
+            ready = wait.prewarm_ready_at is not None and wait.prewarm_ready_at <= now
             predicted = (wait.gpu_response_observed_monotonic_s + wait.gpu_response_estimate_s
-                         if wait.gpu_response_estimate_s is not None else None)
-            return {'prewarm_started': wait.prewarm_started_at is not None,
-                    'prewarm_ready_before_response': wait.prewarm_ready_at is not None,
-                    'ready_lead_seconds': max(0., now - wait.prewarm_ready_at) if wait.prewarm_ready_at is not None else None,
+                         if wait.gpu_response_estimate_s is not None
+                         and wait.gpu_response_observed_monotonic_s <= now else None)
+            return {'prewarm_started': started,
+                    'prewarm_ready_before_response': ready,
+                    'ready_lead_seconds': now - wait.prewarm_ready_at if ready else None,
                     'preparation_overlap_seconds': max(0., min(now, wait.prewarm_ready_at or now) - wait.prewarm_started_at)
-                        if wait.prewarm_started_at is not None else 0.,
+                        if started else 0.,
                     'last_forecast_error_seconds': now - predicted if predicted is not None else None,
                     'forecast_information': response_forecast.SOURCE}
 
@@ -929,12 +936,12 @@ class PolicyCoordinator:
         if state.runtime_lifecycle is not None and not state.shared_runtime:
             state.runtime_lifecycle.set_snapshot_next_use(deadline, revision, expires_at=expires_at)
 
-    def complete_model_wait(self, session_id: str, wait_id: str) -> None:
+    def complete_model_wait(self, session_id: str, wait_id: str, *, response_at: float | None = None) -> dict:
         with self.demand.progress_lock:
             state = self._sessions[session_id]
-            if wait_id not in state.model_waits:
-                return
-            state.model_waits.pop(wait_id)
+            wait = state.model_waits.pop(wait_id, None)
+            if wait is None:
+                return {}
             state.completed_model_waits.add(wait_id)
             state.response_ready = True
             # Authority stays here until the destination's native restore
@@ -958,6 +965,8 @@ class PolicyCoordinator:
             state.check_checkpoint()
             self._condition.notify_all()
         self._publish_snapshot_next_use(state, None, revision)
+        # The detached wait can no longer be mutated by a forecast or restore.
+        return self._snapshot_wait_outcome(wait, response_at) if response_at is not None else {}
 
     def unregister(self, session_id: str) -> None:
         with self._condition:
@@ -2892,10 +2901,9 @@ class PolicyCoordinator:
         candidates = [state for state in states
                       if state.session_id != exclude and state.eviction_eligible
                       and not state.eviction_in_progress and not state.migration_in_progress
-                      and not state.tool_active
+                      and not state.tool_active and state.lifecycle.resident
                       and not any(self._gpu_prewarm_protected(w, time.monotonic(), state)
-                                  for w in state.model_waits.values())
-                      and state.lifecycle.resident]
+                                  for w in state.model_waits.values())]
         if self.policy.eviction in {
                 EvictionPolicy.WAIT_AWARE_PRESSURE, EvictionPolicy.GPU_AWARE_PRESSURE}:
             # A request remains idle until its actual response is generated.

@@ -21,6 +21,7 @@ class SnapshotCostModel:
         # Admission scans many sessions between consecutive observations.
         # Publish one immutable sorted window per sample, outside the read path.
         self._ordered: dict[tuple, tuple[float, ...]] = {}
+        self._prices: dict[tuple, float] = {}
         self._lock = Lock()
 
     @staticmethod
@@ -42,6 +43,16 @@ class SnapshotCostModel:
                 values = self._samples[bucket] = deque(maxlen=self.spec.sample_window)
             values.append(seconds)
             self._ordered[bucket] = tuple(sorted(values))
+            if operation in ('queue', 'checkpoint', 'restore', 'ready'):
+                self._prices[bucket] = self._quantile(self._ordered[bucket])
+
+    def reclaim_costs(self, key: tuple) -> tuple[float, float, float]:
+        """Read the same service and queue quantiles without building a forecast report."""
+        with self._lock:
+            get = self._prices.get
+            return (get((*key, 'checkpoint'), self.spec.initial_checkpoint_seconds),
+                    get((*key, 'restore'), self.spec.initial_restore_seconds) + get((*key, 'ready'), 0.),
+                    get(self._sample_key(key, 'queue'), self.spec.initial_queue_seconds))
 
     def _window(self, key: tuple, operation: str) -> tuple[float, ...]:
         bucket = self._sample_key(key, operation)
