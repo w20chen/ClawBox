@@ -47,6 +47,40 @@ def test_joint_reclaims_idle_before_considering_borrow():
     assert events[-1]['action'] == 'reclaim'
 
 
+def test_cutoff_during_reclaim_does_not_rank_a_new_borrow():
+    c, calls, events = controller('joint')
+    def reclaim(**kwargs):
+        calls.append('reclaim')
+        c.request_stop()
+        return False
+    c.coordinator.evict_one_for_watermark = reclaim
+    c._sample_once(.2, False)
+    assert calls == ['reclaim']
+    assert events[-1]['reason'] == 'controller_stopping'
+    assert events[-1]['attempted_actions'] == ['reclaim']
+
+
+def test_joint_ranking_skips_busy_vm_without_waiting_for_teardown():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import RLock
+    from clawbox.cube.lifecycle import CubeSandboxLifecycle, SandboxState
+    c, _, _ = controller('joint')
+    c.shared_pool = WarmSnapshotPool(10, borrow_capacity_bytes=10)
+    c.borrower.borrowed = lambda: ()
+    busy = object.__new__(CubeSandboxLifecycle)
+    busy._lock = RLock()
+    busy._state = SandboxState.RUNNING
+    busy.sandbox_id = 'busy'
+    busy.configured_memory_bytes = 1
+    ready = SimpleNamespace(sandbox_id='ready', resident=True, configured_memory_bytes=1,
+                            observe_borrow_candidate=lambda *, wait: SimpleNamespace(local_bytes=3))
+    c.register('one', busy, ready)
+    with ThreadPoolExecutor(1) as pool, busy._lock:
+        assert pool.submit(c._next_borrow_candidate).result(timeout=2) is ready
+        c.borrower.borrowed = lambda: ('busy',)
+        assert not pool.submit(c._return_one, 0).result(timeout=2)
+
+
 def test_cutoff_drains_sampler_and_tool_borrow_before_vm_cleanup():
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
@@ -122,7 +156,7 @@ def test_borrow_ranking_skips_unaffordable_vms_before_residency_reads():
     reads = []
 
     def candidate(sandbox_id, configured, local):
-        def observe():
+        def observe(*, wait):
             reads.append(sandbox_id)
             return SimpleNamespace(local_bytes=local)
         return SimpleNamespace(sandbox_id=sandbox_id, resident=True,
@@ -157,7 +191,7 @@ def test_borrow_ranking_survives_quarantine_after_registry_snapshot():
     quarantined.sandbox_id = 'failed-migration'
     quarantined.configured_memory_bytes = 1
 
-    def observe_first():
+    def observe_first(*, wait):
         # Both were resident when the controller built its candidate list.
         # A concurrent admission can quarantine the second before its read.
         assert quarantined.quarantine_incomplete_rebind()
@@ -208,7 +242,7 @@ def test_borrow_candidate_can_reclaim_managed_storage_before_reserving():
     pool.managed_store_reclaim = reclaim
     c.borrower.borrowed = lambda: ()
     vm = SimpleNamespace(resident=True, sandbox_id='vm', configured_memory_bytes=3,
-                         observe_borrow_candidate=lambda: SimpleNamespace(local_bytes=3))
+                         observe_borrow_candidate=lambda *, wait: SimpleNamespace(local_bytes=3))
     c.register('s', vm, SimpleNamespace(resident=False))
     assert pool.borrow_headroom_bytes == 1
     assert c._next_borrow_candidate() is vm
@@ -601,7 +635,7 @@ def test_low_watermark_returns_only_shared_residency_that_fits_below_high():
         role = 'tool'
         resident = True
         configured_memory_bytes = 16*mib
-        def observe_borrow_candidate(self):
+        def observe_borrow_candidate(self, *, wait):
             return observation
         def return_local_memory(self):
             return NumaBorrowRecord(
@@ -649,7 +683,7 @@ def test_low_watermark_does_not_return_a_tool_with_inflight_growth():
         role = 'tool'
         resident = True
         returned = False
-        def observe_borrow_candidate(self):
+        def observe_borrow_candidate(self, *, wait):
             return observation
         def return_local_memory(self):
             self.returned = True
@@ -709,7 +743,7 @@ def test_low_watermark_releases_return_claim_when_return_fails():
         sandbox_id = 'tool-1'
         role = 'tool'
         resident = True
-        def observe_borrow_candidate(self):
+        def observe_borrow_candidate(self, *, wait):
             return NumaResidencyObservation(
                 sandbox_id=self.sandbox_id, cgroup='/cg/tool-1', effective_mems='2',
                 local_bytes=0, shared_bytes=mib, other_numa_bytes=0,
@@ -758,7 +792,7 @@ def test_incomplete_return_rebind_quarantines_vm_and_keeps_controller_healthy():
         sandbox_id = 'tool-1'
         role = 'tool'
         resident = True
-        def observe_borrow_candidate(self):
+        def observe_borrow_candidate(self, *, wait):
             return NumaResidencyObservation(
                 sandbox_id=self.sandbox_id, cgroup='/cg/tool-1', effective_mems='2',
                 local_bytes=0, shared_bytes=mib, other_numa_bytes=0,
@@ -821,7 +855,7 @@ def test_low_watermark_runtime_return_does_not_use_tool_coordination():
         sandbox_id = 'runtime-1'
         role = 'runtime'
         resident = True
-        def observe_borrow_candidate(self):
+        def observe_borrow_candidate(self, *, wait):
             return NumaResidencyObservation(
                 sandbox_id=self.sandbox_id, cgroup='/cg/runtime-1', effective_mems='2',
                 local_bytes=0, shared_bytes=mib, other_numa_bytes=0,
@@ -890,7 +924,7 @@ def test_low_watermark_does_not_return_an_already_local_residual_again():
         role = 'tool'
         resident = True
         configured_memory_bytes = 16*mib
-        def observe_borrow_candidate(self):
+        def observe_borrow_candidate(self, *, wait):
             return NumaResidencyObservation(
                 sandbox_id=self.sandbox_id, cgroup='/cg/tool-1',
                 effective_mems='0', local_bytes=12*mib,
@@ -932,7 +966,7 @@ def test_low_watermark_ignores_lifecycle_removed_after_registry_snapshot():
         role = 'tool'
         resident = True
         configured_memory_bytes = 16*mib
-        def observe_borrow_candidate(self):
+        def observe_borrow_candidate(self, *, wait):
             return None
         def return_local_memory(self):
             raise AssertionError('a removed lifecycle cannot be returned')

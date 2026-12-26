@@ -85,8 +85,8 @@ def test_borrow_candidate_uses_local_residency_not_configured_capacity():
     c, _, _ = controller('joint')
     large = SimpleNamespace(resident=True, sandbox_id='large', configured_memory_bytes=1000)
     small = SimpleNamespace(resident=True, sandbox_id='small', configured_memory_bytes=500)
-    large.observe_borrow_candidate = lambda: SimpleNamespace(local_bytes=10)
-    small.observe_borrow_candidate = lambda: SimpleNamespace(local_bytes=400)
+    large.observe_borrow_candidate = lambda *, wait: SimpleNamespace(local_bytes=10)
+    small.observe_borrow_candidate = lambda *, wait: SimpleNamespace(local_bytes=400)
     c.register('session', large, small)
     c.shared_pool = WarmSnapshotPool(1000, borrow_capacity_bytes=1000)
     c.borrower = SimpleNamespace(borrowed=lambda: (), allocates_shared=lambda sid: True, observe_resident=lambda sid:
@@ -98,7 +98,7 @@ def test_borrow_candidate_uses_local_residency_not_configured_capacity():
     c.borrower.allocates_shared = lambda sid: True
     assert c._next_borrow_candidate() is large
     c.borrower.borrowed = lambda: ()
-    small.observe_borrow_candidate = lambda: None  # checkpoint won after candidate enumeration
+    small.observe_borrow_candidate = lambda *, wait: None  # checkpoint won after candidate enumeration
     assert c._next_borrow_candidate() is large
 
 

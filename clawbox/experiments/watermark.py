@@ -366,10 +366,14 @@ class WatermarkController:
             self._borrow_result.rejection = 'no_capacity_eligible_borrow_candidate'
         ranked = []
         for candidate in candidates:
+            if self._stop.is_set():
+                return None
             if (candidate.sandbox_id in borrowed
                     and self.borrower.allocates_shared(candidate.sandbox_id)):
                 continue
-            observation = candidate.observe_borrow_candidate()
+            # A joint-policy scan is advisory. An in-flight VM operation
+            # can outlast the entire scan or even wait on bulk teardown.
+            observation = candidate.observe_borrow_candidate(wait=self.memory_scheduling != 'joint')
             if observation is not None:  # checkpoint/cleanup may have won the lifecycle lock
                 ranked.append((-observation.local_bytes, candidate.sandbox_id or "", candidate))
         return min(ranked, key=lambda item: item[:2])[2] if ranked else None
@@ -412,6 +416,10 @@ class WatermarkController:
         )
         attempted: list[str] = []
         for action in order:
+            if self._stop.is_set():
+                self._decision('wait', 'controller_stopping', context=context,
+                               attempted_actions=tuple(attempted))
+                return 'wait'
             if action == 'reclaim':
                 if defer_reclaim:
                     # Prediction is a routing hint. The normal Tool admission check
@@ -463,7 +471,7 @@ class WatermarkController:
                     return 'borrow'
         # An unfunded live loan can be enabled by retiring a borrower even
         # when it has almost no LOCAL pages. Only act on a real blocked loan.
-        if (context in {'active_progress', 'demand_restore'}
+        if (not self._stop.is_set() and context in {'active_progress', 'demand_restore'}
                 and self._borrow_result.rejection in {'shared_capacity_unavailable',
                                                     'no_capacity_eligible_borrow_candidate'}
                 and (deficit is None or self._current_deficit(exclude, deficit) is not None)):
@@ -563,11 +571,13 @@ class WatermarkController:
             }
         candidates = []
         for sandbox_id, (session_id, lifecycle) in lifecycles.items():
+            if self._stop.is_set():
+                return False
             # Observe through the lifecycle lock.  A session can finish and
             # remove its cgroup after the registry snapshot above; in that
             # case it is no longer a return candidate, not a controller-wide
             # failure.
-            observation = lifecycle.observe_borrow_candidate()
+            observation = lifecycle.observe_borrow_candidate(wait=False)
             if observation is None:
                 continue
             # A residual shared page keeps the capacity reservation alive, but
@@ -583,6 +593,8 @@ class WatermarkController:
         before = None
         lifecycle = None
         for _shared, _sandbox_id, session_id, candidate, observation in sorted(candidates):
+            if self._stop.is_set():
+                return False
             binding = getattr(candidate, '_session_binding', None)
             if binding is not None and binding.restore_domain.borrower is not self.borrower:
                 continue

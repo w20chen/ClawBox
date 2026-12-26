@@ -1475,9 +1475,11 @@ class CubeSandboxLifecycle:
                                  + ', '.join(remaining) + '; inspect Cube cleanup and retry')
         self._warm_paths.clear()
 
-    def observe_borrow_candidate(self):
+    def observe_borrow_candidate(self, *, wait=True):
         """Keep checkpoint/cleanup from removing the VM during residency reads."""
-        with self._lock:
+        if not self._lock.acquire(blocking=wait):
+            return None
+        try:
             # Candidate lists are snapshots. A failed migration can quarantine
             # this VM after enumeration; it is no longer eligible, just as
             # when checkpoint or cleanup won the lock. Keep its reservation.
@@ -1488,6 +1490,8 @@ class CubeSandboxLifecycle:
             if self.numa_borrower is None:
                 raise LifecycleError("shared NUMA borrowing is not configured")
             return self.numa_borrower.observe_resident(self.sandbox_id)
+        finally:
+            self._lock.release()
 
     def borrow_shared(self):
         with self._lock:
