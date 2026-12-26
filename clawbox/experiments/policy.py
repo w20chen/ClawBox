@@ -2148,7 +2148,11 @@ class PolicyCoordinator:
                         self.restore_pressure_event.set()
                     if (at_head and not background_relief and not self.resident_capacity_accounting
                             and 'execution_already_inflight' not in safety_reasons):
-                        self._condition.release()
+                        # begin_tool_admission may still own the outer active
+                        # mark. A borrow or checkpoint must not serialize every
+                        # completion behind its I/O. Keep the FIFO ticket and
+                        # Tool protection, and restore depth and priority.
+                        lock_state = self._condition._release_save()
                         try:
                             if timing is not None:
                                 relief_start = time.monotonic()
@@ -2165,7 +2169,7 @@ class PolicyCoordinator:
                             if timing is not None:
                                 timing['pressure_relief_s'] += time.monotonic() - relief_start
                         finally:
-                            self._condition.acquire()
+                            self._condition._acquire_restore(lock_state)
                         if relieved:
                             physical_observation = None
                             global_observation = None

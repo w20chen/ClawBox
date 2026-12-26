@@ -888,6 +888,44 @@ def test_tool_admission_protects_resident_tool_before_memory_wait() -> None:
     coordinator.release_victim(victim)
 
 
+def test_pressure_relief_drops_recursive_lock_but_keeps_requester_active() -> None:
+    policy = PolicySpec(name="snapshot", admission="fixed",
+                        reclamation="snapshot_pause", eviction="wait_aware_pressure",
+                        restore="reactive")
+    used = [2 * 1024**2]
+    c = PolicyCoordinator(policy, budget_mib=2, emergency_free_mib=0,
+                          operation_headroom_mib=0,
+                          physical_sample=lambda: (used[0], 100 * 1024**2))
+    c.register("tool", Lifecycle())
+    c.begin_model_wait("tool", "request")
+    c.register("other", Lifecycle())
+    c.begin_model_wait("other", "response")
+    published = threading.Event()
+
+    def finish():
+        c.complete_model_wait("other", "response")
+        published.set()
+
+    def relieve(context, exclude):
+        assert exclude == "tool" and context == "global_reclaim"
+        assert not c._condition._is_owned()
+        worker = threading.Thread(target=finish)
+        worker.start()
+        assert published.wait(2)
+        worker.join()
+        assert c.tool_active("tool")
+        assert c.victim_for_restore("another") is None
+        used[0] = 0
+        return True
+
+    c.pressure_relief = relieve
+    c.begin_tool_admission("tool", 1, 5)
+    assert published.is_set()
+    assert not c._condition._is_owned()
+    assert c._reservations["tool"] == 1024**2
+    c.release("tool", 1)
+
+
 def test_tool_activation_waits_for_an_atomic_eviction_claim() -> None:
     policy = PolicySpec(name="snapshot", admission="fixed",
                         reclamation="snapshot_pause", eviction="wait_aware_pressure",
