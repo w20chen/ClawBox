@@ -92,14 +92,24 @@ class WatermarkController:
         self._thread = Thread(target=self._run, name="memory-watermarks", daemon=True)
         self._thread.start()
 
-    def stop(self) -> None:
+    def request_stop(self) -> None:
         self._stop.set()
         self._wake.set()
         self.coordinator.restore_pressure_event = None
+
+    def drain_placement(self) -> None:
+        """Finish sampler and Tool-initiated rebinds before bulk VM destruction."""
         if self._thread is not None:
             self._thread.join(timeout=30)
             if self._thread.is_alive():
                 raise RuntimeError("memory watermark controller did not stop")
+        if not self._borrow_lock.acquire(timeout=30):
+            raise RuntimeError("shared memory borrow did not stop")
+        self._borrow_lock.release()
+
+    def stop(self) -> None:
+        self.request_stop()
+        self.drain_placement()
         with self._lock:
             jobs = tuple(self._reclaim_jobs)
         if jobs:
@@ -122,6 +132,9 @@ class WatermarkController:
             return False
         try:
             self._borrow_result.rejection = None
+            if self._stop.is_set():
+                self._borrow_result.rejection = 'controller_stopping'
+                return False
             binding = getattr(lifecycle, '_session_binding', None)
             if binding is not None and binding.restore_domain.borrower is not self.borrower:
                 self._borrow_result.rejection = 'session_changed_domain'
@@ -473,7 +486,7 @@ class WatermarkController:
                                  predicted_increment_mib: int, *,
                                  session_id: str) -> bool:
         """Borrow before an existing Tool's prediction would cross LOCAL HARD."""
-        if self.borrower is None or self.memory_scheduling in {'local_only', 'snapshot_only'}:
+        if self._stop.is_set() or self.borrower is None or self.memory_scheduling in {'local_only', 'snapshot_only'}:
             return False
         if (lifecycle.sandbox_id in set(self.borrower.borrowed())
                 and self.borrower.allocates_shared(lifecycle.sandbox_id)):
@@ -755,7 +768,7 @@ class WatermarkController:
             growth_step = 64 * 1024 * 1024
             if (self._last_reactive_borrow_local_bytes is None
                     or local >= self._last_reactive_borrow_local_bytes + growth_step):
-                if not self._borrow_one():
+                if not self._borrow_one() and not self._stop.is_set():
                     raise RuntimeError("LOCAL hard watermark reached with no borrowable VM")
                 self._last_reactive_borrow_local_bytes = local
         return above_high

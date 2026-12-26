@@ -1322,6 +1322,30 @@ class ExperimentWorker:
             except Exception as exc:
                 raise ArmInfrastructureError("shared policy controller failed") from exc
 
+        def cancel_sessions():
+            nonlocal infrastructure_error
+            # Cube resets pooled cpusets during bulk destruction. Stop all
+            # NUMA controllers before any VM can lose its verified placement.
+            # Waiting for session or reclaim futures still requires VM teardown.
+            arm_cancel.set()
+            controllers = [d.controller for d in domains.values() if d.controller is not None]
+            for controller in controllers:
+                controller.request_stop()
+            for future in futures:
+                future.cancel()
+            pool.shutdown(wait=False, cancel_futures=True)
+            for controller in controllers:
+                try:
+                    controller.drain_placement()
+                except Exception as exc:
+                    infrastructure_error = infrastructure_error or exc
+            if self._priority_domain is not None:
+                self._priority_domain.begin_teardown(cancel_calls=True)
+            try:
+                self.client.kill_owned_sandboxes(self.task_uid)
+            except Exception:
+                pass  # The isolation barrier below retries and verifies cleanup.
+
         def run_placed_session(index):
             if cpu_slots is not None:
                 with cpu_slots.lease(index) as slot:
@@ -1505,16 +1529,7 @@ class ExperimentWorker:
             # Destroy this run's VMs first so those calls unblock, and cancel
             # sessions that have not started.
             close_measurement('interrupted')
-            arm_cancel.set()
-            for future in futures:
-                future.cancel()
-            pool.shutdown(wait=False, cancel_futures=True)
-            if self._priority_domain is not None:
-                self._priority_domain.begin_teardown(cancel_calls=True)
-            try:
-                self.client.kill_owned_sandboxes(self.task_uid)
-            except Exception:
-                pass
+            cancel_sessions()
             interrupted = True
             raise
         except Exception as exc:
@@ -1523,16 +1538,7 @@ class ExperimentWorker:
             interrupted = True
             if isinstance(exc, ArmInfrastructureError):
                 infrastructure_error = exc
-            arm_cancel.set()
-            for future in futures:
-                future.cancel()
-            pool.shutdown(wait=False, cancel_futures=True)
-            if self._priority_domain is not None:
-                self._priority_domain.begin_teardown(cancel_calls=True)
-            try:
-                self.client.kill_owned_sandboxes(self.task_uid)
-            except Exception:
-                pass
+            cancel_sessions()
             failure = exc
             events.write({"event": "arm_failed", "error": str(exc), "type": type(exc).__name__})
         finally:

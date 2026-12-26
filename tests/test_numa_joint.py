@@ -47,6 +47,73 @@ def test_joint_reclaims_idle_before_considering_borrow():
     assert events[-1]['action'] == 'reclaim'
 
 
+def test_cutoff_drains_sampler_and_tool_borrow_before_vm_cleanup():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    c, _, events = controller('joint')
+    sampling, release_sample, borrowing, release_borrow = (Event() for _ in range(4))
+    c.coordinator.restore_headroom = lambda *_: False
+    c.borrower.borrowed = lambda: ()
+    c.sampler.interval_s = .001
+
+    def sample(*_):
+        sampling.set()
+        assert release_sample.wait(3)
+        return False
+
+    def borrow():
+        borrowing.set()
+        assert release_borrow.wait(3)
+        return None
+
+    vm = SimpleNamespace(sandbox_id='vm', borrow_shared=borrow)
+    c._sample_once = sample
+    c.start()
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            assert sampling.wait(3)
+            active = pool.submit(c._record_borrow, vm, reason='tool')
+            assert borrowing.wait(3)
+            c.request_stop()
+            drained = pool.submit(c.drain_placement)
+            assert not drained.done()
+            release_sample.set()
+            c._thread.join(3)
+            assert not c._thread.is_alive() and not drained.done()
+        finally:
+            release_sample.set()
+            release_borrow.set()
+        assert active.result(3) is False
+        drained.result(3)
+    # A stale candidate may now refer to an empty or reused pooled leaf.
+    c.borrower.borrowed = lambda: pytest.fail('read after teardown')
+    assert not c._record_borrow(vm, reason='stale')
+    assert c._borrow_result.rejection == 'controller_stopping'
+    assert not c.route_progress_to_shared(vm, 1, session_id='s')
+    c.stop()
+    assert not events
+
+
+def test_cutoff_still_reports_controller_failure_on_final_stop():
+    c, _, _ = controller('joint')
+    c._error = RuntimeError('invalid cpuset')
+    c.request_stop()
+    c.drain_placement()
+    with pytest.raises(RuntimeError, match='invalid cpuset'):
+        c.stop()
+
+
+def test_stopped_static_controller_does_not_require_one_more_borrow():
+    c, _, _ = controller('static')
+    c.arm.policy.reclamation = ReclamationPolicy.RESIDENT
+    c.sampler.tier_usage = lambda: (c.hard, 0, c.hard)
+    c._borrow_one = lambda: False
+    with pytest.raises(RuntimeError, match='no borrowable VM'):
+        c._sample_once(.2, True)
+    c.request_stop()
+    assert c._sample_once(.2, True)
+
+
 def test_borrow_ranking_skips_unaffordable_vms_before_residency_reads():
     c, _, _ = controller('joint')
     c.shared_pool = WarmSnapshotPool(10, borrow_capacity_bytes=10)
