@@ -1029,8 +1029,9 @@ pin their backing.
 
 Cube's durable native increment is the checkpoint completion boundary. The store
 may compress and publish its private layers on one bounded background worker.
-While any native checkpoint is writing, that worker yields at 64 KiB block
-boundaries and resumes after the foreground checkpoint wave. Encoding is accepted
+When native checkpoints overlap, the worker yields before each batch of up
+to 1 MiB of reads. It resumes immediately when the last checkpoint finishes,
+or makes limited progress if checkpoints keep arriving. Encoding is accepted
 only when the worker is idle and a fresh return forecast leaves at least the
 estimated service time for the allocated private layers. The first estimate
 uses 64 MiB/s, then the worker learns the 90th percentile of time per byte

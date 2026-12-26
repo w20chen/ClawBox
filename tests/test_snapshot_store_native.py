@@ -227,6 +227,34 @@ def test_foreground_checkpoint_holds_background_pack(library, root):
     thread.join(5)
     assert not thread.is_alive() and result == [0] and target.exists()
 
+def test_background_progress_during_overlapping_checkpoints(library, root):
+    lib = library
+    source, packed, copied = root/'input', root/'packed', root/'copy'
+    # A large hole must not consume the foreground I/O allowance.
+    with source.open('wb') as stream:
+        stream.write(os.urandom(2*1024**2))
+        stream.seek(512*1024**2)
+        stream.write(b'Z'*65536)
+    with ThreadPoolExecutor(1) as pool:
+        assert lib.cb_store_foreground_begin() == 0
+        assert lib.cb_store_foreground_begin() == 0
+        try:
+            job = pool.submit(lib.cb_store_pack, os.fsencode(source), os.fsencode(packed), 1)
+            assert job.result(timeout=3) == 0
+            job = pool.submit(lib.cb_store_copy, os.fsencode(packed), os.fsencode(copied))
+            assert job.result(timeout=3) == 0
+        finally:
+            assert lib.cb_store_foreground_end() == 0
+            assert lib.cb_store_foreground_end() == 0
+    assert copied.read_bytes() == packed.read_bytes()
+    obj = lib.cb_store_open(os.fsencode(copied))
+    assert obj, lib.cb_store_error()
+    try:
+        assert read(lib, obj, 512*1024**2-4096, 8192) == bytes(4096)+b'Z'*4096
+    finally:
+        lib.cb_store_close(obj)
+
+
 @pytest.mark.parametrize('compressed',[False,True])
 def test_private_faults_hot_prefetch_and_vm_isolation(library,root,compressed):
     lib=library;data=b'A'*65536+b'B'*65536+os.urandom(65536)

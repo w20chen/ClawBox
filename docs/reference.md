@@ -778,6 +778,13 @@ unpublished output at a 64 KiB boundary. An outstanding I/O or final publication
 can still delay restore. Completed layers and referenced parents stay valid.
 Only completed jobs update the service estimate. A peer export still waits for
 active packing to finish. The native library must support interruptible packing.
+During foreground checkpoints the encoder waits up to 64 ms before its first
+read batch, then up to 8 ms per active checkpoint per batch (32 ms maximum).
+Copies of packed data wait up to 125 µs per checkpoint (500 µs maximum). Each
+batch covers up to 1 MiB of input reads. Sparse holes cost no read allowance.
+The last checkpoint to finish wakes waiting workers early. These internal
+delays require a rebuilt native library with glibc 2.30 or newer for the
+monotonic condition wait. They do not change tool admission or concurrency.
 The native codec controller still allows four independent foreground or placement
 operations. The source layer is tagged and its redundant raw blocks released only
 after the managed object is complete.
