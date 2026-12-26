@@ -549,11 +549,16 @@ def analyze(events, bounds):
     eta_samples = defaultdict(list)
     storage_events = defaultdict(list)
     warm_samples, store_samples = [], []
+    first_checkpoint = None
+    post_window_failures = []
     agent_tools = 0
     for e in events:
         name, sid = e['event'], e.get('session_id')
         t = int(e['wall_time_ns'])/1e9
         key = (sid, e.get('request_id'))
+        if t > cutoff and name in ('policy_executor_failed', 'memory_watermark_controller_failed',
+                                   'snapshot_preparation_failed', 'snapshot_lineage_encode_failed'):
+            post_window_failures.append(dict(event=name, seconds_after_window=t-cutoff))
         if name == 'session_timing':
             # Final timing is flushed after cleanup, possibly beyond the cutoff.
             spans[sid] = e['time_spans']
@@ -567,6 +572,11 @@ def analyze(events, bounds):
             lt = e.get('lifecycle_timing') or {}
             kind = LIFECYCLE[name]
             start, end = lt.get('started_unix_s', t-e['service_seconds']), lt.get('completed_unix_s', t)
+            if kind == 'checkpoint' and origin <= start <= cutoff:
+                # Include service that ends after the window. The completion
+                # event itself can be logged well after the first intervention.
+                if first_checkpoint is None or start < first_checkpoint:
+                    first_checkpoint = start
             if start < cutoff < end:
                 anomalies['spans_cutoff.'+kind] += 1
             if not origin <= start <= end <= cutoff:
@@ -675,7 +685,16 @@ def analyze(events, bounds):
     uncertain = [p for p, row in rows.items() if row['session'] in incomplete_queue]
     swap = swap_summary(operations, model)
     swap['memory_balance'] = memory_balance(swap['pairs'], warm_samples, store_samples, origin, cutoff)
+    startup = {}
+    for sid, dispatched in dispatch.items():
+        position = sid.rsplit('-', 1)[-1]
+        if position in startup:
+            raise ValueError('duplicate workload position')
+        startup[position] = dict(case=cases[sid], dispatched=dispatched-origin,
+                                 runnable=runnable[sid]-origin if sid in runnable else None)
     return dict(window=bounds, counts=dict(counts), anomalies=dict(anomalies),
+                post_window_failures=post_window_failures, startup=startup,
+                first_checkpoint_s=first_checkpoint-origin if first_checkpoint is not None else None,
                 queue_evidence=dict(dropped_details=dict(dropped_details),
                                     affected_completed_positions=uncertain,
                                     without_reported_truncation=cohort(
@@ -700,6 +719,25 @@ def analyze(events, bounds):
                 runtime_eta_under_by_over_5s=sum(v < -5 for v in errors),
                 runtime_eta_over_by_over_5s=sum(v > 5 for v in errors),
                 swap=swap, storage=storage_summary(storage_events), rows=rows)
+
+
+def before_first_checkpoint(reference, current):
+    """Compare all arrivals before either arm starts a recorded checkpoint."""
+    starts = [r['first_checkpoint_s'] for r in (reference, current) if r['first_checkpoint_s'] is not None]
+    if not starts:
+        return None
+    stop = min(starts)
+    if stop > min(r['window']['seconds'] for r in (reference, current)):
+        raise ValueError('checkpoint is outside the common observation window')
+    a, b = reference['startup'], current['startup']
+    if any(a[i]['case'] != b[i]['case'] for i in a.keys() & b.keys()):
+        raise ValueError('workload position maps to different cases')
+
+    def counts(rows):
+        return {key: sum(r[key] is not None and r[key] < stop for r in rows.values())
+                for key in ('dispatched', 'runnable')}
+
+    return dict(seconds=stop, reference=counts(a), current=counts(b))
 
 
 def paired(reference, current):
@@ -736,7 +774,9 @@ def main():
         with args.native_phases.open('rb') as stream:
             report['native'] = native_summary(map(json.loads, stream), bounds)
     if args.reference:
-        report['paired_unflagged'] = paired(json.loads(args.reference.read_text()), report)
+        reference = json.loads(args.reference.read_text())
+        report['paired_unflagged'] = paired(reference, report)
+        report['before_first_checkpoint'] = before_first_checkpoint(reference, report)
     with args.out.open('x', encoding='utf-8') as stream:
         json.dump(report, stream, indent=2, allow_nan=False)
         stream.write('\n')

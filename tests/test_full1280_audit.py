@@ -3,7 +3,7 @@ import json
 import pytest
 
 from clawbox.experiments.full1280_audit import (
-    analyze, breakdown, cohort, early_residency, gpu_summary, native_summary, paired,
+    analyze, before_first_checkpoint, breakdown, cohort, early_residency, gpu_summary, native_summary, paired,
     runtime_signal_summary, thunderagent_summary, tool_evidence, window,
 )
 
@@ -82,6 +82,29 @@ def event(name, t, **kwargs):
 
 def span(name, start, end, **kwargs):
     return dict(name=name, start_unix_s=start, end_unix_s=end, **kwargs)
+
+
+def test_common_prefix_uses_service_start_and_separates_late_controller_errors():
+    def session(name, second, pos):
+        return dict(event(name, second, case_id=str(pos)), session_id=f'arm-{pos}')
+    bounds = dict(origin=10., seconds=10.)
+    rows = [session('session_dispatched', 10., 1), session('session_dispatched', 12., 2),
+            session('agent_runnable', 12., 1), session('agent_runnable', 15., 2)]
+    a = analyze(rows + [event('memory_watermark_controller_failed', 20.75)], bounds)
+    b = analyze(rows + [event('sandbox_paused', 22., service_seconds=1., role='tool',
+                              lifecycle_timing=dict(started_unix_s=15., completed_unix_s=21.)),
+                        event('memory_watermark_controller_failed', 20.)], bounds)
+    assert a['counts'].get('memory_watermark_controller_failed', 0) == 0
+    assert a['post_window_failures'] == [{'event': 'memory_watermark_controller_failed',
+                                          'seconds_after_window': .75}]
+    assert not b['post_window_failures'] and b['counts']['memory_watermark_controller_failed'] == 1
+    assert before_first_checkpoint(a, a) is None
+    assert before_first_checkpoint(a, b) == dict(
+        seconds=5., reference=dict(dispatched=2, runnable=1), current=dict(dispatched=2, runnable=1))
+    c = analyze(rows + [event('sandbox_paused', 16., service_seconds=4., role='tool')], bounds)
+    assert before_first_checkpoint(b, c)['reference'] == dict(dispatched=1, runnable=0)
+    with pytest.raises(ValueError, match='workload'):
+        before_first_checkpoint(b, analyze([dict(rows[0], case_id='other'), *rows[1:]], bounds))
 
 
 def test_union_clips_queues_and_does_not_count_response_hold():

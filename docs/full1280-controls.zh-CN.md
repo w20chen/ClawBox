@@ -76,6 +76,10 @@ python -m scripts.prepare_full1280_ablation \
 
 ### 长窗口的负载变化
 
+先用同一版本的 `full1280_audit` 为基准组生成报告，分析另一组时传入 `--reference` 指向该报告。`before_first_checkpoint` 取两组中更早的首次换出开始时刻，以各自窗口起点为零，统计此前已派发和已进入可运行状态的会话数，包含未完成者。两组都没有记录换出时该项为 `null`。若首次换出前进度已明显分化，要先检查节点起始水位、负载和派发，不能把后续差值全部归给换出。
+
+`post_window_failures` 单列观察窗结束后记录的水位控制器、策略执行、快照准备和编码失败及其距窗尾的秒数。指定较短的 `--seconds` 时，这些事件可能仍处在原实验的测量期。此项用于定位时间，完整性检查仍以整次运行和清理回执为准。
+
 ```bash
 python -m scripts.report_full1280_windows "$trial/report.json" \
   --width 900 --owner PennyLaneAI --out "$trial/windows.json"
