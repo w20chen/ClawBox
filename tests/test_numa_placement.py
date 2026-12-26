@@ -217,6 +217,47 @@ def test_low_pressure_placement_does_not_sample_live_claims():
     assert events[-1]['outstanding_bytes_kind'] == 'nominal_upper_bound'
 
 
+@pytest.mark.parametrize('used,capacity,reason', [
+    ((10, 0), 20, 'configured_memory_budget'),
+    ((4, 4), 9, 'global_memory_budget'),
+])
+def test_ranking_uses_one_unlocked_sample_when_base_usage_already_blocks(used, capacity, reason):
+    s, ledger, _ = scheduler(used=used, capacity=capacity)
+    c = s.domains['n0'].coordinator
+    readings = []
+    def read():
+        readings.append(ledger.condition._is_owned())
+        return used[0]*MIB, 100*MIB
+    c.physical_sample = read
+    with ledger.condition:
+        ledger.add(('old', 'create'), scope='n0', amount=MIB, local_amount=MIB)
+        _, resident, pending, blockers = s._placement_memory('n0', 2)
+    assert (resident, pending, blockers) == (used[0]*MIB, MIB, (reason,))
+    assert readings == [False]
+    assert ledger.pending_exact_count == 0
+
+
+def test_ranking_rechecks_cpu_leases_after_global_memory_read():
+    s, ledger, _ = scheduler()
+    reading, resume = Event(), Event()
+    def read():
+        reading.set()
+        assert resume.wait(3)
+        return 0, 100*MIB
+    ledger.sample = read
+    s.suspended['returning'] = ('n0', 2, 'tpl')
+    with ThreadPoolExecutor(1) as pool:
+        task = pool.submit(s.acquire, 'new', vcpus=2, memory_mib=1, timeout=2)
+        try:
+            assert reading.wait(2)
+            s.resume_cpu('returning', 'n0', timeout=1)
+        finally:
+            resume.set()
+        assert task.result(3) == 'n1'
+    assert len(ledger.claims) == 1
+    assert s.sessions['returning'][0] == 'n0'
+
+
 @pytest.mark.parametrize('used,cpu', [((8,0),(0.,0.)),((0,0),(.9,.1))])
 def test_load_aware_selects_lower_pressure_and_reserves_once(used,cpu):
     s,ledger,events=scheduler(used=used,cpu=cpu)

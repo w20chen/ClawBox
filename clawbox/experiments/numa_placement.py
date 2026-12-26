@@ -100,12 +100,15 @@ class SessionPlacement:
         cached = self._memory_feedback.get(cache_key)
         if cached is None or now-cached[0] >= .2:
             c = self.domains[key].coordinator
-            # Ranking needs a conservative pressure estimate, not a second
-            # exact scan of every VM's kernel counters under the global lock.
-            # _pressure_reasons resolves exact demand when the upper bound
-            # would block; c.acquire rechecks atomically before committing.
-            cached = (now, c.physical_sample()[0], c.demand.pending_upper_bound(c.demand_scope),
-                      c._pressure_reasons(memory_mib*MIB+c.startup_headroom_bytes))
+            # Share the in-flight read outside the ledger lock. One budget
+            # blocker suffices to rank this node. Exact pending demand still
+            # matters when base usage fits but the nominal upper bound does not.
+            physical = c._physical_sample_locked()
+            reasons = c._pressure_reasons(
+                memory_mib*MIB+c.startup_headroom_bytes,
+                physical_observation=physical, first_budget_blocker_only=True,
+            )
+            cached = now, physical[0], c.demand.pending_upper_bound(c.demand_scope), reasons
             self._memory_feedback[cache_key] = cached
         return cached
 
@@ -196,6 +199,11 @@ class SessionPlacement:
                 # all nodes rather than permanently waiting on one domain.
                 # Feasible first, then load and a deterministic node tie-break.
                 _, score, key, evidence = min(candidates, key=lambda item: item[:3])
+                # A sample for any candidate may have released the shared
+                # condition. A resume or a concurrent placement can now own
+                # the selected CPUs. Recheck before publishing our lease.
+                if sum(v[1] for v in self.sessions.values() if v[0] == key) + vcpus > self.capacity[key]:
+                    continue
                 c = self.domains[key].coordinator
                 self.sessions[session_id] = key, vcpus, template_id
             try:
