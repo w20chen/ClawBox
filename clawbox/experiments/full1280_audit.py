@@ -73,6 +73,52 @@ def cohort(rows):
                 tool_operations=sum(r['tool_operations'] for r in rows))
 
 
+def tool_evidence(root: Path, report):
+    """Cross-check completed timelines with the matching native validation receipts."""
+    root = root.resolve(strict=True)
+    counts, matched, strict = Counter(), [], []
+    failed = set(report['request_failure_sessions'])
+    for position, row in report['rows'].items():
+        sid = row['session']
+        receipt = (root / sid / 'validation.json').resolve()
+        if receipt.parent.parent != root or receipt.parent.name != sid:
+            raise ValueError('invalid native artifact session path')
+        if not receipt.is_file():
+            counts['missing'] += 1
+            continue
+        v = json.loads(receipt.read_text(encoding='utf-8'))
+        n = row['tool_operations']
+        ids = v.get('expected_execution_ids')
+        loss = v.get('telemetry_loss_total')
+        if not (n > 0 and v.get('valid') is True and v.get('exact_id_join_rate') == 1.
+                and v.get('duplicate_tool_execution_count') == v.get('wrong_session_routing') == 0
+                and n == v.get('policy_execution_count') == v.get('runtime_envelope_execution_count')
+                and isinstance(ids, list) and all(isinstance(i, str) and i for i in ids)
+                and len(set(ids)) == len(ids) == n
+                and type(loss) is int and loss >= 0):
+            counts['unmatched'] += 1
+            continue
+        counts['matched_sessions'] += 1
+        counts['matched_operations'] += n
+        counts['loss_counter_total'] += loss
+        counts['sessions_reporting_loss'] += int(loss > 0)
+        if row['flagged'] or sid in failed or v.get('preflight_rejected_execution_count') != 0:
+            continue
+        matched.append(position)
+        if (not loss and v.get('runtime_trace_recovered_execution_count') == 0
+                and v.get('backend_maintenance_cgroup_fallback_execution_count') == 0
+                and type(v.get('runtime_trace_execution_count')) is int
+                and type(v.get('runtime_trace_exempt_execution_count')) is int
+                and 0 <= v['runtime_trace_execution_count'] == v.get('runtime_trace_expected_execution_count')
+                and v['runtime_trace_exempt_execution_count'] >= 0
+                and v['runtime_trace_execution_count'] + v['runtime_trace_exempt_execution_count'] == n):
+            strict.append(position)
+    def group(positions):
+        return dict(positions=positions, **cohort(report['rows'][p] for p in positions))
+    return dict(counts=dict(counts), matched_unflagged=group(matched),
+                without_reported_loss_or_recovery=group(strict))
+
+
 def window(path, seconds):
     opened = closed = last = None
     with path.open('rb') as stream:
@@ -309,7 +355,7 @@ def analyze(events, bounds):
     origin = bounds['origin']
     cutoff = origin + bounds['seconds']
     counts, workload = Counter(), Counter()
-    excluded, valid, affected = set(), set(), set()
+    excluded, valid, affected, request_failures = set(), set(), set(), set()
     dispatch, cases, ends, terminal, runnable, spans = {}, {}, {}, {}, {}, {}
     queues, timings, operations = defaultdict(list), defaultdict(list), defaultdict(list)
     forecast, requests, response, model = {}, {}, {}, defaultdict(list)
@@ -381,6 +427,8 @@ def analyze(events, bounds):
                 anomalies['invalid_completion'] += 1
         elif name == 'session_failed':
             terminal[sid] = t
+        elif name == 'runtime_tool_request_failed':
+            request_failures.add(sid)
         elif name in DIVERGENCES:
             excluded.add(sid)
             for item in e['divergences']:
@@ -424,6 +472,7 @@ def analyze(events, bounds):
     timings['runtime_eta_error'] = errors
     timings['runtime_eta_absolute_error'] = [abs(v) for v in errors]
     return dict(window=bounds, counts=dict(counts), anomalies=dict(anomalies),
+                request_failure_sessions=sorted(request_failures),
                 agent_tools=dict(completed=agent_tools, per_second=agent_tools/bounds['seconds']),
                 flagged_workload_reasons=dict(workload), valid_missing_timing=sorted(
                     valid-{r['session'] for r in rows.values()}),
@@ -462,6 +511,7 @@ def main():
     parser.add_argument('--seconds', type=float, help='limit observation to a common prefix')
     parser.add_argument('--gpu-root', type=Path, help='matching finalized gpu-service directory')
     parser.add_argument('--native-phases', type=Path, help='matching isolated native JSONL through cleanup')
+    parser.add_argument('--tool-artifacts', type=Path, help='matching finalized tool-artifacts directory')
     parser.add_argument('--reference', type=Path, help='prior report on the same workload and window')
     parser.add_argument('--out', required=True, type=Path)
     args = parser.parse_args()
@@ -469,6 +519,8 @@ def main():
     with args.events.open('rb') as stream:
         report = analyze(map(json.loads, stream), bounds)
     report['events'] = str(args.events)
+    if args.tool_artifacts:
+        report['tool_evidence'] = tool_evidence(args.tool_artifacts, report)
     if args.gpu_root:
         report['gpu'] = gpu_summary(args.gpu_root, bounds)
     if args.native_phases:

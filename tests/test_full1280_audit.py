@@ -2,7 +2,42 @@ import json
 
 import pytest
 
-from clawbox.experiments.full1280_audit import analyze, breakdown, gpu_summary, native_summary, paired, window
+from clawbox.experiments.full1280_audit import (
+    analyze, breakdown, gpu_summary, native_summary, paired, tool_evidence, window,
+)
+
+
+def test_tool_evidence_counts_loss_separately_from_identity_and_request_failures(tmp_path):
+    rows = {}
+    for name, extra in (
+        ('ok', {}), ('drop', {'telemetry_loss_total': 4}), ('flag', {}),
+        ('fail', {}), ('missing', {}), ('recovered', {'runtime_trace_recovered_execution_count': 1}),
+        ('duplicate', {'expected_execution_ids': ['one', 'one']}),
+        ('count', {'policy_execution_count': 3}), ('preflight', {'preflight_rejected_execution_count': 1}),
+    ):
+        row = breakdown(1., 9., [span('tool.operation', 1., 3.), span('tool.operation', 3., 5.)], [])
+        rows[name] = dict(row, session=name, flagged=name == 'flag')
+        if name == 'missing':
+            continue
+        v = dict(valid=True, expected_execution_ids=['one', 'two'], exact_id_join_rate=1.,
+                 duplicate_tool_execution_count=0, wrong_session_routing=0,
+                 policy_execution_count=2, runtime_envelope_execution_count=2, telemetry_loss_total=0,
+                 preflight_rejected_execution_count=0, runtime_trace_recovered_execution_count=0,
+                 backend_maintenance_cgroup_fallback_execution_count=0,
+                 runtime_trace_execution_count=1, runtime_trace_expected_execution_count=1,
+                 runtime_trace_exempt_execution_count=1)
+        v.update(extra)
+        (tmp_path / name).mkdir()
+        (tmp_path / name / 'validation.json').write_text(json.dumps(v))
+    report = dict(rows=rows, request_failure_sessions=['fail'])
+    e = tool_evidence(tmp_path, report)
+    assert e['counts'] == dict(missing=1, unmatched=2, matched_sessions=6, matched_operations=12,
+                               loss_counter_total=4, sessions_reporting_loss=1)
+    assert e['matched_unflagged']['positions'] == ['ok', 'drop', 'recovered']
+    assert e['without_reported_loss_or_recovery']['positions'] == ['ok']
+    rows['ok']['session'] = '..'
+    with pytest.raises(ValueError, match='session path'):
+        tool_evidence(tmp_path, report)
 
 
 def test_native_counts_attempts_with_failures_late_endings_and_missing_evidence():
