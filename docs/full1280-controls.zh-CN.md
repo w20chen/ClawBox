@@ -26,6 +26,12 @@ python -m scripts.prepare_full1280_ablation \
 
 用 `python -m clawbox.experiments.full1280_audit` 分析每个 arm 的事件日志。比较完成量、明确失败和负载缺证情况，再看共同完成任务的额外开销、恢复排队、响应至可用延迟以及提前驻留。等待与 VM 操作重叠只能说明时间关系。CPU-KV 的收益需结合关闭反馈后的实际吞吐、延迟、KV 行为及原生调度器接受次数判断。计时和历史对照详见[启动开销与换出核查](dec25-overhead-convergence.zh-CN.md)。
 
+指定 `--gpu-root` 后，在 `gpu.clusters[]` 中分三步核查协同。使用新运行 ID，无需重建镜像或训练。
+
+1. `runtime_signals` 按程序和轮次配对 Runtime 预测与可用通知。检查到达时模型是否已结束、本轮是否有工具，以及预测在扣除传输耗时后是否还满足远期条件。重复或缺失配对单列。`finish_to_ready_seconds` 从模型结束算起，提前完成记 0。
+2. `lifetime_counts` 和 `thunderagent.engine_lifetime_counts` 分别来自路由器和各引擎，覆盖服务全周期。不要用接收或应用预测的次数代替实际调度次数。
+3. 服务关闭后，各集群的 `output/thunderagent.json` 保存原生路由器的转换、等待和日志。`thunderagent.cpu_yield_decisions` 是窗口内为已等待的 GPU 请求让出保留容量的决策次数。`cpu_yielded_programs` 是这些决策涉及的程序累计数，同一程序可多次计入。它们没有测量物理 KV 字节或暂停排序的全部影响。`closed_wait_seconds` 只包含起止均在窗口内的等待，另报关闭时仍被阻塞的请求数。旧运行没有路由器记录时，报告为 `null`。
+
 报告中 `storage` 按观测窗口内的实际事件汇总。窗口末尾提交的工作可能在窗口外才完成。比较时应同时给出提交、跳过、完成、失败和取消样本数。
 
 - `zstd.stored_to_increment` 用已提交的 zstd 对象实际分配字节总和除以对应私有增量的数据字节总和。分母排除稀疏空洞和原始对象。没有可用分母时记为 null。索引和块对齐会令小对象的比值超过 1。

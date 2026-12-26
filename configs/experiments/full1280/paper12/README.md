@@ -57,3 +57,6 @@ history. The estimate uses the median or P75 under contention.
 3. Check both simulator configs, native failures and late completions,
    the full window, dispatches and cleanup. Report completed agent tools
    by scope, workload flags, failures and unfinished work separately.
+   Pass the finalized `gpu-service` directory to the audit with `--gpu-root`.
+   Check the per-cluster Runtime signal timings and ThunderAgent yield
+   decisions separately from service-wide forecast counts.

@@ -3,7 +3,8 @@ import json
 import pytest
 
 from clawbox.experiments.full1280_audit import (
-    analyze, breakdown, cohort, early_residency, gpu_summary, native_summary, paired, tool_evidence, window,
+    analyze, breakdown, cohort, early_residency, gpu_summary, native_summary, paired,
+    runtime_signal_summary, thunderagent_summary, tool_evidence, window,
 )
 
 
@@ -271,10 +272,45 @@ def test_gpu_summary_excludes_cutoff_and_separates_lifetime_counters(tmp_path):
     assert gpu['preemptions'] == 2 and gpu['output_tokens'] == 40
     assert gpu['cached_share'] == 11/21 and gpu['local_share'] == 6/21
     assert gpu['clusters'][1]['lifetime_counts']['native_runtime_delay_applied'] == 1
+    assert gpu['clusters'][1]['thunderagent'] is None
     cfg['layout'].pop()
     (path/'config.json').write_text(json.dumps(cfg))
     with pytest.raises(ValueError, match='six engines'):
         gpu_summary(tmp_path, bounds)
+
+
+def test_cpu_yields_are_measured_separately_from_pauses_and_applied_forecasts(tmp_path):
+    path = tmp_path/'thunderagent.json'
+    path.write_text(json.dumps(dict(
+        log=[[1, 'early', [['cpu_yielded_programs', 5]]],
+             [3, 'yield', [['cpu_yielded_programs', 2]]],
+             [4, 'forced', [['forced_resumes', 1]]],
+             [6, 'late', [['cpu_yielded_programs', 8]]]],
+        transitions=[[2, 'pause', 'p'], [3, 'pause', 'q'], [5, 'resume', 'p'], [6, 'resume', 'q']],
+        waits=[['1', 1, 3], ['2', 3, 5], ['3', 4, 6]], held_at_close=1, engine_lifetime_counts={})))
+    stats = thunderagent_summary(path, 2, 5)
+    assert stats['cpu_yield_decisions'] == 1 and stats['cpu_yielded_programs'] == 2
+    assert stats['pauses'] == 2 and stats['resumes'] == stats['forced_resumes'] == 1
+    assert stats['closed_wait_seconds']['n'] == 1 and stats['closed_wait_seconds']['mean'] == 2
+    assert stats['held_at_service_close'] == 1
+
+
+def test_runtime_eta_pairs_by_turn_and_excludes_late_and_ambiguous_updates(tmp_path):
+    path = tmp_path/'scheduler-signals.jsonl'
+    def signal(turn, received, ready=False, age=.01):
+        return dict(program_id='p', turn_id=turn, observed_at=received-age, received_at=received,
+                    event='runtime.ready' if ready else 'runtime.restore_eta', remaining_s=9., valid_for_s=8.)
+    events = [signal(1, 1.), signal(1, 7., True), signal(2, 6., age=1.1), signal(2, 11., True),
+              signal(3, 7.), signal(3, 8.), signal(4, 7., True), signal(5, 5.), signal(6, 8.)]
+    path.write_text(''.join(json.dumps(e)+'\n' for e in events))
+    turns = {('p', i): dict(finish=5., scheduler=dict(tool_names=['exec'])) for i in range(1, 4)}
+    turns['p', 5] = dict(finish=5., scheduler=dict(tool_names=[]))
+    stats = runtime_signal_summary(path, turns, dict(ready_grace_s=1., pause_horizon_s=5.), 0., 10.)
+    assert stats['counts'] == dict(received=6, before_finish=1, before_finish_far_at_receipt=1,
+                                   with_tools=1, no_tools=1, no_tools_far_at_receipt=1, ambiguous=2,
+                                   missing_or_earlier_ready=2, no_finished_turn=1)
+    assert stats['finish_to_ready_seconds']['mean'] == pytest.approx(1.99)
+    assert stats['ready_without_forecast'] == 1
 
 
 def test_window_does_not_invent_observation_time(tmp_path):

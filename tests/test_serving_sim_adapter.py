@@ -39,7 +39,7 @@ def test_persistence_drains_driver_before_saving_all_records(tmp_path, mode, clo
     from contextlib import asynccontextmanager
     from clawbox.integrations.serving_sim_app import attach_persistence
     records, writes = [], []
-    service = NS(running=True)
+    service = NS(running=True, cfg=dict(scheduling_policy='native'))
     files_closed = False
     def save(final=False):
         assert not files_closed, 'must not save after native close has closed inputs'
@@ -80,6 +80,41 @@ def test_persistence_drains_driver_before_saving_all_records(tmp_path, mode, clo
     marker = json.loads((tmp_path/'clawbox-persistence.json').read_text())
     assert marker['finalized'] == marker['native_close_succeeded'] == (not close_fails)
     assert marker['report_policy'] == 'native_final'
+    assert not (tmp_path/'thunderagent.json').exists()
+
+
+@pytest.mark.parametrize('failed', [False, True])
+def test_native_router_records_are_read_only_after_close(tmp_path, failed):
+    from contextlib import asynccontextmanager
+    from clawbox.integrations.serving_sim_app import attach_persistence
+    def records():
+        assert not service.running
+        if failed:
+            raise ValueError('failed to read router')
+        return [(2., 'pause', 'p')], [('3', 1., 2.)], [(2., 'yield', [('cpu_yielded_programs', 1)])]
+    engine = NS(engine_id='e0', v=NS(sched=NS(_cpu_kv=NS(counts={'accepted_tool.finished': 5}))))
+    service = NS(running=True, cfg=dict(scheduling_policy='thunderagent', collaboration_policy='cpu-kv'),
+                 sim=NS(front=NS(agg=NS(ta_records=records), held={}), engines=[engine]))
+    @asynccontextmanager
+    async def upstream(application):
+        application.state.service = service
+        yield
+        service.running = False
+    application = attach_persistence(FastAPI(lifespan=upstream), tmp_path, 'final')
+    async def run():
+        async with application.router.lifespan_context(application):
+            assert not (tmp_path/'thunderagent.json').exists()
+    if failed:
+        with pytest.raises(ValueError, match='failed to read router'):
+            asyncio.run(run())
+    else:
+        asyncio.run(run())
+        evidence = json.loads((tmp_path/'thunderagent.json').read_text())
+        assert evidence['transitions'] == [[2., 'pause', 'p']]
+        assert evidence['engine_lifetime_counts'] == {'e0': {'accepted_tool.finished': 5}}
+    marker = json.loads((tmp_path/'clawbox-persistence.json').read_text())
+    assert marker['finalized'] == (not failed)
+    assert marker['native_close_succeeded']
 
 
 def test_catalog_identity_hashes_bytes_without_loading_conversations(tmp_path):

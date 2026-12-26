@@ -47,6 +47,20 @@ def diagnose(app, event, **fields):
         diagnostics.write(event, **fields)
 
 
+def _save_thunderagent(service, out: Path):
+    """Read the router's existing records once, after its paced driver has stopped."""
+    if service.cfg['scheduling_policy'] != 'thunderagent':
+        return
+    front = service.sim.front
+    transitions, waits, lines = front.agg.ta_records()
+    engines = {}
+    if service.cfg['collaboration_policy'] == 'cpu-kv':
+        engines = {str(e.engine_id): dict(e.v.sched._cpu_kv.counts) for e in service.sim.engines}
+    records = dict(transitions=transitions, waits=waits, log=lines,
+                   held_at_close=len(front.held), engine_lifetime_counts=engines)
+    (out / 'thunderagent.json').write_text(json.dumps(records, allow_nan=False) + '\n')
+
+
 def attach_persistence(app, out: Path, mode: str):
     """Record native finalization without suppressing periodic input/step cleanup.
 
@@ -61,7 +75,8 @@ def attach_persistence(app, out: Path, mode: str):
 
     @asynccontextmanager
     async def lifespan(application):
-        closed = False
+        closed = None
+        finalized = False
         started = None
         marker = out / 'clawbox-persistence.json'
         try:
@@ -71,14 +86,16 @@ def attach_persistence(app, out: Path, mode: str):
                     yield
                 finally:
                     started = time.monotonic()
-            closed = True
+            closed = time.monotonic()
+            _save_thunderagent(application.state.service, out)
+            finalized = True
         finally:
             if started is not None:
                 # Native close flushes decode spans, saves with final=True and
                 # closes incremental files. Calling save again would use closed files.
-                marker.write_text(json.dumps(dict(mode=mode, finalized=closed,
-                    native_close_succeeded=closed, report_policy='native_final',
-                    native_close_seconds=time.monotonic() - started)) + '\n')
+                marker.write_text(json.dumps(dict(mode=mode, finalized=finalized,
+                    native_close_succeeded=closed is not None, report_policy='native_final',
+                    native_close_seconds=(closed or time.monotonic()) - started)) + '\n')
 
     app.router.lifespan_context = lifespan
     return app

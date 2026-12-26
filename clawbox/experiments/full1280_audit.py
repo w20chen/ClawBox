@@ -365,6 +365,70 @@ def native_summary(events, bounds):
                 missing_prepare=sum('cubelet.prepare' not in r for r in requests.values()))
 
 
+def thunderagent_summary(path, start, end):
+    """Router records are in cluster virtual seconds. A yield can involve several programs."""
+    if not path.is_file():
+        return None
+    data = json.loads(path.read_text())
+    transitions = Counter(kind for t, kind, _ in data['transitions'] if start <= t <= end)
+    yields = forced = programs = 0
+    for t, _, fields in data['log']:
+        if start <= t <= end:
+            values = dict(fields)
+            forced += values.get('forced_resumes', 0)
+            if 'cpu_yielded_programs' in values:
+                yields += 1
+                programs += values['cpu_yielded_programs']
+    return dict(pauses=transitions['pause'], resumes=transitions['resume'],
+                forced_resumes=forced, cpu_yield_decisions=yields, cpu_yielded_programs=programs,
+                closed_wait_seconds=distribution(b-a for _, a, b in data['waits'] if start <= a <= b <= end),
+                held_at_service_close=data['held_at_close'],
+                engine_lifetime_counts=data['engine_lifetime_counts'])
+
+
+def runtime_signal_summary(path, turns, config, start, end):
+    """Check receipt and remaining delay independently of engine acceptance."""
+    if not path.is_file():
+        return None
+    ready, forecasts = defaultdict(list), defaultdict(list)
+    with path.open('rb') as stream:
+        for line in stream:
+            signal = json.loads(line)
+            if not start <= signal['received_at'] <= end:
+                continue
+            if signal['event'] in ('runtime.restore_eta', 'runtime.ready'):
+                key = signal['program_id'], signal['turn_id']
+                (ready if signal['event'] == 'runtime.ready' else forecasts)[key].append(signal)
+    counts, delivery, exposed = Counter(), [], []
+    for key, entries in forecasts.items():
+        counts['received'] += len(entries)
+        if len(entries) != 1 or len(ready[key]) > 1:
+            counts['ambiguous'] += len(entries)
+            continue
+        event = entries[0]
+        observed, received = event['observed_at'], event['received_at']
+        delivery.append(received-observed)
+        turn = turns.get(key)
+        if not turn or turn.get('finish') is None or turn['finish'] > end:
+            counts['no_finished_turn'] += 1
+            continue
+        finish = turn['finish']
+        phase = ('before_finish' if received < finish else
+                 'with_tools' if turn['scheduler']['tool_names'] else 'no_tools')
+        counts[phase] += 1
+        due = observed + event['remaining_s']
+        expires = observed + min(event['valid_for_s'], config['ready_grace_s'])
+        if min(due-config['pause_horizon_s'], expires) > received:
+            counts[phase+'_far_at_receipt'] += 1
+        if not ready[key] or ready[key][0]['observed_at'] < observed:
+            counts['missing_or_earlier_ready'] += 1
+            continue
+        exposed.append(max(0., ready[key][0]['observed_at'] - finish))
+    return dict(counts=dict(counts), delivery_seconds=distribution(delivery),
+                finish_to_ready_seconds=distribution(exposed),
+                ready_without_forecast=sum(len(v) for k, v in ready.items() if k not in forecasts))
+
+
 def gpu_summary(root: Path, bounds):
     """Read joined, real-time simulator output for the same wall-clock window."""
     clusters = sorted(root.glob('clusters/*/output'))
@@ -382,13 +446,22 @@ def gpu_summary(root: Path, bounds):
         offset = clock['wall_epoch0'] - clock['v0']
         if len(config['layout']) != 6:
             raise ValueError('expected six engines per cluster')
-        settings.append(dict(cluster=path.parent.name, engines=len(config['layout']),
-                             policy=config['collaboration_policy'],
-                             lifetime_counts=validity.get('collaboration', {}).get('counts')))
+        cluster = dict(cluster=path.parent.name, engines=len(config['layout']),
+                       policy=config['collaboration_policy'],
+                       lifetime_counts=validity.get('collaboration', {}).get('counts'),
+                       thunderagent=thunderagent_summary(path/'thunderagent.json', start-offset, end-offset))
+        settings.append(cluster)
+        turns = {}
         for row in json.loads((path/'realized.json').read_text()):
             sent = row['t_send']
             if not start <= offset + sent <= end:
                 continue
+            if cluster['policy'] == 'cpu-kv' and 'scheduler' in row:
+                identity = row['scheduler']
+                key = identity['program_id'], identity['turn_id']
+                if key in turns:
+                    raise ValueError('duplicate realized GPU program and turn')
+                turns[key] = row
             submitted += 1
             if row.get('finish') is None or offset + row['finish'] > end:
                 continue
@@ -402,6 +475,10 @@ def gpu_summary(root: Path, bounds):
             cached += kv['cached_tokens']
             local += kv['local_tokens']
             output += row['output_tokens']
+        if cluster['policy'] == 'cpu-kv' and (path/'scheduler-signals.jsonl').is_file():
+            cluster['runtime_signals'] = runtime_signal_summary(
+                path/'scheduler-signals.jsonl', turns, config['collaboration']['cpu_kv'],
+                start-offset, end-offset)
     if settings[0]['policy'] != settings[1]['policy']:
         raise ValueError('inconsistent collaboration policies')
     return dict(clusters=settings, submitted=submitted, completed=completed,
