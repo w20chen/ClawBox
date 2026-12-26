@@ -53,6 +53,39 @@ def read(lib,obj,offset,length):
     return output.raw
 
 
+def test_packed_sparse_runs_keep_independent_frames_and_atomic_limits(library, root):
+    from clawbox.cube.managed_snapshot import file_resident_bytes
+    lib = library
+    block = 65536
+    source = root/'sparse.raw'
+    target = root/'sparse.pack'
+    with source.open('wb') as f:
+        f.write(os.urandom(5*block))
+        f.seek(11*block+4096)
+        f.write(b'A'*4096)
+        f.seek(11*block+7*4096)
+        f.write(b'B'*4096)
+        f.seek(12*block)
+        f.write((b'abc'*16384 + os.urandom(16384))*9)
+        f.write(os.urandom(4096))
+    args = os.fsencode(source), os.fsencode(target), 1
+    lib.cb_store_pack_limit.argtypes = [C.c_char_p, C.c_char_p, C.c_int, C.c_uint64]
+    assert lib.cb_store_pack_limit(*args, 5*block) == 1
+    assert not target.exists()
+    assert lib.cb_store_pack(*args) == 0, lib.cb_store_error()
+    assert file_resident_bytes(target) == 0
+    data = source.read_bytes()
+    obj = lib.cb_store_open(os.fsencode(target))
+    assert obj, lib.cb_store_error()
+    try:
+        for start in range(21*block, -1, -block):
+            size = min(block, len(data)-start)
+            assert read(lib, obj, start, size) == data[start:start+size]
+    finally:
+        lib.cb_store_close(obj)
+    assert file_resident_bytes(target) == 0
+
+
 @pytest.mark.parametrize('compressed', [False, True])
 def test_disk_pack_copy_and_restore_bypass_page_cache(library, root, compressed):
     from clawbox.cube.managed_snapshot import file_resident_bytes

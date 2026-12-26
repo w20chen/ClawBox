@@ -606,7 +606,11 @@ class SnapshotStore:
                 size = path.stat().st_size
                 if not size or size % ALIGN:
                     raise ValueError('RAM increment must be nonempty and 4 KiB aligned')
-                required = 2*index_bytes(size)+3*BLOCK
+                # Initial packing holds one index and two three-block runs.
+                # Repack holds two indexes and two individual input blocks.
+                # Both also need an aligned zstd output buffer.
+                index = index_bytes(size)
+                required = max(index+6*BLOCK, 2*index+2*BLOCK)+BLOCK+ALIGN
                 if required > self.codec_workspace:
                     raise ValueError('snapshot index exceeds codec workspace; increase shared capacity')
                 key = uuid.uuid4().hex

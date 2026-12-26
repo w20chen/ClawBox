@@ -25,7 +25,10 @@
 #include <unistd.h>
 
 size_t ZSTD_compressBound(size_t);
-size_t ZSTD_compress(void *, size_t, const void *, size_t, int);
+typedef struct ZSTD_CCtx_s ZSTD_CCtx;
+ZSTD_CCtx *ZSTD_createCCtx(void);
+size_t ZSTD_freeCCtx(ZSTD_CCtx *);
+size_t ZSTD_compressCCtx(ZSTD_CCtx *, void *, size_t, const void *, size_t, int);
 size_t ZSTD_decompress(void *, size_t, const void *, size_t);
 unsigned ZSTD_isError(size_t);
 long numa_move_pages(int, unsigned long, void **, const int *, int *, int);
@@ -167,9 +170,17 @@ static int tier_fd(const char *path,int flags) {
     }
     return fd;
 }
+/* Group direct I/O only. Keep block boundaries for cancellation, random
+ * access, checksums and independent zstd frames. Charge buffers in register. */
+#define PACK_RUN (3U * CB_STORE_BLOCK)
 static int pack_file(const char *source,const char *destination,int compress,int repack,uint64_t limit,
                      unsigned *stop) {
     int in=-1,out=-1,rc=-1; void *raw=NULL,*encoded=NULL,*metadata=NULL;
+    const int batch=compress && !repack;
+    char *input=NULL,*output=NULL;
+    uint64_t input_start=0,input_end=0;
+    size_t pending=0;
+    ZSTD_CCtx *codec=NULL;
     struct entry *old_index=NULL; void *old_payload=NULL;
     struct stat stat; struct header h={0};
     in=tier_fd(source,O_RDONLY); if(in<0) goto done;
@@ -194,8 +205,16 @@ static int pack_file(const char *source,const char *destination,int compress,int
     h.reserved[0]=compress?2:1;
     h.index_bytes=aligned(h.blocks*sizeof(struct entry));h.data_offset=CB_STORE_ALIGN+h.index_bytes;
     if(limit && h.data_offset>limit){rc=1;goto done;}
-    metadata=buffer(h.data_offset);raw=buffer(CB_STORE_BLOCK);encoded=buffer(aligned(ZSTD_compressBound(CB_STORE_BLOCK)));
-    if(!metadata||!raw||!encoded) {fail("snapshot pack allocation failed");goto done;}
+    metadata=buffer(h.data_offset);
+    raw=input=buffer(batch?PACK_RUN:CB_STORE_BLOCK);
+    if(batch)output=buffer(PACK_RUN);
+    if(compress) {
+        codec=ZSTD_createCCtx();
+        encoded=buffer(aligned(ZSTD_compressBound(CB_STORE_BLOCK)));
+    }
+    if(!metadata||!input||(batch&&!output)||(compress&&(!codec||!encoded))) {
+        fail("snapshot pack allocation failed");goto done;
+    }
     memset(metadata,0,h.data_offset);memcpy(metadata,&h,sizeof(h));
     struct entry *index=(struct entry *)((char *)metadata+CB_STORE_ALIGN);
     out=tier_fd(destination,O_RDWR|O_CREAT|O_EXCL);if(out<0) goto done;
@@ -228,6 +247,8 @@ static int pack_file(const char *source,const char *destination,int compress,int
                 }
             }
             if(checksum(raw,length)!=e->checksum){fail("repack checksum mismatch");goto done;}
+        } else if(start<input_end) {
+            raw=input+(start-input_start);
         } else {
             off_t data=lseek(in,start,SEEK_DATA);
             if(data<0 && errno!=ENXIO) {fail("snapshot source requires SEEK_DATA: %s",strerror(errno));goto done;}
@@ -237,7 +258,19 @@ static int pack_file(const char *source,const char *destination,int compress,int
                 for(;i<stop;i++)index[i].checksum=(i+1==h.blocks)?tail_zero_hash:zero_hash;
                 i--;continue;
             }
-            else if(read_full(in,raw,length,start)) goto done;
+            input_start=start;
+            input_end=start+length;
+            if(batch) {
+                off_t hole=lseek(in,data,SEEK_HOLE);
+                if(hole<0){fail("snapshot source requires SEEK_HOLE: %s",strerror(errno));goto done;}
+                /* Never batch across a complete sparse block. The last
+                 * partial block may contain more extents, so read it all. */
+                input_end=((uint64_t)hole+CB_STORE_BLOCK-1)/CB_STORE_BLOCK*CB_STORE_BLOCK;
+                if(input_end>start+PACK_RUN)input_end=start+PACK_RUN;
+                if(input_end>h.logical_size)input_end=h.logical_size;
+            }
+            raw=input;
+            if(read_full(in,input,input_end-start,start))goto done;
         }
         if(zero_block(raw,length)) {
             index[i].checksum=length==CB_STORE_BLOCK?zero_hash:tail_zero_hash;
@@ -246,7 +279,7 @@ static int pack_file(const char *source,const char *destination,int compress,int
         index[i].checksum=checksum(raw,length);
         size_t size=length;void *payload=raw;index[i].encoding=BLOCK_RAW;
         if(compress) {
-            size=ZSTD_compress(encoded,aligned(ZSTD_compressBound(CB_STORE_BLOCK)),raw,length,1);
+            size=ZSTD_compressCCtx(codec,encoded,aligned(ZSTD_compressBound(CB_STORE_BLOCK)),raw,length,1);
             if(ZSTD_isError(size)) {fail("Zstd compression failed");goto done;}
             if(aligned(size)<length) {payload=encoded;index[i].encoding=BLOCK_ZSTD;memset((char *)encoded+size,0,aligned(size)-size);}
             else size=length;
@@ -255,18 +288,27 @@ static int pack_file(const char *source,const char *destination,int compress,int
         /* Bound allocated payload, including sparse raw files. No partial
            object is published when a memory-tier reservation is exhausted. */
         if(limit && cursor+aligned(size)>limit){rc=1;goto done;}
-        if(write_full(out,payload,aligned(size),index[i].offset)) goto done;
+        if(batch) {
+            if(pending+aligned(size)>PACK_RUN) {
+                if(write_full(out,output,pending,cursor-pending))goto done;
+                pending=0;
+            }
+            memcpy(output+pending,payload,aligned(size));
+            pending+=aligned(size);
+        } else if(write_full(out,payload,aligned(size),index[i].offset))goto done;
         cursor+=aligned(size);
     }
     if(!compress && ftruncate(out,h.data_offset+h.logical_size)){fail("raw snapshot size failed");goto done;}
     int wait=wait_for_foreground(stop);
     if(wait){rc=wait;goto done;}
+    if(pending && write_full(out,output,pending,cursor-pending))goto done;
     if(write_full(out,metadata,h.data_offset,0)||fsync(out)) {fail("snapshot commit failed: %s",strerror(errno));goto done;}
     rc=0;
 done:
     if(in>=0)close(in);
     if(out>=0){close(out);if(rc)unlink(destination);}
-    free(raw);free(encoded);free(metadata);free(old_index);free(old_payload);return rc;
+    ZSTD_freeCCtx(codec);
+    free(input);free(output);free(encoded);free(metadata);free(old_index);free(old_payload);return rc;
 }
 int cb_store_pack(const char *source,const char *destination,int compress) {
     return pack_file(source,destination,compress,0,0,NULL);
