@@ -18,6 +18,9 @@ class SnapshotCostModel:
     def __init__(self, spec: SnapshotTimingSpec):
         self.spec = spec
         self._samples: dict[tuple, deque] = {}
+        # Admission scans many sessions between consecutive observations.
+        # Publish one immutable sorted window per sample, outside the read path.
+        self._ordered: dict[tuple, tuple[float, ...]] = {}
         self._lock = Lock()
 
     @staticmethod
@@ -32,19 +35,27 @@ class SnapshotCostModel:
     def observe(self, key: tuple, operation: str, seconds: float) -> None:
         if not math.isfinite(seconds) or seconds < 0:
             raise ValueError('snapshot timing sample must be finite and nonnegative')
+        bucket = self._sample_key(key, operation)
         with self._lock:
-            self._samples.setdefault(self._sample_key(key, operation),
-                                     deque(maxlen=self.spec.sample_window)).append(seconds)
+            values = self._samples.get(bucket)
+            if values is None:
+                values = self._samples[bucket] = deque(maxlen=self.spec.sample_window)
+            values.append(seconds)
+            self._ordered[bucket] = tuple(sorted(values))
 
-    def _quantile(self, values: list[float]) -> float:
+    def _window(self, key: tuple, operation: str) -> tuple[float, ...]:
+        bucket = self._sample_key(key, operation)
+        with self._lock:
+            return self._ordered.get(bucket, ())
+
+    def _quantile(self, values: tuple[float, ...]) -> float:
         return values[math.ceil(len(values) * self.spec.quantile) - 1]
 
     def runtime_eta(self, key: tuple, *, contended: bool,
                     speculative: bool = False) -> tuple[float | None, int]:
         """Predict time through relay readiness for the same admission class."""
         operation = 'runtime_prewarm_total' if speculative else 'runtime_total'
-        with self._lock:
-            values = sorted(self._samples.get(self._sample_key(key, operation), ()))
+        values = self._window(key, operation)
         if not values:
             return None, 0
         # A waiting restore is current evidence of contention. Avoid adding
@@ -54,8 +65,7 @@ class SnapshotCostModel:
 
     def queue_estimate(self, key: tuple) -> tuple[float, int, float]:
         """Return lead estimate, sample count and observed median in one read."""
-        with self._lock:
-            values = sorted(self._samples.get(self._sample_key(key, 'queue'), ()))
+        values = self._window(key, 'queue')
         n = len(values)
         if not n:
             # The bootstrap lead is not evidence of current queue pressure.
@@ -65,8 +75,7 @@ class SnapshotCostModel:
     def estimate(self, key: tuple, operation: str) -> tuple[float, int]:
         if operation == 'queue':
             return self.queue_estimate(key)[:2]
-        with self._lock:
-            values = sorted(self._samples.get(self._sample_key(key, operation), ()))
+        values = self._window(key, operation)
         if values:
             return self._quantile(values), len(values)
         return {

@@ -46,6 +46,43 @@ def test_only_queue_wait_is_shared_across_templates_codecs_and_tiers():
     assert SnapshotCostModel(spec).estimate(first, 'queue') == (25., 0)
 
 
+def test_queue_and_runtime_windows_roll_on_every_observation():
+    model = SnapshotCostModel(timing(sample_window=4))
+    key = ('runtime', 'a', 1024, 'raw', 'cold')
+    for value in (30., 1., 4., 2.):
+        model.observe(key, 'queue', value)
+        model.observe(key, 'runtime_total', value)
+    assert model.queue_estimate(key) == (30., 4, 3.)
+    assert model.runtime_eta(key, contended=True) == (4., 4)
+    model.observe(key, 'queue', 3.)
+    model.observe(key, 'runtime_total', 3.)
+    assert model.queue_estimate(key) == (4., 4, 2.5)
+    assert model.runtime_eta(key, contended=True) == (3., 4)
+    assert model.runtime_eta(key, contended=False) == (2., 4)
+    assert model.runtime_eta(key, contended=True, speculative=True) == (None, 0)
+
+
+def test_storage_and_reclaim_price_pair_once_and_expire_together(monkeypatch):
+    c = coordinator(snapshot_next_use_residency=True)
+    waiting(c)
+    state = c._sessions['session']
+    state.lifecycle.uses_tool_warm = True
+    original = c._snapshot_budget
+    calls = []
+
+    def priced(state, *, reclaim=False):
+        calls.append(reclaim)
+        return original(state, reclaim=reclaim)
+
+    monkeypatch.setattr(c, '_snapshot_budget', priced)
+    result = signal(c, remaining_s=20.)
+    assert result['reclaim_threshold_seconds'] == 7.5
+    assert state.lifecycle.next_use[-1][0] is not None
+    assert calls.count(True) == 1
+    assert signal(c, remaining_s=20., signal_age_seconds=3.)['estimated_response_remaining_seconds'] is None
+    assert state.lifecycle.next_use[-1][0] is None
+
+
 def test_early_return_only_advances_preparation_and_shares_expiry():
     c = coordinator()
     c.policy = c.policy.model_copy(update={'snapshot_timing': timing(prewarm_forecast='p25')})

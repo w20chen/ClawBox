@@ -688,15 +688,18 @@ class PolicyCoordinator:
             wait.gpu_prewarm_requested = due
             result["should_prewarm"] = due and not wait.gpu_prewarm_complete
             result["prewarm_trigger"] = "response_forecast" if due else None
-            pair_remaining = self._pair_response_remaining(state, now)
+            reclaim_budget = None
             if (getattr(state.lifecycle, 'uses_tool_warm', False)
                     or getattr(state.lifecycle, 'uses_encoded_storage', False)):
                 # Protection from eviction does not erase the storage deadline.
-                # Estimate the next restore dispatch, including the pair's queue.
+                # Storage and reclaim must price the same pair for this signal.
                 times = [self._gpu_response_remaining(w, now) for w in state.model_waits.values()]
+                pair_remaining = None
                 if times and None not in times:
-                    lead = self._snapshot_budget(state, reclaim=True)['lead_seconds']
-                    pair_remaining = max(0., min(times) - lead)
+                    reclaim_budget = self._snapshot_budget(state, reclaim=True)
+                    pair_remaining = max(0., min(times) - reclaim_budget['lead_seconds'])
+            else:
+                pair_remaining = self._pair_response_remaining(state, now)
             next_use_deadline = now + pair_remaining if pair_remaining is not None else None
             expires_at = min(
                 (w.gpu_response_observed_monotonic_s + w.gpu_response_valid_for_s
@@ -704,8 +707,11 @@ class PolicyCoordinator:
             ) if pair_remaining is not None else None
             state.snapshot_next_use_revision += 1
             next_use_revision = state.snapshot_next_use_revision
-            threshold = (self._snapshot_budget(state, reclaim=True)['reclaim_threshold_seconds']
-                         if self.policy.snapshot_cost_aware_reclaim else self.policy.gpu_reclaim_min_remaining_seconds)
+            threshold = self.policy.gpu_reclaim_min_remaining_seconds
+            if self.policy.snapshot_cost_aware_reclaim:
+                if reclaim_budget is None:
+                    reclaim_budget = self._snapshot_budget(state, reclaim=True)
+                threshold = reclaim_budget['reclaim_threshold_seconds']
             previously_reclaimable = (not previously_protected and previous_remaining is not None
                                      and previous_remaining >= threshold)
             protected = self._gpu_prewarm_protected(wait, now, state)
@@ -874,12 +880,23 @@ class PolicyCoordinator:
 
     def _gpu_prewarm_protected(self, wait: ModelWait, now: float, state: SessionState | None = None) -> bool:
         # All forecast variants use the same median for resident protection.
+        if wait.gpu_prewarm_started:
+            return True
+        if self.policy.gpu_prewarm != "eta":
+            return False
         remaining = self._gpu_response_remaining(wait, now)
-        lead = (self._snapshot_budget(state)['lead_seconds'] if state is not None
-                else self.policy.gpu_prewarm_lead_seconds)
-        return wait.gpu_prewarm_started or (
-            self.policy.gpu_prewarm == "eta" and remaining is not None
-            and remaining <= lead)
+        if remaining is None:
+            return False
+        timing = self.policy.snapshot_timing
+        if state is None or timing is None:
+            return remaining <= self.policy.gpu_prewarm_lead_seconds
+        # Resident pairs have no restore or queue component. Avoid allocating
+        # a detailed budget for each one on every victim scan.
+        if (not state.eviction_in_progress and state.lifecycle.resident
+                and (not self.policy.runtime_snapshot or state.shared_runtime
+                     or state.runtime_lifecycle is None or state.runtime_lifecycle.resident)):
+            return remaining <= timing.safety_margin_seconds
+        return remaining <= self._snapshot_budget(state)['lead_seconds']
 
     def snapshot_wait_outcome(self, session_id: str, wait_id: str) -> dict:
         # This constant-time read precedes response delivery. Use the same
