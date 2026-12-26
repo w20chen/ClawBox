@@ -176,6 +176,52 @@ def test_agent_time_includes_swap_and_ignores_future_cleanup():
         paired(report, prefix)
 
 
+def test_balance_charges_warm_mount_once_and_separates_reservation_from_allocation():
+    gib = 2**30
+    events = [
+        event('sandbox_paused', 2, service_seconds=1, role='tool',
+              lifecycle_timing=dict(snapshot_generation=1, victim_memory=dict(
+                  local_anon_drop_bytes=gib, before=dict(anon_bytes=3*gib), after=dict(anon_bytes=gib)))),
+        event('sandbox_restored', 9, service_seconds=1, role='tool',
+              lifecycle_timing=dict(snapshot_generation=1), materialization_reservation_wait_seconds=0),
+    ]
+    for t, size in [(7, 3), (1, 1), (11, 100)]:
+        events.append(event('memory_sample', t, warm_allocated_bytes=size*gib, warm_committed_bytes=gib,
+                            warm_external_allocated_bytes=gib, shared_live_used_bytes=5*gib))
+    for t in (3, 5):
+        events.append(event('snapshot_storage_usage', t, shared_allocated_bytes=gib,
+                            local_allocated_bytes=gib//4, ssd_cached_bytes=gib//4, pinned_local_bytes=gib//4,
+                            workspace_reserved_bytes=gib//2, ssd_allocated_bytes=5*gib))
+    def balance(seconds=10):
+        return analyze(events, dict(origin=0, seconds=seconds))['swap']['memory_balance']
+    b = balance()
+    assert b['warm'] == dict(samples=2, max_gap_s=6, leading_s=1, trailing_s=3,
+                             warm_growth_gib_s=12, warm_committed_gib_s=10)
+    assert b['backing_gib_s'] == 17
+    assert b['local_anon']['gross_gib_s'] == 6
+    assert b['local_anon']['after_backing_gib_s'] == -11
+    assert b['anon']['after_reservation_gib_s'] == -10
+    assert balance(7)['unmatched'] == 1 and balance(7)['anon']['gross_gib_s'] == 0
+    events.pop()
+    assert balance()['backing_gib_s'] is None
+    assert balance()['anon']['after_backing_gib_s'] is None
+
+
+def test_balance_does_not_infer_zero_from_missing_samples_or_missing_drops():
+    events = [
+        event('sandbox_paused', 2, service_seconds=1, role='tool'),
+        event('sandbox_restored', 4, service_seconds=1, role='tool',
+              materialization_reservation_wait_seconds=0),
+        event('memory_sample', 1, warm_allocated_bytes=0),
+        event('memory_sample', 3, warm_external_allocated_bytes=0),
+    ]
+    b = analyze(events, dict(origin=0, seconds=5))['swap']['memory_balance']
+    assert b['matched'] == b['local_anon']['missing'] == 1
+    assert b['anon']['gross_gib_s'] is None
+    assert b['warm']['warm_growth_gib_s'] is None
+    assert b['store']['samples'] == 0 and b['backing_gib_s'] is None
+
+
 def test_eta_audit_keeps_initial_admission_class_until_relay_readiness():
     stream = [
         event('runtime_restore_forecast', 1., request_id='a', remaining_s=9., speculative=True),

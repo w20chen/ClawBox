@@ -232,8 +232,13 @@ def swap_summary(operations, model):
     released, matched, pairs = [], [], []
     for ck in operations['checkpoint']:
         r = restores.get(tuple(ck[k] for k in keys))
-        drop = ck['victim'].get('local_anon_drop_bytes')
-        populated = ck['victim'].get('after', {}).get('populated')
+        victim = ck['victim']
+        drop = victim.get('local_anon_drop_bytes')
+        populated = victim.get('after', {}).get('populated')
+        before = victim.get('before', {}).get('anon_bytes')
+        after = victim.get('after', {}).get('anon_bytes')
+        # The lifecycle publishes local drop only for the same, emptied cgroup.
+        total_drop = before-after if None not in (drop, before, after) else None
         if drop is not None:
             released.append(drop/2**20)
         idle = None if r is None else r['start'] - ck['end']
@@ -243,7 +248,7 @@ def swap_summary(operations, model):
             matched.append(idle)
         pairs.append(dict(session=ck['session'], role=ck['role'], tier=ck['tier'],
                           generation=ck['generation'], after_populated=populated,
-                          checkpoint_s=ck['service'], local_anon_drop_bytes=drop,
+                          checkpoint_s=ck['service'], local_anon_drop_bytes=drop, anon_drop_bytes=total_drop,
                           restore_s=r['service'] if r else None, released_s=idle))
     return dict(
         service={k: distribution(v['service'] for v in values) for k, values in operations.items()},
@@ -258,6 +263,48 @@ def swap_summary(operations, model):
         longer_than_roundtrip=sum(p['released_s'] > p['checkpoint_s']+p['restore_s']
                                   for p in pairs if p['released_s'] is not None),
         unmatched_at_cutoff=len(pairs)-len(matched), pairs=pairs)
+
+
+def _sample_integrals(samples, fields, start, end):
+    """Trapezoids between samples, nearest observation on the two window edges."""
+    samples.sort(key=lambda s: s[0])
+    times = [t for t, _ in samples]
+    gaps = [b-a for a, b in zip([start, *times], [*times, end])]
+    result = dict(samples=len(times), max_gap_s=max(gaps), leading_s=gaps[0], trailing_s=gaps[-1])
+    weights = [(a+b)/2 for a, b in zip(gaps, gaps[1:])]
+    if weights:
+        weights[0] += gaps[0]/2
+        weights[-1] += gaps[-1]/2
+    covered_interval = len(times) >= 2 and times[0] < times[-1]
+    for field in fields:
+        values = [v.get(field) for _, v in samples]
+        result[field.removesuffix('_bytes')+'_gib_s'] = (
+            math.fsum(v*w for v, w in zip(values, weights))/2**30
+            if covered_interval and None not in values else None)
+    return result
+
+
+def memory_balance(pairs, warm, store, start, end):
+    """Match observed anonymous release against the window's sampled snapshot footprint."""
+    w = _sample_integrals(warm, ('warm_growth_bytes', 'warm_committed_bytes'), start, end)
+    s = _sample_integrals(store, ('local_allocated_bytes', 'shared_allocated_bytes',
+                                  'ssd_cached_bytes', 'workspace_reserved_bytes'), start, end)
+    # The shared store is on the WARM mount. Its pinned subset, pool reservations
+    # and the VMs' borrowed live pages must not be added to the mount growth.
+    costs = (w['warm_growth_gib_s'], s['local_allocated_gib_s'], s['ssd_cached_gib_s'])
+    backing = sum(costs) if None not in costs else None
+    workspace = s['workspace_reserved_gib_s']
+    matched = [p for p in pairs if p['released_s'] is not None]
+    result = dict(warm=w, store=s, backing_gib_s=backing, matched=len(matched),
+                  unmatched=len(pairs)-len(matched))
+    for scope in ('local_anon', 'anon'):
+        key = scope+'_drop_bytes'
+        missing = sum(p[key] is None for p in matched)
+        gross = None if missing else math.fsum(p[key]*p['released_s'] for p in matched)/2**30
+        net = gross-backing if None not in (gross, backing) else None
+        result[scope] = dict(missing=missing, gross_gib_s=gross, after_backing_gib_s=net,
+                             after_reservation_gib_s=net-workspace if None not in (net, workspace) else None)
+    return result
 
 
 def storage_summary(events):
@@ -501,6 +548,7 @@ def analyze(events, bounds):
     responses, errors, anomalies = {}, [], Counter()
     eta_samples = defaultdict(list)
     storage_events = defaultdict(list)
+    warm_samples, store_samples = [], []
     agent_tools = 0
     for e in events:
         name, sid = e['event'], e.get('session_id')
@@ -541,6 +589,14 @@ def analyze(events, bounds):
         if not origin <= t <= cutoff:
             continue
         counts[name] += 1
+        if name == 'memory_sample':
+            used = e.get('warm_allocated_bytes')
+            external = e.get('warm_external_allocated_bytes')
+            growth = max(0, used-external) if None not in (used, external) else None
+            warm_samples.append((t, dict(warm_growth_bytes=growth,
+                                         warm_committed_bytes=e.get('warm_committed_bytes'))))
+        elif name == 'snapshot_storage_usage':
+            store_samples.append((t, e))
         if e.get('dropped_spans'):
             dropped_details[name] += e['dropped_spans']
             if not e.get('resource_queue_accounting_complete'):
@@ -617,6 +673,8 @@ def analyze(events, bounds):
     timings['runtime_eta_error'] = errors
     timings['runtime_eta_absolute_error'] = [abs(v) for v in errors]
     uncertain = [p for p, row in rows.items() if row['session'] in incomplete_queue]
+    swap = swap_summary(operations, model)
+    swap['memory_balance'] = memory_balance(swap['pairs'], warm_samples, store_samples, origin, cutoff)
     return dict(window=bounds, counts=dict(counts), anomalies=dict(anomalies),
                 queue_evidence=dict(dropped_details=dict(dropped_details),
                                     affected_completed_positions=uncertain,
@@ -641,7 +699,7 @@ def analyze(events, bounds):
                 affected_ready_in_time=len(ready),
                 runtime_eta_under_by_over_5s=sum(v < -5 for v in errors),
                 runtime_eta_over_by_over_5s=sum(v > 5 for v in errors),
-                swap=swap_summary(operations, model), storage=storage_summary(storage_events), rows=rows)
+                swap=swap, storage=storage_summary(storage_events), rows=rows)
 
 
 def paired(reference, current):
