@@ -264,18 +264,21 @@ class ServingSimClient(ModelHTTPTransport):
 
     async def _start_scheduler(self):
         """Own outbound collaboration HTTP on a loop independent of GPU SSE."""
-        self.scheduler_client = httpx.AsyncClient(
+        # httpcore scans connections for every queued request on a handoff.
+        # Split the existing 64 active / 32 idle sockets across small pools.
+        # Only scheduler messages use these pools, never model or Tool calls.
+        self.scheduler_clients = tuple(httpx.AsyncClient(
             trust_env=False,
             headers={"Authorization": "Bearer " + self.credential}
             if self.credential else {},
             timeout=httpx.Timeout(20, read=None),
             limits=httpx.Limits(
-                max_connections=64, max_keepalive_connections=32,
+                max_connections=8, max_keepalive_connections=4,
                 keepalive_expiry=float(self.configuration.get(
                     'serving_sim_keepalive_expiry_seconds', 2.,
                 )),
             ),
-        )
+        ) for _ in range(8))
 
     def _write_signal_log(self, record: dict[str, Any]) -> None:
         encoded = json.dumps(record, separators=(",", ":")) + "\n"
@@ -486,6 +489,8 @@ class ServingSimClient(ModelHTTPTransport):
         async def publish():
             coroutine_started = time.monotonic()
             key = (cluster_id, program_id)
+            shard = zlib.crc32(program_id.encode()) % len(self.scheduler_clients)
+            client = self.scheduler_clients[shard]
             lock = self.scheduler_signal_locks.setdefault(key, asyncio.Lock())
             lock_started = time.monotonic()
             async with lock:
@@ -521,7 +526,7 @@ class ServingSimClient(ModelHTTPTransport):
                 transport_retry = None
                 http_started = time.monotonic()
                 try:
-                    response = await self.scheduler_client.post(
+                    response = await client.post(
                         self.bases[cluster_id] + '/v1/scheduler/signals',
                         json=body, timeout=timeout_s,
                     )
@@ -536,7 +541,7 @@ class ServingSimClient(ModelHTTPTransport):
                         'error': str(exc),
                         'revision': revision,
                     }
-                    response = await self.scheduler_client.post(
+                    response = await client.post(
                         self.bases[cluster_id] + '/v1/scheduler/signals',
                         json=body, timeout=timeout_s,
                     )
@@ -587,7 +592,7 @@ class ServingSimClient(ModelHTTPTransport):
                         )
                     else:
                         break
-                    response = await self.scheduler_client.post(
+                    response = await client.post(
                         self.bases[cluster_id] + '/v1/scheduler/signals',
                         json=body, timeout=timeout_s,
                     )
@@ -685,8 +690,8 @@ class ServingSimClient(ModelHTTPTransport):
             self.diagnostics.close()
 
     async def _close_scheduler(self):
-        if hasattr(self, 'scheduler_client'):
-            await self.scheduler_client.aclose()
+        if hasattr(self, 'scheduler_clients'):
+            await asyncio.gather(*(client.aclose() for client in self.scheduler_clients))
 
     def __exit__(self, *args):
         try:

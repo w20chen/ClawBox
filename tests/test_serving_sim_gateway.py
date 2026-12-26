@@ -271,6 +271,21 @@ def test_scheduler_collaboration_signals_are_ordered_and_routed(client_factory):
     assert all(row['observed_at'] >= 0 for row in server.scheduler_signals)
 
 
+def test_parallel_scheduler_senders_keep_revisions_per_program_and_close(client_factory):
+    with simulator() as server, client_factory(server) as client:
+        pools = client.scheduler_clients
+        assert len(set(pools)) > 1
+        pending = [client.submit_scheduler_signal(
+            trace_id='trace', program_id=f'session-{i}', event='tool.finished',
+            turn_id=1, tool_call_id=step,
+        ) for step in (1, 2) for i in range(12)]
+        assert [f.result(8)['revision'] for f in pending] == [1]*12 + [2]*12
+    assert all(pool.is_closed for pool in pools)
+    for i in range(12):
+        assert [row['revision'] for row in server.scheduler_signals
+                if row['program_id'] == f'session-{i}'] == [1, 2]
+
+
 def test_progress_preserves_both_deadlines_on_wire(client_factory):
     with simulator() as server, client_factory(server) as client:
         client.scheduler_signal(
