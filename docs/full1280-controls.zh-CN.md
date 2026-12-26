@@ -16,6 +16,7 @@ python -m scripts.prepare_full1280_ablation \
 | `resident` | `full` | 关闭换出和相关恢复操作，保留预测式 Tool 准入、共享借用和 CPU-KV，检验换出系统对吞吐与延迟的净影响 |
 | `no-cpu-feedback` | `full` | 关闭 CPU 至 GPU 的反馈和相应的 ETA 平滑，保留 GPU 至 CPU 的模型响应预测 |
 | `cold` | `full` | 所有私有增量落在 SSD，继续采集缺页历史，其他机制一致 |
+| `warm-target` | `full` | 保留返回预测，给直接写入的热层快照设置 128 MiB 放置目标。已有依赖、在写预留与本次估计合计超出目标时，直接写 SSD。对照实际驻留、内存收支和响应延迟，物理池容量保持不变 |
 | `demand` | `cold` | 只在实际需求出现时恢复，仍用模型响应预测选择换出对象 |
 | `prefetch-small`、`prefetch` | `cold` | 分别给每次恢复 1、4 MiB 的读块与装页预算，保留缺页历史 |
 | `cold-no-history` | `cold` | 不采集原始增量的恢复缺页历史 |

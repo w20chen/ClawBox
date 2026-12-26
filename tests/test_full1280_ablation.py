@@ -51,6 +51,9 @@ def test_paired_storage_controls_change_only_one_dimension(inputs):
         result['environment']['resources']['managed_snapshot'].update(**changes)
         return result
     assert with_storage('full', private_storage='raw') == with_storage('cold')
+    assert with_storage('full', tool_warm_target_mib=128) == with_storage('warm-target')
+    with pytest.raises(ValueError, match='tool_warm_target_mib'):
+        ManagedSnapshotSpec(private_storage='raw', tool_warm_target_mib=0)
     assert with_storage('cold', hot_prefetch_mib=4) == with_storage('prefetch')
     assert with_storage('cold', hot_prefetch_mib=1) == with_storage('prefetch-small')
     assert with_storage('cold', restore_fault_history=False) == with_storage('cold-no-history')

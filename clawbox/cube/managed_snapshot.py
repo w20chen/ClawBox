@@ -330,6 +330,8 @@ class SnapshotStore:
         result.private_storage = settings.private_storage
         result.encoded_placement = settings.encoded_placement
         result.tool_warm_seconds = settings.tool_warm_seconds
+        if settings.tool_warm_target_mib is not None:
+            result.tool_warm_target_bytes = settings.tool_warm_target_mib*1024**2
         result.tool_return_history = settings.tool_return_history
         result.restore_fault_history = settings.restore_fault_history
         result.prefetch_profile = settings.prefetch_profile
@@ -346,6 +348,7 @@ class SnapshotStore:
                  placement_interval=1., peer_nodes=None, peer_cold_roots=None):
         self.native = NativeStore(library)
         self.private_storage = 'predictive'
+        self.tool_warm_target_bytes = None
         self.encoded_placement = 'next-use'
         self.tool_return_history = False
         self.restore_fault_history = False

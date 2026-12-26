@@ -1138,6 +1138,18 @@ consume VM memory. To test the Runtime decision separately, enable
 Qualify each configuration and use a fresh run ID. With an existing tiered
 host, these changes need no host apply, template rebuild or retraining.
 
+To limit long-lived raw dependencies, compare the same `tool_warm` run with
+`tool_warm_target_mib: 128` under `environment.resources.managed_snapshot`.
+The default is `null`. Zero sends new increments to SSD. A larger estimate than
+the remaining target sends the increment straight to SSD without waiting or
+moving a running VM's files. The physical pool and VM budgets stay unchanged.
+Check `placement_estimate_bytes` and `placement_basis` (`warm_target` or
+`size_unknown`) in snapshot metrics, then compare `swap.memory_balance` in
+the Full1280 audit. This target needs a new qualification and run ID only.
+The isolated digest probe forces each storage path, including WARM even for
+a zero target, and records `qualification_force_warm_path` in its store log.
+Use the workload events to verify the actual placement decisions.
+
 If `sandbox_restored.materialization_reservation_wait_seconds` dominates
 `service_seconds`, test `mechanisms.restore.timing.interleave_restores: true`
 in a separate arm. It places new restores between queued Tool requests while

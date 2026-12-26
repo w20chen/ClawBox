@@ -21,6 +21,7 @@ REFERENCE = {
     'resident': 'full',
     'no-cpu-feedback': 'full',
     'cold': 'full',
+    'warm-target': 'full',
     'demand': 'cold',
     'prefetch': 'cold',
     'prefetch-small': 'cold',
@@ -53,10 +54,13 @@ def derive(baseline, workload, variant, seconds):
             or mechanisms['checkpoint']['storage'] != 'tiered'
             or mechanisms['restore']['prewarm'] != 'eta' or not mechanisms['restore']['timing']
             or storage['private_storage'] != 'tool_warm' or storage['hot_prefetch_mib']
+            or storage.get('tool_warm_target_mib') is not None
             or not storage['restore_fault_history'] or storage.get('tool_return_history')):
         raise ValueError('expected shared-SSD Paper12 with tiered Tool snapshots and 2 x 6A CPU-KV')
     sub['measurement_window_seconds'] = float(seconds)
-    if variant == 'no-cpu-feedback':
+    if variant == 'warm-target':
+        storage['tool_warm_target_mib'] = 128
+    elif variant == 'no-cpu-feedback':
         # Keep GPU -> CPU response forecasts and therefore the same swap policy.
         launch['collaboration_policy'] = 'off'
         launch.pop('cpu_kv', None)

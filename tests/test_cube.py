@@ -888,18 +888,23 @@ def test_lifecycle_preserves_id_across_pause_restore_and_executor(tmp_path) -> N
     assert sandbox_id not in _Sandbox.items
 
 
-@pytest.mark.parametrize('role,remaining,ttl,capacity,expected', [
-    ('tool', 10, 2, 65536, SnapshotTier.WARM),
-    ('tool', 60, 2, 65536, SnapshotTier.COLD),
-    ('tool', 1, -1, 65536, SnapshotTier.COLD),
-    ('tool', 1, 2, 4096, SnapshotTier.COLD),
-    ('runtime', 1, 2, 65536, SnapshotTier.COLD),
+@pytest.mark.parametrize('role,remaining,ttl,capacity,target,anon,expected,basis', [
+    ('tool', 10, 2, 65536, None, None, SnapshotTier.WARM, 'forecast'),
+    ('tool', 60, 2, 65536, None, None, SnapshotTier.COLD, 'forecast'),
+    ('tool', 1, -1, 65536, None, None, SnapshotTier.COLD, 'unknown'),
+    ('tool', 1, 2, 4096, None, None, SnapshotTier.COLD, 'capacity'),
+    ('runtime', 1, 2, 65536, None, None, SnapshotTier.COLD, None),
+    ('tool', 1, 2, 65536, 0, 1024, SnapshotTier.COLD, 'warm_target'),
+    ('tool', 1, 2, 65536, 1024, None, SnapshotTier.COLD, 'size_unknown'),
+    ('tool', 1, 2, 65536, 1024, 1025, SnapshotTier.COLD, 'warm_target'),
+    ('tool', 1, 2, 65536, 1024, 1024, SnapshotTier.WARM, 'forecast'),
 ])
-def test_direct_tool_placement(tmp_path, role, remaining, ttl, capacity, expected):
+def test_direct_tool_placement(tmp_path, role, remaining, ttl, capacity, target, anon, expected, basis):
     from clawbox.cube.managed_snapshot import SnapshotStore
     _Sandbox.items = {}
     pool = WarmSnapshotPool(capacity)
     store = SimpleNamespace(private_storage='tool_warm', tool_warm_seconds=30, used=0,
+                            tool_warm_target_bytes=target,
                             tool_gaps=[], tool_return_history=False, lock=threading.RLock(),
                             register_lineage_async=lambda *a, **kw: False,
                             update_next_use=lambda *a, **kw: None,
@@ -908,6 +913,7 @@ def test_direct_tool_placement(tmp_path, role, remaining, ttl, capacity, expecte
     vm = CubeSandboxLifecycle(CubeSandboxClient(sandbox_class=_Sandbox),
         template='tpl', node_name='node-a', ownership=_owner(), role=role,
         warm_snapshot_root=str(tmp_path/'warm'), cold_snapshot_root=str(tmp_path/'cold'),
+        victim_sample=(lambda: dict(anon_bytes=anon)) if anon else None,
         managed_snapshot_store=store, snapshot_pool=pool, snapshot_reservation_bytes=8192)
     vm.start()
     now = time.monotonic()
@@ -915,10 +921,29 @@ def test_direct_tool_placement(tmp_path, role, remaining, ttl, capacity, expecte
     with vm.reserve_checkpoint():
         vm.checkpoint_and_evict()
     assert vm.tier is expected
+    metrics = vm.timings[-1]['snapshot_metrics']
+    assert metrics.get('placement_basis') == basis
+    if target is not None:
+        assert metrics['placement_estimate_bytes'] == (anon or 0)
+    assert not vm._pending_snapshot_keys
     vm.restore()
     assert bool(pool.committed_bytes) == (expected is SnapshotTier.WARM)
     vm.close()
     assert pool.reserved_bytes == pool.committed_bytes == 0
+
+
+def test_tool_target_accounts_for_writers_and_retained_backing_without_waiting():
+    pool = WarmSnapshotPool(65536)
+    first = SnapshotKey('a', 'tool', 1)
+    second = SnapshotKey('b', 'tool', 1)
+    assert pool.reserve_without_spill(first, 8192, target_bytes=4096, estimate_bytes=2048)
+    assert pool.reserved_bytes == 8192
+    assert not pool.reserve_without_spill(second, 8192, target_bytes=4096, estimate_bytes=2048)
+    pool.commit(first, path='/warm/a', logical_bytes=8192, allocated_bytes=3000, transferred_bytes=3000)
+    pool.retain_for_vm(first)
+    assert not pool.reserve_without_spill(second, 8192, target_bytes=4096, estimate_bytes=2048)
+    assert pool.reserved_bytes == 0
+    assert pool.reserve_without_spill(second, 8192, target_bytes=4096, estimate_bytes=1096)
 
 
 def test_close_removes_only_own_empty_snapshot_directory(tmp_path):

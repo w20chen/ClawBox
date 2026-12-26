@@ -140,6 +140,7 @@ class CubeSandboxLifecycle:
         self._snapshot_next_use_revision = 0
         self._tool_paused_at = None
         self._placement_basis = None
+        self._last_tool_increment_bytes = 0
         self._snapshot_next_use_expires_at: float | None = None
         self._snapshot_next_use_lock = Lock()
         self.snapshot_reservation_bytes = snapshot_reservation_bytes
@@ -520,6 +521,12 @@ class CubeSandboxLifecycle:
                 return SnapshotTier.WARM
         return SnapshotTier.COLD
 
+    def _record_tool_placement(self, manifest, estimate):
+        manifest['placement_basis'] = self._placement_basis
+        self._last_tool_increment_bytes = int(manifest['allocated_bytes'])
+        if estimate is not None:
+            manifest['placement_estimate_bytes'] = estimate
+
     @contextmanager
     def reserve_checkpoint(self, *, tier: SnapshotTier | None = None):
         """Reserve WARM capacity before any member of an idle VM pair pauses.
@@ -656,6 +663,7 @@ class CubeSandboxLifecycle:
             lineage_parent = self._snapshot_key
             pause_attempted = False
             pause_completed = False
+            placement_estimate = None
             path = None
             predecessor = (self._snapshot_key if self._snapshot_tier is SnapshotTier.WARM
                            and self._tier is SnapshotTier.LOCAL else None)
@@ -682,7 +690,19 @@ class CubeSandboxLifecycle:
                     try:
                         if self.uses_tool_warm:
                             # No tier copies or peer evictions on the pause path.
-                            self.snapshot_pool.reserve_without_spill(key, self.snapshot_reservation_bytes)
+                            target = self.managed_snapshot_store.tool_warm_target_bytes
+                            if target is not None:
+                                before_vm = victim_memory['before'] if victim_memory else {}
+                                placement_estimate = max(self._last_tool_increment_bytes,
+                                                         before_vm.get('anon_bytes', 0))
+                            admitted = self.snapshot_pool.reserve_without_spill(
+                                key, self.snapshot_reservation_bytes, target_bytes=target,
+                                estimate_bytes=placement_estimate)
+                            if not admitted:
+                                if self.snapshot_storage == "warm-only":
+                                    raise WarmCapacityError("Tool placement target requires SSD fallback")
+                                self._placement_basis = 'warm_target' if placement_estimate else 'size_unknown'
+                                tier = SnapshotTier.COLD
                         elif key not in self._pending_snapshot_keys:
                             self.snapshot_pool.reserve_for_admission(
                                 key, self.snapshot_reservation_bytes,
@@ -690,7 +710,8 @@ class CubeSandboxLifecycle:
                                 next_use_monotonic_s=self._snapshot_next_use_monotonic_s,
                                 next_use_expires_at=self._snapshot_next_use_expires_at,
                             )
-                        self._pending_snapshot_keys.add(key)
+                        if tier is SnapshotTier.WARM:
+                            self._pending_snapshot_keys.add(key)
                     except WarmCapacityError:
                         if self.snapshot_storage == "warm-only":
                             raise
@@ -754,7 +775,7 @@ class CubeSandboxLifecycle:
                 )
                 manifest = self._commit_managed_snapshot(manifest, path)
                 if self.uses_tool_warm:
-                    manifest['placement_basis'] = self._placement_basis
+                    self._record_tool_placement(manifest, placement_estimate)
                 if tier is SnapshotTier.WARM:
                     self.snapshot_pool.commit(
                         key, path=path,
@@ -876,6 +897,8 @@ class CubeSandboxLifecycle:
                             manifest, key=key, parent=lineage_parent, tier=tier,
                         )
                         manifest = self._commit_managed_snapshot(manifest, path)
+                        if self.uses_tool_warm:
+                            self._record_tool_placement(manifest, placement_estimate)
                         if tier is SnapshotTier.WARM:
                             if self.snapshot_pool is None:
                                 raise RuntimeError("WARM snapshot accounting is not configured")

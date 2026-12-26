@@ -788,6 +788,7 @@ class ManagedSnapshotSpec(StrictFrozenModel):
     private_storage: Literal['predictive', 'raw', 'tool_warm'] = 'predictive'
     encoded_placement: Literal['next-use', 'ssd'] = 'next-use'
     tool_warm_seconds: float = Field(default=30., gt=0, allow_inf_nan=False)
+    tool_warm_target_mib: int | None = Field(default=None, ge=0)
     tool_return_history: bool = False
     raw_restore_io: Literal['direct', 'buffered'] = 'direct'
     access_sample_every: int = Field(default=8, ge=1)
@@ -812,6 +813,8 @@ class ManagedSnapshotSpec(StrictFrozenModel):
             raise ValueError('encoded_placement=ssd requires predictive private storage')
         if self.restore_fault_history and self.private_storage == 'predictive':
             raise ValueError('restore_fault_history requires raw or tool_warm private increments')
+        if self.tool_warm_target_mib is not None and self.private_storage != 'tool_warm':
+            raise ValueError('tool_warm_target_mib requires managed_snapshot.private_storage=tool_warm')
         if self.tool_return_history and self.private_storage != 'tool_warm':
             raise ValueError('tool_return_history requires managed_snapshot.private_storage=tool_warm')
         if self.raw_restore_io == 'buffered' and self.private_storage != 'raw':
