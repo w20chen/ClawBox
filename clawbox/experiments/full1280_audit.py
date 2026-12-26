@@ -31,6 +31,23 @@ def covered(intervals, start, end):
     return total
 
 
+def extra_between(start, end, intervals):
+    """Locate residual time between adjacent operations without attributing its cause."""
+    spans = sorted((left, right, phase) for phase in ('llm', 'tool')
+                   for left, right in intervals[phase] if start < right and left < end and left < right)
+    excluded = intervals['queue'] + intervals['vm']
+    result = Counter()
+    cursor, previous = start, 'dispatch'
+    for left, right, phase in [*spans, (end, end, 'final')]:
+        if left > cursor:
+            seconds = left - cursor - covered(excluded, cursor, left)
+            if seconds > 0:
+                result[previous + '_to_' + phase] += seconds
+        if right > cursor:
+            cursor, previous = right, phase
+    return dict(result)
+
+
 def breakdown(start, end, spans, queue):
     """Clip to dispatch through final response. Attribute each instant exactly once."""
     if end <= start:
@@ -58,6 +75,7 @@ def breakdown(start, end, spans, queue):
         result[phase] = current-previous
         previous = current
     result['extra'] = max(0., end-start-previous)
+    result['extra_between'] = extra_between(start, end, intervals)
     return result
 
 
@@ -67,7 +85,14 @@ def cohort(rows):
         return {'n': 0}
     means = {key: sum(row[key] for row in rows)/len(rows)
              for key in ('e2e', *PHASES, 'extra')}
+    other = means['e2e'] - means['queue']
+    gaps = Counter()
+    if all('extra_between' in row for row in rows):
+        for row in rows:
+            gaps.update(row['extra_between'])
     return dict(n=len(rows), mean_seconds=means, extra_share=means['extra']/means['e2e'],
+                extra_share_excluding_queue=means['extra']/other if other > 0 else None,
+                mean_extra_between={k: v/len(rows) for k, v in gaps.items()},
                 extra_share_by_task=distribution(r['extra']/r['e2e'] for r in rows),
                 e2e=distribution(r['e2e'] for r in rows),
                 tool_operations=sum(r['tool_operations'] for r in rows))
@@ -166,6 +191,24 @@ def inflight(starts, ends, origin, cutoff):
         last = t
     area += active*(cutoff-last)
     return dict(peak=peak, at_cutoff=active, mean=area/(cutoff-origin), series=series)
+
+
+def early_residency(ready, response, terminal, origin, cutoff):
+    """Count ready VM pairs awaiting model responses, coalescing requests per session."""
+    starts, ends, latest = {}, {}, {}
+    for key, t in sorted(ready.items(), key=lambda item: item[1]):
+        sid = key[0]
+        t = max(t, origin)
+        end = min(response.get(key, math.inf), terminal.get(sid, math.inf))
+        if t >= min(end, cutoff):
+            continue
+        previous = latest.get(sid)
+        if previous is not None and t <= ends[previous]:
+            ends[previous] = max(ends[previous], end)
+        else:
+            latest[sid] = key
+            starts[key], ends[key] = t, end
+    return inflight(starts, {k: t for k, t in ends.items() if t <= cutoff}, origin, cutoff)
 
 
 def swap_summary(operations, model):
@@ -358,7 +401,7 @@ def analyze(events, bounds):
     excluded, valid, affected, request_failures = set(), set(), set(), set()
     dispatch, cases, ends, terminal, runnable, spans = {}, {}, {}, {}, {}, {}
     queues, timings, operations = defaultdict(list), defaultdict(list), defaultdict(list)
-    forecast, requests, response, model = {}, {}, {}, defaultdict(list)
+    forecast, requests, response, pair_ready, model = {}, {}, {}, {}, defaultdict(list)
     responses, errors, anomalies = {}, [], Counter()
     eta_samples = defaultdict(list)
     storage_events = defaultdict(list)
@@ -439,6 +482,8 @@ def analyze(events, bounds):
             requests[key] = e.get('request_started_at', t)
         elif name == 'snapshot_response_timing':
             responses[key] = e
+        elif name == 'gpu_pair_prewarm_ready':
+            pair_ready[key] = min(t, pair_ready.get(key, t))
         elif name == 'runtime_restore_forecast':
             forecast[key] = e
         elif name == 'model_relay_reconnected' and key in forecast:
@@ -479,6 +524,7 @@ def analyze(events, bounds):
                 completed=cohort(rows.values()),
                 unflagged=cohort(r for r in rows.values() if not r['flagged']),
                 inflight=inflight(runnable, terminal, origin, cutoff),
+                early_residency=early_residency(pair_ready, response, terminal, origin, cutoff),
                 timings={k: distribution(v) for k, v in timings.items()},
                 runtime_eta_by_admission={
                     kind: dict(predicted=distribution(p for p, _ in samples),

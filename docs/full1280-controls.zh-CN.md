@@ -50,3 +50,9 @@ python -m scripts.prepare_full1280_ablation \
 - `matched_unflagged` 要求回执有效、计数匹配、没有回放缺证或有害差异、没有预检拒绝或 Runtime 请求失败。这里不要求输出字符串一致。
 - `without_reported_loss_or_recovery` 进一步要求没有报告采样损失、ID 恢复或维护采集降级，且需要 Runtime 轨迹的操作和豁免操作合计与总数相等。该子集可能偏向简单任务。零损失计数无法证明所有遥测都完整。
 - 原始会话计数、异常和额外时间仍然保留。缺失回执和无法匹配的回执分别列出。采样损失计数没有直接对应的失败命令数，不可从吞吐中直接扣除。
+
+### 排队和提前驻留
+
+`completed.extra_share` 按所有完成会话的总额外秒数除以总 E2E 秒数。另看每任务比例的分布、平均额外秒数和去掉排队时间后的比例 `extra_share_excluding_queue`，防止排队加长掩盖额外成本。`mean_extra_between` 按相邻的模型等待和工具操作定位剩余间隙，剔除其中的资源排队和 VM 操作，分母含该类间隙为零的任务。首尾边界使用 dispatch 和 final response。这些位置只能说明时间花在哪两次操作之间，无法确定根因。
+
+`early_residency` 从 `gpu_pair_prewarm_ready` 计至 CPU 收到对应模型响应、会话结束或截止，取最早时间。单个会话的重叠区间求并，记录同时提前就绪的沙箱对数、峰值、时间加权均值和截止值。这包括尚未收到响应的时间。它无法反映只有 Runtime 就绪的阶段、恢复过程或实际驻留字节。已返回的受影响请求另看 `prewarm_ready_lead`。

@@ -3,7 +3,7 @@ import json
 import pytest
 
 from clawbox.experiments.full1280_audit import (
-    analyze, breakdown, gpu_summary, native_summary, paired, tool_evidence, window,
+    analyze, breakdown, cohort, early_residency, gpu_summary, native_summary, paired, tool_evidence, window,
 )
 
 
@@ -89,7 +89,35 @@ def test_union_clips_queues_and_does_not_count_response_hold():
         span('tool.operation', 10., 15.), span('sandbox.tool.checkpoint', 4., 6., operation='checkpoint'),
         span('sandbox.runtime.restore', 15., 18., operation='restore'),
     ], [(0., 2.), [1., 3.], (21., 22.), (14., 16.)])
-    assert result == dict(e2e=19., llm=9., tool=3., queue=3., vm=2., extra=2., tool_operations=1)
+    assert result == dict(e2e=19., llm=9., tool=3., queue=3., vm=2., extra=2., tool_operations=1,
+                          extra_between={'tool_to_final': 2.})
+
+
+def test_uncovered_gaps_clip_overlaps_and_reconcile_with_original_total():
+    row = breakdown(1., 12., [
+        span('model.wait', 2., 3.), span('tool.operation', 7., 9.),
+        span('tool.operation', 6., 8.), span('model.wait', 10., 13.),
+        span('sandbox.runtime.restore', 4., 5., operation='restore'),
+    ], [(3., 4.5)])
+    assert row['extra_between'] == {'dispatch_to_llm': 1., 'llm_to_tool': 1., 'tool_to_llm': 1.}
+    other = breakdown(1., 10., [], [(0., 10.)])
+    assert cohort([other])['extra_share_excluding_queue'] is None
+    stats = cohort([row, other])
+    assert sum(stats['mean_extra_between'].values()) == stats['mean_seconds']['extra'] == 1.5
+    assert stats['extra_share_excluding_queue'] == pytest.approx(3./9.5)
+
+
+def test_early_pairs_merge_overlapping_requests_and_count_censored_tails():
+    ready = {('a', 1): 11., ('a', 2): 12., ('b', 3): 13., ('c', 4): 15., ('d', 5): 18.}
+    response = {('a', 1): 14., ('a', 2): 15., ('c', 4): 14., ('d', 5): 21.}
+    r = early_residency(ready, response, {'b': 17.}, 10., 20.)
+    assert r['at_cutoff'] == 1 and r['peak'] == 2 and r['mean'] == 1.
+    events = [
+        event('gpu_pair_prewarm_ready', 11., request_id='q'),
+        event('model_response_ready', 16., request_id='q', response_received_monotonic_s=24.),
+    ]
+    assert analyze(events, dict(origin=10., seconds=10.))['early_residency']['mean'] == .3
+    assert analyze(events, dict(origin=10., seconds=3.))['early_residency']['at_cutoff'] == 1
 
 
 def test_agent_time_includes_swap_and_ignores_future_cleanup():
