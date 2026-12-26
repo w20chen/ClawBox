@@ -181,7 +181,9 @@ def test_owner_report_omits_this_command_and_sudo_parent(monkeypatch):
     assert preflight.active_experiments() == [dict(pid=99, run_id='other-run', output_root=None)]
 
 
-def test_reused_simulator_venv_needs_checkout_local_libraries(tmp_path):
+def test_reused_simulator_venv_needs_checkout_local_libraries(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(preflight, 'command', lambda *args: calls.append(args))
     for library in ('native/target/release/libsim_native.so',
                     'routers/dynamo_shim_d66/target/release/libdynamo_shim_d66.so',
                     'engine/kv_pool/mooncake_shim/lib/libmooncake_sim.so'):
@@ -191,7 +193,19 @@ def test_reused_simulator_venv_needs_checkout_local_libraries(tmp_path):
         target = tmp_path / library
         target.parent.mkdir(parents=True)
         target.touch()
+    assert not calls
     preflight._check_simulator_libraries(tmp_path, '/venv')
+    command, = calls
+    assert Path(command[0]) == Path('/venv/bin/python')
+    assert [Path(p).name for p in command[3:]] == [
+        'libsim_native.so', 'libdynamo_shim_d66.so', 'libmooncake_sim.so']
+
+    def missing_dependency(*args):
+        raise RuntimeError('libibverbs.so.1: cannot open shared object file')
+
+    monkeypatch.setattr(preflight, 'command', missing_dependency)
+    with pytest.raises(RuntimeError, match='setup --venv.*libibverbs'):
+        preflight._check_simulator_libraries(tmp_path, '/venv')
 
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='Linux flock and proc')

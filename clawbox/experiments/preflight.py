@@ -109,6 +109,17 @@ def _check_simulator_libraries(root: Path, venv: str) -> None:
             f"missing simulator libraries under {root}: {', '.join(missing)}. "
             f"Run python3 -m clawbox.integrations.serving_sim setup --venv {shlex.quote(venv)} "
             "in this checkout, then repeat with check.")
+    # Mooncake also ships shared dependencies beside its shim. Check the
+    # dynamic loader in the actual simulator environment, outside the worker.
+    try:
+        command(str(Path(venv) / 'bin/python'), '-c',
+                'import ctypes, sys\nfor path in sys.argv[1:]: ctypes.CDLL(path)',
+                *(str(root / name) for name in libraries))
+    except RuntimeError as exc:
+        raise RuntimeError(
+            f"cannot load simulator libraries under {root}. Restore the complete library "
+            f"directories or run python3 -m clawbox.integrations.serving_sim setup "
+            f"--venv {shlex.quote(venv)} in this checkout. Loader error: {exc}") from exc
 
 
 def check_ports(configuration: dict) -> dict:

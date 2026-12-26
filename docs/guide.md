@@ -140,6 +140,10 @@ routine repeats do not need `doctor`, explicit `qualify`, and `preflight` before
 `preflight` checks actual Ready/unowned TAPs, CubeAPI and experiment-process
 NOFILE, idle cgroup **and its lease**, disk reserve, service/template/resource
 checks, input readiness, and managed GPU simulator paths/CPU affinity/ports.
+It loads the three simulator libraries in a separate process using the configured
+simulator Python. When copying a build, preserve the full Mooncake `lib/`
+directory alongside the shim. If a dependency is missing, restore the verified
+directory or repeat simulator setup in the target checkout before qualification.
 It also validates a configured template-sharing proof against the exact current
 Tool template set. After changing cases/templates, use `prove-template-sharing`
 with matching raw `--resume-result` files to reuse prior measurements, then set
