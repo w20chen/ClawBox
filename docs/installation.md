@@ -362,6 +362,16 @@ new run ID; `launch` reuses qualification when its capability inputs still match
 | Trained KB's environment, measurement semantics, or training data | Train new immutable artifacts against the matching environment. A cold-start seed is selected explicitly and does not require workload-specific training. |
 | Only timing diagnostics, arrivals, concurrency, or scheduler parameters | Validate the new specification and use a new run ID. No image rebuild or retraining. |
 
+The private snapshot cleanup update needs only a rebuilt Cubelet. On a
+successful final VM destroy, Cubelet checks layer ownership under the
+publication lock. It skips the global scan only for an exclusive direct
+snapshot with no pending publication, rollback or managed dependency and
+zero layer grace time. Other snapshots keep the full scan. In the native
+phase log, inspect `cubelet.cleanup_final` for `cleanup.LocalOnly`,
+`cleanup.PublicationWaitNS` and `cleanup.GCNS` (nanoseconds). Qualify with
+a new run ID. Existing guest templates and the Shim are unchanged by this
+cleanup patch.
+
 For a Cubelet-only repair, the existing installer also accepts
 `sudo bash scripts/install-incremental-cubesandbox.sh --cubelet-only /absolute/path/to/tested/cubelet`.
 It requires an empty VM pool, preserves a backup, replaces only Cubelet, and

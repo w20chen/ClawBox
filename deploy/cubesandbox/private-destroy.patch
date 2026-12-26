@@ -1,0 +1,150 @@
+diff --git a/Cubelet/services/cubebox/service.go b/Cubelet/services/cubebox/service.go
+--- a/Cubelet/services/cubebox/service.go
++++ b/Cubelet/services/cubebox/service.go
+@@ -764,7 +764,12 @@
+ 				backend = b
+ 			}
+ 		}
+-		s.bestEffortCleanupPauseSnapshot(ctx, req.RequestID, pauseSnapToGC, cleanupBackendForPauseSnap(backend, pauseSnapToGC))
++		// Only a successful, non-tombstone Destroy owns the final live head.
++		started := time.Now()
++		timing := &previousCleanupTiming{final: true}
++		cleanupCtx := context.WithValue(ctx, previousCleanupKey{}, timing)
++		timing.Cleaned = s.bestEffortCleanupPauseSnapshot(cleanupCtx, req.RequestID, pauseSnapToGC, cleanupBackendForPauseSnap(backend, pauseSnapToGC))
++		writeCheckpointPhase(started, "cubelet.cleanup_final", req.SandboxID, req.RequestID, pauseSnapToGC, timing.Cleaned, map[string]interface{}{"cleanup": timing})
+ 	}
+ 	return rsp, nil
+ }
+diff --git a/Cubelet/services/cubebox/template_ops.go b/Cubelet/services/cubebox/template_ops.go
+--- a/Cubelet/services/cubebox/template_ops.go
++++ b/Cubelet/services/cubebox/template_ops.go
+@@ -476,6 +476,7 @@
+ type previousCleanupKey struct{}
+ type previousCleanupTiming struct {
+ 	successor string
++	final     bool
+ 	LocalOnly bool
+ 	OwnershipNS, PublicationWaitNS int64
+ 	CatalogNS, ObjectsNS, PackageNS, GCNS, PrivateNS int64
+@@ -681,7 +682,7 @@
+ 		// cubecowRefsFromCatalogEntry unlinks the predecessor. Keep the
+ 		// publication lock through that unlink, never through rootfs cleanup.
+ 		if timing, _ := ctx.Value(previousCleanupKey{}).(*previousCleanupTiming); timing != nil &&
+-			timing.successor != "" && entry.MemoryKind == directMemoryKind {
++			(timing.successor != "" || timing.final) && entry.MemoryKind == directMemoryKind {
+ 			started := time.Now()
+ 			if unlock := lockPrivateRetirement(strings.TrimSpace(entry.MemoryVol), timing); unlock != nil {
+ 				defer unlock()
+diff --git a/Cubelet/services/cubebox/private_retirement.go b/Cubelet/services/cubebox/private_retirement.go
+--- a/Cubelet/services/cubebox/private_retirement.go
++++ b/Cubelet/services/cubebox/private_retirement.go
+@@ -13,9 +13,9 @@
+ 	"golang.org/x/sys/unix"
+ )
+ 
+-// Only direct, synchronous replacement after VM teardown can elide the
+-// global census. A disappearing layer (even one fully superseded) may
+-// release pages in another branch, so check BOTH heads before unlinking.
++// Only direct, synchronous cleanup after VM teardown can elide the
++// global census. A disappearing layer may release pages in another
++// branch. Check both heads for replacement and the last head on destroy.
+ // Read only identities, not the potentially large per-page range arrays.
+ func privateNames(head string) ([]string, bool) {
+ 	if !filepath.IsAbs(head) || filepath.Clean(head) != head {
+@@ -66,17 +66,26 @@
+ 	if err != nil {
+ 		return nil
+ 	}
+-	// Read both manifests and rollback markers under the same
+-	// publication lock that protects the link census and unlink.
++	// Read all participating manifests under the publication lock that
++	// protects the link census and unlink. Final destroy has no successor.
++	if timing.final {
++		if _, err := os.Lstat(old + ".lineage.json.pending"); !errors.Is(err, os.ErrNotExist) || timing.successor != "" {
++			unlock()
++			return nil
++		}
++	}
+ 	left, ok := privateNames(old)
+ 	if !ok {
+ 		unlock()
+ 		return nil
+ 	}
+-	right, ok := privateNames(timing.successor)
+-	if !ok {
+-		unlock()
+-		return nil
++	var right []string
++	if !timing.final {
++		right, ok = privateNames(timing.successor)
++		if !ok {
++			unlock()
++			return nil
++		}
+ 	}
+ 	// Every ordinary reader owns a hardlink. Takeovers add a managed
+ 	// hardlink under this same lock. Unknown names require the full union.
+diff --git a/Cubelet/services/cubebox/private_retirement_test.go b/Cubelet/services/cubebox/private_retirement_test.go
+--- a/Cubelet/services/cubebox/private_retirement_test.go
++++ b/Cubelet/services/cubebox/private_retirement_test.go
+@@ -3,10 +3,60 @@
+ package cubebox
+ 
+ import (
++	"context"
+ 	"os"
+ 	"path/filepath"
+ 	"testing"
++
++	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
+ )
++
++func TestPrivateRetirementOnDestroy(t *testing.T) {
++	for _, mode := range []string{"exclusive", "reader", "pending", "rollback", "managed", "unknown"} {
++		t.Run(mode, func(t *testing.T) {
++			pageGCRoots(t, false)
++			head, layer, _ := writeReclaimFixture(t, false)
++			reader := filepath.Join(filepath.Dir(head), "reader")
++			switch mode {
++			case "reader":
++				if err := os.Link(layer, reader); err != nil {
++					t.Fatal(err)
++				}
++			case "pending", "rollback", "managed":
++				suffix, body := ".lineage.json.pending", "{}"
++				if mode == "rollback" {
++					suffix = ".crash-rollback.json"
++				} else if mode == "managed" {
++					suffix, body = ".lineage.json", `{"schema_version":2,"layers":[{"name":"000000.mem","managed":true}]}`
++				}
++				if err := os.WriteFile(head+suffix, []byte(body), 0600); err != nil {
++					t.Fatal(err)
++				}
++			}
++			id := "tpl-destroy-" + mode
++			seedCatalogForTest(t, &storage.SnapshotCatalogEntry{
++				SnapshotID: id, MemoryKind: directMemoryKind, MemoryVol: head,
++				RootfsVol: "rootfs", RootfsKind: "snapshot",
++			})
++			timing := &previousCleanupTiming{final: mode != "unknown"}
++			ctx := context.WithValue(context.Background(), previousCleanupKey{}, timing)
++			if _, _, err := resolveCleanupRefs(ctx, "", id, nil, ""); err != nil {
++				t.Fatal(err)
++			}
++			if timing.LocalOnly != (mode == "exclusive") {
++				t.Fatalf("unexpected local retirement: %+v", timing)
++			}
++			if _, err := os.Lstat(head); !os.IsNotExist(err) {
++				t.Fatalf("head not retired: %v", err)
++			}
++			if mode == "reader" {
++				if buf, err := os.ReadFile(reader); err != nil || len(buf) == 0 || buf[0] != 0x5a {
++					t.Fatalf("lost reader: %v", err)
++				}
++			}
++		})
++	}
++}
+ 
+ func TestPrivateRetirementRequiresBothHeadsToBeExclusive(t *testing.T) {
+ 	pageGCRoots(t, false)

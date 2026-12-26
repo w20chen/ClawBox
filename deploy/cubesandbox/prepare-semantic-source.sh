@@ -25,6 +25,7 @@ STARTUP_NETWORK_PATCH_FILE=$SCRIPT_DIR/startup-network-recovery.patch
 DIRECT_CHECKPOINT_PATCH_FILE=$SCRIPT_DIR/cold-checkpoint-direct-write.patch
 COALESCE_RECLAIM_PATCH_FILE=$SCRIPT_DIR/coalesce-bounded-page-reclaim.patch
 REUSE_NO_RECLAIM_PATCH_FILE=$SCRIPT_DIR/reuse-without-forced-reclaim.patch
+PRIVATE_DESTROY_PATCH_FILE=$SCRIPT_DIR/private-destroy.patch
 STREAM_SYNC_PATCH_FILE=$SCRIPT_DIR/snapshot-stream-sync.patch
 CGROUP_TIMING_PATCH_FILE=$SCRIPT_DIR/cgroup-destroy-timing.patch
 CGROUP_DRAIN_PATCH_FILE=$SCRIPT_DIR/cgroup-drain-before-reuse.patch
@@ -116,7 +117,7 @@ if [[ ${1:-} == --guest-handshake-only && $# == 1 ]]; then
 fi
 (( $# == 0 )) || { echo "usage: CUBE_SOURCE_DIR=DIR bash $0 [--guest-handshake-only|--unified-snapshot-only]" >&2; exit 2; }
 
-PATCH_FILES=(
+PRE_DESTROY_PATCH_FILES=(
   "$PATCH_FILE" "$HAIRPIN_PATCH_FILE" "$PROVENANCE_PATCH_FILE"
   "$TIER_API_PATCH_FILE" "$TIER_ISOLATION_PATCH_FILE" "$TIMING_PATCH_FILE"
   "$INCREMENTAL_PATCH_FILE" "$PAGEMAP_FIX_REVISION_FILE" "$TEMPLATE_BASE_PATCH_FILE"
@@ -160,6 +161,7 @@ PATCH_FILES=(
   "$COALESCE_RECLAIM_PATCH_FILE"
   "$REUSE_NO_RECLAIM_PATCH_FILE"
 )
+PATCH_FILES=("${PRE_DESTROY_PATCH_FILES[@]}" "$PRIVATE_DESTROY_PATCH_FILE")
 for patch_file in "${PATCH_FILES[@]}"; do
   [[ -f "$patch_file" ]] || { echo "missing CubeSandbox patch: $patch_file" >&2; exit 1; }
 done
@@ -176,7 +178,7 @@ previous_snapshot_patchset() {
   local installed="$SOURCE_DIR/hypervisor/vmm/src/unified_snapshot.rs" patch_file digest
   [[ -f "$installed" ]] || return 1
   digest=$(
-    for patch_file in "${PATCH_FILES[@]}"; do
+    for patch_file in "${PRE_DESTROY_PATCH_FILES[@]}"; do
       [[ "$patch_file" == "$REUSE_NO_RECLAIM_PATCH_FILE" ]] && continue
       [[ "$patch_file" == "$COALESCE_RECLAIM_PATCH_FILE" ]] && continue
       [[ "$patch_file" == "$DIRECT_CHECKPOINT_PATCH_FILE" ]] && continue
@@ -199,7 +201,7 @@ previous_snapshot_patchset() {
 previous_unbounded_patchset() {
   local digest patch_file
   digest=$(
-    for patch_file in "${PATCH_FILES[@]}"; do
+    for patch_file in "${PRE_DESTROY_PATCH_FILES[@]}"; do
       [[ "$patch_file" == "$REUSE_NO_RECLAIM_PATCH_FILE" ]] && continue
       [[ "$patch_file" == "$COALESCE_RECLAIM_PATCH_FILE" ]] && continue
       [[ "$patch_file" == "$DIRECT_CHECKPOINT_PATCH_FILE" ]] && continue
@@ -213,7 +215,7 @@ previous_unbounded_patchset() {
 previous_buffered_checkpoint_patchset() {
   local digest patch_file
   digest=$(
-    for patch_file in "${PATCH_FILES[@]}"; do
+    for patch_file in "${PRE_DESTROY_PATCH_FILES[@]}"; do
       [[ "$patch_file" == "$REUSE_NO_RECLAIM_PATCH_FILE" ]] && continue
       [[ "$patch_file" == "$COALESCE_RECLAIM_PATCH_FILE" ]] && continue
       [[ "$patch_file" == "$DIRECT_CHECKPOINT_PATCH_FILE" ]] && continue
@@ -226,7 +228,7 @@ previous_buffered_checkpoint_patchset() {
 previous_uncoalesced_patchset() {
   local digest patch_file
   digest=$(
-    for patch_file in "${PATCH_FILES[@]}"; do
+    for patch_file in "${PRE_DESTROY_PATCH_FILES[@]}"; do
       [[ "$patch_file" == "$REUSE_NO_RECLAIM_PATCH_FILE" ]] && continue
       [[ "$patch_file" == "$COALESCE_RECLAIM_PATCH_FILE" ]] && continue
       sha256sum "$patch_file" | awk '{print $1}'
@@ -235,11 +237,11 @@ previous_uncoalesced_patchset() {
   [[ "$(cat "$PATCHSET_STAMP")" == "$CUBE_SOURCE_TAG $digest" ]]
 }
 
-previous_forced_reclaim_patchset() {
+previous_destroy_patchset() {
   local digest patch_file
   digest=$(
-    for patch_file in "${PATCH_FILES[@]}"; do
-      [[ "$patch_file" == "$REUSE_NO_RECLAIM_PATCH_FILE" ]] && continue
+    for patch_file in "${PRE_DESTROY_PATCH_FILES[@]}"; do
+      [[ "$1" == forced && "$patch_file" == "$REUSE_NO_RECLAIM_PATCH_FILE" ]] && continue
       sha256sum "$patch_file" | awk '{print $1}'
     done | sha256sum | awk '{print $1}'
   )
@@ -265,7 +267,12 @@ check_restore_stack() (
 
 finish_patchset() {
   local patch_file
-  for patch_file in "$STREAM_SYNC_PATCH_FILE" "$CGROUP_TIMING_PATCH_FILE" "$CGROUP_DRAIN_PATCH_FILE" "$CLEANUP_TIMING_PATCH_FILE" "$LINEAGE_METRICS_PATCH_FILE" "$LINEAR_LINEAGE_PATCH_FILE" "$SPARSE_RECLAIM_PATCH_FILE" "$LOCAL_RETIRE_PATCH_FILE" "$BOUNDED_RECLAIM_PATCH_FILE" "$STARTUP_NETWORK_PATCH_FILE" "$DIRECT_CHECKPOINT_PATCH_FILE" "$COALESCE_RECLAIM_PATCH_FILE" "$REUSE_NO_RECLAIM_PATCH_FILE"; do
+  for patch_file in "$STREAM_SYNC_PATCH_FILE" "$CGROUP_TIMING_PATCH_FILE" "$CGROUP_DRAIN_PATCH_FILE" "$CLEANUP_TIMING_PATCH_FILE" "$LINEAGE_METRICS_PATCH_FILE" "$LINEAR_LINEAGE_PATCH_FILE" "$SPARSE_RECLAIM_PATCH_FILE" "$LOCAL_RETIRE_PATCH_FILE" "$BOUNDED_RECLAIM_PATCH_FILE" "$STARTUP_NETWORK_PATCH_FILE" "$DIRECT_CHECKPOINT_PATCH_FILE" "$COALESCE_RECLAIM_PATCH_FILE" "$REUSE_NO_RECLAIM_PATCH_FILE" "$PRIVATE_DESTROY_PATCH_FILE"; do
+    # Final destroy extends the private ownership and cleanup timing checks.
+    if [[ "$patch_file" == "$CLEANUP_TIMING_PATCH_FILE" || "$patch_file" == "$LOCAL_RETIRE_PATCH_FILE" ]] &&
+       git -C "$SOURCE_DIR" apply --reverse --check "$PRIVATE_DESTROY_PATCH_FILE" >/dev/null 2>&1; then
+      continue
+    fi
     # The final reuse change removes the synchronous cache-reclaim stage but
     # preserves process draining and limit reset. Earlier timing checks overlap.
     if [[ "$patch_file" == "$CGROUP_TIMING_PATCH_FILE" || "$patch_file" == "$CGROUP_DRAIN_PATCH_FILE" ]] &&
@@ -340,7 +347,8 @@ require_current_patchset() {
 if [[ -d "$SOURCE_DIR/.git" ]]; then
   if [[ -f "$PATCHSET_STAMP" ]] && {
     [[ "$(cat "$PATCHSET_STAMP")" == "$PATCHSET_ID" ]] ||
-    previous_forced_reclaim_patchset || previous_uncoalesced_patchset || previous_buffered_checkpoint_patchset || previous_unbounded_patchset || previous_snapshot_patchset linear || previous_snapshot_patchset drain ||
+    previous_destroy_patchset reuse || previous_destroy_patchset forced ||
+    previous_uncoalesced_patchset || previous_buffered_checkpoint_patchset || previous_unbounded_patchset || previous_snapshot_patchset linear || previous_snapshot_patchset drain ||
     previous_snapshot_patchset lineage || previous_snapshot_patchset timing ||
     previous_snapshot_patchset baseline || previous_snapshot_patchset cleanup;
   }; then
