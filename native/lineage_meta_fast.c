@@ -73,7 +73,7 @@ static void sort_spans(Span *runs, size_t count) {
     }
 }
 
-static int parse_span(Parser *parser, Span *span) {
+static int parse_span(Parser *parser, Span *span, int live) {
     if (!take(parser, '{')) return 0;
     unsigned seen = 0;
     span->gpa = 0;
@@ -94,7 +94,7 @@ static int parse_span(Parser *parser, Span *span) {
         if ((seen & bit) || !take(parser, ':') || !number(parser, field)) return 0;
         seen |= bit;
     } while (take(parser, ','));
-    if (!(seen & 4)) parser->missing_gpa = 1;
+    if (live && !(seen & 4)) parser->missing_gpa = 1;
     return take(parser, '}') && (seen & 3) == 3 && span->length &&
            span->length <= UINT64_MAX - span->offset;
 }
@@ -113,7 +113,7 @@ static int ranges(Parser *parser, Summary *summary) {
         do {
             if (parser->count == parser->capacity) return 0;
             Span *span = &parser->spans[parser->count++];
-            if (!parse_span(parser, span) || span->length > UINT64_MAX - summary->bytes) return 0;
+            if (!parse_span(parser, span, 1) || span->length > UINT64_MAX - summary->bytes) return 0;
             summary->bytes += span->length;
             ++summary->count;
         } while (take(parser, ','));
@@ -141,6 +141,13 @@ static int object(Parser *parser, int root) {
             if (!take(parser, ']')) return 0;
         } else if (!root && size == 8 && !memcmp(key, "\"ranges\"", 8)) {
             if (found++ || !ranges(parser, &summary)) return 0;
+        } else if (!root && size == 17 && !memcmp(key, "\"pending_reclaim\"", 17)) {
+            if (!take(parser, '[')) return 0;
+            if (peek(parser) != ']') do {
+                Span pending;
+                if (!parse_span(parser, &pending, 0)) return 0;
+            } while (take(parser, ','));
+            if (!take(parser, ']')) return 0;
         } else {
             char ch = peek(parser);
             if (!root && size == 15 && !memcmp(key, "\"external_path\"", 15)) {

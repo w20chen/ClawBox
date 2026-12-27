@@ -1,0 +1,277 @@
+diff --git a/Cubelet/services/cubebox/incremental_memory_reclaim.go b/Cubelet/services/cubebox/incremental_memory_reclaim.go
+index a1e66a22915b96ba951331874d28975c045e3609..f081c8422658ad5cafbf527fd7b19845d4a297f9 100644
+--- a/Cubelet/services/cubebox/incremental_memory_reclaim.go
++++ b/Cubelet/services/cubebox/incremental_memory_reclaim.go
+@@ -21,11 +21,13 @@ type reclaimMemoryRange struct {
+ }
+ 
+ type reclaimMemoryLayer struct {
+-	Name         string               `json:"name"`
+-	Ranges       []reclaimMemoryRange `json:"ranges"`
+-	ExternalPath *string              `json:"external_path,omitempty"`
+-	LayerID      *string              `json:"layer_id,omitempty"`
+-	Managed      bool                 `json:"managed,omitempty"`
++	Name           string               `json:"name"`
++	Ranges         []reclaimMemoryRange `json:"ranges"`
++	PendingReclaim []reclaimMemoryRange `json:"pending_reclaim,omitempty"`
++	NeedsSync      bool                 `json:"needs_sync,omitempty"`
++	ExternalPath   *string              `json:"external_path,omitempty"`
++	LayerID        *string              `json:"layer_id,omitempty"`
++	Managed        bool                 `json:"managed,omitempty"`
+ }
+ 
+ type reclaimMemoryLineage struct {
+@@ -37,6 +39,7 @@ type reclaimMemoryLineage struct {
+ 	EffectivePrivateBytes uint64               `json:"effective_private_bytes"`
+ 	ReclaimedBytes        uint64               `json:"reclaimed_bytes"`
+ 	ReclaimSkippedBytes   uint64               `json:"reclaim_skipped_bytes,omitempty"`
++	ReclaimTracked        bool                 `json:"reclaim_tracked,omitempty"`
+ 	FullBase              bool                 `json:"full_base"`
+ 	Layers                []reclaimMemoryLayer `json:"layers"`
+ }
+@@ -76,6 +79,31 @@ func reclaimHoles(ranges []reclaimMemoryRange, logical uint64) ([]reclaimMemoryR
+ 	return holes, nil
+ }
+ 
++func validatePendingReclaim(layer reclaimMemoryLayer, logical uint64) error {
++	var end uint64
++	for _, live := range layer.Ranges {
++		if live.Length == 0 || live.Offset < end || live.Offset > logical || live.Length > logical-live.Offset {
++			return fmt.Errorf("invalid retained RAM range in %s", layer.Name)
++		}
++		end = live.Offset + live.Length
++	}
++	end = 0
++	next := 0
++	for _, hole := range layer.PendingReclaim {
++		if hole.Length == 0 || hole.Offset < end || hole.Offset > logical || hole.Length > logical-hole.Offset {
++			return fmt.Errorf("invalid pending RAM reclaim in %s", layer.Name)
++		}
++		end = hole.Offset + hole.Length
++		for next < len(layer.Ranges) && layer.Ranges[next].Offset+layer.Ranges[next].Length <= hole.Offset {
++			next++
++		}
++		if next < len(layer.Ranges) && layer.Ranges[next].Offset < end {
++			return fmt.Errorf("pending RAM reclaim overlaps retained data in %s", layer.Name)
++		}
++	}
++	return nil
++}
++
+ // reclaimSupersededMemory runs only after the previous pause snapshot has
+ // been successfully removed and the resumed VM has been destroyed. An owned
+ // layer must also have exactly one link; otherwise it is left untouched.
+@@ -110,6 +138,7 @@ func reclaimSupersededMemoryWithIO(memoryPath string, seek func(int, int64, int)
+ 	lineage.AllocatedBytes = 0
+ 	lineage.EffectivePrivateBytes = 0
+ 	lineage.ReclaimSkippedBytes = 0
++	cleared := false
+ 	for index, layer := range lineage.Layers {
+ 		if layer.Name != fmt.Sprintf("%06d.mem", index) || strings.ContainsAny(layer.Name, `/\\`) {
+ 			return stats, fmt.Errorf("invalid RAM layer name %q", layer.Name)
+@@ -122,6 +151,23 @@ func reclaimSupersededMemoryWithIO(memoryPath string, seek func(int, int64, int)
+ 			lineage.EffectivePrivateBytes += retained.Length
+ 		}
+ 		layerPath := filepath.Join(memoryPath+".layers", layer.Name)
++		holes := layer.PendingReclaim
++		if lineage.ReclaimTracked {
++			if err := validatePendingReclaim(layer, lineage.LogicalBytes); err != nil {
++				return stats, err
++			}
++			if len(holes) == 0 {
++				var info unix.Stat_t
++				if err := unix.Stat(layerPath, &info); err != nil {
++					return stats, fmt.Errorf("stat RAM layer %s: %w", layer.Name, err)
++				}
++				allocated := uint64(info.Blocks) * 512
++				stats.AllocatedBefore += allocated
++				stats.AllocatedAfter += allocated
++				lineage.AllocatedBytes += allocated
++				continue
++			}
++		}
+ 		file, err := os.OpenFile(layerPath, os.O_RDWR, 0)
+ 		if err != nil {
+ 			return stats, fmt.Errorf("open RAM layer %s: %w", layer.Name, err)
+@@ -133,10 +179,12 @@ func reclaimSupersededMemoryWithIO(memoryPath string, seek func(int, int64, int)
+ 		}
+ 		beforeBytes := uint64(before.Blocks) * 512
+ 		stats.AllocatedBefore += beforeBytes
+-		holes, err := reclaimHoles(layer.Ranges, lineage.LogicalBytes)
+-		if err != nil {
+-			file.Close()
+-			return stats, fmt.Errorf("RAM layer %s: %w", layer.Name, err)
++		if !lineage.ReclaimTracked {
++			holes, err = reclaimHoles(layer.Ranges, lineage.LogicalBytes)
++			if err != nil {
++				file.Close()
++				return stats, fmt.Errorf("RAM layer %s: %w", layer.Name, err)
++			}
+ 		}
+ 		isCurrentWriteFile := before.Dev == current.Dev && before.Ino == current.Ino
+ 		if !isCurrentWriteFile && before.Nlink == 1 {
+@@ -184,6 +232,11 @@ func reclaimSupersededMemoryWithIO(memoryPath string, seek func(int, int64, int)
+ 				return stats, fmt.Errorf("sync reclaimed RAM layer %s: %w", layer.Name, err)
+ 			}
+ 			stats.SyncNS += time.Since(t).Nanoseconds()
++			if lineage.ReclaimTracked {
++				lineage.Layers[index].PendingReclaim = nil
++				lineage.Layers[index].NeedsSync = false
++				cleared = true
++			}
+ 		} else if !isCurrentWriteFile && len(holes) != 0 {
+ 			for _, hole := range holes {
+ 				lineage.ReclaimSkippedBytes += hole.Length
+@@ -207,7 +260,7 @@ func reclaimSupersededMemoryWithIO(memoryPath string, seek func(int, int64, int)
+ 	lineage.ReclaimedBytes += stats.ReclaimedBytes
+ 	stats.SkippedBytes = lineage.ReclaimSkippedBytes
+ 
+-	if stats.ReclaimedBytes == 0 && oldAllocated == lineage.AllocatedBytes &&
++	if !cleared && stats.ReclaimedBytes == 0 && oldAllocated == lineage.AllocatedBytes &&
+ 		oldEffective == lineage.EffectivePrivateBytes && oldSkipped == lineage.ReclaimSkippedBytes {
+ 		return stats, nil
+ 	}
+diff --git a/Cubelet/services/cubebox/incremental_memory_reclaim_test.go b/Cubelet/services/cubebox/incremental_memory_reclaim_test.go
+index 1240536f3580fd7743b182d85c5eeb4977bbced0..dcc5c26c23b2dd75e7c1e2fca8e4277fa8defad0 100644
+--- a/Cubelet/services/cubebox/incremental_memory_reclaim_test.go
++++ b/Cubelet/services/cubebox/incremental_memory_reclaim_test.go
+@@ -7,6 +7,8 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 	"testing"
++
++	"golang.org/x/sys/unix"
+ )
+ 
+ func writeReclaimFixture(t *testing.T, shared bool) (string, string, uint64) {
+@@ -160,6 +162,130 @@ func ptrString(value string) *string {
+ 	return &value
+ }
+ 
++func readReclaimManifest(t *testing.T, path string) reclaimMemoryLineage {
++	t.Helper()
++	raw, err := os.ReadFile(path + ".lineage.json")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var lineage reclaimMemoryLineage
++	if err := json.Unmarshal(raw, &lineage); err != nil {
++		t.Fatal(err)
++	}
++	return lineage
++}
++
++func writeReclaimManifest(t *testing.T, path string, lineage reclaimMemoryLineage) {
++	t.Helper()
++	raw, err := json.Marshal(lineage)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(path+".lineage.json", raw, 0600); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestTrackedReclaimOnlyPunchesNewGapsAcrossGenerations(t *testing.T) {
++	path, old, page := writeReclaimFixture(t, false)
++	lineage := readReclaimManifest(t, path)
++	lineage.ReclaimTracked = true
++	lineage.Layers[1].NeedsSync = true
++	for generation, offset := range []uint64{page, 0} {
++		lineage.Layers[0].PendingReclaim = []reclaimMemoryRange{{Offset: offset, Length: page}}
++		if generation == 1 {
++			lineage.Layers[0].Ranges = lineage.Layers[0].Ranges[1:]
++			lineage.Layers[1].Ranges = []reclaimMemoryRange{{Length: 2 * page}}
++		}
++		writeReclaimManifest(t, path, lineage)
++		seeks := 0
++		stats, err := reclaimSupersededMemoryWithIO(path, func(fd int, start int64, whence int) (int64, error) {
++			seeks++
++			if uint64(start) != offset || whence != unix.SEEK_DATA {
++				t.Fatalf("unexpected seek: %d, %d", start, whence)
++			}
++			return 0, unix.EOPNOTSUPP
++		}, (*os.File).Sync)
++		if err != nil || seeks != 1 || stats.PunchedRanges != 1 {
++			t.Fatalf("generation %d: %v %+v seeks=%d", generation, err, stats, seeks)
++		}
++		lineage = readReclaimManifest(t, path)
++		if !lineage.ReclaimTracked || len(lineage.Layers[0].PendingReclaim) != 0 || !lineage.Layers[1].NeedsSync {
++			t.Fatalf("unexpected checkpoint: %+v", lineage)
++		}
++		data, err := os.ReadFile(old)
++		if err != nil || data[offset] != 0 || data[2*page] != 0x5a || (generation == 0 && data[0] != 0x5a) {
++			t.Fatalf("wrong page reclaimed: %v", err)
++		}
++	}
++	if err := os.Chmod(old, 0400); err != nil {
++		t.Fatal(err)
++	}
++	stats, err := reclaimSupersededMemoryWithIO(path, nil, nil)
++	if err != nil || stats.PunchedRanges != 0 || stats.CommitNS != 0 || stats.AllocatedAfter != lineage.AllocatedBytes {
++		t.Fatalf("clean layer reopened, punched or rewritten: %v %+v", err, stats)
++	}
++}
++
++func TestTrackedReclaimWaitsForExclusiveRetirementAndRetriesSparseSync(t *testing.T) {
++	pageGCRoots(t, false)
++	parent, old, page := writeReclaimFixture(t, false)
++	path, inherited, _ := writeReclaimFixture(t, false)
++	if err := os.Remove(inherited); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Link(old, inherited); err != nil {
++		t.Fatal(err)
++	}
++	lineage := readReclaimManifest(t, path)
++	lineage.ReclaimTracked = true
++	lineage.Layers[0].PendingReclaim = []reclaimMemoryRange{{Offset: page, Length: page}}
++	writeReclaimManifest(t, path, lineage)
++	stats, err := reclaimSupersededMemory(path)
++	if err != nil || stats.SkippedBytes != page || stats.PunchedRanges != 0 || len(readReclaimManifest(t, path).Layers[0].PendingReclaim) != 1 {
++		t.Fatalf("shared layer lost pending reclaim: %v %+v", err, stats)
++	}
++	unlock := lockPrivateRetirement(parent, &previousCleanupTiming{successor: path})
++	if unlock == nil {
++		t.Fatal("tracked successor must allow local retirement")
++	}
++	err = os.Remove(old)
++	unlock()
++	if err != nil {
++		t.Fatal(err)
++	}
++	stats, err = reclaimSupersededMemoryWithIO(path, unix.Seek, func(*os.File) error { return unix.EIO })
++	if err == nil || stats.PunchedRanges != 1 || len(readReclaimManifest(t, path).Layers[0].PendingReclaim) != 1 {
++		t.Fatalf("lost retry after sync failure: %v %+v", err, stats)
++	}
++	syncs := 0
++	stats, err = reclaimSupersededMemoryWithIO(path, unix.Seek, func(file *os.File) error { syncs++; return file.Sync() })
++	if err != nil || syncs != 1 || stats.PunchedRanges != 0 || len(readReclaimManifest(t, path).Layers[0].PendingReclaim) != 0 {
++		t.Fatalf("sparse retry failed: %v %+v syncs=%d", err, stats, syncs)
++	}
++}
++
++func TestTrackedReclaimRejectsLivePagesAndLegacyUsesFullGaps(t *testing.T) {
++	path, old, page := writeReclaimFixture(t, false)
++	lineage := readReclaimManifest(t, path)
++	lineage.Layers[0].PendingReclaim = []reclaimMemoryRange{{Length: page}}
++	lineage.ReclaimTracked = true
++	writeReclaimManifest(t, path, lineage)
++	if _, err := reclaimSupersededMemory(path); err == nil {
++		t.Fatal("accepted pending overlap with live data")
++	}
++	lineage.ReclaimTracked = false
++	writeReclaimManifest(t, path, lineage)
++	stats, err := reclaimSupersededMemory(path)
++	if err != nil || stats.PunchedRanges != 1 {
++		t.Fatalf("legacy fallback: %v %+v", err, stats)
++	}
++	data, err := os.ReadFile(old)
++	if err != nil || data[0] != 0x5a || data[page] != 0 || data[2*page] != 0x5a {
++		t.Fatalf("legacy reclaim did not use retained ranges: %v", err)
++	}
++}
++
+ func TestReclaimAlreadySparseSkipsPunchAndCommit(t *testing.T) {
+ 	path, _, _ := writeReclaimFixture(t, false)
+ 	if _, err := reclaimSupersededMemory(path); err != nil {

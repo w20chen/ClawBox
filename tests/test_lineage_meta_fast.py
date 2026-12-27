@@ -43,6 +43,31 @@ def test_metadata_matches_python(tmp_path, monkeypatch, schema, managed):
 
 
 @native
+def test_pending_reclaim_is_metadata_not_live_memory(tmp_path, monkeypatch):
+    snapshot = tmp_path / 'vm'
+    snapshot.write_bytes(bytes(8192))
+    folder = tmp_path / 'vm.layers'
+    folder.mkdir()
+    (folder / '000000.mem').write_bytes(bytes(8192))
+    os.link(snapshot, folder / '000001.mem')
+    sidecar = tmp_path / 'vm.lineage.json'
+    pending = [dict(offset=4096, length=4096, gpa=8192)]
+    layers = [dict(name='000000.mem', ranges=[dict(offset=0, length=4096, gpa=4096)],
+                   pending_reclaim=pending, needs_sync=True),
+              dict(name='000001.mem', ranges=pending)]
+    sidecar.write_text(json.dumps(dict(schema_version=2, logical_bytes=8192, reclaim_tracked=True,
+                                       transferred_bytes=4096, full_base=False, layers=layers)))
+    header, index = lineage.read_lineage(sidecar)
+    assert index is not None and index.summaries == ((1, 4096, 1), (1, 4096, 1))
+    assert header['reclaim_tracked'] and header['layers'][0]['pending_reclaim'] == pending
+    runs = lineage.fault_layers(sidecar)[0]['ranges']
+    assert isinstance(runs, memoryview) and list(runs) == [0, 4096, 4096]
+    actual = read_snapshot_metadata(str(snapshot))
+    monkeypatch.setattr(lineage, '_indexer', None)
+    assert actual == read_snapshot_metadata(str(snapshot))
+
+
+@native
 @pytest.mark.parametrize('raw', [
     b'{"layers":[{"ranges":[{"offset":0,"length":1,}]}]}',
     b'{"layers":[{"ranges":[{"offset":00,"length":1}]}]}',

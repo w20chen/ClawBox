@@ -26,6 +26,8 @@ DIRECT_CHECKPOINT_PATCH_FILE=$SCRIPT_DIR/cold-checkpoint-direct-write.patch
 COALESCE_RECLAIM_PATCH_FILE=$SCRIPT_DIR/coalesce-bounded-page-reclaim.patch
 REUSE_NO_RECLAIM_PATCH_FILE=$SCRIPT_DIR/reuse-without-forced-reclaim.patch
 PRIVATE_DESTROY_PATCH_FILE=$SCRIPT_DIR/private-destroy.patch
+TRACKED_LINEAGE_PATCH_FILE=$SCRIPT_DIR/tracked-lineage-reclaim.patch
+TRACKED_RECLAIM_PATCH_FILE=$SCRIPT_DIR/tracked-private-reclaim.patch
 STREAM_SYNC_PATCH_FILE=$SCRIPT_DIR/snapshot-stream-sync.patch
 CGROUP_TIMING_PATCH_FILE=$SCRIPT_DIR/cgroup-destroy-timing.patch
 CGROUP_DRAIN_PATCH_FILE=$SCRIPT_DIR/cgroup-drain-before-reuse.patch
@@ -161,7 +163,8 @@ PRE_DESTROY_PATCH_FILES=(
   "$COALESCE_RECLAIM_PATCH_FILE"
   "$REUSE_NO_RECLAIM_PATCH_FILE"
 )
-PATCH_FILES=("${PRE_DESTROY_PATCH_FILES[@]}" "$PRIVATE_DESTROY_PATCH_FILE")
+PRE_TRACKED_PATCH_FILES=("${PRE_DESTROY_PATCH_FILES[@]}" "$PRIVATE_DESTROY_PATCH_FILE")
+PATCH_FILES=("${PRE_TRACKED_PATCH_FILES[@]}" "$TRACKED_LINEAGE_PATCH_FILE" "$TRACKED_RECLAIM_PATCH_FILE")
 for patch_file in "${PATCH_FILES[@]}"; do
   [[ -f "$patch_file" ]] || { echo "missing CubeSandbox patch: $patch_file" >&2; exit 1; }
 done
@@ -240,7 +243,8 @@ previous_uncoalesced_patchset() {
 previous_destroy_patchset() {
   local digest patch_file
   digest=$(
-    for patch_file in "${PRE_DESTROY_PATCH_FILES[@]}"; do
+    for patch_file in "${PRE_TRACKED_PATCH_FILES[@]}"; do
+      [[ "$1" != destroy && "$patch_file" == "$PRIVATE_DESTROY_PATCH_FILE" ]] && continue
       [[ "$1" == forced && "$patch_file" == "$REUSE_NO_RECLAIM_PATCH_FILE" ]] && continue
       sha256sum "$patch_file" | awk '{print $1}'
     done | sha256sum | awk '{print $1}'
@@ -268,6 +272,14 @@ check_restore_stack() (
 finish_patchset() {
   local patch_file
   for patch_file in "$STREAM_SYNC_PATCH_FILE" "$CGROUP_TIMING_PATCH_FILE" "$CGROUP_DRAIN_PATCH_FILE" "$CLEANUP_TIMING_PATCH_FILE" "$LINEAGE_METRICS_PATCH_FILE" "$LINEAR_LINEAGE_PATCH_FILE" "$SPARSE_RECLAIM_PATCH_FILE" "$LOCAL_RETIRE_PATCH_FILE" "$BOUNDED_RECLAIM_PATCH_FILE" "$STARTUP_NETWORK_PATCH_FILE" "$DIRECT_CHECKPOINT_PATCH_FILE" "$COALESCE_RECLAIM_PATCH_FILE" "$REUSE_NO_RECLAIM_PATCH_FILE" "$PRIVATE_DESTROY_PATCH_FILE"; do
+    if [[ "$patch_file" == "$LINEAR_LINEAGE_PATCH_FILE" ]] &&
+       git -C "$SOURCE_DIR" apply --reverse --check "$TRACKED_LINEAGE_PATCH_FILE" >/dev/null 2>&1; then
+      continue
+    fi
+    if [[ "$patch_file" == "$SPARSE_RECLAIM_PATCH_FILE" ]] &&
+       git -C "$SOURCE_DIR" apply --reverse --check "$TRACKED_RECLAIM_PATCH_FILE" >/dev/null 2>&1; then
+      continue
+    fi
     # Final destroy extends the private ownership and cleanup timing checks.
     if [[ "$patch_file" == "$CLEANUP_TIMING_PATCH_FILE" || "$patch_file" == "$LOCAL_RETIRE_PATCH_FILE" ]] &&
        git -C "$SOURCE_DIR" apply --reverse --check "$PRIVATE_DESTROY_PATCH_FILE" >/dev/null 2>&1; then
@@ -322,6 +334,12 @@ finish_patchset() {
     git -C "$SOURCE_DIR" apply "$UNIFIED_RAW_DIRECT_PATCH_FILE"
   fi
   cp "$UNIFIED_SOURCE_FILE" "$SOURCE_DIR/hypervisor/vmm/src/unified_snapshot.rs"
+  for patch_file in "$TRACKED_LINEAGE_PATCH_FILE" "$TRACKED_RECLAIM_PATCH_FILE"; do
+    if ! git -C "$SOURCE_DIR" apply --reverse --check "$patch_file" >/dev/null 2>&1; then
+      git -C "$SOURCE_DIR" apply --check "$patch_file"
+      git -C "$SOURCE_DIR" apply "$patch_file"
+    fi
+  done
   git -C "$SOURCE_DIR" diff --check
   printf '%s\n' "$PATCHSET_ID" > "$PATCHSET_STAMP"
   rm -f "$PATCHSET_PENDING"
@@ -347,7 +365,7 @@ require_current_patchset() {
 if [[ -d "$SOURCE_DIR/.git" ]]; then
   if [[ -f "$PATCHSET_STAMP" ]] && {
     [[ "$(cat "$PATCHSET_STAMP")" == "$PATCHSET_ID" ]] ||
-    previous_destroy_patchset reuse || previous_destroy_patchset forced ||
+    previous_destroy_patchset destroy || previous_destroy_patchset reuse || previous_destroy_patchset forced ||
     previous_uncoalesced_patchset || previous_buffered_checkpoint_patchset || previous_unbounded_patchset || previous_snapshot_patchset linear || previous_snapshot_patchset drain ||
     previous_snapshot_patchset lineage || previous_snapshot_patchset timing ||
     previous_snapshot_patchset baseline || previous_snapshot_patchset cleanup;
