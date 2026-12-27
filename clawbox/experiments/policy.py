@@ -455,7 +455,7 @@ class PolicyCoordinator:
         if config is None:
             return {'lead_seconds': self.policy.gpu_prewarm_lead_seconds,
                     'reclaim_threshold_seconds': self.policy.gpu_reclaim_min_remaining_seconds}
-        checkpoint = restore = queue = queue_medians = queue_priors = 0.
+        checkpoint = restore = queue = queue_medians = 0.
         estimates = []
         memory_mib = 0
         roles = [('tool', state.lifecycle)]
@@ -477,8 +477,6 @@ class PolicyCoordinator:
             queue_cost, samples, median = self.snapshot_costs.queue_estimate(key)
             values['queue'] = (queue_cost, samples)
             queue_medians += median
-            if not samples:
-                queue_priors += queue_cost
             checkpoint += values['checkpoint'][0]
             restore += values['restore'][0] + values['ready'][0]
             queue += values['queue'][0]
@@ -486,14 +484,7 @@ class PolicyCoordinator:
             estimates.append({'role': role, 'tier': key[-1],
                               'seconds': {k: v[0] for k, v in values.items()},
                               'samples': {k: v[1] for k, v in values.items()}})
-        # A prewarm blocked until response can contribute its entire remaining
-        # model wait to the queue tail. Feeding that tail straight back into
-        # dispatch reserves other pairs far too early. Keep sustained pressure
-        # and bootstrap costs, but allow at most one service interval of jitter.
-        lead_queue = queue
-        if not reclaim and config.admission_mode == 'queued' and config.prewarm_forecast == 'pressure':
-            lead_queue = min(queue, queue_priors + queue_medians + restore)
-        lead = restore + lead_queue + config.safety_margin_seconds
+        lead = restore + queue + config.safety_margin_seconds
         result = {'lead_seconds': lead,
                   'reclaim_threshold_seconds': max(self.policy.gpu_reclaim_min_remaining_seconds,
                     # Admission congestion is endogenous to memory pressure. It
@@ -503,8 +494,7 @@ class PolicyCoordinator:
                     + config.minimum_released_seconds)}
         if not reclaim:
             result.update(checkpoint_seconds=checkpoint, restore_seconds=restore,
-                          queue_seconds=queue, lead_queue_seconds=lead_queue,
-                          queue_median_sum_seconds=queue_medians,
+                          queue_seconds=queue, queue_median_sum_seconds=queue_medians,
                           margin_seconds=config.safety_margin_seconds,
                           reservation_mib=memory_mib, estimates=estimates)
         return result

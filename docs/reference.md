@@ -1506,12 +1506,9 @@ capacity. Checkpoint (including pause fencing), restore service and Runtime
 relay/Tool bridge readiness each additionally distinguish template, compression
 and snapshot tier. No old-run costs are
 silently imported. Current restore preparation is the sum of missing roles'
-restore, readiness and queue estimates plus margin. With `pressure` and
-`queued`, the queue contribution to the lead is bounded by the sum of
-observed medians, priors for unsampled roles and one restore plus readiness
-interval. The raw quantile sum remains visible in `queue_seconds`. The
-effective contribution is `lead_queue_seconds`. Eviction eligibility is unchanged.
-The queue dispatches due pairs by smallest slack and revalidates ETA before
+restore, readiness and queue estimates plus margin. The full queue estimate
+advances eligibility. The queue dispatches due pairs by smallest priority
+value (normally the slack in seconds) and revalidates ETA before
 claim, and with `admission_mode: idle_only` defers when actual admission requests
 are waiting. `queued` instead starts the ordinary admission wait, allowing it to
 overlap inference. Native restores are not preempted. Resource contention after dispatch may still delay completion;

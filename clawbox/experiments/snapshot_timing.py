@@ -189,7 +189,7 @@ class PreparationQueue:
                 # slow queue must not leapfrog a nearer response deadline.
                 priority = plan['slack_seconds']
                 if item.runtime_mib:
-                    priority += max(0., plan['lead_queue_seconds'] - plan['queue_median_sum_seconds'])
+                    priority += max(0., plan['queue_seconds'] - plan['queue_median_sum_seconds'])
                 ranked.append((priority, item.submitted, key, item, plan, runtime))
         checks = {}
         for priority, _, key, item, plan, runtime in sorted(ranked, key=lambda row: row[:3]):

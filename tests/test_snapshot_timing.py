@@ -204,7 +204,7 @@ def test_default_timing_does_not_enable_prewarm_for_reclaim_only():
     assert not c.wait_for_gpu_prewarm('session', 'request', claim=True)
 
 
-def test_pressure_lead_bounds_isolated_queue_tail_without_repricing_reclaim():
+def test_queue_tail_advances_eligibility_without_repricing_reclaim():
     c = pressure_coordinator(initial_queue_seconds=4)
     state = c._sessions['session']
     state.lifecycle.resident = False
@@ -215,11 +215,9 @@ def test_pressure_lead_bounds_isolated_queue_tail_without_repricing_reclaim():
     signal(c, remaining_s=15.)
     budget = c.prewarm_plan('session', 'request')
     assert budget['queue_seconds'] == 80.
-    assert budget['lead_queue_seconds'] == 3.
-    assert budget['slack_seconds'] > 0
-    assert not c.wait_for_gpu_prewarm('session', 'request', claim=True)
+    assert budget['lead_seconds'] == 82.5
+    assert budget['slack_seconds'] < 0
     assert c._snapshot_budget(state, reclaim=True)['reclaim_threshold_seconds'] == before
-    signal(c, remaining_s=5.)
     assert c.wait_for_gpu_prewarm('session', 'request', claim=True)
 
 
@@ -783,7 +781,7 @@ def test_due_runtimes_share_budget_and_queue_tail_does_not_win_priority(monkeypa
     try:
         for key, slack, lead_queue in [('later', -6., 8.), ('now', -2., 0.)]:
             q.submit((key, 'r'), lambda s=slack, t=lead_queue: dict(
-                plan(s, 4096), estimates=[{}, {}], lead_queue_seconds=t, queue_median_sum_seconds=0.),
+                plan(s, 4096), estimates=[{}, {}], queue_seconds=t, queue_median_sum_seconds=0.),
                 lambda k=key, runtime_only=False: ran.append((k, runtime_only)), runtime_mib=1024)
         dispatch_and_drain(q)
         assert ran == [('now', True), ('later', True)]
