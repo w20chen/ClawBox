@@ -20,7 +20,7 @@ import subprocess
 import time
 import uuid
 
-from .snapshot_lineage import layer_path, page_lookup
+from .snapshot_lineage import fault_layers, fault_lookup, layer_path, page_lookup
 
 BLOCK = 65536
 ALIGN = 4096
@@ -126,12 +126,13 @@ def release_file_cache(path):
         os.posix_fadvise(stream.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
 
 
-def atomic_json(path: Path, value):
+def atomic_json(path: Path, value, *, sync: bool = True):
     temporary = path.with_name(path.name + '.pending')
     with temporary.open('w', encoding='utf-8') as stream:
         json.dump(value, stream, sort_keys=True)
         stream.flush()
-        os.fsync(stream.fileno())
+        if sync:
+            os.fsync(stream.fileno())
     os.replace(temporary, path)
 
 
@@ -1235,7 +1236,6 @@ class SnapshotStore:
     def observe_restore_faults(self, vm):
         if not self.restore_fault_history:
             return
-        from bisect import bisect_right
         pages = set()
         anchors = {} if hasattr(self, 'tracker') else None
         attached = 0
@@ -1250,18 +1250,14 @@ class SnapshotStore:
                     continue  # the layer can be completely superseded
                 attached += 1
                 packed += len(words) == 1032
-                spans = sorted((r['offset'], r['length'], r['gpa']) for r in ranges)
-                offsets = [r[0] for r in spans]
+                lookup = fault_lookup(ranges)
                 for i, value in enumerate(words[1024:]):
                     counters[i] += value
                 for word in words[1:1024]:
                     if not word:
                         break
                     offset = word - 1
-                    i = bisect_right(offsets, offset) - 1
-                    if i < 0 or offset >= offsets[i] + spans[i][1] or offset % ALIGN:
-                        raise RuntimeError('invalid private snapshot fault offset')
-                    gpa = spans[i][2] + offset - offsets[i]
+                    gpa = lookup(offset)
                     pages.add(gpa)
                     if anchors is not None:
                         # The guest address of the file block need not be 64 KiB
@@ -1284,13 +1280,11 @@ class SnapshotStore:
         # Publish GPA hints only; native code batches decode before vCPUs resume.
         started = time.monotonic()
         if not budget_bytes:
-            # A demand-only restore still needs a clean hint file and may
-            # collect native fault counters independently of Tool sampling.
             path = vm._replica_memory_path
             if path:
-                atomic_json(Path(path+'.managed-hot.json'), [])
+                Path(path+'.managed-hot.json').unlink(missing_ok=True)
                 if self.restore_fault_history:
-                    layers = json.loads(Path(path+'.lineage.json').read_text())['layers']
+                    layers = fault_layers(Path(path+'.lineage.json'))
                     self._arm_fault_windows(vm, Path(path), layers)
             return
         cpu_started = time.thread_time()
@@ -1394,7 +1388,7 @@ class SnapshotStore:
             selected.extend(runs)
             if read_bytes == budget_bytes or len(selected_pages) * ALIGN == budget_bytes:
                 break
-        atomic_json(Path(path+'.managed-hot.json'), selected)
+        atomic_json(Path(path+'.managed-hot.json'), selected, sync=False)
         if self.restore_fault_history:
             self._arm_fault_windows(vm, snapshot, document['layers'])
         predicted_pages = selected_pages & private_hot_pages

@@ -1,4 +1,5 @@
 # Python environments, packaging and caches
+/clawbox/cube/_lineage_meta_fast.so
 .venv/
 venv/
 build/

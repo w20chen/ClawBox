@@ -2,12 +2,111 @@
 from __future__ import annotations
 
 from bisect import bisect_right
+import ctypes
 from dataclasses import dataclass
+from functools import lru_cache
 import heapq
+import json
 from pathlib import Path
 from typing import Any, Mapping
 
 PAGE = 4096
+
+
+def _load_indexer():
+    try:
+        indexer = ctypes.CDLL(str(Path(__file__).with_name('_lineage_meta_fast.so'))).lineage_index_v1
+    except (OSError, AttributeError):
+        return None
+    indexer.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p,
+                        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+    indexer.restype = ctypes.c_int
+    return indexer
+
+
+_indexer = _load_indexer()
+
+
+@dataclass(frozen=True, slots=True)
+class LineageIndex:
+    header: str
+    summaries: tuple[tuple[int, int, int], ...]
+    owned_bytes: int
+    spans: bytes
+    missing_gpa: bool
+
+
+def _index(data: bytes) -> LineageIndex | None:
+    size = len(data)
+    header = ctypes.create_string_buffer(size)
+    spans = (ctypes.c_uint64 * (3 * (size // 20 + 1)))()
+    layers = (ctypes.c_uint64 * (4096 * 3))()
+    result = (ctypes.c_uint64 * 5)()
+    if not _indexer(data, size, header, spans, layers, len(layers) // 3, result):
+        return None
+    written, count, layer_count, owned, missing = result
+    try:
+        text = header[:written].decode('utf-8')
+    except UnicodeDecodeError:
+        return None
+    summaries = tuple(tuple(layers[pos:pos+3]) for pos in range(0, layer_count*3, 3))
+    return LineageIndex(text, summaries, owned, ctypes.string_at(spans, count*24), bool(missing))
+
+
+_cached_index = lru_cache(maxsize=8)(_index)
+
+
+def read_lineage(sidecar: Path, *, faults=False):
+    """Reuse only byte-identical manifests, never cached file identities or stats."""
+    encoding = None if faults else 'utf-8'
+    if _indexer is not None:
+        with sidecar.open(encoding=encoding) as stream:
+            if stream.encoding.lower().replace('-', '') == 'utf8':
+                data = stream.buffer.read()
+                index = _cached_index(data) if len(data) <= 16 << 20 else _index(data)
+                if index is not None and not (faults and index.missing_gpa):
+                    try:
+                        return json.loads(index.header), index
+                    except ValueError:
+                        pass
+                stream.seek(0)
+                return json.loads(stream.read()), None
+    return json.loads(sidecar.read_text(encoding=encoding)), None
+
+
+def fault_layers(sidecar: Path):
+    document, index = read_lineage(sidecar, faults=True)
+    layers = document['layers']
+    if index is not None:
+        words = memoryview(index.spans).cast('Q')
+        start = 0
+        for layer, (_, _, count) in zip(layers, index.summaries, strict=True):
+            stop = start + 3*count
+            layer['ranges'] = words[start:stop]
+            start = stop
+    return layers
+
+
+def fault_lookup(ranges):
+    if isinstance(ranges, memoryview):
+        offsets, lengths, addresses = ranges[::3], ranges[1::3], ranges[2::3]
+    else:
+        spans = sorted((run['offset'], run['length'], run['gpa']) for run in ranges)
+        offsets = [span[0] for span in spans]
+
+    def lookup(offset):
+        position = bisect_right(offsets, offset) - 1
+        if position < 0:
+            raise RuntimeError('invalid private snapshot fault offset')
+        if isinstance(ranges, memoryview):
+            length, address = lengths[position], addresses[position]
+        else:
+            length, address = spans[position][1:]
+        if offset >= offsets[position] + length or offset % PAGE:
+            raise RuntimeError('invalid private snapshot fault offset')
+        return address + offset - offsets[position]
+
+    return lookup
 
 
 @dataclass(frozen=True, slots=True)

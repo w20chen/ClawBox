@@ -11,11 +11,12 @@ import time
 import pytest
 pytestmark=pytest.mark.skipif(os.name!='posix' or not os.environ.get('CLAWBOX_STORE_LIB'),
                              reason='requires isolated Linux native library')
+RAM_ROOT = os.environ.get('CLAWBOX_STORE_TEST_RAM', '/dev/shm')
 @pytest.fixture
 def store():
     from clawbox.cube.managed_snapshot import SnapshotStore
     from clawbox.experiments.snapshot_pool import WarmSnapshotPool
-    with tempfile.TemporaryDirectory(dir=os.environ['CLAWBOX_STORE_TEST_SSD']) as disk, tempfile.TemporaryDirectory(dir='/dev/shm') as ram:
+    with tempfile.TemporaryDirectory(dir=os.environ['CLAWBOX_STORE_TEST_SSD']) as disk, tempfile.TemporaryDirectory(dir=RAM_ROOT) as ram:
         disk,ram=Path(disk),Path(ram)
         pool=WarmSnapshotPool(8*1024**2,borrow_capacity_bytes=8*1024**2)
         store=SnapshotStore(library=os.environ['CLAWBOX_STORE_LIB'],root=disk/'service',
@@ -861,7 +862,7 @@ def test_peer_raw_store_needs_no_global_disk(monkeypatch, enabled, budget, expec
     attached = []
     monkeypatch.setattr(SnapshotStore, 'attach_tracker', lambda *args: attached.append(args))
     with tempfile.TemporaryDirectory(dir=os.environ['CLAWBOX_STORE_TEST_SSD']) as disk, \
-            tempfile.TemporaryDirectory(dir='/dev/shm') as ram:
+            tempfile.TemporaryDirectory(dir=RAM_ROOT) as ram:
         roots = {str(i): Path(disk) / str(i) for i in range(2)}
         for path in roots.values():
             path.mkdir()
@@ -889,7 +890,7 @@ def test_peer_export_fences_active_encoder_and_pins_each_node(tmp_path, monkeypa
     from clawbox.cube.peer_packs import pin_peer_packs
     from clawbox.experiments.spec import ManagedSnapshotSpec
     with tempfile.TemporaryDirectory(dir=os.environ['CLAWBOX_STORE_TEST_SSD']) as disk, \
-            tempfile.TemporaryDirectory(dir='/dev/shm') as ram:
+            tempfile.TemporaryDirectory(dir=RAM_ROOT) as ram:
         roots = {str(i): Path(disk)/str(i) for i in range(2)}
         for path in roots.values():
             path.mkdir()
@@ -957,5 +958,5 @@ def test_demand_only_clears_stale_hints_without_tool_tracker(store, record_fault
     armed = []
     monkeypatch.setattr(service, "_arm_fault_windows", lambda *args: armed.append(args))
     service.prefetch(vm, 0)
-    assert json.loads(hints.read_text()) == []
+    assert not hints.exists()
     assert armed == ([(vm, path, [])] if record_faults else [])
