@@ -65,6 +65,19 @@ def test_async_receipt_is_pending_not_applied_and_conflicting_retry_fails(monkey
     assert manager.enqueue_observation('a', dict(session_id='a', execution_id='exec', value=[1]))['scope_generation'] == 1
 
 
+def test_async_scope_summary_drains_only_the_selected_session():
+    manager = object.__new__(ProcessKnowledgeManager)
+    manager._observations_lock = threading.Lock()
+    accepted, failed = Future(), Future()
+    accepted.set_result({'status': 'accepted'})
+    failed.set_exception(OSError('commit failed'))
+    manager._observations = {('a', 'one'): ('digest', accepted), ('b', 'two'): ('digest', failed)}
+    manager.submit = lambda operation, session: accepted
+    assert manager.scope_summary('a') == {'status': 'accepted'}
+    with pytest.raises(RuntimeError, match='b/two: OSError: commit failed'):
+        manager.scope_summary('b')
+
+
 def test_async_commit_failure_is_reported_at_drain(monkeypatch):
     manager = object.__new__(ProcessKnowledgeManager)
     manager._observations_lock = threading.Lock()

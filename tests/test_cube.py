@@ -560,6 +560,10 @@ def test_cube_client_retries_endpoint_publication_after_create() -> None:
         tcp_endpoint_max_delay_s=0,
     )
     sandbox = EventuallyPublishedSandbox({"sandboxID": "sb-7"})
+    with pytest.raises(RuntimeError, match='after 1 attempts'):
+        client.get_tcp_endpoint(sandbox, speculative=True)
+    assert EventuallyPublishedSandbox.endpoint_calls == 1
+    EventuallyPublishedSandbox.endpoint_calls = 0
     endpoint = client.get_tcp_endpoint(sandbox)
     assert endpoint.address == "192.0.2.7:20007"
     assert EventuallyPublishedSandbox.endpoint_calls == 3

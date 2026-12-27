@@ -44,7 +44,7 @@ from .measurements import (
 from .watermark import WatermarkController
 from .llm_config import resolve_llm_configuration
 from clawbox.replay.trace import find_recordings, load_trace
-from clawbox.common.execution import CommandResult
+from clawbox.common.execution import CommandResult, LifecycleError
 
 from .memory import (
     cgroup_memory_evidence,
@@ -2478,7 +2478,7 @@ class ExperimentWorker:
                 ),
                 observe_openclaw_agent_pid=observe_openclaw_agent_pid,
                 # The Tool bridge requires the route and KB environment created during setup.
-                prepare_restored_tool=lambda **kw: prepare_restored_tool(**kw),
+                prepare_restored_tool=lambda **kw: prewarm_restored_tool(**kw),
             )
             gateway_session = self.model_gateway.register(
                 session_id=session_id,
@@ -2709,7 +2709,7 @@ class ExperimentWorker:
                 nonlocal route_epoch, ssh_config
                 if lifecycle.sandbox is None:
                     raise RuntimeError("native SSH route requested before Tool start")
-                endpoint = self.client.get_tcp_endpoint(lifecycle.sandbox, 2222)
+                endpoint = self.client.get_tcp_endpoint(lifecycle.sandbox, 2222, speculative=phase == 'prewarm')
                 route_epoch += 1
                 route = native_ssh_route(endpoint, epoch=route_epoch)
                 try:
@@ -2739,25 +2739,33 @@ class ExperimentWorker:
                 })
                 return route
 
-            # The initial Tool route is created with a fresh per-session host
-            # key and the actual Agent SSH enforces it strictly. Its expensive
-            # first collector initialization is warmed in parallel with the
-            # Runtime startup below. A restored Tool can publish a new route,
-            # so only post-restore generations need the synchronous identity
-            # and readiness preflight before admission.
-            route_cache = ToolRoute(setup_route)
+            def route_version():
+                if not lifecycle.resident or lifecycle.sandbox is None:
+                    raise LifecycleError('Tool is unavailable for SSH routing')
+                return self.client.sandbox_id(lifecycle.sandbox), lifecycle._generation, route_epoch
+
+            route_cache = ToolRoute(setup_route, route_version)
             replay_testbed = (arm.inference.backend.value in {'replay', 'serving_sim'}
                               and arm.sandbox.workspace == '/testbed')
             system_python = arm.case.case_id in arm.execution.replay_system_python_cases
 
+            def prewarm_restored_tool(*, request_id: str) -> None:
+                if setup_route is None:
+                    prepare_restored_tool(request_id=request_id)
+                    return
+                route_cache.prewarm(prepare_restored_tool, resolve_native_ssh_route,
+                                    runtime_executor, session_id, request_id,
+                                    arm.execution.command_timeout_seconds, events)
+
             def prepare_restored_tool(*, execution_id: str | None = None,
                                       request_id: str | None = None) -> None:
                 """Ready a restored Tool for either GPU prewarm or command admission."""
-                route_cache.invalidate()
+                speculative = request_id is not None and setup_route is not None
+                attempts = 1 if speculative else 30
                 bridge_ready_started = time.monotonic()
                 bridge_error: Exception | None = None
                 bridge_result = None
-                for bridge_attempt in range(1, 31):
+                for bridge_attempt in range(1, attempts + 1):
                     try:
                         # A restored bridge normally resumes intact.
                         # Probe first; restart only to recover a failed probe.
@@ -2776,7 +2784,7 @@ class ExperimentWorker:
                                 pypi_cache_index_url=arm.execution.pypi_cache_index_url,
                                 allow_internet_access=arm.sandbox.allow_internet_access,
                             ),
-                            60,
+                            3 if speculative else 60,
                         )
                         if candidate.exit_code == 0:
                             bridge_result = candidate
@@ -2787,12 +2795,12 @@ class ExperimentWorker:
                         )
                     except Exception as exc:
                         bridge_error = exc
-                    if bridge_attempt < 30:
+                    if bridge_attempt < attempts:
                         time.sleep(0.5)
                 if bridge_result is None:
                     raise RuntimeError(
                         "Tool telemetry bridge did not recover after restore "
-                        "within 30 readiness attempts; last error: "
+                        f"within {attempts} readiness attempts; last error: "
                         f"{type(bridge_error).__name__}: {bridge_error}"
                     ) from bridge_error
                 events.write({
@@ -2876,7 +2884,7 @@ class ExperimentWorker:
             if arm.agent.driver is AgentDriver.OPENCLAW:
                 admit_openclaw_tool = bind_tool_admission(
                     session_id=session_id, index=index, resources=resources, reservations=reservations,
-                    lifecycle=lifecycle, tool_sandbox=tool_sandbox, client=self.client,
+                    lifecycle=lifecycle, tool_sandbox=tool_sandbox,
                     runtime_executor=runtime_executor, runtime_memory=getattr(self, '_runtime_memory', None),
                     route_cache=route_cache, resolve_native_ssh_route=resolve_native_ssh_route,
                     prepare_restored_tool=prepare_restored_tool, restore=self._restore_with_one_victim,

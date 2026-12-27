@@ -29,14 +29,59 @@ if TYPE_CHECKING:
 
 @dataclass(slots=True)
 class ToolRoute:
-    """Shared by startup warmup, GPU prewarm and demand restore."""
+    """Single-entry cache serialized by the Tool prewarm gate/lifecycle lock."""
 
     route: NativeSSHRoute | None
+    version: Callable[[], tuple[str, int, int]]
     needs_preflight: bool = True
+    key: tuple[str, int, int] | None = None
+    bridge_version: tuple[str, int] | None = None
+
+    def __post_init__(self):
+        if self.route is not None:
+            self.key = (self.route.sandbox_id, self.version()[1], self.route.epoch)
+            self.bridge_version = self.key[:2]
 
     def invalidate(self) -> None:
         self.route = None
+        self.key = None
         self.needs_preflight = True
+
+    def prepare_bridge(self, bridge, **kwargs):
+        self.invalidate()
+        self.bridge_version = None
+        before = self.version()
+        bridge(**kwargs)
+        if self.version() != before:
+            raise LifecycleError('Tool changed during bridge readiness')
+        self.bridge_version = before[:2]
+
+    def verify(self, resolve, runtime_executor, session_id, execution_id, timeout, events,
+               *, speculative=False):
+        before = self.version()
+        if self.key != before:
+            self.invalidate()
+        if self.route is not None and not self.needs_preflight:
+            return self.route
+        route = self.route or resolve('prewarm' if speculative else 'admit')
+        key = (route.sandbox_id, before[1], route.epoch)
+        if key != self.version() or route.sandbox_id != before[0]:
+            raise LifecycleError('Tool changed during SSH resolution')
+        check_tool_identity(runtime_executor, route, session_id, execution_id, timeout, events,
+                            speculative=speculative)
+        if key != self.version():
+            raise LifecycleError('Tool changed during SSH identity check')
+        self.route, self.key, self.needs_preflight = route, key, False
+        return route
+
+    def prewarm(self, bridge, resolve, runtime_executor, session_id, request_id, timeout, events):
+        try:
+            self.prepare_bridge(bridge, request_id=request_id)
+            self.verify(resolve, runtime_executor, session_id, request_id, timeout, events,
+                        speculative=True)
+        except Exception:
+            self.invalidate()
+            self.bridge_version = None
 
 
 def native_ssh_identity_command(route: NativeSSHRoute, session_id: str) -> str:
@@ -56,17 +101,18 @@ def native_ssh_identity_command(route: NativeSSHRoute, session_id: str) -> str:
     ])
 
 
-def check_tool_identity(runtime_executor, route, session_id, execution_id, timeout, events):
+def check_tool_identity(runtime_executor, route, session_id, execution_id, timeout, events,
+                        *, speculative=False):
     # Use the preserved SSH binary. Calling the Agent shim would recursively
     # request admission while holding this session's lifecycle lock.
     command = native_ssh_identity_command(route, session_id)
     started = time.monotonic()
     last_error = None
     # A previous CubeProxy mapping can remain reachable after restore.
-    limit = max(30, min(120, int(timeout * 2)))
+    limit = 1 if speculative else max(30, min(120, int(timeout * 2)))
     for attempt in range(1, limit + 1):
         try:
-            candidate = runtime_executor.execute(command, 30)
+            candidate = runtime_executor.execute(command, 3 if speculative else 30)
         except Exception as exc:
             last_error = exc
         else:
@@ -226,7 +272,7 @@ def tool_reservation_mib(arm: ExperimentArm, *,
 
 def bind_tool_admission(
     *, session_id, index, resources: SessionResources, reservations: ToolReservations,
-    lifecycle, tool_sandbox, client, runtime_executor, runtime_memory,
+    lifecycle, tool_sandbox, runtime_executor, runtime_memory,
     route_cache: ToolRoute, resolve_native_ssh_route, prepare_restored_tool, restore,
     wait_lock, tool_prewarm_gate, events, priority_domain, access_tracker,
     prediction_provider, prediction_buffer, progress_control, progress_event,
@@ -351,7 +397,8 @@ def bind_tool_admission(
                     resources.controller, amount,
                     wait_for_admission=wait_for_memory,
                     tool_profile_key=tool_access_profile_key,
-                    on_restored=lambda: prepare_restored_tool(execution_id=execution_id),
+                    on_restored=lambda: route_cache.prepare_bridge(
+                        prepare_restored_tool, execution_id=execution_id),
                 )
                 reservation_acquired = True
                 control_marks["memory_prepare"] = time.monotonic()
@@ -360,18 +407,12 @@ def bind_tool_admission(
                 current_sandbox = lifecycle.sandbox
                 if current_sandbox is None:
                     raise LifecycleError("Tool VM closed during admission")
-                current_sandbox_id = client.sandbox_id(current_sandbox)
-                if (route_cache.route is None
-                        or route_cache.route.sandbox_id != current_sandbox_id):
-                    route_cache.route = resolve_native_ssh_route("admit")
-                    route_cache.needs_preflight = True
-                route = route_cache.route
-                if route_cache.needs_preflight:
-                    check_tool_identity(
-                        runtime_executor, route, session_id, execution_id,
-                        arm.execution.command_timeout_seconds, events,
-                    )
-                    route_cache.needs_preflight = False
+                if route_cache.bridge_version != route_cache.version()[:2]:
+                    route_cache.prepare_bridge(prepare_restored_tool, execution_id=execution_id)
+                route = route_cache.verify(
+                    resolve_native_ssh_route, runtime_executor, session_id, execution_id,
+                    arm.execution.command_timeout_seconds, events,
+                )
                 control_marks["restore_and_route"] = time.monotonic()
                 memory_baseline_timing = coordinator.bind_tool_memory(session_id)
                 control_marks["memory_baseline"] = time.monotonic()

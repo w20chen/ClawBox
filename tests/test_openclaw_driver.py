@@ -403,8 +403,9 @@ def test_native_ssh_route_requires_cube_mapped_port() -> None:
 @pytest.mark.parametrize("workspace", ["/workspace", "/testbed"])
 @pytest.mark.parametrize("gateway_mode", [None, "api", "replay"])
 @pytest.mark.parametrize("diagnostic_artifacts", [False, True])
+@pytest.mark.parametrize('compile_cache', [None, True])
 def test_openclaw_runner_uses_native_ssh_for_all_workspace_tools(
-    monkeypatch, tmp_path: Path, gateway_mode, workspace, diagnostic_artifacts,
+    monkeypatch, tmp_path: Path, gateway_mode, workspace, diagnostic_artifacts, compile_cache,
 ) -> None:
     commands = []
     startup_events = []
@@ -465,7 +466,7 @@ def test_openclaw_runner_uses_native_ssh_for_all_workspace_tools(
                        "replay_system_python": system_python,
                        "runtime_trace_flush_span_start": diagnostic_artifacts,
                        **({'clawtune_console_mode': 'verbose'} if diagnostic_artifacts else {}),
-                       "runtime_node_compile_cache": diagnostic_artifacts,
+                       **({'runtime_node_compile_cache': compile_cache} if compile_cache is not None else {}),
                        "runtime_fast_module_resolution": not diagnostic_artifacts,
                        "runtime_workdir_validation": 'per_call' if diagnostic_artifacts else 'root_once',
                        "runtime_signal_validation": 'python' if diagnostic_artifacts else 'compiled'},
@@ -615,7 +616,7 @@ def test_openclaw_runner_uses_native_ssh_for_all_workspace_tools(
     assert "CLAWTUNE_RUNTIME_ID=session-a" in agent_command
     assert "CLAWTUNE_GATEWAY_ID=session-a" in agent_command
     assert "--import=/state/openclaw/session-a/bin/openclaw-auth.mjs" in agent_command
-    cache_setting = ('unset NODE_DISABLE_COMPILE_CACHE;' if diagnostic_artifacts
+    cache_setting = ('unset NODE_DISABLE_COMPILE_CACHE;' if compile_cache
                      else 'export NODE_DISABLE_COMPILE_CACHE=1;')
     assert cache_setting in agent_command
     assert agent_command.index('--disable-warning=ExperimentalWarning') < agent_command.index('CLAWBOX_OPENCLAW_NODE_OPTIONS_SET=')
