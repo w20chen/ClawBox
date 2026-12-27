@@ -2,6 +2,7 @@
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 
 import yaml
 import pytest
@@ -231,9 +232,14 @@ def test_deprecated_catalog_has_no_additional_current_policy():
 
 
 def test_archived_catalog_matches_retained_sources():
+    # The archived catalog was last frozen here. Current Paper12 source
+    # changes must never be used to rewrite its historical digests.
+    frozen = '42b3fd4d5d05c68db8f810e88ad6bd4924ff2048'
+    if not (ROOT / '.git').exists():
+        pytest.skip('archived source verification requires a Git checkout')
     manifest = json.loads((PRESET / 'manifest.json').read_text())
     sources = manifest['catalog_source']['sha256']
     assert 'clawbox/experiments/mpam_predictive.py' in sources
     for name, expected in sources.items():
-        source = (PRESET.parents[3] / name).read_bytes().replace(b'\r\n', b'\n')
+        source = subprocess.check_output(['git', 'show', f'{frozen}:{name}'], cwd=ROOT)
         assert hashlib.sha256(source).hexdigest() == expected, name

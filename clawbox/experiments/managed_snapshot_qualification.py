@@ -123,11 +123,6 @@ def probe(spec, artifact_root, node=None, *, peer_nodes=()):
                                       emit=emit, run_id=probe_id)
     store = SnapshotStore.for_experiment(spec.resources, artifact_root, probe_id, pool=pool, emit=emit,
                                          peer_nodes=peer_nodes)
-    # The isolated digest probe deliberately forces each tier, including
-    # WARM with a zero placement target. It has no production victim sampler.
-    if store.tool_warm_target_bytes is not None:
-        emit(dict(event='qualification_force_warm_path', configured_target_bytes=store.tool_warm_target_bytes))
-        store.tool_warm_target_bytes = None
     domain = _native_probe_domain(spec, node)
     failure = None
     try:

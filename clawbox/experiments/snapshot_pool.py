@@ -750,21 +750,11 @@ class WarmSnapshotPool:
                 with self._changed:
                     self._changed.wait(timeout=min(remaining, 0.2))
 
-    def reserve_without_spill(self, key: SnapshotKey, upper_bound_bytes: int, *,
-                              target_bytes: int | None = None, estimate_bytes: int | None = None) -> bool:
-        """Check the placement target and still reserve the full physical bound."""
+    def reserve_without_spill(self, key: SnapshotKey, upper_bound_bytes: int) -> None:
+        """Reserve the full physical bound without displacing another VM."""
         with self._admission_lock, self._lock:
-            if target_bytes is not None:
-                # Restored VMs may pin old layers long past the next use. Count
-                # them and outstanding writers before committing another one.
-                if not estimate_bytes or estimate_bytes < 0 or (
-                    estimate_bytes + sum(self._reservations.values())
-                    + self._committed_bytes_locked() > target_bytes
-                ):
-                    return False
             self.reserve(key, upper_bound_bytes)
             self._warm_admissions += 1
-            return True
 
     def spill_for_admission(self, required_bytes: int, *,
                             exclude: set[SnapshotKey] | None = None,

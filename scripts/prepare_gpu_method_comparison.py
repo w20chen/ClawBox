@@ -34,8 +34,9 @@ def method_baseline(source: dict[str, Any], method: str, *,
     # Reactive controls have no forecast. Use the same raw storage for all
     # five arms so that enabling GPU feedback does not also switch tiers.
     storage = result.get('environment', {}).get('resources', {}).get('managed_snapshot', {})
-    if storage.get('private_storage') == 'tool_warm':
-        storage.update(private_storage='raw', tool_return_history=False)
+    if storage:
+        storage.update(private_storage='raw', hot_prefetch_mib=0)
+        storage.pop('encoded_placement', None)
     launch = result['inference']['configuration']['serving_sim_launch']
     launch.update(scheduling_policy=scheduling, collaboration_policy=collaboration)
     if collaboration != 'cpu-kv':

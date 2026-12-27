@@ -11,10 +11,8 @@ records the input hashes, source pins and network targets. The CLI uses the
 explicit `--baseline` and `--workload` paths. The [archive](../archive/experiments/README.md)
 preserves older inputs and receipts.
 
-Use a checkout containing the current peer implementation. Keep ClawTune
-`fae15ef` on the host, in the shared Runtime template and in the
-[Tool startup archive](workloads.md#apply-a-small-collector-repair-at-tool-startup).
-Count installation time in every arm. Check the
+Keep ClawTune `fae15ef` on the host and in the qualified templates. The
+collector is already in the Tool images. Check the
 [kunpeng inputs](#kunpeng-input-checks) after preparing storage.
 
 ### Full1280 paper comparison on kunpeng
@@ -22,45 +20,36 @@ Count installation time in every arm. Check the
 For the **12-engine, 900-second** comparison use the paired
 [baseline](../configs/experiments/full1280/paper12/baseline.yaml) and
 [workload](../configs/experiments/full1280/paper12/workload.yaml).
-The profile uses two 6A clusters, native GPU timing, unchanged session
-arrivals, ThunderAgent, bidirectional signals, C0 and incremental checkpoints
-on two node-local SSDs. Both nodes retain 448/480/500 GiB LOW/HIGH/capacity.
-Paper12 selects [`cpu-kv`](#use-tool-forecasts-in-thunderagent) with all CPU signals,
-native pause ranking and demand-triggered reservation lending. The pause horizon
-is 5 seconds. KV block reordering is disabled and no Return Cache is allocated.
-The preset retains the standard 6A capacity and GPU response forecasts for VM
-preparation. The earlier 16 GiB per-card study used a different capacity and
-disabled those forecasts. Rebuild the bundled Dynamo shim for pause ranking
-with `bash serving_sim/routers/dynamo_shim_d66/build.sh` before qualification
-if the installed shim lacks that support.
-Paper12 uses `cost-aware` placement with `amortized` Runtime checkpointing.
-The `tool_warm` profile keeps raw Tool increments in shared memory when
-dispatch is predicted within 30 seconds and there is space. Other increments
-go to the current node's SSD. The `raw` control keeps all private increments
-on SSD. The five-method GPU comparison generator uses this control for every
-arm because the reactive methods disable ETA.
-When Runtime stays resident, Tool resumes on the current node. Only a fully
-paused pair can move, and the predicted saving must exceed 0.25 seconds.
-For a prefetch comparison, keep both arms on this profile and vary only the prefetch settings.
-The CPU uses the median response estimate to prepare paused VMs and switches
-to the earlier estimate (`p25`) under pressure.
-It loads private SSD pages on demand using direct reads. Fault observation
-stays enabled with `hot_prefetch_mib: 0`. To compare page prediction, use
-64 MiB with `prefetch_profile: role` or `generic` while keeping VM preparation
-enabled. Qualify each configuration separately with a new run ID.
-This profile shares the current Runtime template and authenticated Tool archive
-with Full1280. Qualify the pair before use. Keep historical inputs with their
-original assets. For a different host, provision the host and templates as described
+The profile uses two 6A clusters with native timing, C0, recorded arrivals
+and incremental checkpoints on shared SSD. Both NUMA domains use
+420/428/500 GiB LOW/HIGH/capacity. The shared 100 GiB pool covers borrowing
+and hot snapshots. A VM resumes on its home node. Cross-node resume has a
+[separate setup](#cross-node-resume-study).
+
+Paper12 enables [CPU-KV](#use-tool-forecasts-in-thunderagent), native pause
+ranking, reservation lending and soft KV replacement. The pause horizon
+is 5 seconds. If the installed router lacks native pause ranking, rebuild
+with `bash serving_sim/routers/dynamo_shim_d66/build.sh` before qualification.
+GPU response forecasts guide reclamation and ETA preparation. Under
+pressure the controller can prepare earlier using the lower quartile.
+
+The controller packs eligible private increments in the background and moves
+compressed objects according to predicted next use. Restore uses direct
+reads. The zero MiB setting keeps native fault observation and skips Tool
+page sampling. For the resident control use the [Paper12 comparison
+instructions](full1280-controls.zh-CN.md). Use a fresh qualification and
+run ID for each generated pair.
+
+For a different host, provision the host and templates as described
 below, build a direct library with
 `bash scripts/build-snapshot-store.sh "$PWD/build/direct" direct`, and set
 `environment.resources.managed_snapshot.library` in a copy of the baseline.
 Verify the other host-specific paths, digests and available resources before
 qualification. This profile needs no new model training.
 
-First complete the [two-node storage setup](#cross-node-resume-study). Under
-`peer_storage`, set the absolute paths to the applied receipt, native control
-socket and measured calibration on this host. The checked-in paths are deployment
-targets. Missing evidence stops compilation. Keep the 100 GiB shared WARM budget.
+Check the paths and hashes in the profile's manifest. The supplied host
+uses the creation standard with at least 65,536 CubeAPI file descriptors.
+Check free SSD space above 15% of total size plus 360 GiB for VM writes.
 Use a fresh ID for each run from the repository root on the configured host.
 Wait for an idle VM domain, 2,560 Ready unowned TAPs and free service ports.
 
@@ -75,9 +64,9 @@ inputs=(--baseline "$profile/baseline.yaml" --workload "$profile/workload.yaml")
 host=(--host-config "$profile/host.yaml" --creation-standard "$std/manifest.json")
 cli=(bash scripts/clawbox --sudo --output-root "$out" experiment)
 "${cli[@]}" validate "${inputs[@]}" &&
-"${cli[@]}" qualify "${inputs[@]}" "${host[@]}" --concurrency 16 --receipt "$out/$id.qual.json" &&
+"${cli[@]}" qualify "${inputs[@]}" "${host[@]}" --concurrency 128 --receipt "$out/$id.qual.json" &&
 "${cli[@]}" preflight "${inputs[@]}" "${host[@]}" --qualification "$out/$id.qual.json" &&
-"${cli[@]}" run "${inputs[@]}" "${host[@]}" --qualification "$out/$id.qual.json" --run-id "$id"
+"${cli[@]}" run --cleanup-timeout-seconds 1200 "${inputs[@]}" "${host[@]}" --qualification "$out/$id.qual.json" --run-id "$id"
 ```
 
 The fixed window ends while sessions are still active. The supervisor can
@@ -1046,11 +1035,10 @@ before starting a new run. Inspect `snapshot_lineage_encode_cancelled`,
 `snapshot_lineage_encode_ready` and `snapshot_lineage_encode_wait` to distinguish
 accepted compaction, raw fallback and residual restore waiting.
 
-To isolate compression, compare `cold-no-history` with `encode-ssd` using
-`python -m scripts.prepare_full1280_ablation`. Then compare `encode-ssd` with
-`predictive` to enable tier placement. Use a fresh output directory and run
-ID per variant, requalify and check actual moves and abandoned copies in the
-storage report. The same native library and guest templates serve all three.
+Use `python -m scripts.prepare_full1280_ablation` to generate the Paper12
+`full` or `naive` input pair. Their difference covers the full policy.
+Attributing an effect to compression requires a separate controlled
+comparison with identical placement, history and prefetch settings.
 
 Compression writes directly into a reserved memory tier when it fits. A bounded
 attempt that runs out of space is discarded before trying the next tier. SSD
@@ -1126,10 +1114,9 @@ requested. Tool page sampling, profile learning and prefetch planning are skippe
 This control measures the whole prefetch strategy including sampling. A resident
 run also skips Tool page sampling. Check `managed_snapshot_started.tool_access_sampling`
 and `snapshot_tool_access` events. For a cold start there is no history.
-For a same-budget comparison set `prefetch_profile: generic` to use only
-the VM's access history. The default `role` also uses available Tool keys
-and per-role/template fault history when enabled. With both `role` and
-`restore_fault_history: true`, Tool page-idle tracking waits for a restore.
+Prefetch combines available Tool keys with per-role and template fault
+history when `restore_fault_history: true`. In that mode Tool page-idle
+tracking waits for a restore.
 It samples the first valid Tool window per restore, including a cold start
 with no hints. Skips due to capacity and discarded windows allow a retry.
 Use `snapshot_access_coverage.outside_restore_window` to count windows left
@@ -1147,13 +1134,11 @@ the index. Zero blocks require no payload read. The two decode counters are
 already included in their corresponding service seconds. Report planning,
 prefetch and demand service separately from end-to-end restore latency.
 
-For the placement comparison, return to the direct library and direct reads,
-set `private_storage: tool_warm` and enable timed ETA prewarming. A Tool with a
-fresh forecast of restore dispatch within `tool_warm_seconds` (default 30)
-can write its increment straight to the shared tmpfs. A failed free-space
-reservation or a distant return selects SSD. Missing forecasts use SSD by
-default. With `tool_return_history: true`, the controller can also learn from
-recent Tool restores when forecasts arrive too late. Check `placement_basis`
+For a separate raw Tool placement experiment, use direct reads,
+`private_storage: tool_warm` and timed ETA prewarming. A Tool with a fresh
+forecast of restore dispatch within `tool_warm_seconds` (default 30)
+can write its increment directly to the shared tmpfs. Missing, expired or
+distant forecasts and insufficient capacity select SSD. Check `placement_basis`
 in the checkpoint's snapshot metrics for the decision source. Runtime
 increments stay on SSD. Check `sandbox_paused.lifecycle_timing.tier_to` and
 the pool's committed bytes for native WARM placement. The encoder's
@@ -1162,18 +1147,6 @@ consume VM memory. To test the Runtime decision separately, enable
 `mechanisms.restore.timing.runtime_respect_prewarm` with amortized Runtime.
 Qualify each configuration and use a fresh run ID. With an existing tiered
 host, these changes need no host apply, template rebuild or retraining.
-
-To limit long-lived raw dependencies, compare the same `tool_warm` run with
-`tool_warm_target_mib: 128` under `environment.resources.managed_snapshot`.
-The default is `null`. Zero sends new increments to SSD. A larger estimate than
-the remaining target sends the increment straight to SSD without waiting or
-moving a running VM's files. The physical pool and VM budgets stay unchanged.
-Check `placement_estimate_bytes` and `placement_basis` (`warm_target` or
-`size_unknown`) in snapshot metrics, then compare `swap.memory_balance` in
-the Full1280 audit. This target needs a new qualification and run ID only.
-The isolated digest probe forces each storage path, including WARM even for
-a zero target, and records `qualification_force_warm_path` in its store log.
-Use the workload events to verify the actual placement decisions.
 
 If `sandbox_restored.materialization_reservation_wait_seconds` dominates
 `service_seconds`, test `mechanisms.restore.timing.interleave_restores: true`
@@ -1201,14 +1174,12 @@ over eligible Tools. Confirm a new pair actually starts during the pause.
 Requalify and use a new run ID.
 No host apply, rebuild or retraining is needed.
 
-The kunpeng Full1280 baseline uses 448/480/500 GiB per node for LOW, HIGH
-and capacity. The 256 MiB snapshot allowance leaves 447.75/479.75/499.75 GiB.
-HIGH triggers reclamation and pauses new creation until LOW. A real blocked
-request can trigger reclamation earlier. An empty queue at HIGH minus 1 GiB
-does not trigger a checkpoint just to reserve operation space. The 32 GiB
-gap controls when to reopen creation. The separate 20 GiB above HIGH helps
-restore existing sessions. These are experiment watermarks within the same
-host allocation. Keep watermarks fixed across comparisons.
+Paper12 uses 420/428/500 GiB per node for LOW, HIGH and capacity. The
+256 MiB local snapshot allowance leaves 419.75/427.75/499.75 GiB.
+HIGH triggers reclamation and pauses new creation until LOW. A blocked
+request can trigger earlier reclamation. The 8 GiB gap controls when to
+reopen creation. Existing work can use the 72 GiB above HIGH within
+physical memory limits. Keep the same watermarks across comparisons.
 
 With `mechanisms.restore.timing` configured, `demand_restore_headroom` defaults
 to `true`. Creation and speculative restores use the ordinary limit. An actual
@@ -1398,7 +1369,7 @@ two local SSD domains and a shared WARM pool. Compare `home`, `load-aware`
 and `cost-aware` with the same storage, workload and GPU timing.
 
 For compressed migration set `private_storage: predictive`, `raw_restore_io: direct`,
-`restore_fault_history: false` and `tool_return_history: false`. Keep next-use
+`restore_fault_history: false`. Keep next-use
 forecasts enabled. A short or missing forecast can leave a raw increment
 alongside compressed ancestors. This single-host NUMA simulation shares
 the object registry. Each SSD owns a separate pack directory. The sender
@@ -2655,7 +2626,7 @@ enabled and `gpu_scheduler_information` at its default of `all`.
 scheduling_policy: thunderagent
 collaboration_policy: cpu-kv
 cpu_kv:
-  reorder_kv: false
+  reorder_kv: true
   rank_native_pauses: true
   lend_native_reservations: true
   pause_horizon_s: 5

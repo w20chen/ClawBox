@@ -36,8 +36,21 @@ def clawtune_shell_parser() -> Path:
 
 
 @pytest.fixture
-def paper(tmp_path, monkeypatch):
-    """Two synthetic cases and matching peer evidence for offline policy tests."""
+def paper_cases():
+    """Include the Python replay exceptions with the same workspace as the real cases."""
+    from clawbox.experiments.configuration import read_document
+
+    path = Path(__file__).parents[1] / 'configs/experiments/full1280/paper12/baseline.yaml'
+    baseline = read_document(path)
+    sandbox = dict(baseline['environment']['sandbox'], workspace='/testbed')
+    sandbox.pop('allow_internet_access')
+    return [dict(case_id=x, source='swe_rebench', source_reference=x, sandbox=sandbox)
+            for x in ('a', 'b', *baseline['execution']['replay_system_python_cases'])]
+
+
+@pytest.fixture
+def paper(tmp_path, monkeypatch, paper_cases):
+    """Synthetic cases and matching peer evidence for offline policy tests."""
     import hashlib
     import json
 
@@ -48,6 +61,8 @@ def paper(tmp_path, monkeypatch):
     baseline = read_document(root / 'baseline.yaml')
     # Peer policies are explicit experiments; the deployment default uses
     # shared storage. Keep their receipt/calibration contract covered here.
+    baseline['environment']['resources']['managed_snapshot'].update(
+        private_storage='tool_warm', hot_prefetch_mib=0)
     baseline['peer_storage'] = dict(
         host_receipt='/data/clawbox-paper12-peer/receipt.json',
         native_control_socket='/data/clawbox-paper12-peer/control/native.sock',
@@ -56,7 +71,7 @@ def paper(tmp_path, monkeypatch):
     baseline['environment']['resources']['cold_snapshot_root'] = None
     baseline['mechanisms']['placement']['resume_policy'] = 'cost-aware'
     raw = read_document(root / 'workload.yaml')
-    raw['tasks']['cases'] = [dict(case_id=x, source='swe_rebench', source_reference=x) for x in ('a', 'b')]
+    raw['tasks']['cases'] = paper_cases
     path = tmp_path / 'host.yaml'
     snapshot_host.init(path)
     plan = snapshot_host.load(path).model_dump()

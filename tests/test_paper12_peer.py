@@ -32,7 +32,7 @@ def test_paper12_inputs_and_host_are_consistent():
     assert baseline['execution']['tool_runtime_overlay'] is None
     assert baseline['environment']['sandbox']['image_digest'] == manifest['collector_image_digest']
     assert [node['high_watermark_mib'] - baseline['mechanisms']['admission']['startup_headroom_mib']
-            for node in resources['compute_nodes']] == [368*1024-256, 456*1024-256]
+            for node in resources['compute_nodes']] == [412*1024-256, 412*1024-256]
     for role, key in [('runtime', 'runtime_template'), ('sandbox', 'tool_template')]:
         assert baseline['environment'][role]['template_id'] == host[key] == manifest[key]
     assert resources['target_node'] == host['node']
@@ -81,7 +81,7 @@ def test_paper12_freezes_cpu_kv_pause_and_lending_with_standard_capacity(paper):
     assert (launch.scheduling_policy, launch.collaboration_policy) == ('thunderagent', 'cpu-kv')
     assert launch.return_cache is None
     assert launch.cpu_kv.model_dump() == dict(
-        horizon_s=2., ready_grace_s=1., scan_blocks=256, reorder_kv=False,
+        horizon_s=2., ready_grace_s=1., scan_blocks=256, reorder_kv=True,
         rank_native_pauses=True, lend_native_reservations=True, pause_horizon_s=5.,
     )
     signals = frozen.execution.clawtune_signals
@@ -101,7 +101,8 @@ def test_paper12_shared_default_keeps_hot_cold_scheduling(paper):
     assert [node.cpus for node in spec.resources.compute_nodes] == ['0-77', '80-157']
     assert spec.policies[0].runtime_checkpoint == 'amortized'
     assert spec.policies[0].gpu_prewarm == 'eta'
-    assert spec.resources.managed_snapshot.private_storage == 'tool_warm'
+    assert spec.resources.managed_snapshot.private_storage == 'predictive'
+    assert spec.resources.managed_snapshot.encoded_placement == 'next-use'
 
 
 def test_explicit_paper12_peer_settings_freeze_without_external_inputs(paper):
@@ -114,7 +115,7 @@ def test_explicit_paper12_peer_settings_freeze_without_external_inputs(paper):
     assert spec.policies[0].snapshot_timing.initial_queue_seconds == 4.0
     assert spec.resources.managed_snapshot.private_storage == 'tool_warm'
     assert spec.resources.cold_snapshot_root is None
-    assert [node.low_watermark_mib for node in spec.resources.compute_nodes] == [376*1024, 464*1024]
+    assert [node.low_watermark_mib for node in spec.resources.compute_nodes] == [420*1024, 420*1024]
     storage = spec.resources.snapshot_scheduling_storage
     assert storage.local_roots == receipt['storage']['local_roots']
     assert storage.restore_costs.provenance == calibration['provenance']
@@ -243,12 +244,11 @@ def test_peer_gpu_comparison_uses_common_raw_control(paper):
     import runpy
     methods = runpy.run_path(str(Path(__file__).parents[1] / 'scripts/prepare_gpu_method_comparison.py'))
     baseline, workload, *_ = paper
-    baseline['environment']['resources']['managed_snapshot']['tool_return_history'] = True
     for name in methods['METHODS']:
         row = methods['method_baseline'](baseline, name)
         spec = compile_configuration(BaselineConfig.model_validate(row), workload)
         assert spec.resources.managed_snapshot.private_storage == 'raw'
-        assert not spec.resources.managed_snapshot.tool_return_history
+        assert not spec.resources.managed_snapshot.hot_prefetch_mib
     assert baseline['environment']['resources']['managed_snapshot']['private_storage'] == 'tool_warm'
 
 

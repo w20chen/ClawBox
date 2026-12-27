@@ -12,10 +12,9 @@ INPUTS = ROOT/'baseline.yaml', ROOT/'workload.yaml'
 
 
 @pytest.fixture
-def inputs(tmp_path):
+def inputs(tmp_path, paper_cases):
     workload = yaml.safe_load(INPUTS[1].read_text(encoding='utf-8'))
-    workload['tasks']['cases'] = [dict(case_id=x, source='swe_rebench', source_reference=x)
-                                  for x in ('a', 'b')]
+    workload['tasks']['cases'] = paper_cases
     path = tmp_path/'workload.yaml'
     path.write_text(yaml.safe_dump(workload), encoding='utf-8')
     return INPUTS[0], path
@@ -34,34 +33,46 @@ def test_all_arms_keep_the_recorded_workload_and_capacity(tmp_path, inputs, vari
     assert actual == w
     for role in ('runtime', 'sandbox'):
         assert b['environment'][role] == changed['environment'][role]
-    assert spec.execution.clawtune_signals.gpu_response_forecasts
-    assert spec.execution.clawtune_signals.gpu_scheduler_bridge == (variant != 'no-cpu-feedback')
-    assert launch['collaboration_policy'] == ('off' if variant == 'no-cpu-feedback' else 'cpu-kv')
+    signals = spec.execution.clawtune_signals
+    assert signals.gpu_response_forecasts == signals.gpu_scheduler_bridge == (variant == 'full')
+    assert signals.tool_events and signals.admission_eta
     policy = spec.policies[0]
-    assert (policy.reclamation.value == 'resident') == (variant == 'resident')
-    assert (policy.gpu_prewarm == 'off') == (variant in ('demand', 'resident'))
+    assert (policy.reclamation.value == 'resident') == (variant == 'naive')
+    assert (policy.gpu_prewarm == 'off') == (variant == 'naive')
     if variant == 'full':
         assert b == changed
+        assert launch['collaboration_policy'] == 'cpu-kv'
+        assert launch['cpu_kv'].reorder_kv
+    else:
+        assert launch['scheduling_policy'] == 'native' and launch['collaboration_policy'] == 'off'
+        assert launch.get('cpu_kv') is None
+        before, after = b['environment']['resources'], changed['environment']['resources']
+        before['managed_snapshot'].update(private_storage='raw', hot_prefetch_mib=0,
+                                          restore_fault_history=False)
+        assert before == after
+        assert b['mechanisms']['shared_memory'] == changed['mechanisms']['shared_memory']
+        assert b['mechanisms']['admission']['tool'] == changed['mechanisms']['admission']['tool']
 
 
-def test_paired_storage_controls_change_only_one_dimension(inputs):
+def test_only_paper_pair_is_public(inputs):
     b, w = resolved_documents(*inputs)
-    def with_storage(variant, **changes):
-        result, _ = derive(b, w, variant, 900)
-        result['environment']['resources']['managed_snapshot'].update(**changes)
-        return result
-    assert with_storage('full', private_storage='raw') == with_storage('cold')
-    assert with_storage('full', tool_warm_target_mib=128) == with_storage('warm-target')
-    with pytest.raises(ValueError, match='tool_warm_target_mib'):
-        ManagedSnapshotSpec(private_storage='raw', tool_warm_target_mib=0)
-    assert with_storage('cold', hot_prefetch_mib=4) == with_storage('prefetch')
-    assert with_storage('cold', hot_prefetch_mib=1) == with_storage('prefetch-small')
-    assert with_storage('cold', restore_fault_history=False) == with_storage('cold-no-history')
-    assert with_storage('cold-no-history', private_storage='predictive') == with_storage('predictive')
-    assert with_storage('predictive', encoded_placement='ssd') == with_storage('encode-ssd')
-    with pytest.raises(ValueError, match='requires predictive'):
-        ManagedSnapshotSpec(private_storage='raw', encoded_placement='ssd')
-    assert b['environment']['resources']['managed_snapshot']['private_storage'] == 'tool_warm'
+    assert REFERENCE == {'full': None, 'naive': 'full'}
+    with pytest.raises(ValueError, match='unknown control'):
+        derive(b, w, 'warm-target', 900)
+    for name in ('tool_warm_target_mib', 'tool_return_history', 'prefetch_profile'):
+        with pytest.raises(ValueError, match='extra_forbidden'):
+            ManagedSnapshotSpec.model_validate({name: 1})
+    b['environment']['resources']['managed_snapshot']['hot_prefetch_mib'] = 1
+    naive, _ = derive(b, w, 'naive', 900)
+    assert naive['environment']['resources']['managed_snapshot']['hot_prefetch_mib'] == 0
+    assert b['environment']['resources']['managed_snapshot']['hot_prefetch_mib'] == 1
+
+
+def test_reject_non_native_model_timing(inputs):
+    b, w = resolved_documents(*inputs)
+    b['inference']['configuration']['serving_sim_launch']['tpot_ms'] = 50
+    with pytest.raises(ValueError, match='native'):
+        derive(b, w, 'naive', 900)
 
 
 def test_reject_different_capacity_and_hidden_concurrency_limit():

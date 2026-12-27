@@ -55,14 +55,14 @@ environment:
       # Leave CPUs 78-79 available to the native VM control/I/O threads.
       cpus: 0-77
       memory_capacity_mib: 512000
-      low_watermark_mib: 385024
-      high_watermark_mib: 393216
+      low_watermark_mib: 430080
+      high_watermark_mib: 438272
     - node_id: node1
       numa_node: 1
       cpus: 80-157
       memory_capacity_mib: 512000
-      low_watermark_mib: 475136
-      high_watermark_mib: 483328
+      low_watermark_mib: 430080
+      high_watermark_mib: 438272
     target_node: 193.124.7.2
     pool_memory_budget_mib: 876544
     cubelet_storage_root: /data/cubelet/storage
@@ -72,12 +72,9 @@ environment:
     warm_memory_capacity_mib: 102400
     snapshot_compression: block-zstd
     managed_snapshot:
-      private_storage: tool_warm
-      tool_warm_seconds: 30.0
-      tool_return_history: false
+      private_storage: predictive
       raw_restore_io: direct
-      library: /data/clawbox-paper12-20261224-1538/direct/libclawbox-snapshot.so
-      access_sample_every: 8
+      library: /data/clawbox-swap-optimization-20261225/continuation-20261226/direct-5/libclawbox-snapshot.so
       access_max_windows: 4
       hot_prefetch_mib: 0
       local_compressed_mib: 256
@@ -85,7 +82,6 @@ environment:
       shared_high: 0.9
       shared_low: 0.75
       restore_fault_history: true
-      prefetch_profile: role
     warm_snapshot_root: /mnt/clawbox-pool
     cold_snapshot_root: /data/clawbox-full1280-activeirq-20261107/cold
     local_numa_node: null
@@ -107,13 +103,13 @@ inference:
     openclaw_tool_home: /root
     runtime_startup_timeout_seconds: 300
     runtime_completion_notifications: true
-    serving_sim_catalog_manifest: /data/clawbox-full1280-validation-20261225/inputs/gpu-bundle/manifest.json
+    serving_sim_catalog_manifest: /data/clawbox-swap-optimization-20261225/continuation-20261226/pytest-env-v1/gpu-bundle/manifest.json
     serving_sim_diagnostic_interval_seconds: 5.0
     serving_sim_diagnostic_detail: compact
     qualification_simulator_cluster_count: 2
     serving_sim_launch:
       venv: /mnt/clawbox-cube/clawbox-full1280-clawtune-20261122/sim-venv-ab16142
-      trace_catalog: /data/clawbox-full1280-validation-20261225/inputs/gpu-bundle/catalog.json
+      trace_catalog: /data/clawbox-swap-optimization-20261225/continuation-20261226/pytest-env-v1/gpu-bundle/catalog.json
       # One process per cluster. 240 and 241 are SMT siblings on kunpeng.
       cpu_affinity: [240, 242, 244, 246, 248, 250, 252, 254]
       cores: 8
@@ -131,13 +127,12 @@ inference:
       tokenizer_dir: /home/weitianc/.cache/huggingface/hub/models--Qwen--Qwen3.6-27B-FP8/snapshots/e89b16ebf1988b3d6befa7de50abc2d76f26eb09
       cache_dir: /data/clawbox-paper12-20261224-1538/sim-cache
       hf_hub_cache: /home/weitianc/.cache/huggingface/hub
-      # Dec 21 CPU-KV scheduling arm, with Paper12's standard 6A capacity.
       collaboration_policy: cpu-kv
       cpu_kv:
         horizon_s: 2.0
         ready_grace_s: 1.0
         scan_blocks: 256
-        reorder_kv: false
+        reorder_kv: true
         rank_native_pauses: true
         lend_native_reservations: true
         pause_horizon_s: 5.0
@@ -242,6 +237,12 @@ mechanisms:
 conditions:
   prediction_source: host-live
 execution:
+  replay_system_python_cases:
+  - PennyLaneAI__pennylane-4251
+  - PennyLaneAI__pennylane-4295
+  - PennyLaneAI__pennylane-4328
+  - PennyLaneAI__pennylane-4441
+  - PennyLaneAI__pennylane-5455
   clawtune_signals:
     admission_eta: true
     endpoint: null

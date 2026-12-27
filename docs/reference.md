@@ -187,7 +187,7 @@ worker and native incremental restore. Raw layers and managed packs can coexist 
 
 | Field | Default and requirements |
 | --- | --- |
-| `peer_storage` | Paper12 uses this baseline field. Supply absolute `host_receipt`, `native_control_socket` and (for cost-aware placement) `restore_calibration` paths. Compilation resolves the storage and costs into the frozen experiment. Omit inline storage and set `cold_snapshot_root: null`. The receipt must be applied, match both NUMA nodes and cover the WARM budget. |
+| `peer_storage` | Paper12 uses shared SSD and omits this field. For cross-node restore, Supply absolute `host_receipt`, `native_control_socket` and (for cost-aware placement) `restore_calibration` paths. Compilation resolves the storage and costs into the frozen experiment. Omit inline storage and set `cold_snapshot_root: null`. The receipt must be applied, match both NUMA nodes and cover the WARM budget. |
 | `peer_storage.restore_calibration` | JSON or YAML containing `measured: true`, `host_receipt_sha256` (SHA-256 of the exact applied receipt bytes), a nonempty `provenance` identifying the measurement runs, and `costs` with the four numeric fields listed below. A new receipt requires matching calibration evidence. |
 | `environment.resources.snapshot_scheduling_storage` | Inline alternative. The only supported topology is `peer-local-ssd` with transport `peer-network`. Copy the applied receipt's `storage` with matching node IDs, distinct roots, `local_capacity_mib_by_node` (at least 512 MiB each) and `transfer_endpoints` for both nodes. Add absolute `host_receipt` and `native_control_socket` paths. `transfer_timeout_seconds` defaults to 300. |
 | `environment.resources` | Match `warm_snapshot_root` and `warm_memory_capacity_mib` to the peer WARM root and budget. Set `cold_snapshot_root: null`. Use `raw` for SSD-only increments, `tool_warm` for timed Tool placement or `predictive` for forecast-gated background packing. Each VM writes COLD increments under the current node's `cold/` directory. Shared payloads stay in tmpfs through migration. |
@@ -725,17 +725,14 @@ Under `environment.resources.managed_snapshot`:
 | `private_storage` | `predictive` | Forecast-gated background encoding. `raw` keeps raw SSD increments. `tool_warm` places eligible raw Tool increments directly on shared tmpfs, falling back to SSD without spilling peers. Requires tiered snapshots, GPU forecasts and ETA prewarm with timing. Both raw modes bypass background encoding. |
 | `encoded_placement` | `next-use` | With `predictive`, use the estimated restore dispatch time to place and move encoded objects. Set `ssd` only with `predictive` to keep all automatically encoded objects on disk. Explicit tier checks during qualification still exercise each tier. Requalify with a new run ID. No new image, host apply or retraining. |
 | `tool_warm_seconds` | 30 seconds | Positive maximum estimated wait until restore dispatch for `tool_warm`. Uses earliest fresh response minus pair preparation lead, including queue time. Missing or expired forecasts use SSD by default. |
-| `tool_warm_target_mib` | `null` | Optional nonnegative placement target in MiB for `tool_warm`. Null keeps the time and capacity tests alone. Zero routes new increments to SSD. With a target, add the larger of the VM's observed anonymous memory and previous increment allocation to committed WARM bytes and outstanding writer reservations. Choose SSD on excess or absent size evidence. Actual writes may exceed this estimate. The pool still reserves the full bound for each accepted writer. |
-| `tool_return_history` | `false` | Only for `tool_warm`. When no valid forecast exists, use the last 32 observed Tool pause-to-restore gaps in this run. Require at least four observations and a strict majority within `tool_warm_seconds` to request WARM. Outstanding pauses are absent from this estimate. |
 | `raw_restore_io` | `direct` | `buffered` requires `private_storage: raw` and a separate library built with `bash scripts/build-snapshot-store.sh OUTPUT_DIR buffered`. Only raw private restore reads use Linux page cache. Direct is the default build. |
 | `access_max_windows` | 1 | Maximum background Tool observation tasks across the run, integer 1-64. At capacity, execute without sampling, record `snapshot_tool_access_skipped`, and retry sampling at the next window. Bounds physical tracking work and contention; coverage is partial. Requires qualification and a new run ID; no image rebuild or retraining. |
 | `access_window_seconds` | 0.1 | Maximum observation duration after arming, in seconds, > 0 and <= 10. Release the slot at Tool completion or this deadline. Long calls are sampled for a bounded interval; late arming is discarded. Requires qualification and a new run ID, no host apply, image rebuild or retraining. |
 | `metrics_interval_seconds` | 5 | Positive interval in seconds between backing-residency observations. Reports allocated and cached bytes and active-reader retention; larger values reduce monitoring work. Requires a new run ID; no host apply, image rebuild or retraining. |
 | `placement_interval_seconds` | 1 | Positive interval in seconds between background placement checks, coalescing forecast updates and expiring stale forecasts. Promotion respects HIGH to avoid repeated promotion/eviction. Requires qualification and a new run ID; no host apply, image rebuild or retraining. |
 | `access_sample_pages` | 4096 | Maximum guest addresses tracked per Tool sample, positive integer. Batched pagemap reads may cover intervening addresses. Only the stable midpoint sample enters physical tracking. |
-| `prefetch_profile` | `role` | Use Tool categories and optional role/template fault history. `generic` uses VM access history only. Same MiB cap. Requalify with a new run ID. No host apply, image rebuild or retraining. |
 | `restore_fault_history` | `false` | Requires a rebuilt direct library with packed trace support and a new run ID with qualification. Record up to 1023 demand fault offsets per private layer through cgroup verification. With role-based prefetch, a block observed in at least two of the last eight nonempty restores for that role and template competes with Tool history. Inspect up to four recurring candidates per budgeted block and verify the latest demand address against the current mapping. Packed reads count aligned payloads. Decode times are included in service time. |
-| `access_sample_every` | 8 | With `role` and `restore_fault_history: true`, only the first valid Tool window after each restore is sampled, regardless of N. Otherwise sample the first eligible window of each Tool category after creation or restore and then every N eligible windows. Restore selection uses per-VM category history, then the last 32 same-template/category samples, then the last 3 valid per-VM samples. |
+| `access_sample_every` | 8 | With `restore_fault_history: true`, only the first valid Tool window after each restore is sampled, regardless of N. Otherwise sample the first eligible window of each Tool category after creation or restore and then every N eligible windows. Restore selection uses per-VM category history, then the last 32 same-template/category samples, then the last 3 valid per-VM samples. |
 | `hot_prefetch_mib` | 64 | Per-restore MiB cap on both private data block reads and materialized pages. Each selected block costs 64 KiB or its shorter tail length, even for one hot page. Excludes metadata and demand reads. Rank by total history weight per block and populate only current private mappings. Zero skips Tool page sampling and hints while preserving requested fault observations. Resident VMs skip sampling. Requalify with a new run ID, no image rebuild or retraining. |
 | `local_compressed_mib` | 256 | Reserved local compressed capacity per compute node, subtracted from VM admission budgets; 0 disables this tier |
 | `local_root` | `/dev/shm` | tmpfs parent for per-node, experiment-owned compressed objects |
@@ -1073,9 +1070,10 @@ for Docker extraction (optional `--guest-collector-helper FILE`). Both write
 `--output ARCHIVE` and an adjacent `ARCHIVE.json` receipt. On the destination
 host, `--bind-archive ARCHIVE --baseline INPUT --output NEW_BASELINE` verifies
 the pair and writes the path and SHA256 to a separate YAML file.
-The default is null. The Paper12 baseline explicitly selects
-the same archive. GPU comparison inputs inherit it unless both the path and
-digest are overridden. The generated manifest records the effective selection.
+Paper12 uses the default null overlay because the collector is in the
+qualified Tool images. For a separate overlay study the generated manifest
+records the path and digest. Requalify each new input pair.
+
 With host-live prediction, the guest helper must return compact observations.
 The current receipt requires a nonzero prediction count in each host-live arm,
 all claims committed per scope, and valid online learning. Changing the archive
@@ -1761,10 +1759,10 @@ setting and record it with a new run ID.
 The live bridge anchors initial duration at actual Tool start and forwards
 available execution-progress updates. `runtime_session_signals` independently
 controls aggregate Runtime forecasts; it need not be enabled for Tool progress.
-The generic defaults enable soft KV replacement. Paper12 explicitly disables
-`reorder_kv` and enables `rank_native_pauses` and `lend_native_reservations`
-with a 5-second pause horizon. This preserves native block allocation and uses
-no Continuum retention or extra DRAM partition. The table lists generic defaults.
+Paper12 enables `reorder_kv`, `rank_native_pauses` and
+`lend_native_reservations` with a 5-second pause horizon. Reordering
+prefers near returns among free blocks. All capacity remains reclaimable.
+The table lists generic defaults.
 
 | Field | Default | Meaning |
 |---|---:|---|

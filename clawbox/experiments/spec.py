@@ -788,8 +788,6 @@ class ManagedSnapshotSpec(StrictFrozenModel):
     private_storage: Literal['predictive', 'raw', 'tool_warm'] = 'predictive'
     encoded_placement: Literal['next-use', 'ssd'] = 'next-use'
     tool_warm_seconds: float = Field(default=30., gt=0, allow_inf_nan=False)
-    tool_warm_target_mib: int | None = Field(default=None, ge=0)
-    tool_return_history: bool = False
     raw_restore_io: Literal['direct', 'buffered'] = 'direct'
     access_sample_every: int = Field(default=8, ge=1)
     access_sample_pages: int = Field(default=4096, ge=1)
@@ -798,7 +796,6 @@ class ManagedSnapshotSpec(StrictFrozenModel):
     metrics_interval_seconds: float = Field(default=5., gt=0, allow_inf_nan=False)
     placement_interval_seconds: float = Field(default=1., gt=0, allow_inf_nan=False)
     hot_prefetch_mib: int = Field(default=64, ge=0)
-    prefetch_profile: Literal['role', 'generic'] = 'role'
     restore_fault_history: bool = False
     local_compressed_mib: int = Field(default=256, ge=0)
     local_root: str = '/dev/shm'
@@ -811,10 +808,6 @@ class ManagedSnapshotSpec(StrictFrozenModel):
     def ordered_watermarks(self):
         if self.encoded_placement == 'ssd' and self.private_storage != 'predictive':
             raise ValueError('encoded_placement=ssd requires predictive private storage')
-        if self.tool_warm_target_mib is not None and self.private_storage != 'tool_warm':
-            raise ValueError('tool_warm_target_mib requires managed_snapshot.private_storage=tool_warm')
-        if self.tool_return_history and self.private_storage != 'tool_warm':
-            raise ValueError('tool_return_history requires managed_snapshot.private_storage=tool_warm')
         if self.raw_restore_io == 'buffered' and self.private_storage != 'raw':
             raise ValueError('buffered restore requires managed_snapshot.private_storage=raw')
         if self.shared_low >= self.shared_high:

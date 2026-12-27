@@ -14,21 +14,7 @@ from clawbox.experiments.configuration import (
 )
 
 
-# The named comparison isolates the change. In particular, prewarming and page
-# prefetch are different operations and must not be switched off together.
-REFERENCE = {
-    'full': None,
-    'resident': 'full',
-    'no-cpu-feedback': 'full',
-    'cold': 'full',
-    'warm-target': 'full',
-    'demand': 'cold',
-    'prefetch': 'cold',
-    'prefetch-small': 'cold',
-    'cold-no-history': 'cold',
-    'encode-ssd': 'cold-no-history',
-    'predictive': 'encode-ssd',
-}
+REFERENCE = {'full': None, 'naive': 'full'}
 
 
 def derive(baseline, workload, variant, seconds):
@@ -53,37 +39,26 @@ def derive(baseline, workload, variant, seconds):
             or mechanisms['idle_reclaim']['policy'] != 'gpu'
             or mechanisms['checkpoint']['storage'] != 'tiered'
             or mechanisms['restore']['prewarm'] != 'eta' or not mechanisms['restore']['timing']
-            or storage['private_storage'] != 'tool_warm' or storage['hot_prefetch_mib']
-            or storage.get('tool_warm_target_mib') is not None
-            or not storage['restore_fault_history'] or storage.get('tool_return_history')):
-        raise ValueError('expected shared-SSD Paper12 with tiered Tool snapshots and 2 x 6A CPU-KV')
+            or launch.get('decode_time_scale') is not None or launch.get('tpot_ms') is not None
+            or b['inference']['configuration']['time_scale'] != 1
+            or not launch.get('cpu_kv', {}).get('reorder_kv')
+            or storage['private_storage'] != 'predictive'
+            or storage.get('encoded_placement', 'next-use') != 'next-use'
+            or not storage['restore_fault_history']):
+        raise ValueError('expected shared-SSD Paper12 with predictive placement and native 2 x 6A CPU-KV')
     sub['measurement_window_seconds'] = float(seconds)
-    if variant == 'warm-target':
-        storage['tool_warm_target_mib'] = 128
-    elif variant == 'no-cpu-feedback':
-        # Keep GPU -> CPU response forecasts and therefore the same swap policy.
-        launch['collaboration_policy'] = 'off'
-        launch.pop('cpu_kv', None)
-        signals.update(gpu_scheduler_bridge=False, pytest_eta_smoothing=False)
-    elif variant != 'full':
-        storage['private_storage'] = 'raw'
-        if variant == 'resident':
-            mechanisms['idle_reclaim'].update(policy='off', runtime_checkpoint='always',
-                                              cost_aware=False, order='lru')
-            mechanisms['admission'].update(restore_growth_margin_mib=None, reuse_paused_capacity=False)
-            mechanisms['restore'].update(prewarm='off', timing=None)
-            storage['restore_fault_history'] = False
-        elif variant == 'demand':
-            mechanisms['restore']['prewarm'] = 'off'
-            mechanisms['restore']['timing']['runtime_respect_prewarm'] = False
-        elif variant in ('prefetch', 'prefetch-small'):
-            storage['hot_prefetch_mib'] = 4 if variant == 'prefetch' else 1
-        elif variant in ('cold-no-history', 'encode-ssd', 'predictive'):
-            storage['restore_fault_history'] = False
-            if variant != 'cold-no-history':
-                storage['private_storage'] = 'predictive'
-            if variant == 'encode-ssd':
-                storage['encoded_placement'] = 'ssd'
+    if variant == 'naive':
+        # The same arrival schedule, physical budgets, Tool predictions,
+        # monitoring and admission policy apply to the resident control.
+        mechanisms['idle_reclaim'].update(policy='off', runtime_checkpoint='always',
+                                          cost_aware=False, order='lru')
+        mechanisms['admission'].update(restore_growth_margin_mib=None, reuse_paused_capacity=False)
+        mechanisms['restore'].update(prewarm='off', timing=None)
+        storage.update(private_storage='raw', restore_fault_history=False, hot_prefetch_mib=0)
+        launch.update(scheduling_policy='native', collaboration_policy='off')
+        launch.pop('cpu_kv')
+        signals.update(gpu_scheduler_bridge=False, pytest_eta_smoothing=False,
+                       gpu_response_forecasts=False)
     compile_configuration(BaselineConfig.model_validate(b), WorkloadConfig.model_validate(w))
     return b, w
 

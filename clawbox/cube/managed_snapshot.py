@@ -337,11 +337,7 @@ class SnapshotStore:
         result.private_storage = settings.private_storage
         result.encoded_placement = settings.encoded_placement
         result.tool_warm_seconds = settings.tool_warm_seconds
-        if settings.tool_warm_target_mib is not None:
-            result.tool_warm_target_bytes = settings.tool_warm_target_mib*1024**2
-        result.tool_return_history = settings.tool_return_history
         result.restore_fault_history = settings.restore_fault_history
-        result.prefetch_profile = settings.prefetch_profile
         if snapshots_enabled and settings.hot_prefetch_mib:
             result.attach_tracker(resources.cubelet_storage_root, settings.access_sample_every,
                                   settings.access_sample_pages, settings.access_max_windows,
@@ -355,14 +351,10 @@ class SnapshotStore:
                  placement_interval=1., peer_nodes=None, peer_cold_roots=None):
         self.native = NativeStore(library)
         self.private_storage = 'predictive'
-        self.tool_warm_target_bytes = None
         self.encoded_placement = 'next-use'
-        self.tool_return_history = False
         self.restore_fault_history = False
-        self.prefetch_profile = 'role'
         self._boot_history = {}
         self._fault_windows = {}
-        self.tool_gaps = deque(maxlen=32)
         self.root, self.shared = Path(root), Path(shared_root)
         self.cold = Path(cold_root) if cold_root else None
         self.registry = self.root/'objects'
@@ -482,14 +474,6 @@ class SnapshotStore:
     def tool_return_soon(self, deadline, expiry, now):
         if deadline is not None and expiry is not None and now < expiry:
             return deadline - now <= self.tool_warm_seconds, 'forecast'
-        if self.tool_return_history:
-            with self.lock:
-                gaps = list(self.tool_gaps)
-            # Estimate the probability of a near return from recent Tool
-            # restores only. Do not assume reuse before observing it.
-            if len(gaps) >= 4:
-                near = sum(gap <= self.tool_warm_seconds for gap in gaps)
-                return 2 * near > len(gaps), 'tool_history'
         return False, 'unknown'
 
     def _cost(self, stored, data):
@@ -1213,7 +1197,7 @@ class SnapshotStore:
                        window_seconds=.1):
         from types import SimpleNamespace
         from clawbox.experiments.tool_access import ToolAccessHistory, LinuxAccessBackend, BackgroundAccessHistory
-        post_restore = self.restore_fault_history and self.prefetch_profile == 'role'
+        post_restore = self.restore_fault_history
         tracker = ToolAccessHistory(SimpleNamespace(access_history_steps=3,
             access_sample_every=1 if post_restore else sample_every, access_max_windows=max_windows,
             access_window_seconds=window_seconds), self.emit,
@@ -1253,7 +1237,7 @@ class SnapshotStore:
             return
         from bisect import bisect_right
         pages = set()
-        anchors = {} if hasattr(self, 'tracker') and self.prefetch_profile == 'role' else None
+        anchors = {} if hasattr(self, 'tracker') else None
         attached = 0
         counters = [0] * 8
         packed = 0
@@ -1310,8 +1294,6 @@ class SnapshotStore:
                     self._arm_fault_windows(vm, Path(path), layers)
             return
         cpu_started = time.thread_time()
-        if self.prefetch_profile == 'generic':
-            profile_key = None
         hot = self.tracker.profile(vm, profile_key)
         profile_source = self.tracker.profile_source(vm, profile_key)
         path = vm._replica_memory_path
@@ -1321,7 +1303,7 @@ class SnapshotStore:
         document = json.loads(Path(str(snapshot)+'.lineage.json').read_text())
         learned = {}
         recurring = 0
-        if self.restore_fault_history and self.prefetch_profile == 'role':
+        if self.restore_fault_history:
             with self.lock:
                 history = tuple(self._boot_history.get((vm.role, vm.template), ()))
             # The first fault anywhere in a block can populate its siblings.
@@ -1420,7 +1402,7 @@ class SnapshotStore:
                                        profile_key=profile_key,
                                        profile_source=profile_source)
         self.emit(dict(event='snapshot_hot_prefetch_planned', sandbox_id=vm.sandbox_id,
-                       prefetch_profile=self.prefetch_profile, planning_s=time.monotonic()-started,
+                       prefetch_profile='role', planning_s=time.monotonic()-started,
                        planning_cpu_s=time.thread_time()-cpu_started,
                        role=getattr(vm, 'role', None), restore_fault_pages=len(selected_pages.intersection(learned)),
                        tool_profile_key=profile_key, profile_source=profile_source,
