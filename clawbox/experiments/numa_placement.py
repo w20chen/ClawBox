@@ -6,12 +6,14 @@ worker's normal VM creation path.
 """
 from __future__ import annotations
 
+from collections.abc import MutableMapping
 from pathlib import Path
 from threading import Lock, Semaphore
 from .control_timing import operation, span, timed_lock
 import time
 
 from .policy import AdmissionTimeout
+from .admission import AdmissionCancelled
 from .topology import parse_cpu_list
 
 MIB = 1024**2
@@ -66,6 +68,39 @@ class CpuMonitor:
         return self.values
 
 
+class _CpuLeases(MutableMapping):
+    """Active records and node totals mutate together under placement.condition."""
+
+    def __init__(self, domains):
+        self._records = {}
+        self.offered = dict.fromkeys(domains, 0)
+        self.counts = dict.fromkeys(domains, 0)
+
+    def __getitem__(self, session_id):
+        return self._records[session_id]
+
+    def __iter__(self):
+        return iter(self._records)
+
+    def __len__(self):
+        return len(self._records)
+
+    def __delitem__(self, session_id):
+        node, vcpus, _ = self._records.pop(session_id)
+        self.offered[node] -= vcpus
+        self.counts[node] -= 1
+
+    def __setitem__(self, session_id, record):
+        node, vcpus, _ = record
+        if node not in self.offered:
+            raise KeyError(node)
+        if session_id in self._records:
+            del self[session_id]
+        self._records[session_id] = record
+        self.offered[node] += vcpus
+        self.counts[node] += 1
+
+
 class SessionPlacement:
     """Choose and reserve under the shared admission lock; keep placement stable."""
     def __init__(self, domains, *, cpu_overcommit, monitor, emit):
@@ -75,7 +110,7 @@ class SessionPlacement:
         self.emit = emit
         self.condition = next(iter(domains.values())).coordinator.demand.condition
         self.capacity = {key: len(parse_cpu_list(d.cpus))*cpu_overcommit for key, d in domains.items()}
-        self.sessions = {}
+        self.sessions = _CpuLeases(domains)
         self.suspended = {}
         self.waiting = set()
         self.session_placement_count = 0
@@ -113,7 +148,7 @@ class SessionPlacement:
         return cached
 
     def acquire(self, session_id, *, vcpus, memory_mib, timeout, fixed=None,
-                template_id=None):
+                template_id=None, create_slot=None):
         with timed_lock(self.condition, 'placement.condition'):
             if session_id in self.sessions or session_id in self.waiting:
                 raise RuntimeError(f'duplicate session placement: {session_id}')
@@ -125,7 +160,17 @@ class SessionPlacement:
             )
             gate_started = time.monotonic()
             with span('placement.arbitration_wait'):
-                acquired = gate.acquire(timeout=timeout)
+                cancel = create_slot.cancelled if create_slot is not None else None
+                if cancel is None:
+                    acquired = gate.acquire(timeout=timeout)
+                else:
+                    while not cancel.is_set():
+                        remaining = timeout - (time.monotonic() - gate_started)
+                        acquired = gate.acquire(timeout=max(0., min(.1, remaining)))
+                        if acquired or remaining <= 0:
+                            break
+                    else:
+                        raise AdmissionCancelled(f'placement cancelled for {session_id}')
             if not acquired:
                 raise AdmissionTimeout(
                     f'NUMA placement arbitration timed out for {session_id}'
@@ -134,7 +179,7 @@ class SessionPlacement:
                 return self._acquire(
                     session_id, vcpus=vcpus, memory_mib=memory_mib,
                     timeout=max(0., timeout - (time.monotonic() - gate_started)),
-                    fixed=fixed, template_id=template_id,
+                    fixed=fixed, template_id=template_id, create_slot=create_slot,
                 )
             finally:
                 gate.release()
@@ -143,7 +188,7 @@ class SessionPlacement:
                 self.waiting.remove(session_id)
 
     def _acquire(self, session_id, *, vcpus, memory_mib, timeout, fixed=None,
-                 template_id=None):
+                 template_id=None, create_slot=None):
         started = time.monotonic()
         keys = [fixed] if fixed is not None else list(self.domains)
         if not any(vcpus <= self.capacity[k] for k in keys):
@@ -160,6 +205,9 @@ class SessionPlacement:
                    else 'increase the eligible compute-node HIGH watermark')
             )
         while True:
+            if (create_slot is not None and create_slot.cancelled is not None
+                    and create_slot.cancelled.is_set()):
+                raise AdmissionCancelled(f'placement cancelled for {session_id}')
             # CPU load is a ranking hint. Never hold the memory ledger while
             # parsing /proc/stat and /proc/schedstat on a many-core host.
             with span('placement.cpu_sample'), self._cpu_sample_lock:
@@ -172,9 +220,7 @@ class SessionPlacement:
                 for key in keys:
                     domain = self.domains[key]
                     c = domain.coordinator
-                    offered = sum(
-                        item[1] for item in self.sessions.values() if item[0] == key
-                    )
+                    offered = self.sessions.offered[key]
                     if offered+vcpus > self.capacity[key]:
                         continue
                     sampled_at, used, pending, reasons = self._placement_memory(key, memory_mib)
@@ -202,14 +248,14 @@ class SessionPlacement:
                 # A sample for any candidate may have released the shared
                 # condition. A resume or a concurrent placement can now own
                 # the selected CPUs. Recheck before publishing our lease.
-                if sum(v[1] for v in self.sessions.values() if v[0] == key) + vcpus > self.capacity[key]:
+                if self.sessions.offered[key] + vcpus > self.capacity[key]:
                     continue
                 c = self.domains[key].coordinator
                 self.sessions[session_id] = key, vcpus, template_id
             try:
                 admission_info = {}
                 c.acquire(session_id, memory_mib, remaining, wait_class='create', admission_info=admission_info,
-                          blocked_head_timeout_s=.2)
+                          blocked_head_timeout_s=.2, create_slot=create_slot)
             except AdmissionTimeout:
                 with self.condition:
                     self.sessions.pop(session_id)
@@ -221,6 +267,8 @@ class SessionPlacement:
                     self.condition.notify_all()
                 raise
             try:
+                if create_slot is not None:
+                    create_slot.report_acquired()
                 with self.condition:
                     self._memory_feedback.clear()  # The new claim changes ranking immediately.
                 self.emit({'event':'session_placement', 'session_id':session_id, 'compute_domain':key,
@@ -228,11 +276,13 @@ class SessionPlacement:
                            'score':score, 'wait_seconds':time.monotonic()-started,
                            'candidates':{item[2]:item[3] for item in candidates}, **evidence})
             except BaseException:
-                c.release(session_id, memory_mib, wait_class='create')
-                c.release_resident_capacity(session_id)
-                with self.condition:
-                    self.sessions.pop(session_id)
-                    self.condition.notify_all()
+                try:
+                    c.release(session_id, memory_mib, wait_class='create')
+                    c.release_resident_capacity(session_id)
+                finally:
+                    self.release(session_id)
+                    if create_slot is not None:
+                        create_slot.release()
                 raise
             # Count committed placements only. Admission can time out and retry.
             with self.condition:
@@ -257,7 +307,7 @@ class SessionPlacement:
             sessions = {key: tuple(d.coordinator._sessions.values()) for key,d in self.domains.items()}
             counters = {key: dict(
                     waiting_sessions_global=len(self.waiting),
-                    admitted_sessions=sum(item[0] == key for item in self.sessions.values()),
+                    admitted_sessions=self.sessions.counts[key],
                 ) for key,d in self.domains.items()}
             evidence_by_domain = {
                 key: domain.coordinator.demand.pending_evidence(
@@ -332,7 +382,7 @@ class SessionPlacement:
                     if existing[0] != target:
                         raise RuntimeError('concurrent resume selected a different target')
                     return time.monotonic() - started
-                offered = sum(item[1] for item in self.sessions.values() if item[0] == target)
+                offered = self.sessions.offered[target]
                 if offered + old[1] <= self.capacity[target]:
                     break
                 remaining = timeout - (time.monotonic() - started)
@@ -354,8 +404,9 @@ class SessionPlacement:
             result = {}
             for key, domain in self.domains.items():
                 c = domain.coordinator
-                offered = sum(row[1] for sid, row in self.sessions.items()
-                              if row[0] == key and sid != session_id)
+                offered = self.sessions.offered[key]
+                if session_id in self.sessions and item[0] == key:
+                    offered -= item[1]
                 sampled_at, used, pending, reasons = self._placement_memory(key, memory_mib)
                 # Restore does not allocate the one-time creation headroom.
                 headroom = c.restore_headroom('restore', speculative)

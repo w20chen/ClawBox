@@ -17,7 +17,7 @@ from clawbox.integrations import response_forecast
 
 from .spec import EvictionPolicy, PolicySpec, ReclamationPolicy, RestorePolicy
 from .spec_types import SnapshotTier
-from .admission import DemandLedger, AdmissionCancelled, admission_cancellation
+from .admission import CreateSlot, DemandLedger, AdmissionCancelled, admission_cancellation
 from .snapshot_pool import WarmCapacityError
 from .snapshot_timing import PreparationQueue, SnapshotCostModel
 
@@ -118,6 +118,7 @@ class AdmissionRequest:
     speculative: bool = False
     creation_gap_bytes: int | None = None
     demand_bypasses: int = 0
+    create_slot: CreateSlot | None = None
 
 
 class _WaiterRequests(dict):
@@ -1682,6 +1683,8 @@ class PolicyCoordinator:
                                          (candidate.session_id, candidate.wait_class) not in self.demand.claims)):
                                 return other
                     if first is not ticket and oldest.wait_class == 'create':
+                        if oldest.create_slot is not None and not oldest.create_slot.available():
+                            return ticket
                         local, total = self._request_charges(oldest)
                         blocked = self.creation_watermark_blocked()
                         creation_fits = not blocked and not self._pressure_reasons(
@@ -1892,6 +1895,7 @@ class PolicyCoordinator:
     @operation('admission.reservation')
     def acquire(self, session_id: str, amount_mib: int, timeout_s: float | None, *,
                 wait_class: str = "tool_admission",
+                create_slot: CreateSlot | None = None,
                 capacity_claim: bool = False, total_mib: int | None = None,
                 blocked_head_timeout_s: float | None = None,
                 progress_entrance: bool = False,
@@ -1902,6 +1906,20 @@ class PolicyCoordinator:
                 ] | None = None) -> float:
         started = time.monotonic()
         cancelled = admission_cancellation()
+        slot_wait_start = 0.
+        if create_slot is not None:
+            if (wait_class != 'create' or create_slot.gate.condition is not self._condition
+                    or create_slot.held_since is not None
+                    or self.os_managed_lifecycle or create_slot.session_id != session_id):
+                raise ValueError('creation slot requires matching managed admission')
+            slot_wait_start = create_slot.wait_seconds
+            outer_cancelled = cancelled
+
+            def creation_cancelled():
+                return ((outer_cancelled is not None and outer_cancelled()) or
+                        (create_slot.cancelled is not None and create_slot.cancelled.is_set()))
+
+            cancelled = creation_cancelled
         if cancelled is not None and cancelled():
             raise AdmissionCancelled(f"preparation stopped before admission for {session_id}")
         existing_progress = wait_class == 'tool_admission'
@@ -1962,7 +1980,7 @@ class PolicyCoordinator:
                 amount_bytes=amount,
                 wait_class=wait_class,
                 capacity_claim=capacity_claim,
-                total_bytes=total, speculative=speculative,
+                total_bytes=total, speculative=speculative, create_slot=create_slot,
             )
             self._waiter_events[ticket] = Event()
             if incoming is not None:
@@ -1987,6 +2005,8 @@ class PolicyCoordinator:
                 while True:
                     if cancelled is not None and cancelled():
                         raise AdmissionCancelled(f"preparation stopped during admission for {session_id}")
+                    if create_slot is not None and deadline is not None and time.monotonic() >= deadline:
+                        raise AdmissionTimeout(f'creation admission timed out for {session_id}')
                     if self._cache_reclaim_error is not None:
                         raise RuntimeError("LOCAL cache reclamation failed") from self._cache_reclaim_error
                     # Once the response is waiting for this pair, reuse the
@@ -2053,6 +2073,8 @@ class PolicyCoordinator:
                         safety_reasons = (*safety_reasons, "local_high_hysteresis")
                     bypass = (progress_prefix is not None and head in self._waiter_requests
                               and self._waiter_requests[head].wait_class == 'restore')
+                    if create_slot is not None and (safety_reasons or not can_attempt):
+                        create_slot.withdraw()
                     if can_attempt and not safety_reasons:
                         if reserve is not None and self._reserve_predecessor_locked(
                                 ticket, self._waiter_requests[ticket]) is not reserve:
@@ -2066,6 +2088,17 @@ class PolicyCoordinator:
                                 or self._feasible_progress_prefix_locked(ticket, head) != progress_prefix):
                             physical_observation = global_observation = pending_observation = None
                             continue
+                        if create_slot is not None:
+                            remaining = None if deadline is None else deadline - time.monotonic()
+                            if remaining is not None and remaining <= 0:
+                                raise AdmissionTimeout(f'creation admission timed out for {session_id}')
+                            event = self._waiter_events[ticket]
+                            if not create_slot.try_acquire(event):
+                                blocked_head_since = None
+                                self._waiter_blockers[ticket] = ('create_slot',)
+                                create_slot.wait_for_turn(event, deadline, cancelled)
+                                physical_observation = global_observation = pending_observation = None
+                                continue
                         break
                     if self._target_creation and wait_class == 'create' and at_head:
                         # Only a LOCAL deficit (or the HIGH latch) can be addressed
@@ -2268,7 +2301,7 @@ class PolicyCoordinator:
                             and admission_info is not None
                             and admission_info.get('checked_charge_bytes', 0) > self.budget_bytes):
                         self.restore_pressure_event.set()
-            except Exception:
+            except BaseException:
                 if ticket in self._waiters:
                     self._waiters.remove(ticket)
                 self._waiter_requests.pop(ticket, None)
@@ -2277,9 +2310,14 @@ class PolicyCoordinator:
                     self._prewarm_pressure_tickets.discard(ticket)
                 self._waiter_events.pop(ticket, None)
                 self._progress_waiters.discard(ticket)
+                if create_slot is not None:
+                    create_slot.withdraw()
+                    create_slot.undo_grant()
                 self._signal_admission_waiters_locked()
                 self._condition.notify_all()
                 waited = time.monotonic() - started
+                if create_slot is not None:
+                    waited -= create_slot.wait_seconds - slot_wait_start
                 self._record_wait_locked(wait_class, waited)
                 raise
             finally:
@@ -2288,6 +2326,8 @@ class PolicyCoordinator:
             # Still holding the commit lock. Do not queue again just to record
             # the wait while an admitted VM is holding an unused reservation.
             waited = time.monotonic() - started
+            if create_slot is not None:
+                waited -= create_slot.wait_seconds - slot_wait_start
             self._record_wait_locked(wait_class, waited)
         return waited
 

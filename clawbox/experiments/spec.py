@@ -815,12 +815,20 @@ class ManagedSnapshotSpec(StrictFrozenModel):
         return self
 
 
+class CreateReservationSpec(StrictFrozenModel):
+    steady_mean_scale: float = Field(default=1.25, ge=1, allow_inf_nan=False)
+    peak_percentile: float = Field(default=.90, gt=0, le=1, allow_inf_nan=False)
+    floor_mib: int = Field(default=256, ge=1, strict=True)
+    min_samples: int = Field(default=4, ge=1, strict=True)
+
+
 class ResourcesSpec(StrictFrozenModel):
     managed_snapshot: ManagedSnapshotSpec = Field(default_factory=ManagedSnapshotSpec)
     pressure_control: PressureControlSpec = Field(default_factory=PressureControlSpec)
     lifecycle_admission: Literal["configured-capacity", "os-managed"] = "configured-capacity"
     resident_capacity_accounting: bool = False
     lifecycle_reservation_scale: float = Field(default=1.0, gt=0, le=1, allow_inf_nan=False)
+    create_reservation: CreateReservationSpec | None = Field(default=None, exclude_if=lambda value: value is None)
     proactive_cache_reclaim: bool = True
     compute_nodes: tuple[ComputeNode, ...] = ()
     snapshot_scheduling_storage: SnapshotSchedulingStorageSpec | None = None

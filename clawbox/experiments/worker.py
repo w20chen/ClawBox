@@ -79,7 +79,8 @@ from .peer_resume import bind_peer_resume
 from .spec_types import SessionAssignment
 from .policy_control import PolicyControlServer
 from .prediction import P50PredictionProvider, prediction_provider_type, prediction_requires_memory
-from .admission import DemandLedger
+from .admission import CreateGate, CreateSlot, DemandLedger
+from .create_reservation import CreatePlan, CreateReservationEstimator
 from .memory_charge import MemoryChargeSample, read_memory_charge as read_priority_memory_charge
 from .runtime_model_relay import RELAY_CHECKPOINT_URL
 from .ssh_credentials import generate_ssh_credentials
@@ -1178,7 +1179,11 @@ class ExperimentWorker:
         create_limit = self._sandbox_create_limit(
             arm.concurrency, arm.execution.sandbox_create_concurrency,
         )
-        sandbox_create_gate = Semaphore(create_limit)
+        managed = arm.resources.lifecycle_admission == 'configured-capacity'
+        create_gate = CreateGate(demand_ledger.condition, create_limit) if managed else None
+        sandbox_create_gate = None if managed else Semaphore(create_limit)
+        estimator = (CreateReservationEstimator(arm.resources.create_reservation)
+                     if managed and arm.resources.create_reservation is not None else None)
         # Bound the entire startup pipeline through SSH/collector readiness.
         # Releasing after VM creation alone admits hundreds of unready pairs
         # that compete for CPU and memory without being reclaimable victims.
@@ -1388,15 +1393,22 @@ class ExperimentWorker:
                 # Waiting for arrival or a preparation slot has no guest side
                 # effects. Persist the start only when execution can begin, so
                 # an interruption does not discard untouched queued sessions.
-                return recovery.run(session_id, lambda: run_placed_session_impl(index, slot[2], dispatched_ns))
+                create_slot = (CreateSlot(create_gate, session_id, events.write, arm_cancel)
+                               if create_gate is not None else None)
+                try:
+                    return recovery.run(session_id, lambda: run_placed_session_impl(
+                        index, slot[2], dispatched_ns, create_slot))
+                finally:
+                    if create_slot is not None:
+                        create_slot.release()
 
-        def run_placed_session_impl(index, preparation_release, dispatched_ns):
+        def run_placed_session_impl(index, preparation_release, dispatched_ns, create_slot):
             session_id = f"{arm.arm_id}-{index:04d}"
             domain = session_domain(index)
             session_case = session_case_for(arm, index)
             tool_sandbox = resolve_case_sandbox(session_case, arm.sandbox)
-            pair_mib = arm.resources.lifecycle_reservation_mib(
-                arm.runtime.memory_mib, tool_sandbox.memory_mib)
+            create_plan = CreatePlan(arm.resources, tool_sandbox, arm.runtime, estimator)
+            pair_mib = create_plan.pair_mib
             started = time.monotonic()
             if placement is not None:
                 offset = offer_offsets[index]
@@ -1413,7 +1425,7 @@ class ExperimentWorker:
                     key = placement.acquire(
                         session_id, vcpus=arm.runtime.vcpu+tool_sandbox.vcpu,
                         memory_mib=pair_mib, timeout=arm.execution.arm_timeout_seconds,
-                        fixed=fixed, template_id=tool_sandbox.template,
+                        fixed=fixed, template_id=tool_sandbox.template, create_slot=create_slot,
                     )
                 domain = domains[key]
             waited = time.monotonic()-started
@@ -1437,6 +1449,7 @@ class ExperimentWorker:
                     arm_started_wall, arm_started_monotonic,
                     snapshot_pool, domain.borrower, domain.controller,
                     creation_reserved=placement is not None,
+                    create_slot=create_slot, create_plan=create_plan,
                     creation_preparation_release=preparation_release,
                     dispatched_ns=dispatched_ns,
                     offered_offset_seconds=offer_offsets[index],
@@ -2067,6 +2080,8 @@ class ExperimentWorker:
                      numa_borrower: SandboxNumaBorrower | None = None,
                      watermark_controller: WatermarkController | None = None,
                      creation_reserved: bool = False,
+                     create_slot: CreateSlot | None = None,
+                     create_plan: CreatePlan | None = None,
                      creation_preparation_release=None,
                       offered_offset_seconds: float | None = None,
                       telemetry_warmup_pool: ThreadPoolExecutor | None = None,
@@ -2083,12 +2098,16 @@ class ExperimentWorker:
         def startup_event(row):
             if row['event'] in ('agent_runnable', 'final_response_observed'):
                 agent_gaps.mark(row['event'])
+                if create_plan.estimator is not None and priority_domain is not None:
+                    create_plan.sample(row['event'], priority_domain.leaves, index)
             events.write(row)
 
         session_case = session_case_for(arm, index)
         tool_sandbox = resolve_case_sandbox(session_case, arm.sandbox)
         if session_case != arm.case or tool_sandbox != arm.sandbox:
             arm = arm.model_copy(update={"case": session_case, "sandbox": tool_sandbox})
+        if create_plan is None:
+            create_plan = CreatePlan(arm.resources, arm.sandbox, arm.runtime)
         offered_offset = (
             session_offer_offsets(arm)[index]
             if offered_offset_seconds is None else offered_offset_seconds
@@ -2104,6 +2123,8 @@ class ExperimentWorker:
         def progress_event(kind, identifier):
             if kind == 'model_start':
                 agent_gaps.mark(kind)
+                if create_plan.estimator is not None and priority_domain is not None:
+                    create_plan.sample(kind, priority_domain.leaves, index)
             if progress_control:
                 progress_control.event(session_id, kind, identifier)
         verified_creation_roles = set()
@@ -2591,14 +2612,20 @@ class ExperimentWorker:
             create_slots = ExitStack()
             try:
                 if not lifetime:
-                    pair_amount = arm.resources.lifecycle_reservation_mib(
-                        arm.sandbox.memory_mib, arm.runtime.memory_mib)
+                    pair_amount = create_plan.pair_mib
                     pair_wait = 0.0 if creation_reserved else coordinator.acquire(
                         session_id, pair_amount, arm.execution.arm_timeout_seconds,
-                        wait_class="create",
+                        wait_class="create", create_slot=create_slot,
                     )
                     pair_reservation = pair_amount
-                events.write({'event': 'session_create_ready', 'session_id': session_id})
+                if create_slot is not None:
+                    create_slots.callback(create_slot.release)
+                    if not creation_reserved:
+                        create_slot.report_acquired()
+                    timeline['sandbox_create_gate_wait_start'] = create_slot.started
+                    timeline['sandbox_create_gate_acquired'] = create_slot.acquired
+                else:
+                    events.write({'event': 'session_create_ready', 'session_id': session_id})
                 if sandbox_create_gate is not None:
                     slot = create_slots.enter_context(creation_slot(
                         sandbox_create_gate, events, session_id, cancelled=arm_cancel))
@@ -2629,7 +2656,7 @@ class ExperimentWorker:
                 runtime_create_reservation_wait = 0.0
                 events.write({"event": "sandbox_created", "session_id": session_id,
                               "role": "tool", "service_seconds": tool_create_s,
-                              "materialization_reservation_mib": arm.resources.lifecycle_reservation_mib(arm.sandbox.memory_mib),
+                              "materialization_reservation_mib": create_plan.amounts['tool'],
                               "materialization_reservation_wait_seconds": tool_create_reservation_wait,
                               "lifecycle_timing": lifecycle.timings[-1],
                               "sandbox_id": self.client.sandbox_id(lifecycle.sandbox)})
@@ -2657,7 +2684,7 @@ class ExperimentWorker:
                 )
                 events.write({"event": "sandbox_created", "session_id": session_id,
                               "role": "runtime", "service_seconds": runtime_create_s,
-                              "materialization_reservation_mib": arm.resources.lifecycle_reservation_mib(arm.runtime.memory_mib),
+                              "materialization_reservation_mib": create_plan.amounts['runtime'],
                               "materialization_reservation_wait_seconds": runtime_create_reservation_wait,
                               "lifecycle_timing": runtime_lifecycle.timings[-1],
                               "sandbox_id": self.client.sandbox_id(runtime_lifecycle.sandbox)})

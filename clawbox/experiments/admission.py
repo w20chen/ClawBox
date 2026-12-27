@@ -39,6 +39,95 @@ def admission_cancellation():
     return _admission_cancellation.get()
 
 
+class CreateGate:
+    """FIFO counting semaphore guarded by the arm's existing ledger condition."""
+
+    def __init__(self, condition, limit):
+        if limit < 1:
+            raise ValueError('creation concurrency must be positive')
+        self.condition = condition
+        self.free = limit
+        self.waiters = {}
+
+    def wake_next(self):
+        if self.free and self.waiters:
+            next(iter(self.waiters.values())).set()
+
+
+class CreateSlot:
+    """One attempt across placement retries. Never sleep with a permit or claim."""
+
+    def __init__(self, gate, session_id, emit, cancelled=None):
+        self.gate = gate
+        self.session_id = session_id
+        self.emit = emit
+        self.cancelled = cancelled
+        self.started = self.acquired = self.held_since = None
+        self.wait_seconds = 0.
+
+    def available(self):
+        return self.gate.free > 0 and next(iter(self.gate.waiters), self) is self
+
+    def withdraw(self):
+        if self.gate.waiters.pop(self, None) is not None:
+            self.gate.wake_next()
+
+    def try_acquire(self, event):
+        if not self.available():
+            self.gate.waiters[self] = event
+            return False
+        self.gate.free -= 1
+        self.withdraw()
+        self.acquired = time.time()
+        self.held_since = time.monotonic()
+        return True
+
+    def wait_for_turn(self, event, deadline, cancelled):
+        """Keep FIFO position across unrelated memory wakeups; recheck RAM on return."""
+        condition = self.gate.condition
+        while not self.available() and not cancelled():
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                return
+            event.clear()
+            state = condition._release_save()
+            try:
+                self.report_ready()
+                with span('admission.condition_wait', reasons=['create_slot'], wait_class='create'):
+                    started = time.monotonic()
+                    event.wait(.1 if remaining is None else min(.1, remaining))
+                    self.wait_seconds += time.monotonic() - started
+            finally:
+                condition._acquire_restore(state)
+
+    def report_ready(self):
+        if self.started is None:
+            self.started = self.acquired or time.time()
+            self.emit({'event': 'session_create_ready', 'session_id': self.session_id})
+            self.emit({'event': 'sandbox_create_gate_wait_started', 'session_id': self.session_id})
+
+    def report_acquired(self):
+        self.report_ready()
+        self.emit({'event': 'sandbox_create_gate_acquired', 'session_id': self.session_id,
+                   'wait_seconds': self.wait_seconds})
+
+    def undo_grant(self):
+        if self.held_since is not None:
+            self.held_since = None
+            self.gate.free += 1
+            self.gate.wake_next()
+
+    def release(self):
+        with self.gate.condition:
+            self.withdraw()
+            if self.held_since is None:
+                return
+            held = time.monotonic() - self.held_since
+            self.undo_grant()
+        self.emit({'event': 'sandbox_create_gate_released', 'session_id': self.session_id,
+                   'held_seconds': held})
+
+
 @dataclass
 class Claim:
     scope: str

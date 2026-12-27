@@ -21,7 +21,7 @@ GROUPS = DIMENSIONS + ('restore', 'deployment', 'coordination')
 RESOURCE_FIELDS = {
     'admission': ('startup_headroom_mib', 'admission_margin_mib', 'restore_growth_margin_mib',
                   'static_tool_memory_mib', 'non_command_tool_memory_mib',
-                  'prediction_reservation_scale',
+                  'prediction_reservation_scale', 'create_reservation',
                   'small_tool_admission_bypass_mib'),
     'runtime': ('pressure_control', 'runtime_poll_interval_seconds'),
     'placement': (),
@@ -173,7 +173,7 @@ def override_mechanisms(common, overrides):
             if field not in target or not isinstance(target[field], dict):
                 raise ValueError(f'unknown mechanism field: {path}')
             target = target[field]
-        if fields[-1] not in target:
+        if fields[-1] not in target and path != 'admission.create_reservation':
             raise ValueError(f'unknown mechanism field: {path}')
         target[fields[-1]] = value
     return Mechanisms.model_validate(raw).model_dump(mode='json')
@@ -184,7 +184,7 @@ def lower_arm(design, name, m):
     r['physical_live_limit_mib'] = (r['local_memory_capacity_mib'] or r['pool_memory_budget_mib']) + (r['shared_memory_borrow_limit_mib'] or 0)
     x = design.execution.model_dump(mode='json')
     for dimension, fields in RESOURCE_FIELDS.items():
-        r.update({key: m[dimension][key] for key in fields})
+        r.update({key: m[dimension][key] for key in fields if key in m[dimension]})
     e = design.evidence.model_dump(mode='json')
     r.update({key: e[key] for key in EVIDENCE_FIELDS})
     r['observe_predictions'] = design.measurement.observe_predictions
