@@ -595,6 +595,7 @@ def analyze(events, bounds):
     cutoff = origin + bounds['seconds']
     counts, workload = Counter(), Counter()
     excluded, valid, affected, request_failures = set(), set(), set(), set()
+    at_pause, runtime_affected, reconnected = set(), set(), {}
     incomplete_queue, dropped_details = set(), Counter()
     dispatch, cases, ends, terminal, runnable, spans = {}, {}, {}, {}, {}, {}
     queues, timings, operations = defaultdict(list), defaultdict(list), defaultdict(list)
@@ -644,7 +645,15 @@ def analyze(events, bounds):
                 generation=lt.get('snapshot_generation'), service=e['service_seconds'],
                 start=start, end=end, stages=lt.get('stage_seconds') or {}, victim=lt.get('victim_memory') or {}))
             if kind == 'checkpoint':
-                affected.update((sid, request) for request in e.get('request_ids', []))
+                # Response publication removes the live wait while a checkpoint
+                # is still running. Use the frozen selection at claim time.
+                live = e.get('request_ids') or ()
+                claimed = (e.get('victim_selection') or {}).get('request_ids') or ()
+                at_pause.update((sid, request) for request in live)
+                for request in claimed or live:
+                    affected.add((sid, request))
+                    if e.get('role') == 'runtime':
+                        runtime_affected.add((sid, request))
             if kind == 'restore':
                 timings['restore_wait_total'].append(e['materialization_reservation_wait_seconds'])
                 a = e.get('restore_admission') or {}
@@ -654,6 +663,11 @@ def analyze(events, bounds):
         if not origin <= t <= cutoff:
             continue
         counts[name] += 1
+        if name == 'model_relay_reconnected':
+            reconnected[key] = t
+        if name == 'native_ssh_identity_ready' and e.get('execution_id') != 'startup-warmup':
+            source = 'prewarm' if e.get('request_id') is not None else 'admission'
+            timings['ssh_identity_' + source].append(e['service_seconds'])
         if name in ('runtime_restore_forecast', 'model_relay_reconnected') or (
                 name == 'sandbox_restored' and e.get('role') == 'runtime'):
             runtime_streams[sid].append(e)
@@ -734,6 +748,8 @@ def analyze(events, bounds):
         row.update(session=sid, case=cases[sid], flagged=sid in excluded)
         rows[index] = row
     prewarm = [v for k, v in responses.items() if k in affected]
+    runtime_responses = runtime_affected.intersection(responses)
+    runtime_matched = runtime_responses.intersection(response, reconnected)
     ready = [v for v in prewarm if v.get('prewarm_ready_before_response')]
     timings['response_to_runtime_ready_affected'] = [
         v['response_to_runtime_ready_seconds'] for v in prewarm]
@@ -773,6 +789,11 @@ def analyze(events, bounds):
                                absolute_error=distribution(abs(p-o) for p, o in samples))
                     for kind, samples in eta_samples.items()},
                 affected_responses=len(prewarm),
+                affected_from_claim_only=len((affected - at_pause).intersection(responses)),
+                affected_missing_response_timing=len(affected.difference(responses)),
+                affected_runtime_responses=len(runtime_responses),
+                runtime_relay_matched=len(runtime_matched),
+                runtime_relay_in_time=sum(reconnected[k] <= response[k] for k in runtime_matched),
                 affected_prewarm_started=sum(bool(v.get('prewarm_started')) for v in prewarm),
                 affected_ready_in_time=len(ready),
                 runtime_eta_under_by_over_5s=sum(v < -5 for v in errors),
