@@ -184,7 +184,7 @@ class ModelWait:
             amount = max(amount, arm.resources.lifecycle_reservation_mib(size, restoring=vm))
         return self.session.coordinator.idle_restore_fits(self.session_id, amount, checks)
 
-    def prewarm_pair_from_gpu(self, event: dict[str, Any]) -> int | None:
+    def prewarm_pair_from_gpu(self, event: dict[str, Any], *, runtime_only: bool = False) -> int | None:
         """Report newly resident MiB on deferral, or None on full completion."""
         if self.prewarm_stopping.is_set() or (self.arm_cancel is not None and self.arm_cancel.is_set()):
             return 0
@@ -217,9 +217,19 @@ class ModelWait:
                           "admission_mode": "queued" if queued_admission else "idle_only"})
             # Runtime chooses the pair's resume placement first when
             # peer placement is enabled. Tool then uses that domain.
-            restoring_runtime = (not queued_admission and self.runtime_snapshot_enabled
+            restoring_runtime = (self.runtime_snapshot_enabled
                                  and not self.runtime_lifecycle.resident)
             self.restore_runtime_locked(event, phase=operation, speculative=True)
+            if runtime_only:
+                # A model response needs Runtime first. Release this worker and
+                # keep only its configured charge. A later fresh forecast may
+                # schedule Tool independently, or the next command restores it.
+                self.events.write({
+                    "event": "gpu_tool_prewarm_deferred", "session_id": self.session_id,
+                    "request_id": request_id, "reason": "runtime_first",
+                    "runtime_ready": self.runtime_lifecycle.resident, "tool_ready": False,
+                })
+                return arm.runtime.memory_mib if restoring_runtime else 0
             if not self.lifecycle.resident:
                 # Keep the Tool gate through bridge readiness. Once the
                 # Runtime relay is reconnected the HTTP producer can
@@ -294,8 +304,13 @@ class ModelWait:
             self.policy_events.preparation.submit(
                 (self.session_id, request_id),
                 lambda rid=request_id: self.session.coordinator.prewarm_plan(self.session_id, rid),
-                lambda ev=dict(event): self.prewarm_pair_from_gpu(ev),
+                lambda ev=dict(event), runtime_only=False: self.prewarm_pair_from_gpu(
+                    ev, runtime_only=runtime_only),
                 idle_check=self._idle_prewarm_fits if timing.admission_mode == 'idle_only' else None,
+                runtime_mib=(self.session.arm.runtime.memory_mib
+                             if self.session_binding is None and self.runtime_snapshot_enabled
+                             and timing.admission_mode == 'queued'
+                             and timing.prewarm_forecast == 'pressure' else 0),
             )
         elif should_prewarm:
             self.policy_events.submit_coalesced(

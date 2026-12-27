@@ -1506,13 +1506,25 @@ capacity. Checkpoint (including pause fencing), restore service and Runtime
 relay/Tool bridge readiness each additionally distinguish template, compression
 and snapshot tier. No old-run costs are
 silently imported. Current restore preparation is the sum of missing roles'
-restore, readiness and queue estimates plus margin. The queue dispatches due
-pairs by smallest remaining-time-minus-preparation-budget, revalidates ETA before
+restore, readiness and queue estimates plus margin. With `pressure` and
+`queued`, the queue contribution to the lead is bounded by the sum of
+observed medians, priors for unsampled roles and one restore plus readiness
+interval. The raw quantile sum remains visible in `queue_seconds`. The
+effective contribution is `lead_queue_seconds`. Eviction eligibility is unchanged.
+The queue dispatches due pairs by smallest slack and revalidates ETA before
 claim, and with `admission_mode: idle_only` defers when actual admission requests
 are waiting. `queued` instead starts the ordinary admission wait, allowing it to
 overlap inference. Native restores are not preempted. Resource contention after dispatch may still delay completion;
 sampled queue cost is a historical estimate, not a reservation of future bandwidth.
 Speculative scheduling does not change native GPU timing or authorize Tool work.
+For `pressure` with `queued` and Runtime snapshots without peer handoff,
+priority discounts queue estimates above the observed median sum. A large
+historical tail can advance a request without giving it first place.
+When full pairs would crowd out other due Runtimes or exceed the available
+prewarm budget, a dispatch can restore Runtime alone. It retains Runtime's
+configured MiB until response or cleanup. The remaining Tool can be submitted
+separately. Each dispatch reports `priority_seconds`, `runtime_only` and
+the additional `reservation_mib`. A partial restore does not mark the pair ready.
 With adaptive timing, forecasts for entirely resident pairs do not start empty
 preparation jobs or mark the request prepared. Residency is checked again before
 claiming; checkpoint-in-progress pairs wait for checkpoint completion. A later

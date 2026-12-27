@@ -1233,6 +1233,13 @@ For `prewarm: eta` with `mechanisms.restore.timing`, the defaults are
 LLC policies select both explicitly. Remove any fixed
 `median` or `p25` override from a custom baseline to inherit the new forecast.
 Under local pressure the dispatcher prepares a paused VM for the earlier P25 forecast.
+For a shared-SSD run, inspect `snapshot_preparation_dispatch.runtime_only` when
+several responses are due or the pair does not fit. Runtime can reconnect first.
+Tool then needs its own valid forecast and available budget, or a real command.
+Count the final `gpu_pair_prewarm_ready` event once per request. Comparing
+`lead_queue_seconds` with `queue_seconds` shows how much of the recent queue
+tail actually advanced preparation. Use a new run ID and qualification for
+the worker change. No host apply, image rebuild or retraining is needed.
 Otherwise it uses the median. Check `prewarm_quantile` and `prewarm_reason`
 in the dispatch event. For a controlled comparison copy the baseline and
 change only `prewarm_forecast` to `median` or `p25`. All three modes use the
