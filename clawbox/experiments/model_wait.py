@@ -301,17 +301,23 @@ class ModelWait:
         should_prewarm = decision.get("should_prewarm")
         if self.policy_events.preparation is not None and decision.get('accepted'):
             timing = self.session.arm.policy.snapshot_timing
-            self.policy_events.preparation.submit(
-                (self.session_id, request_id),
-                lambda rid=request_id: self.session.coordinator.prewarm_plan(self.session_id, rid),
-                lambda ev=dict(event), runtime_only=False: self.prewarm_pair_from_gpu(
-                    ev, runtime_only=runtime_only),
-                idle_check=self._idle_prewarm_fits if timing.admission_mode == 'idle_only' else None,
-                runtime_mib=(self.session.arm.runtime.memory_mib
-                             if self.session_binding is None and self.runtime_snapshot_enabled
-                             and timing.admission_mode == 'queued'
-                             and timing.prewarm_forecast == 'pressure' else 0),
-            )
+            # The response can arrive after signal acceptance, even during
+            # the log write. Serialize insertion with publication of the
+            # response so that cancellation is always the last queue action.
+            with self.generated_model_requests_lock:
+                if request_id in self.generated_model_requests or self.prewarm_stopping.is_set():
+                    return
+                self.policy_events.preparation.submit(
+                    (self.session_id, request_id),
+                    lambda rid=request_id: self.session.coordinator.prewarm_plan(self.session_id, rid),
+                    lambda ev=dict(event), runtime_only=False: self.prewarm_pair_from_gpu(
+                        ev, runtime_only=runtime_only),
+                    idle_check=self._idle_prewarm_fits if timing.admission_mode == 'idle_only' else None,
+                    runtime_mib=(self.session.arm.runtime.memory_mib
+                                 if self.session_binding is None and self.runtime_snapshot_enabled
+                                 and timing.admission_mode == 'queued'
+                                 and timing.prewarm_forecast == 'pressure' else 0),
+                )
         elif should_prewarm:
             self.policy_events.submit_coalesced(
                 (self.session_id, "gpu_prewarm", request_id), self.prewarm_pair_from_gpu, event,
@@ -340,13 +346,13 @@ class ModelWait:
         self.progress_event('model_end', request_id)
         response_ready_monotonic = time.monotonic()
         binding = self.session_binding
-        if self.policy_events.preparation is not None:
-            self.policy_events.preparation.cancel((self.session_id, request_id))
         # Publish generation before waiting for the lifecycle lock.
         # A queued eager-pause callback must not start checkpointing a
         # Runtime after its model response already exists.
         with self.generated_model_requests_lock:
             self.generated_model_requests.add(request_id)
+        if self.policy_events.preparation is not None:
+            self.policy_events.preparation.cancel((self.session_id, request_id))
         publish_started = time.monotonic()
         # Binding.commit may move this wait before SessionResources refreshes.
         # Detach its timing record and publish the response in one lock turn.

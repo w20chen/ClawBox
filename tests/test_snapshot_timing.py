@@ -707,6 +707,32 @@ def dispatch_and_drain(queue):
     assert queue.metrics()['reserved_mib'] == sum(item.reserved_mib for item in queue._items.values())
 
 
+def test_response_cannot_be_requeued_by_an_accepted_inflight_signal(monkeypatch):
+    env, restored, events, executor, event = manual_prewarm(monkeypatch)
+    q = executor.preparation
+    for vm in (env.runtime_lifecycle, env.lifecycle):
+        vm.resident = True
+        vm.checkpoint_since = lambda started: None
+    try:
+        env.on_model_signal(event)
+        assert q.metrics()['pending'] == 1
+
+        def deliver_before_submit(row):
+            events.append(row)
+            if row['event'] == 'gpu_policy_observation':
+                assert row['decision']['accepted']
+                env.prepare_model_response(0, {}, dict(
+                    request_id='request', request_started_at=1., model_generated_at=2.))
+
+        env.events.write = deliver_before_submit
+        env.on_model_signal(dict(event, phase='queued', remaining_s=2.))
+        assert 'request' in env.generated_model_requests
+        dispatch_and_drain(q)
+        assert not restored and q.metrics()['pending'] == q.metrics()['reserved_mib'] == 0
+    finally:
+        executor.close()
+
+
 def test_rejected_claim_reuses_slot_and_bytes_within_dispatch(monkeypatch):
     monkeypatch.setattr(PreparationQueue, '_run', lambda self: None)
     q = PreparationQueue(timing(max_concurrent_prewarms=1), emit=lambda e: None)

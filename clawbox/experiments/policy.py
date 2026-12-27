@@ -513,7 +513,11 @@ class PolicyCoordinator:
         # seen on the next tick. Never authorize work from this unlocked hint.
         state = self._sessions.get(session_id)
         wait = state.model_waits.get(wait_id) if state else None
-        if (self.snapshot_costs is not None and wait and not wait.gpu_prewarm_complete
+        if wait is None:
+            # A cancellation can race a clock tick that already copied the
+            # item. No need to contend for the shared admission lock.
+            return None
+        if (self.snapshot_costs is not None and not wait.gpu_prewarm_complete
                 and not state.eviction_in_progress and state.lifecycle.resident
                 and (not self.policy.runtime_snapshot or state.shared_runtime
                      or state.runtime_lifecycle is None or state.runtime_lifecycle.resident)):
