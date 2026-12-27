@@ -166,6 +166,13 @@ class ReclaimVictim:
 
 
 @dataclass(frozen=True, slots=True)
+class ReliefBand:
+    low: int
+    trigger: int
+    high: int
+
+
+@dataclass(frozen=True, slots=True)
 class AdmissionRequest:
     session_id: str
     amount_bytes: int
@@ -412,6 +419,7 @@ class PolicyCoordinator:
         self._prewarm_pressure_tickets: set[object] = set()
         self._waiter_events: dict[object, Event] = {}
         self.restore_pressure_event: Event | None = None
+        self.relief_band: ReliefBand | None = None
         self._progress_waiters: set[object] = set()
         self._sessions: dict[str, SessionState] = {}
         self.blocked_seconds = 0.0
@@ -2393,10 +2401,15 @@ class PolicyCoordinator:
                     )
                     self._signal_admission_waiters_locked()
                     self._condition.notify_all()
-                    if (restore_headroom and self.restore_pressure_event is not None
-                            and admission_info is not None
-                            and admission_info.get('checked_charge_bytes', 0) > self.budget_bytes):
-                        self.restore_pressure_event.set()
+                    wake, band = self.restore_pressure_event, self.relief_band
+                    if wake is not None:
+                        if (restore_headroom and admission_info is not None
+                                and admission_info.get('checked_charge_bytes', 0) > self.budget_bytes):
+                            wake.set()
+                        elif (band is not None and amount and physical_observation is not None
+                              and physical_observation[0] + self.demand.pending_upper_bound(self.demand_scope)
+                              + self.operation_headroom_bytes > band.trigger):
+                            wake.set()
             except BaseException:
                 if ticket in self._waiters:
                     self._waiters.remove(ticket)
@@ -2837,9 +2850,44 @@ class PolicyCoordinator:
             candidates.remove(best)
         return plan
 
+    def early_relief_candidate(self, band: ReliefBand, local: int) -> ReclaimVictim | None:
+        """Price at most one normal, non-urgent pause without creating demand."""
+        with self._condition:
+            upper = (max(local, sum(self._capacity_claims.values()))
+                     + self.demand.pending_upper_bound(self.demand_scope) + self.operation_headroom_bytes)
+            if (upper <= band.trigger or self._waiters or self._target_creation
+                    or self._pending_reclaim_locked('local')):
+                return None
+        if not self.local_commitment_exceeds(0, band.trigger):
+            return None
+        plan = self.victim_plan('', limit=1)
+        return plan[0] if plan else None
+
+    def _early_relief_fits_locked(self, item: ReclaimVictim, band: ReliefBand) -> bool:
+        """Bound the whole possible pause by resident bytes above LOW, not pending growth."""
+        sid = item.state.session_id
+        role = 'restore' if self.policy.runtime_snapshot else 'tool_admission'
+        reader = self._memory_samples.get(sid, {}).get(role)
+        if reader is None:
+            return False
+        try:
+            _, release = self.demand.sample_without_condition(('early_relief', id(reader)), reader)
+        except (FileNotFoundError, KeyError):
+            return False
+        used, free = self._physical_sample_locked()
+        _, pending = self.demand.pending_breakdown_without_condition(self.demand_scope)
+        committed = max(used, sum(self._capacity_claims.values())) + pending + self.operation_headroom_bytes
+        return (self.relief_band is band and not self._waiters and not self._new_session_admission_blocked
+                and self._memory_samples.get(sid, {}).get(role) is reader
+                and not any(state.eviction_in_progress for state in self._sessions.values())
+                and free >= self.emergency_free_bytes and used < min(band.high, self.progress_budget_bytes)
+                and committed > band.trigger and item.estimates['local'] <= release <= used - band.low)
+
     def _claim_measured_victim_locked(self, item: ReclaimVictim, exclude: str,
-                                      gap: int, ticket: object | None, tier=None):
-        hard = item.scope == 'local' and self._hard_pressure_locked()
+                                      gap: int, ticket: object | None, tier=None, early_band=None):
+        if early_band is not None and not self._early_relief_fits_locked(item, early_band):
+            return None
+        hard = early_band is None and item.scope == 'local' and self._hard_pressure_locked()
         state = item.state
         sid = state.session_id
         pending = self._pending_reclaim_locked(item.scope)
@@ -2853,6 +2901,8 @@ class PolicyCoordinator:
         if current is None:
             return None
         window, _ = current
+        if early_band is not None and (window.churn or window.net_gib_seconds(item.estimates['local']) <= 0):
+            return None
         state.eviction_in_progress = True
         self.demand.reclaiming[self.demand_scope, sid] = item.estimates
         state.snapshot_victim_selection = dict(
@@ -2864,14 +2914,19 @@ class PolicyCoordinator:
             gap_bytes=gap, checkpoint_seconds=item.checkpoint_s, slack_seconds=window.slack_s,
             requester=exclude, claimed_monotonic_s=time.monotonic(),
             request_ids=list(item.request_ids))
+        if early_band is not None:
+            state.snapshot_victim_selection.update(early_trigger_bytes=early_band.trigger,
+                                                   low_watermark_bytes=early_band.low)
         return state
 
     def evict_one_for_watermark(self, *, tier: SnapshotTier | None = None,
                                 exclude: str = "", reason: str = "local_high_watermark",
                                 candidate: ReclaimVictim | None = None, gap: int = 0,
                                 ticket: object | None = None, scope: str = 'local',
-                                reservations=None) -> bool:
+                                reservations=None, early_band: ReliefBand | None = None) -> bool:
         """Atomically claim one actual idle session, then checkpoint its configured scope."""
+        if early_band is not None and (candidate is None or exclude or scope != 'local' or gap):
+            return False
         # Only the explicit Cube capacity retry bypasses demand targeting.
         directed = self._target_creation and scope == 'local' and reason != 'cube_restore_capacity'
         if candidate is None and directed:
@@ -2883,7 +2938,7 @@ class PolicyCoordinator:
             candidate = plan[0] if plan else None
         with self._condition:
             if candidate is not None:
-                victim = self._claim_measured_victim_locked(candidate, exclude, gap, ticket, tier)
+                victim = self._claim_measured_victim_locked(candidate, exclude, gap, ticket, tier, early_band)
             elif not directed:
                 hard = (reason == 'cube_restore_capacity' or
                         (self.policy.eviction is EvictionPolicy.GPU_AWARE_PRESSURE
