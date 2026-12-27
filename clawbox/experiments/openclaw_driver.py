@@ -922,10 +922,10 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
     try:
         ready = runtime_executor.execute(
             prefix + f"deadline=$(( $(date +%s) + {startup_timeout_seconds} )); "
-            + "while [ $(date +%s) -lt $deadline ]; do " + relay_ready
+            + "delay=0.025; while [ $(date +%s) -lt $deadline ]; do " + relay_ready
             + "if curl --max-time 2 -fsS http://127.0.0.1:8765/health/ready "
             + f">/dev/null 2>&1; then cat {shlex.quote(sidecar_timing_file)}; exit 0; fi; "
-            + "sleep 0.5; done; exit 1",
+            + 'sleep "$delay"; case "$delay" in 0.025) delay=0.050;; *) delay=0.100;; esac; done; exit 1',
             startup_timeout_seconds + 10,
         )
         if ready.exit_code:

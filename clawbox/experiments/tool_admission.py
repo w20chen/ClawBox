@@ -277,7 +277,7 @@ def bind_tool_admission(
     route_cache: ToolRoute, resolve_native_ssh_route, prepare_restored_tool, restore,
     wait_lock, tool_prewarm_gate, events, priority_domain, access_tracker,
     prediction_provider, prediction_buffer, progress_control, progress_event,
-    signals, policy_control, admission_eta, gpu_scheduler_bridge, agent_gaps=None,
+    signals, policy_control, admission_eta, gpu_scheduler_bridge, agent_gaps=None, runtime_lifecycle=None,
 ):
     """Bind once per session, sharing the reservation ledger with completion."""
     active_reservations = reservations.active
@@ -375,6 +375,8 @@ def bind_tool_admission(
                       'execution_id': execution_id,
                       'execution_scope': execution_scope,
                       'operation': request.get('operation'),
+                      **(runtime_lifecycle.runtime_window_delta('model_relay_reconnected')
+                         if runtime_lifecycle is not None else {}),
                       **logical_identity})
         control_marks["prediction_and_queue"] = time.monotonic()
         with tool_lifecycle_lock(tool_prewarm_gate, wait_lock):

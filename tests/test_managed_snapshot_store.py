@@ -783,10 +783,12 @@ def test_prefetch_respects_split_blocks_and_checks_template_once(store, monkeypa
     assert plans[-1]['planned_bytes'] == 16384
 
 
-def test_prefetch_learns_repeated_blocks_across_distinct_faults(store):
+@pytest.mark.parametrize('runtime_only', [False, True])
+def test_prefetch_learns_repeated_blocks_across_distinct_faults(store, runtime_only):
     from types import SimpleNamespace
     service, disk, _ = store
-    service.restore_fault_history = True
+    service.restore_fault_history = not runtime_only
+    service.runtime_history = runtime_only
     snap = disk/'history'
     layers = Path(str(snap)+'.layers')
     layers.mkdir()
@@ -811,6 +813,14 @@ def test_prefetch_learns_repeated_blocks_across_distinct_faults(store):
     assert json.loads(Path(str(snap)+'.managed-hot.json').read_text()) == [[69632,65536]]
     assert plans[-1]['recurring_fault_blocks'] == 1
     assert plans[-1]['planned_read_bytes'] == 65536
+    service.clear_prefetch(vm)
+    lineage = Path(str(snap)+'.lineage.json')
+    document = json.loads(lineage.read_text())
+    document['layers'][0]['ranges'][0]['gpa'] += 4096
+    lineage.write_text(json.dumps(document))
+    service.prefetch(vm, 65536)
+    assert plans[-1]['recurring_fault_blocks'] == 0
+    assert plans[-1]['restore_fault_pages'] == plans[-1]['planned_read_bytes'] == 0
     service.clear_prefetch(vm)
 
 

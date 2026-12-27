@@ -995,6 +995,12 @@ class SandboxRSSSampler:
                 self._charge_reader.close()
                 self._charge_reader = None
 
+    def checkpoint_fault_counters(self):
+        current = sandbox_process_fault_counters(self.sandbox_id, self._process_paths)
+        delta = sandbox_process_counter_deltas(self._counter_baseline, current)
+        self._counter_baseline = current
+        return delta
+
     def stop(self) -> dict[str, int | str | None]:
         try:
             scheduler = (self._scheduler_observation.stop()

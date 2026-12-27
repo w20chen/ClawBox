@@ -98,7 +98,7 @@ class ModelWait:
         relay_result = self.reconnect_relay()
         if relay_result.exit_code:
             raise RuntimeError(
-                "Runtime model relay checkpoint notification failed: "
+                "Runtime model relay checkpoint notification or agent PID check failed: "
                 f"{relay_result.stderr[-1000:]}"
             )
         relay_finished = time.time()
@@ -110,7 +110,7 @@ class ModelWait:
         )
         pid_started = time.monotonic()
         agent_pid_after = self.observe_openclaw_agent_pid(
-            f"after_runtime_restore_{phase}"
+            f"after_runtime_restore_{phase}", relay_result
         )
         self.events.write({
             "event": "model_relay_reconnected",
@@ -118,6 +118,8 @@ class ModelWait:
             "request_id": event.get("request_id"),
             "service_seconds": max(0.0, relay_finished - relay_started),
             "pid_check_seconds": time.monotonic() - pid_started,
+            "pid_check_scope": "host_validation_of_combined_relay_exec",
+            **self.runtime_lifecycle.runtime_window_delta('sandbox_restored'),
         })
         if agent_pid_before is not None and agent_pid_before != agent_pid_after:
             raise RuntimeError(

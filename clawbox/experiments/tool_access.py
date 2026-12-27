@@ -300,8 +300,13 @@ re-arms an existing PFN, which would erase the first window's accesses.
         with self._lock:
             return self._vm_locks.setdefault(vm, RLock())
 
+    def enabled(self, vm):
+        if vm.role == 'runtime':
+            return getattr(self.spec, 'runtime_history', False)
+        return vm.role == 'tool' and getattr(vm, 'snapshot_hot_prefetch_bytes', 1) > 0
+
     def begin(self, vm, execution_id, cgroup, profile_key=None):
-        if vm.role != 'tool':
+        if not self.enabled(vm):
             return
         started, cpu = time.monotonic(), time.thread_time()
         with self._vm_lock(vm):
@@ -529,7 +534,7 @@ re-arms an existing PFN, which would erase the first window's accesses.
 
     def register_prefetch(self, vm, pages, *, predicted_pages=None,
                           profile_key=None, profile_source='vm_history'):
-        if vm.role != 'tool':
+        if not self.enabled(vm):
             return
         with self._lock:
             pages = frozenset(map(int, pages))
@@ -595,12 +600,12 @@ represent the tool's accesses. Keep the previous valid profile instead.
 
     def begin(self, vm, execution_id, cgroup, profile_key=None):
         from threading import Event
-        if vm.role != 'tool':
+        if not self.tracker.enabled(vm):
             return
         with self._lock:
             if self._closed:
                 return
-            self._coverage['tool_calls_seen'] += 1
+            self._coverage['runtime_restores_seen' if vm.role == 'runtime' else 'tool_calls_seen'] += 1
             window = self._windows.get(vm)
             if window:
                 window['executions'].add(execution_id)
@@ -701,7 +706,7 @@ represent the tool's accesses. Keep the previous valid profile instead.
         self.tracker.register_prefetch(vm, pages, predicted_pages=predicted_pages,
                                        profile_key=profile_key,
                                        profile_source=profile_source)
-        if self._pending is not None and vm.role == 'tool':
+        if self._pending is not None and self.tracker.enabled(vm):
             with self._lock:
                 self._pending[vm] = vm._generation
 

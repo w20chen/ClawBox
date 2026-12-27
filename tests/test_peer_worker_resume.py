@@ -260,6 +260,7 @@ def test_migrated_runtime_observes_queue_service_and_ready_on_destination(tmp_pa
     vm._session_binding = binding
     vm._session_resume_handler = env['resume_peer_pair']
     vm.timings = [{}]
+    vm.begin_runtime_window = lambda: None
     key = source.snapshot_cost_key('session', 'runtime')
     ExperimentWorker._restore_with_one_victim(
         None, binding.domain.arm, 'session', vm, source, SimpleNamespace(write=events.append),

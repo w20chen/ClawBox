@@ -354,6 +354,15 @@ def test_sidecar_readiness_failure_preserves_log_and_original_error(
                 assert timeout == 310
             if "/health/ready" in command:
                 assert timeout == 310
+                loop = command[command.index('deadline=$(('):]
+                result = subprocess.run(['sh', '-c', '''
+                    ticks=0
+                    date() { echo "$ticks"; }
+                    sleep() { echo "$1"; ticks=$((ticks + 60)); }
+                    curl() { return 1; }
+                ''' + loop], capture_output=True, text=True, timeout=2)
+                assert result.returncode == 1
+                assert result.stdout.split() == ['0.025', '0.050', '0.100', '0.100', '0.100']
                 raise original
             if "tail -c 65536" in command:
                 if not diagnostic_available:

@@ -852,7 +852,7 @@ def worker_prewarm_environment(*, reclaim="gpu_aware_pressure", runtime_snapshot
                         gpu_prewarm=prewarm, snapshot_timing=timing)
     coordinator = PolicyCoordinator(policy, budget_mib=32, emergency_free_mib=0,
                                     operation_headroom_mib=0)
-    runtime, tool = SimpleNamespace(resident=False), SimpleNamespace(resident=False)
+    runtime, tool = SimpleNamespace(resident=False, runtime_window_delta=lambda _: {}), SimpleNamespace(resident=False)
     coordinator.register("session", tool)
     coordinator.register_runtime("session", runtime)
     coordinator.begin_model_wait("session", "request")
@@ -876,7 +876,7 @@ def worker_prewarm_environment(*, reclaim="gpu_aware_pressure", runtime_snapshot
         signals=SimpleNamespace(turn=1, publish=lambda *a, **kw: None),
         runtime_snapshot_enabled=runtime_snapshot, runtime_lifecycle=runtime, lifecycle=tool,
         session_binding=None, reconnect_relay=lambda: SimpleNamespace(exit_code=0),
-        observe_openclaw_agent_pid=lambda _phase: 42, timeline={}, wait_lock=wait_lock,
+        observe_openclaw_agent_pid=lambda _phase, _result: 42, timeline={}, wait_lock=wait_lock,
         tool_prewarm_gate=Lock(), wait_states={"request": {"request_id": "request"}},
         agent_pid_before_pause=42,
         restore=restore, prepare_restored_tool=Mock(), progress_event=lambda *args: None,
@@ -952,7 +952,7 @@ def test_failed_runtime_reconnect_never_publishes_ready(failure):
     if failure == 'relay':
         env.reconnect_relay = lambda: SimpleNamespace(exit_code=1, stderr='relay failed')
     else:
-        env.observe_openclaw_agent_pid = lambda phase: 43
+        env.observe_openclaw_agent_pid = lambda phase, result: 43
     try:
         with env.wait_lock, pytest.raises(RuntimeError, match='relay failed|PID changed'):
             env.restore_runtime_locked({'request_id': 'request'}, phase='response')

@@ -2344,7 +2344,7 @@ def test_openclaw_snapshot_pauses_runtime_and_restores_it_before_model_response(
                     raise RuntimeError("injected preflight transport failure")
                 return SimpleNamespace(exit_code=97 if preflight_failure == role else 0,
                                        stdout="checked", stderr="preflight rejected" if preflight_failure == role else "")
-            if "kill -0 $pid" in command:
+            if 'kill -0 "$pid"' in command:
                 return SimpleNamespace(exit_code=0, stdout="4242", stderr="")
             if 'printf %s "$TASK_ID"' in command:
                 match = re.search(r"/state/openclaw/([^/]+)/ssh/id_ed25519", command)
@@ -2711,9 +2711,8 @@ def test_openclaw_snapshot_pauses_runtime_and_restores_it_before_model_response(
     assert observation["actual_measured_memory_mib"] == 2.0
     assert observation["admitted_reservation_mib"] == 1
     assert observation["telemetry_validity"] == "valid"
-    # Worker creates the Tool before the Runtime, even though the Runtime is
-    # the long-lived OpenClaw process whose PID is witnessed.
-    tool, runtime = SnapshotSandbox.created
+    assert len(SnapshotSandbox.created) == 2
+    tool, runtime = created_vm('tool-tpl'), created_vm('runtime-tpl')
     assert runtime.pause_calls >= 1
     assert runtime.resume_calls >= 1
     assert tool.pause_calls >= 1
@@ -2725,6 +2724,16 @@ def test_openclaw_snapshot_pauses_runtime_and_restores_it_before_model_response(
         if row.get("event") == "openclaw_agent_pid_observed"
     }
     assert "before_runtime_pause" in pid_phases
+    probes = [command for command, _ in runtime.command_calls if 'kill -0 "$pid"' in command]
+    assert len(probes) == 2
+    assert '/checkpoint' not in probes[0] and '/checkpoint' in probes[1]
+    relay, = [row for row in event_rows if row.get('event') == 'model_relay_reconnected']
+    assert relay['runtime_fault_window_start'] == 'sandbox_restored'
+    assert 'host_vm_major_faults_delta' in relay
+    first, second = [row for row in event_rows if row.get('event') == 'tool_admission_queued']
+    assert first['runtime_fault_window_start'] == 'model_relay_reconnected'
+    assert first['runtime_snapshot_generation'] == relay['runtime_snapshot_generation']
+    assert 'runtime_fault_window_start' not in second
     assert {
         "after_runtime_restore_scheduled", "after_runtime_restore_response",
     } & pid_phases

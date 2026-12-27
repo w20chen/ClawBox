@@ -78,7 +78,7 @@ def runtime_roundtrip_test(spec, *, artifact_root: Path) -> dict:
                     warm_snapshot_root=spec.resources.warm_snapshot_root,
                     cold_snapshot_root=cold_root,
                     managed_snapshot_store=store, snapshot_home_node=local_node,
-                    snapshot_hot_prefetch_bytes=spec.resources.managed_snapshot.hot_prefetch_mib*MIB,
+                    snapshot_hot_prefetch_bytes=spec.resources.managed_snapshot.prefetch_mib(role)*MIB,
                     snapshot_storage=spec.resources.snapshot_storage, snapshot_pool=pool,
                     default_snapshot_tier=spec.resources.default_snapshot_tier,
                     snapshot_reservation_bytes=(vm.memory_mib+256)*MIB,

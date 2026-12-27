@@ -161,13 +161,54 @@ class CubeSandboxLifecycle:
         self._warm_paths: set[str] = set()
         self._first_tool_restore: dict[str, Any] | None = None
         self._restore_fault_sampler = None
+        self._runtime_window_lock = Lock()
+        self._runtime_window = None
         self.rss_cache = SandboxRSSCache()
 
     def _invalidate_sampling(self):
         self.rss_cache.invalidate()
+        with self._runtime_window_lock:
+            if self._runtime_window and self._runtime_window['tracker'] is not None:
+                self._runtime_window['tracker'].cancel(self)
+            self._runtime_window = None
         if self._restore_fault_sampler is not None:
             self._restore_fault_sampler.close()
             self._restore_fault_sampler = None
+
+    def begin_runtime_window(self):
+        with self._runtime_window_lock:
+            sampler = self._restore_fault_sampler
+            tracker = None
+            if sampler is not None:
+                sampler.checkpoint_fault_counters()
+                if getattr(self.managed_snapshot_store, 'runtime_history', False):
+                    tracker = self.managed_snapshot_store.tracker
+                    tracker.begin(self, 'runtime_restore', sampler.cgroup)
+            self._runtime_window = dict(generation=self._generation, tracker=tracker,
+                                        start='sandbox_restored', started=time.monotonic())
+
+    def runtime_window_delta(self, start):
+        from clawbox.experiments.memory import sandbox_process_counter_deltas
+        with self._runtime_window_lock:
+            window = self._runtime_window
+            if not window or window['start'] != start or window['generation'] != self._generation:
+                return {}
+            sampler = self._restore_fault_sampler
+            delta = (sampler.checkpoint_fault_counters() if sampler is not None
+                     else sandbox_process_counter_deltas(None, None))
+            now = time.monotonic()
+            report = dict(runtime_fault_window_start=start, runtime_snapshot_generation=self._generation,
+                          runtime_fault_window_seconds=now-window['started'], **delta)
+            if start == 'sandbox_restored':
+                window.update(start='model_relay_reconnected', started=now)
+            else:
+                self._runtime_window = None
+                if window['tracker'] is not None:
+                    window['tracker'].finish(self, 'runtime_restore')
+                if sampler is not None:
+                    sampler.close()
+                    self._restore_fault_sampler = None
+            return report
 
 
     def _commit_managed_snapshot(self, manifest, path):
@@ -1272,7 +1313,8 @@ class CubeSandboxLifecycle:
                     with self._measure_stage(stage_seconds, "verify_cgroup_s"):
                         verified = self.verify_cgroup(self.sandbox_id)
                 if self.managed_snapshot_store is not None:
-                    if getattr(self.managed_snapshot_store, 'restore_fault_history', False):
+                    if (getattr(self.managed_snapshot_store, 'restore_fault_history', False)
+                            or (self.role == 'runtime' and getattr(self.managed_snapshot_store, 'runtime_history', False))):
                         with self._measure_stage(stage_seconds, "restore_fault_history_s"):
                             self.managed_snapshot_store.observe_restore_faults(self)
                     if hasattr(self.managed_snapshot_store, 'clear_prefetch'):

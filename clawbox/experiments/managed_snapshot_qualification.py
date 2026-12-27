@@ -136,7 +136,7 @@ def probe(spec, artifact_root, node=None, *, peer_nodes=()):
                 snapshot_reservation_bytes=(sandbox.memory_mib + 256)*1024**2,
                 snapshot_pool=pool, managed_snapshot_store=store,
                 snapshot_home_node=spec.resources.local_numa_node,
-                snapshot_hot_prefetch_bytes=spec.resources.managed_snapshot.hot_prefetch_mib*1024**2,
+                snapshot_hot_prefetch_bytes=spec.resources.managed_snapshot.prefetch_mib(role)*1024**2,
                 **peer_options, **_native_probe_options(domain, role))
             vm.start()
             cgroup = locate_cgroup(vm.sandbox_id, Path(spec.resources.local_memory_cgroup))

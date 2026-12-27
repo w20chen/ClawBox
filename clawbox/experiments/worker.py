@@ -635,6 +635,17 @@ def _execute_idempotent(executor: Any, command: str, timeout_s: float,
     ) from last_error
 
 
+def _runtime_probe_command(agent_pid_file: str | None, *, checkpoint: bool) -> str:
+    commands = []
+    if checkpoint:
+        commands.append(f'curl -fsS -X POST {shlex.quote(RELAY_CHECKPOINT_URL)} >/dev/null || exit 1')
+    if agent_pid_file is not None:
+        commands.append(f'pid=$(cat {shlex.quote(agent_pid_file)}) && '
+                        "case $pid in ''|*[!0-9]*) exit 1;; esac && "
+                        '[ "$pid" -gt 0 ] && kill -0 "$pid" && printf %s "$pid"')
+    return '; '.join(commands)
+
+
 class ExperimentWorker:
     def __init__(self, spec: ExperimentSpec, *, run_id: str, attempt_id: str,
                  task_uid: str, output_root: Path | None = None,
@@ -2381,7 +2392,7 @@ class ExperimentWorker:
             snapshot_pool=snapshot_pool,
             managed_snapshot_store=managed_store,
             snapshot_home_node=arm.resources.local_numa_node,
-            snapshot_hot_prefetch_bytes=arm.resources.managed_snapshot.hot_prefetch_mib*1024**2,
+            snapshot_hot_prefetch_bytes=arm.resources.managed_snapshot.prefetch_mib('runtime')*1024**2,
             next_use_residency=arm.policy.snapshot_next_use_residency,
             default_snapshot_tier=arm.resources.default_snapshot_tier,
             snapshot_reservation_bytes=(arm.runtime.memory_mib + 256) * 1024 * 1024,
@@ -2550,22 +2561,21 @@ class ExperimentWorker:
             agent_pid_file = f"/state/openclaw/{session_id}/agent.pid"
             agent_pid_observations: list[dict[str, Any]] = []
 
-            def observe_openclaw_agent_pid(phase: str) -> int | None:
+            def observe_openclaw_agent_pid(phase: str, result=None) -> int | None:
                 """Prove the long-lived Runtime agent remains alive across Tool lifecycle work."""
                 if arm.agent.driver is not AgentDriver.OPENCLAW:
                     return None
-                result = _execute_idempotent(runtime_executor,
-                    "pid=$(cat " + shlex.quote(agent_pid_file) + ") && "
-                    "case $pid in ''|*[!0-9]*) exit 1;; esac && "
-                    "kill -0 $pid && printf '%s' $pid",
-                    15,
-                )
+                if result is None:
+                    result = _execute_idempotent(runtime_executor,
+                        _runtime_probe_command(agent_pid_file, checkpoint=False), 15)
                 if result.exit_code:
                     raise OpenClawAgentUnavailable(
                         f"OpenClaw agent PID is not alive during {phase}: {result.stderr[-500:]}"
                     )
                 try:
                     pid = int(result.stdout.strip())
+                    if pid <= 0 or not result.stdout.strip().isdecimal():
+                        raise ValueError('invalid PID')
                 except ValueError as exc:
                     raise OpenClawAgentUnavailable(
                         f"OpenClaw agent PID was invalid during {phase}: {result.stdout!r}"
@@ -2586,7 +2596,9 @@ class ExperimentWorker:
                 arm_cancel=arm_cancel, progress_event=progress_event,
                 restore=self._restore_with_one_victim,
                 reconnect_relay=lambda: _execute_idempotent(
-                    runtime_executor, f"curl -fsS -X POST {shlex.quote(RELAY_CHECKPOINT_URL)}", 10,
+                    runtime_executor, _runtime_probe_command(
+                        agent_pid_file if arm.agent.driver is AgentDriver.OPENCLAW else None,
+                        checkpoint=True), 10,
                 ),
                 observe_openclaw_agent_pid=observe_openclaw_agent_pid,
                 # The Tool bridge requires the route and KB environment created during setup.
@@ -3033,6 +3045,7 @@ class ExperimentWorker:
             policy_control_path: Path | None = None
             if arm.agent.driver is AgentDriver.OPENCLAW:
                 admit_openclaw_tool = bind_tool_admission(
+                    runtime_lifecycle=runtime_lifecycle,
                     session_id=session_id, index=index, resources=resources, reservations=reservations,
                     lifecycle=lifecycle, tool_sandbox=tool_sandbox,
                     runtime_executor=runtime_executor, runtime_memory=getattr(self, '_runtime_memory', None),
@@ -3789,6 +3802,8 @@ class ExperimentWorker:
             coordinator.observe_restore_cost(session_id, role, cost_key,
                 max(elapsed, time.monotonic() - resume_started - reservation_wait), reservation_wait,
                 promoted_at=admission_info.get('promoted_monotonic_s'))
+        if role == 'runtime':
+            lifecycle.begin_runtime_window()
         events.write({"event": "sandbox_restored", "session_id": session_id,
                       "role": role, "service_seconds": elapsed,
                       "materialization_reservation_mib": reservation_mib,

@@ -312,7 +312,8 @@ class SnapshotStore:
             domains = {n.node_id: n.numa_node for n in compute}
             if set(domains) != set(storage.local_roots) or len(set(nodes)) != len(domains):
                 raise ValueError('predictive peer storage needs a distinct NUMA node per SSD')
-        if settings.restore_fault_history:
+        runtime_history = bool(settings.runtime_hot_prefetch_mib)
+        if settings.restore_fault_history or runtime_history:
             lib = C.CDLL(settings.library)
             if (not hasattr(lib, 'cb_packed_fault_window_bytes')
                     or lib.cb_packed_fault_window_bytes() != 1032 * 8
@@ -339,7 +340,8 @@ class SnapshotStore:
         result.encoded_placement = settings.encoded_placement
         result.tool_warm_seconds = settings.tool_warm_seconds
         result.restore_fault_history = settings.restore_fault_history
-        if snapshots_enabled and settings.hot_prefetch_mib:
+        result.runtime_history = runtime_history
+        if snapshots_enabled and (settings.hot_prefetch_mib or runtime_history):
             result.attach_tracker(resources.cubelet_storage_root, settings.access_sample_every,
                                   settings.access_sample_pages, settings.access_max_windows,
                                   settings.access_window_seconds)
@@ -354,6 +356,7 @@ class SnapshotStore:
         self.private_storage = 'predictive'
         self.encoded_placement = 'next-use'
         self.restore_fault_history = False
+        self.runtime_history = False
         self._boot_history = {}
         self._fault_windows = {}
         self.root, self.shared = Path(root), Path(shared_root)
@@ -1265,6 +1268,7 @@ class SnapshotStore:
         from clawbox.experiments.tool_access import ToolAccessHistory, LinuxAccessBackend, BackgroundAccessHistory
         post_restore = self.restore_fault_history
         tracker = ToolAccessHistory(SimpleNamespace(access_history_steps=3,
+            runtime_history=self.runtime_history,
             access_sample_every=1 if post_restore else sample_every, access_max_windows=max_windows,
             access_window_seconds=window_seconds), self.emit,
             backend=LinuxAccessBackend(Path(storage)/'xfs', max_pages=sample_pages))
@@ -1298,8 +1302,11 @@ class SnapshotStore:
                 windows.append((path, layer['ranges'], key, allocated(source).bit_length()))
             self._fault_windows[vm.sandbox_id] = windows, cleanup.pop_all()
 
+    def tracks_restore_faults(self, vm):
+        return self.restore_fault_history or (getattr(vm, 'role', None) == 'runtime' and self.runtime_history)
+
     def observe_restore_faults(self, vm):
-        if not self.restore_fault_history:
+        if not self.tracks_restore_faults(vm):
             return
         pages = set()
         anchors = {} if hasattr(self, 'tracker') else None
@@ -1356,7 +1363,7 @@ class SnapshotStore:
             path = vm._replica_memory_path
             if path:
                 Path(path+'.managed-hot.json').unlink(missing_ok=True)
-                if self.restore_fault_history:
+                if self.tracks_restore_faults(vm):
                     layers = fault_layers(Path(path+'.lineage.json'))
                     self._arm_fault_windows(vm, Path(path), layers)
             return
@@ -1369,8 +1376,8 @@ class SnapshotStore:
         snapshot = Path(path)
         document = json.loads(Path(str(snapshot)+'.lineage.json').read_text())
         learned = {}
-        recurring = 0
-        if self.restore_fault_history:
+        validated = {}
+        if self.tracks_restore_faults(vm):
             with self.lock:
                 history = tuple(self._boot_history.get((vm.role, vm.template), ()))
             # The first fault anywhere in a block can populate its siblings.
@@ -1383,7 +1390,6 @@ class SnapshotStore:
                 for sample in history:
                     votes.update(sample.keys())
                     latest.update(sample)
-                recurring = sum(n >= 2 for n in votes.values())
                 limit = 4 * ((budget_bytes + BLOCK - 1) // BLOCK)
                 learned = {latest[k]: (k, n) for k, n in votes.most_common(limit) if n >= 2}
         # The pager retains one decoded block. Group even disjoint GPA hints
@@ -1414,6 +1420,7 @@ class SnapshotStore:
             prior = learned.get(gpa)
             if prior and prior[0] == first:
                 weight += prior[1]
+                validated[gpa] = (key, prior[1])
             if not weight:
                 continue
             private_hot_pages.add(gpa)
@@ -1448,7 +1455,7 @@ class SnapshotStore:
             remaining = budget_bytes // ALIGN - len(selected_pages)
             if len(pages) > remaining:
                 pages = sorted(pages, key=lambda g: (
-                    -hot.get(g, 0) - learned.get(g, (None, 0))[1], g))[:remaining]
+                    -hot.get(g, 0) - validated.get(g, (None, 0))[1], g))[:remaining]
             selected_pages.update(pages)
             selected_blocks += 1
             read_bytes += cost
@@ -1462,7 +1469,7 @@ class SnapshotStore:
             if read_bytes == budget_bytes or len(selected_pages) * ALIGN == budget_bytes:
                 break
         atomic_json(Path(path+'.managed-hot.json'), selected, sync=False)
-        if self.restore_fault_history:
+        if self.tracks_restore_faults(vm):
             self._arm_fault_windows(vm, snapshot, document['layers'])
         predicted_pages = selected_pages & private_hot_pages
         self.tracker.register_prefetch(vm, selected_pages, predicted_pages=predicted_pages,
@@ -1471,11 +1478,11 @@ class SnapshotStore:
         self.emit(dict(event='snapshot_hot_prefetch_planned', sandbox_id=vm.sandbox_id,
                        prefetch_profile='role', planning_s=time.monotonic()-started,
                        planning_cpu_s=time.thread_time()-cpu_started,
-                       role=getattr(vm, 'role', None), restore_fault_pages=len(selected_pages.intersection(learned)),
+                       role=getattr(vm, 'role', None), restore_fault_pages=len(selected_pages.intersection(validated)),
                        tool_profile_key=profile_key, profile_source=profile_source,
                        hot_pages=len(candidates), private_hot_pages=len(private_hot_pages),
                        candidate_storage_blocks=len(weights),
-                       recurring_fault_blocks=recurring,
+                       recurring_fault_blocks=len({key for key, _ in validated.values()}),
                        fully_selected_storage_blocks=selected_blocks,
                        planned_pages=len(selected_pages),
                        predicted_planned_pages=len(predicted_pages),
