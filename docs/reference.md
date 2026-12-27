@@ -1530,6 +1530,15 @@ execution, full memory accounting and matched controls as well. Forecast protoco
 uses completed responses for length estimation. The cost model does not learn
 future Tool content or page working sets.
 
+In the OpenClaw worker without peer handoff, a restored Tool invalidates its
+SSH route even when the sandbox ID is unchanged. The startup warmup pool can
+run strict host-key and session checks concurrently with bridge readiness.
+`tool_restore_ready` measures the bridge alone. `native_ssh_identity_ready`
+records the endpoint epoch, attempts and seconds, with `request_id` for
+prewarm or `execution_id` for command admission. These times can overlap.
+A failed speculative probe leaves the route invalid for ordinary admission
+to resolve and verify again. Peer handoff retains verification at admission.
+
 `snapshot_preparation_failed` records the operation/dispatch phase, session and
 request when available, and the original error chain. It does not suppress the
 policy failure. The maintained Shim gives the non-idempotent guest container RPC

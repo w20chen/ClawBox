@@ -2467,6 +2467,14 @@ apply. A deferred Tool prewarm retries on subsequent fresh forecasts. Actual
 response delivery always waits for Runtime readiness; Tool commands retain their
 normal admission path.
 
+For an OpenClaw run without peer handoff, check the new SSH endpoint after
+each Tool restore. The worker runs the identity probe from Runtime alongside
+the Tool bridge check. A successful prewarm records `native_ssh_identity_ready`
+with the model request ID before `gpu_pair_prewarm_ready`. The first real Tool
+command reuses the verified route. Compare the interval from model response
+to first Tool start as well as the VM restore time. Use a new run ID and
+qualify the updated worker. No host apply, template rebuild or retraining is needed.
+
 Queue ETA requires a native queue/prefill estimate, recent observed queue-to-first-token
 delays and a fresh engine generation rate. Prefill admission invalidates it until output
 progress establishes a rate. KV waits, preemption, recomputation and expired

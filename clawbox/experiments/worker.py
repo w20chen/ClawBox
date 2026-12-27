@@ -2729,9 +2729,8 @@ class ExperimentWorker:
             # The initial Tool route is created with a fresh per-session host
             # key and the actual Agent SSH enforces it strictly. Its expensive
             # first collector initialization is warmed in parallel with the
-            # Runtime startup below. A restored Tool can publish a new route,
-            # so only post-restore generations need the synchronous identity
-            # and readiness preflight before admission.
+            # Runtime startup below. Each restore must verify its new endpoint
+            # even if CubeSandbox reused the sandbox ID.
             route_cache = ToolRoute(setup_route)
             replay_testbed = (arm.inference.backend.value in {'replay', 'serving_sim'}
                               and arm.sandbox.workspace == '/testbed')
@@ -2740,7 +2739,17 @@ class ExperimentWorker:
             def prepare_restored_tool(*, execution_id: str | None = None,
                                       request_id: str | None = None) -> None:
                 """Ready a restored Tool for either GPU prewarm or command admission."""
-                route_cache.invalidate()
+                route_cache.prepare_restored(
+                    bridge=lambda: ready_tool_bridge(execution_id, request_id),
+                    resolve=resolve_native_ssh_route,
+                    pool=(telemetry_warmup_pool if setup_route is not None
+                          and session_binding is None else None),
+                    runtime_executor=runtime_executor, session_id=session_id,
+                    execution_id=execution_id, request_id=request_id,
+                    timeout=arm.execution.command_timeout_seconds, events=events,
+                )
+
+            def ready_tool_bridge(execution_id, request_id) -> None:
                 bridge_ready_started = time.monotonic()
                 bridge_error: Exception | None = None
                 bridge_result = None

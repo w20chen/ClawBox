@@ -38,6 +38,27 @@ class ToolRoute:
         self.route = None
         self.needs_preflight = True
 
+    def prepare_restored(self, *, bridge, resolve, pool, runtime_executor, session_id,
+                         request_id, execution_id, timeout, events) -> None:
+        """Caller holds the Tool gate or lifecycle lock through both probes."""
+        self.invalidate()
+        if pool is None:
+            bridge()
+            return
+        route = resolve('prewarm' if request_id is not None else 'restore')
+        # Bridge setup runs in Tool. The SSH probe runs in Runtime, using the
+        # preserved binary and the new endpoint, never the admission shim.
+        probe = pool.submit(check_tool_identity, runtime_executor, route, session_id,
+                            execution_id, timeout, events, request_id=request_id)
+        try:
+            bridge()
+        finally:
+            # Even a failed bridge must not leave an old-generation SSH command
+            # running after the lifecycle fence opens.
+            probe.result()
+        self.route = route
+        self.needs_preflight = False
+
 
 def native_ssh_identity_command(route: NativeSSHRoute, session_id: str) -> str:
     """Build the strict identity probe used before Agent Tool execution."""
@@ -56,14 +77,17 @@ def native_ssh_identity_command(route: NativeSSHRoute, session_id: str) -> str:
     ])
 
 
-def check_tool_identity(runtime_executor, route, session_id, execution_id, timeout, events):
+def check_tool_identity(runtime_executor, route, session_id, execution_id, timeout, events,
+                        *, request_id=None):
     # Use the preserved SSH binary. Calling the Agent shim would recursively
     # request admission while holding this session's lifecycle lock.
     command = native_ssh_identity_command(route, session_id)
     started = time.monotonic()
     last_error = None
     # A previous CubeProxy mapping can remain reachable after restore.
-    limit = max(30, min(120, int(timeout * 2)))
+    # A speculative miss leaves the route invalid. Demand resolves it afresh
+    # with the full retry policy instead of tying up a preparation worker.
+    limit = 1 if request_id is not None else max(30, min(120, int(timeout * 2)))
     for attempt in range(1, limit + 1):
         try:
             candidate = runtime_executor.execute(command, 30)
@@ -73,7 +97,9 @@ def check_tool_identity(runtime_executor, route, session_id, execution_id, timeo
             if candidate.exit_code == 0 and candidate.stdout.strip() == session_id:
                 events.write({
                     "event": "native_ssh_identity_ready", "session_id": session_id,
-                    "execution_id": execution_id, "sandbox_id": route.sandbox_id,
+                    **({"request_id": request_id} if request_id is not None
+                       else {"execution_id": execution_id}),
+                    "sandbox_id": route.sandbox_id,
                     "endpoint_epoch": route.epoch, "attempts": attempt,
                     "service_seconds": time.monotonic() - started,
                 })
