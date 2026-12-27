@@ -221,6 +221,7 @@ mechanisms:
       admission_mode: queued
       safety_margin_seconds: 0.5
       minimum_released_seconds: 1.0
+      runtime_respect_prewarm: true
       demand_restore_headroom: true
       sample_window: 32
       quantile: 0.9

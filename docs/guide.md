@@ -1143,7 +1143,7 @@ in the checkpoint's snapshot metrics for the decision source. Runtime
 increments stay on SSD. Check `sandbox_paused.lifecycle_timing.tier_to` and
 the pool's committed bytes for native WARM placement. The encoder's
 `snapshot_storage_usage` excludes raw files. Restored private pages still
-consume VM memory. To test the Runtime decision separately, enable
+consume VM memory. Paper12 enables
 `mechanisms.restore.timing.runtime_respect_prewarm` with amortized Runtime.
 Qualify each configuration and use a fresh run ID. With an existing tiered
 host, these changes need no host apply, template rebuild or retraining.
@@ -2596,11 +2596,13 @@ eligibility on forecast changes.
 The selected Full1280 baseline uses `runtime_checkpoint: amortized` under
 `mechanisms.idle_reclaim` to avoid checkpointing Runtime immediately before it is
 needed. It keeps `scope: agent_and_tool`, `placement.resume_policy: home`, and the
-measured `restore.timing` configuration. Tool is reclaimed first; Runtime is
-retained if the response has arrived or a fresh forecast leaves insufficient
-time to cover its checkpoint, restore/readiness and minimum released interval.
-An unavailable forecast preserves ordinary reclamation. For an ablation using
-only actual response readiness, select `response_pending`; `always` is the default.
+measured `restore.timing` configuration. After saving Tool, Paper12 retains
+Runtime if the response has arrived or no fresh forecast is available.
+With `runtime_respect_prewarm` enabled, the earliest fresh median return
+must be farther away than the Runtime checkpoint plus the pair's preparation
+lead and the minimum released interval. Compare the actual memory release
+interval with that forecast. The schema default for `runtime_checkpoint` is
+`always`.
 Launch with the same documented `clawbox experiment launch --baseline ...
 --workload ... --run-id ... --detach` workflow and a new run ID; host apply,
 image rebuilding and retraining are unnecessary. Inspect `runtime_checkpoint_decision`

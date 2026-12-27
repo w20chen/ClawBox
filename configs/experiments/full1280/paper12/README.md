@@ -51,6 +51,13 @@ sent to the GPU use separate preparation and demand histories. A promoted
 request contributes only the time from promotion to readiness to the demand
 history. The estimate uses the median or P75 under contention.
 
+After saving Tool, Paper12 checks the earliest fresh median forecast again.
+It saves Runtime only if the remaining time covers its checkpoint, the
+pair's preparation lead and more than one second of released memory.
+The lead includes admission, restore, readiness and a safety margin.
+Without a fresh forecast Runtime stays resident. This check cannot guarantee
+one second of actual release because subsequent forecasts can change.
+
 ## Before a run
 
 1. Check the shared SSD projection against the 85% limit, the WARM tmpfs

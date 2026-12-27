@@ -9,6 +9,8 @@
 
 两组使用相同的物理预算、水位和静态启动留量。主组还在创建新 VM 时估算已有任务在模型返回后的内存增长。每个可换出的 VM 按 256 MiB 计算，近期返回取全额，较远的预测按时间折减。每个计算节点最多额外留出 64 GiB，实际预恢复仍共用原有的 64 GiB 预算。查看 `memory_sample` 中 `admission_queue_snapshot.per_domain` 下的 `last_create_return_headroom_bytes`。这个估计只影响新建准入，已有任务可以继续申请内存。比较时同时报告启动数、在途数和完成数，避免把准入节奏变化全部归因于换出速度。
 
+主组在保存 Tool 后，按最新的模型返回时间预测再次判断是否保存 Runtime。剩余时间须大于 Runtime 保存时间、两台 VM 的预恢复提前量和 1 秒释放时间之和。预测缺失或过期时保留 Runtime。提前量包括恢复准入、恢复服务、重连和安全余量。后续预测仍会变化，实际释放可能不足 1 秒。用 `runtime_checkpoint_decision` 核对决定，并按角色报告实际释放时间和恢复是否及时。
+
 在已经部署的 kunpeng 上从仓库根目录执行。先核对 [环境与资源](guide.md#full1280-paper-comparison-on-kunpeng)。下面生成 900 秒筛选输入。正式组将 `seconds` 改为 3600，重新生成两份输入，使用新目录和运行 ID。每次生成均在 `ablation.json` 保存输入和输出摘要。
 
 ```bash

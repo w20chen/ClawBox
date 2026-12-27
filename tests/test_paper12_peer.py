@@ -96,6 +96,7 @@ def test_paper12_shared_default_keeps_hot_cold_scheduling(paper):
     baseline = BaselineConfig.model_validate(read_document(ROOT / 'baseline.yaml'))
     spec = compile_configuration(baseline, workload)
     assert spec.resources.snapshot_scheduling_storage is None
+    assert spec.policies[0].snapshot_timing.runtime_respect_prewarm is True
     assert spec.resources.cold_snapshot_root == '/data/clawbox-full1280-activeirq-20261107/cold'
     assert spec.execution.resume_policy == 'home'
     assert [node.cpus for node in spec.resources.compute_nodes] == ['0-77', '80-157']
@@ -181,6 +182,9 @@ def test_peer_reactive_restore_needs_raw(paper):
     with pytest.raises(ValueError, match='tool_warm requires'):
         compile_configuration(BaselineConfig.model_validate(baseline), workload)
     baseline['environment']['resources']['managed_snapshot']['private_storage'] = 'raw'
+    with pytest.raises(ValueError, match='runtime_respect_prewarm requires'):
+        compile_configuration(BaselineConfig.model_validate(baseline), workload)
+    baseline['mechanisms']['restore']['timing']['runtime_respect_prewarm'] = False
     assert compile_configuration(BaselineConfig.model_validate(baseline), workload).policies[0].gpu_prewarm == 'off'
 
 
