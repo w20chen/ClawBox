@@ -171,6 +171,40 @@ def test_local_victim_avoids_repeated_tiny_evictions(tmp_path):
     assert not c.pause_count
 
 
+def test_net_release_prices_idle_warm_and_repeated_short_restores(tmp_path, monkeypatch):
+    from clawbox.experiments.spec_types import SnapshotTier
+    monkeypatch.setattr('clawbox.experiments.policy.time.monotonic', lambda: 100.)
+    coordinator = _priced_tools(tmp_path, [('short', 400*MIB, 10, 1), ('warm', 400*MIB, 50, 1),
+                                         ('churn', 400*MIB, 50, 1), ('good', 300*MIB, 40, 1)])
+    warm = coordinator._sessions['warm'].lifecycle
+    warm.default_snapshot_tier = SnapshotTier.WARM
+    warm.snapshot_reservation_bytes = 350*MIB
+    churn = coordinator._sessions['churn']
+    key = coordinator.snapshot_cost_key('churn', 'tool')
+    for _ in range(3):
+        churn.tool_evicted_at = 98.5
+        coordinator.observe_restore_cost('churn', 'tool', key, 1., 0.)
+    assert coordinator.victim_plan('')[0].state.session_id == 'good'
+    assert coordinator.victim_plan('', tier=SnapshotTier.COLD)[0].state.session_id == 'warm'
+    churn.short_restores.clear()
+    assert coordinator.victim_plan('')[0].state is churn
+
+
+def test_short_release_rechecked_at_claim_and_allowed_at_hard_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr('clawbox.experiments.policy.time.monotonic', lambda: 100.)
+    coordinator = _priced_tools(tmp_path, [('tool', 100*MIB, 10, 1)])
+    coordinator.snapshot_costs.observe(coordinator.snapshot_cost_key('tool', 'tool'), 'queue', 2.)
+    signal(coordinator, sid='tool', remaining_s=7.5)
+    candidate = coordinator.victim_plan('')[0]
+    assert candidate.window.idle_s == 1.
+    signal(coordinator, sid='tool', remaining_s=7.4)
+    assert not coordinator.evict_one_for_watermark(candidate=candidate)
+    assert not coordinator.evict_one_for_watermark()
+    coordinator.physical_sample = lambda: (coordinator.progress_budget_bytes, 0)
+    assert coordinator.evict_one_for_watermark()
+    assert coordinator._sessions['tool'].snapshot_victim_selection['effective_idle_seconds'] < 1.
+
+
 def test_missing_local_sample_does_not_hide_measured_victim(tmp_path):
     c = _priced_tools(tmp_path, [('missing', 0, 200, 1), ('home', 200*MIB, 120, 1)])
     (tmp_path / 'missing' / 'memory.numa_stat').write_text('inactive_file N0=1\n')

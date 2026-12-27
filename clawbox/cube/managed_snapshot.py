@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections import Counter, deque
 from contextlib import ExitStack, contextmanager
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from functools import lru_cache
 from heapq import nsmallest
 import ctypes as C
@@ -27,9 +27,9 @@ ALIGN = 4096
 CODEC_CONCURRENCY = 4
 # Native checkpoint writes are foreground work.  One background lineage
 # encoder preserves profitable compaction without letting a checkpoint wave
-# compete with four simultaneous full-memory scans and SSD writers. Work is
-# skipped instead of queued when the encoder or predicted idle window is short.
+# compete with four simultaneous full-memory scans and SSD writers.
 BACKGROUND_ENCODE_CONCURRENCY = 1
+ENCODE_QUEUE_LIMIT = 8
 # Fixed setup includes walking sparse extents, writing the index and fsync.
 # Normalize by at least one small increment so tiny objects cannot poison
 # the service estimate for the next multi-GiB checkpoint.
@@ -392,10 +392,16 @@ class SnapshotStore:
             thread_name_prefix='snapshot-encode',
         )
         self._pending_lineages = {}
+        self._lineage_queue = {}
+        self._lineage_draining = False
         self._lineage_active_owner = None
         self._encode_seconds_per_byte = deque(maxlen=32)
+        self._encode_savings = deque(maxlen=32)
         self._promotion_seconds_per_byte = deque(maxlen=16)
         self._boot_read_bytes = deque(maxlen=32)
+        self._bucket_reads = {}
+        self._object_reads = {}
+        self._object_roles = {}
         self._lineage_accepting = True
         self._lineage_error = None
         self._lineage_pins = {}
@@ -444,6 +450,8 @@ class SnapshotStore:
         """Let native checkpoint writes preempt background packing I/O."""
         return self.native.foreground_checkpoint()
 
+    foreground_restore = foreground_checkpoint
+
     @contextmanager
     def _codec(self):
         started = time.monotonic()
@@ -488,10 +496,11 @@ class SnapshotStore:
         stored = allocated(record.container)
         with self.lock:
             copies = sorted(self._promotion_seconds_per_byte)
-            reads = sorted(self._boot_read_bytes)
-        # A restore faults only a fraction of a large object. Even assuming
-        # all measured private reads hit this object, can the copy pay off?
-        useful = min(stored, reads[len(reads)//2]) if len(reads) >= 4 else stored
+            role = self._object_roles.get(record.object_id)
+            history = self._object_reads.get(record.object_id)
+            bucket = self._bucket_reads.get((role, stored.bit_length()), ())
+            reads = sorted(history or (bucket if role else self._boot_read_bytes))
+        useful = min(stored, reads[len(reads)//2]) if history or len(reads) >= 4 else stored
         cost = stored/self.reclaim_rate
         if len(copies) >= 4:
             cost = max(cost, copies[(3*len(copies)-1)//4] * max(stored, 1024**2))
@@ -711,9 +720,13 @@ class SnapshotStore:
                         and not tier.startswith('shared_') and next_use is not None
                         and self._promotion_due(record, next_use)):
                     self._promote(record, next_use)
+                stored = allocated(record.container)
+                if _stop is not None and data and stored:
+                    with self.lock:
+                        self._encode_savings.append(1 - max(0, stored-index)/data)
                 self.emit(dict(event='snapshot_object_committed', **asdict(record),
                                encode_cpu_seconds=time.thread_time()-cpu_start,
-                               stored_bytes=allocated(record.container),
+                               stored_bytes=stored,
                                shared_bytes=self.used))
                 return record
 
@@ -838,6 +851,9 @@ class SnapshotStore:
                 with self.lock:
                     if owner is not None:
                         self.owners[owner] = {r.object_id for r in result}
+                        if isinstance(owner, tuple) and len(owner) == 2:
+                            for record in result:
+                                self._object_roles[record.object_id] = owner[1]
                     self._lineage_pins.pop(token, None)
                 if owner is not None:
                     self.collect()
@@ -850,13 +866,58 @@ class SnapshotStore:
                 self.collect()
                 raise
 
+    def _encode_estimate(self, work):
+        samples = sorted(self._encode_seconds_per_byte)
+        cost = samples[(9*len(samples)-1)//10] if samples else 0.
+        if len(samples) < 4:
+            cost = max(cost, 1/INITIAL_ENCODE_RATE)
+        return work * max(cost, 1/self.restore_rate)
+
+    def _drop_queued(self, owner, reason):
+        pending = self._lineage_queue.pop(owner)
+        self._pending_lineages.pop(owner)
+        pending['timing'].update(cancelled=True, reason=reason)
+        pending['future'].set_result([])
+
+    def _drain_lineages(self):
+        while True:
+            with self.lock:
+                self._lineage_active_owner = None
+                if not self._lineage_queue or not self._lineage_accepting:
+                    self._lineage_draining = False
+                    return
+                owner = max(self._lineage_queue, key=lambda key: self._lineage_queue[key]['priority'])
+                pending = self._lineage_queue[owner]
+                placement = pending['placement']
+                deadline = placement.get('next_use')
+                expiry = placement.get('next_use_expires_at')
+                if self._forecast_revisions.get(owner, -1) > placement.get('next_use_revision', 0):
+                    deadline, expiry = self.forecasts[owner]
+                now = time.monotonic()
+                if (deadline is None or (expiry is not None and expiry <= now)
+                        or deadline-now < self._encode_estimate(pending['work'])):
+                    self._drop_queued(owner, 'window_expired')
+                    continue
+                self._lineage_queue.pop(owner)
+                self._lineage_active_owner = owner
+                future = pending['future']
+                future.set_running_or_notify_cancel()
+            try:
+                result = pending['encode']()
+            except BaseException as exc:
+                with self.lock:
+                    if self._lineage_error is None:
+                        self._lineage_error = exc
+                future.set_exception(exc)
+            else:
+                future.set_result(result)
+
     def register_lineage_async(self, snapshot, *, owner, owned_bytes, **placement):
         """Compact a durable native lineage without extending checkpoint time.
 
         Until publication completes the native files remain authoritative and
         unmodified; successful registration atomically tags each source before
-        releasing its redundant staging blocks. Work is accepted only when the
-        encoder is idle and a fresh forecast leaves enough time to finish.
+        releasing its redundant staging blocks. Only queued work is replaceable.
         """
         if owner is None:
             raise ValueError('asynchronous lineage registration requires an owner')
@@ -865,16 +926,17 @@ class SnapshotStore:
             if not self._lineage_accepting:
                 raise RuntimeError('snapshot storage is closing')
             previous = self._pending_lineages.get(owner)
-            if previous is not None:
+            if owner in self._lineage_queue:
+                self._drop_queued(owner, 'superseded')
+            elif previous is not None:
                 raise RuntimeError('snapshot owner already has pending encoding')
             # Only owned, allocated layers are packed. Never price the
             # template, an external ancestor, or the sparse address space.
             work = max(owned_bytes, MIN_ENCODE_WORK)
-            samples = sorted(self._encode_seconds_per_byte)
-            cost = samples[(9*len(samples)-1)//10] if samples else 0.
-            if len(samples) < 4:
-                cost = max(cost, 1/INITIAL_ENCODE_RATE)
-            estimate = work * max(cost, 1/self.restore_rate)
+            estimate = self._encode_estimate(work)
+            savings = sorted(self._encode_savings)
+            ratio = savings[len(savings)//2] if savings else .5
+            priority = (owned_bytes * ratio - index_bytes(owned_bytes), -estimate)
             deadline = placement.get('next_use')
             expiry = placement.get('next_use_expires_at')
             remaining = None if deadline is None else deadline-submitted
@@ -888,10 +950,14 @@ class SnapshotStore:
                 reason = 'no_private_blocks'
             elif remaining < estimate:
                 reason = 'idle_window_too_short'
-            elif self._lineage_active_owner is not None:
-                reason = 'encoder_busy'
             else:
                 reason = None
+                if len(self._lineage_queue) >= ENCODE_QUEUE_LIMIT:
+                    lowest = min(self._lineage_queue, key=lambda key: self._lineage_queue[key]['priority'])
+                    if priority <= self._lineage_queue[lowest]['priority']:
+                        reason = 'queue_full'
+                    else:
+                        self._drop_queued(lowest, 'lower_savings')
             if reason is not None:
                 event = dict(event='snapshot_lineage_encode_skipped', owner=repr(owner),
                     snapshot=str(snapshot), reason=reason, owned_bytes=owned_bytes,
@@ -903,7 +969,6 @@ class SnapshotStore:
                         if self._lineage_active_owner is not None else None))
                 self.emit(event)
                 return False
-            self._lineage_active_owner = owner
             timing = dict(stop=C.c_uint(0), cancelled=False)
 
             def encode():
@@ -914,14 +979,18 @@ class SnapshotStore:
                 finally:
                     timing['cpu_seconds'] = time.thread_time()-cpu
 
-            try:
-                future = self._lineage_pool.submit(encode)
-            except BaseException:
-                self._lineage_active_owner = None
-                raise
-            pending = dict(future=future, submitted=submitted,
-                           snapshot=str(snapshot), timing=timing)
-            self._pending_lineages[owner] = pending
+            future = Future()
+            pending = dict(future=future, timing=timing, encode=encode, priority=priority,
+                           work=work, placement=placement)
+            self._pending_lineages[owner] = self._lineage_queue[owner] = pending
+            if not self._lineage_draining:
+                self._lineage_draining = True
+                try:
+                    self._lineage_pool.submit(self._drain_lineages)
+                except BaseException:
+                    self._lineage_draining = False
+                    self._drop_queued(owner, 'submit_failed')
+                    raise
 
         def completed(done):
             completed_at = time.monotonic()
@@ -930,9 +999,6 @@ class SnapshotStore:
             queue_seconds = max(0., (started or completed_at)-submitted)
             service_seconds = (max(0., completed_at-started)
                                if started is not None else 0.)
-            with self.lock:
-                if self._lineage_active_owner == owner:
-                    self._lineage_active_owner = None
             if done.cancelled() or (done.exception() is None and timing['cancelled']):
                 self.emit(dict(event='snapshot_lineage_encode_cancelled',
                                owner=repr(owner), snapshot=str(snapshot),
@@ -943,9 +1009,6 @@ class SnapshotStore:
                 return
             error = done.exception()
             if error is not None:
-                with self.lock:
-                    if self._lineage_error is None:
-                        self._lineage_error = error
                 self.emit(dict(event='snapshot_lineage_encode_failed', owner=repr(owner),
                                snapshot=str(snapshot), queue_seconds=queue_seconds,
                                service_seconds=service_seconds, total_seconds=elapsed,
@@ -963,6 +1026,7 @@ class SnapshotStore:
         self.emit(dict(event='snapshot_lineage_encode_submitted', owner=repr(owner),
                        snapshot=str(snapshot), owned_bytes=owned_bytes,
                        concurrency=BACKGROUND_ENCODE_CONCURRENCY,
+                       estimated_saved_bytes=priority[0],
                        estimated_service_seconds=estimate,
                        next_use_remaining_seconds=max(0., remaining)))
         return True
@@ -971,6 +1035,8 @@ class SnapshotStore:
         """Fence publication, or retain raw backing when restore beats encoding."""
         with self.lock:
             pending = self._pending_lineages.get(owner)
+            if cancel_if_queued and owner in self._lineage_queue:
+                self._drop_queued(owner, reason)
         if pending is None:
             return []
         started = time.monotonic()
@@ -979,9 +1045,6 @@ class SnapshotStore:
             if cancel_if_queued and not pending['future'].done():
                 job = pending['timing']
                 job['reason'] = reason
-                if pending['future'].cancel():
-                    status = 'cancelled'
-                    return []
                 if reason in ('restore', 'release'):
                     self.native.check(self.native.lib.cb_store_cancel_pack(job['stop']))
             records = pending['future'].result()
@@ -1180,6 +1243,8 @@ class SnapshotStore:
                         with self.lock:
                             if self.records.get(key) is record:
                                 del self.records[key]
+                                self._object_roles.pop(key, None)
+                                self._object_reads.pop(key, None)
             self._account()
 
     def release_owner(self, owner):
@@ -1230,7 +1295,7 @@ class SnapshotStore:
                 with path.open('xb') as f:
                     cleanup.callback(path.unlink, missing_ok=True)
                     f.truncate(size)
-                windows.append((path, layer['ranges']))
+                windows.append((path, layer['ranges'], key, allocated(source).bit_length()))
             self._fault_windows[vm.sandbox_id] = windows, cleanup.pop_all()
 
     def observe_restore_faults(self, vm):
@@ -1243,13 +1308,21 @@ class SnapshotStore:
         packed = 0
         windows, cleanup = self._fault_windows.pop(vm.sandbox_id, ([], ExitStack()))
         with cleanup:
-            for path, ranges in windows:
+            for path, ranges, key, size_bucket in windows:
                 # Offset+1 leaves zero as the sentinel for unused entries.
                 words = memoryview(path.read_bytes()).cast('Q')
                 if not words[0]:
                     continue  # the layer can be completely superseded
                 attached += 1
                 packed += len(words) == 1032
+                if self.private_storage == 'predictive':
+                    read_bytes = words[1026] + words[1029]
+                    with self.lock:
+                        bucket = (vm.role, size_bucket)
+                        self._bucket_reads.setdefault(bucket, deque(maxlen=32)).append(read_bytes)
+                        if key is not None:
+                            self._object_roles[key] = vm.role
+                            self._object_reads.setdefault(key, deque(maxlen=8)).append(read_bytes)
                 lookup = fault_lookup(ranges)
                 for i, value in enumerate(words[1024:]):
                     counters[i] += value
@@ -1431,6 +1504,8 @@ class SnapshotStore:
         from contextlib import ExitStack
         with self.lock:
             self._lineage_accepting = False
+            for owner in list(self._lineage_queue):
+                self._drop_queued(owner, 'shutdown')
             pending = list(self._pending_lineages.values())
         lineage_error = None
         for item in pending:

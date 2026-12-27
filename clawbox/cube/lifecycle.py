@@ -1249,12 +1249,14 @@ class CubeSandboxLifecycle:
                     with self._measure_stage(stage_seconds, "prepare_cgroup_s"):
                         self.prepare_cgroup()
                 with self._transfer("restore", stage_seconds), self._measure_stage(stage_seconds, "api_restore_s"):
-                    resume_attempted = True
-                    self.sandbox = self.client.connect_sandbox(
-                        self.sandbox_id,
-                        **({"storage_domain": self.storage_domain} if self.storage_domain else {}),
-                        refresh_placement=self.prepare_cgroup,
-                    )
+                    priority = getattr(self.managed_snapshot_store, 'foreground_restore', nullcontext)
+                    with priority():
+                        resume_attempted = True
+                        self.sandbox = self.client.connect_sandbox(
+                            self.sandbox_id,
+                            **({"storage_domain": self.storage_domain} if self.storage_domain else {}),
+                            refresh_placement=self.prepare_cgroup,
+                        )
                 verified = None
                 if self.verify_cgroup is not None:
                     with self._measure_stage(stage_seconds, "verify_cgroup_s"):

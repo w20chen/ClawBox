@@ -138,20 +138,24 @@ int cb_store_cancel_pack(unsigned *stop) {
     if(error || unlock)return fail("snapshot cancellation wake: %s",strerror(error?error:unlock));
     return 0;
 }
-/* A continuous stream of overlapping checkpoints need never reach zero.
- * Yield before a new batch of real reads, then allow one MiB of progress.
- * Do not charge sparse holes, or bank credits across idle periods. */
 #define BACKGROUND_BATCH (1024U*1024U)
-struct background_io { size_t credit; int started; };
+static unsigned foreground_pressure(void) {
+    unsigned active=atomic_load_explicit(&foreground_operations,memory_order_acquire);
+    return active>4?4:active;
+}
+static size_t background_batch(unsigned pressure) {
+    return BACKGROUND_BATCH/(pressure>2?4:pressure>1?2:1);
+}
+struct background_io { size_t credit; unsigned pressure; };
 static int pace_background(struct background_io *io,size_t bytes,unsigned *stop,int copy) {
     if(cancelled(stop))return 2;
-    unsigned active=atomic_load_explicit(&foreground_operations,memory_order_acquire);
-    if(!active){io->credit=0;return 0;}
+    unsigned active=foreground_pressure();
+    if(!active){io->credit=0;io->pressure=0;return 0;}
+    if(active>io->pressure)io->credit=0;
     if(bytes<=io->credit){io->credit-=bytes;return 0;}
     /* Leave short foreground bursts alone. Copies read already compressed
      * data and must finish close to next use, so give them a shorter yield. */
-    if(active>4)active=4;
-    unsigned us=copy?125*active:(io->started?8000*active:64000);
+    unsigned us=copy?125*active:(io->pressure?4000*active:64000);
     struct timespec until;
     if(clock_gettime(CLOCK_MONOTONIC,&until))return fail("snapshot clock: %s",strerror(errno));
     until.tv_nsec+=us*1000L;
@@ -166,8 +170,9 @@ static int pace_background(struct background_io *io,size_t bytes,unsigned *stop,
     int unlock=pthread_mutex_unlock(&foreground_lock);
     if(error)return fail("snapshot foreground wait: %s",strerror(error));
     if(unlock)return fail("snapshot foreground unlock: %s",strerror(unlock));
-    io->started=1;
-    io->credit=BACKGROUND_BATCH-bytes;
+    io->pressure=foreground_pressure();
+    size_t batch=background_batch(io->pressure);
+    io->credit=io->pressure && bytes<batch?batch-bytes:0;
     return cancelled(stop)?2:0;
 }
 /* Snapshot objects in tmpfs are the explicitly budgeted memory tiers.  Every
@@ -285,7 +290,9 @@ static int pack_file(const char *source,const char *destination,int compress,int
                 /* Never batch across a complete sparse block. The last
                  * partial block may contain more extents, so read it all. */
                 input_end=((uint64_t)hole+CB_STORE_BLOCK-1)/CB_STORE_BLOCK*CB_STORE_BLOCK;
-                if(input_end>start+PACK_RUN)input_end=start+PACK_RUN;
+                unsigned pressure=foreground_pressure();
+                size_t run=pressure>2?CB_STORE_BLOCK:pressure==2?2*CB_STORE_BLOCK:PACK_RUN;
+                if(input_end>start+run)input_end=start+run;
                 if(input_end>h.logical_size)input_end=h.logical_size;
             }
             raw=input;
@@ -352,7 +359,8 @@ int cb_store_copy(const char *source,const char *destination) {
     if(fstat(in,&st)||st.st_size<=0||st.st_size%CB_STORE_ALIGN){fail("invalid packed file size");goto done;}
     out=tier_fd(destination,O_WRONLY|O_CREAT|O_EXCL);if(out<0)goto done;
     for(uint64_t offset=0;offset<(uint64_t)st.st_size;) {
-        size_t n=(uint64_t)st.st_size-offset;if(n>BACKGROUND_BATCH)n=BACKGROUND_BATCH;
+        size_t batch=background_batch(foreground_pressure());
+        size_t n=(uint64_t)st.st_size-offset;if(n>batch)n=batch;
         if(pace_background(&io,n,NULL,1))goto done;
         if(read_full(in,bytes,n,offset)||write_full(out,bytes,n,offset))goto done;
         offset+=n;

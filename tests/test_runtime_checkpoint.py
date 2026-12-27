@@ -106,6 +106,22 @@ def test_runtime_can_require_a_window_before_pair_preparation(remaining, expecte
     assert decision['threshold_seconds'] == 10.5
 
 
+@pytest.mark.parametrize('respect,expected', [(True, 0), (False, 1)])
+@pytest.mark.parametrize('revised', [8., None])
+def test_runtime_rechecks_forecast_after_tool_pause(respect, expected, revised):
+    coordinator = setup('amortized')
+    timing = coordinator.policy.snapshot_timing.model_copy(update={'runtime_respect_prewarm': respect})
+    coordinator.policy = coordinator.policy.model_copy(update={'gpu_prewarm': 'eta', 'snapshot_timing': timing})
+    for role in ('tool', 'runtime'):
+        coordinator.snapshot_costs.observe(coordinator.snapshot_cost_key('session', role), 'queue', 3.)
+    state = coordinator._sessions['session']
+    signal(coordinator, remaining_s=30.)
+    state.lifecycle.action = lambda: signal(coordinator, remaining_s=revised)
+    assert coordinator.evict_one_for_watermark()
+    assert state.runtime_lifecycle.pauses == expected
+    assert state.runtime_checkpoint_decision['threshold_seconds'] == (10.5 if respect else 3.5)
+
+
 def test_restore_interleaving_preserves_tool_progress_and_prospective_charges():
     from clawbox.experiments.policy import AdmissionRequest
     c = setup('amortized')
