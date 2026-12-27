@@ -6,6 +6,7 @@
 #include <linux/userfaultfd.h>
 #include <pthread.h>
 #include <poll.h>
+#include <sched.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -35,6 +36,9 @@ long numa_move_pages(int, unsigned long, void **, const int *, int *, int);
 
 #define CB_MAGIC "CBSNAP01"
 #define TMPFS_MAGIC 0x01021994
+#ifndef CB_STORE_ZSTD_LEVEL
+#define CB_STORE_ZSTD_LEVEL 1
+#endif
 enum { BLOCK_ZERO, BLOCK_RAW, BLOCK_ZSTD };
 struct header {
     char magic[8];
@@ -146,11 +150,19 @@ static unsigned foreground_pressure(void) {
 static size_t background_batch(unsigned pressure) {
     return BACKGROUND_BATCH/(pressure>2?4:pressure>1?2:1);
 }
-struct background_io { size_t credit; unsigned pressure; };
+struct background_io { size_t credit; unsigned pressure; int disk; };
 static int pace_background(struct background_io *io,size_t bytes,unsigned *stop,int copy) {
     if(cancelled(stop))return 2;
     unsigned active=foreground_pressure();
     if(!active){io->credit=0;io->pressure=0;return 0;}
+    if(!io->disk) {
+        if(bytes>io->credit) {
+            sched_yield();
+            io->credit=BACKGROUND_BATCH;
+        }
+        io->credit-=bytes;
+        return cancelled(stop)?2:0;
+    }
     if(active>io->pressure)io->credit=0;
     if(bytes<=io->credit){io->credit-=bytes;return 0;}
     /* Leave short foreground bursts alone. Copies read already compressed
@@ -179,12 +191,13 @@ static int pace_background(struct background_io *io,size_t bytes,unsigned *stop,
  * disk-backed private object bypasses the host page cache so COLD cannot turn
  * into an unaccounted DRAM tier.  Open first because a new destination has no
  * inode to inspect; Linux permits O_DIRECT to be enabled with F_SETFL. */
-static int tier_fd(const char *path,int flags) {
+static int tier_fd(const char *path,int flags,struct background_io *io) {
     int fd=open(path,flags|O_CLOEXEC|O_NOFOLLOW,0600);
     if(fd<0) return fail("open %s: %s",path,strerror(errno));
     struct statfs fs;
     if(fstatfs(fd,&fs)) {int error=errno;close(fd);errno=error;return fail("statfs %s: %s",path,strerror(errno));}
     if(fs.f_type!=TMPFS_MAGIC) {
+        if(io)io->disk=1;
         int current=fcntl(fd,F_GETFL);
         if(current<0 || fcntl(fd,F_SETFL,current|O_DIRECT)) {
             int error=errno;close(fd);errno=error;
@@ -206,7 +219,8 @@ static int pack_file(const char *source,const char *destination,int compress,int
     ZSTD_CCtx *codec=NULL;
     struct entry *old_index=NULL; void *old_payload=NULL;
     struct stat stat; struct header h={0};
-    in=tier_fd(source,O_RDONLY); if(in<0) goto done;
+    struct background_io io={0};
+    in=tier_fd(source,O_RDONLY,&io); if(in<0) goto done;
     if(fstat(in,&stat) || !S_ISREG(stat.st_mode) || stat.st_size<=0 || stat.st_size%CB_STORE_ALIGN) {
         fail("snapshot input must be a nonempty 4 KiB aligned regular file");goto done;
     }
@@ -240,13 +254,12 @@ static int pack_file(const char *source,const char *destination,int compress,int
     }
     memset(metadata,0,h.data_offset);memcpy(metadata,&h,sizeof(h));
     struct entry *index=(struct entry *)((char *)metadata+CB_STORE_ALIGN);
-    out=tier_fd(destination,O_RDWR|O_CREAT|O_EXCL);if(out<0) goto done;
+    out=tier_fd(destination,O_RDWR|O_CREAT|O_EXCL,&io);if(out<0) goto done;
     uint64_t cursor=h.data_offset;
     memset(raw,0,CB_STORE_BLOCK);
     uint64_t zero_hash=checksum(raw,CB_STORE_BLOCK);
     size_t tail=h.logical_size%CB_STORE_BLOCK;
     uint64_t tail_zero_hash=tail?checksum(raw,tail):zero_hash;
-    struct background_io io={0};
     for(uint64_t i=0;i<h.blocks;i++) {
         if(cancelled(stop)){rc=2;goto done;}
         uint64_t start=i*CB_STORE_BLOCK;size_t length=h.logical_size-start<CB_STORE_BLOCK?h.logical_size-start:CB_STORE_BLOCK;
@@ -277,9 +290,12 @@ static int pack_file(const char *source,const char *destination,int compress,int
             off_t data=lseek(in,start,SEEK_DATA);
             if(data<0 && errno!=ENXIO) {fail("snapshot source requires SEEK_DATA: %s",strerror(errno));goto done;}
             if(data<0 || (uint64_t)data>=start+length) {
-                uint64_t stop=data<0?h.blocks:(uint64_t)data/CB_STORE_BLOCK;
-                if(stop>h.blocks)stop=h.blocks;
-                for(;i<stop;i++)index[i].checksum=(i+1==h.blocks)?tail_zero_hash:zero_hash;
+                uint64_t end=data<0?h.blocks:(uint64_t)data/CB_STORE_BLOCK;
+                if(end>h.blocks)end=h.blocks;
+                for(;i<end;i++) {
+                    if(cancelled(stop)){rc=2;goto done;}
+                    index[i].checksum=(i+1==h.blocks)?tail_zero_hash:zero_hash;
+                }
                 i--;continue;
             }
             input_start=start;
@@ -290,7 +306,7 @@ static int pack_file(const char *source,const char *destination,int compress,int
                 /* Never batch across a complete sparse block. The last
                  * partial block may contain more extents, so read it all. */
                 input_end=((uint64_t)hole+CB_STORE_BLOCK-1)/CB_STORE_BLOCK*CB_STORE_BLOCK;
-                unsigned pressure=foreground_pressure();
+                unsigned pressure=io.disk?foreground_pressure():0;
                 size_t run=pressure>2?CB_STORE_BLOCK:pressure==2?2*CB_STORE_BLOCK:PACK_RUN;
                 if(input_end>start+run)input_end=start+run;
                 if(input_end>h.logical_size)input_end=h.logical_size;
@@ -307,7 +323,8 @@ static int pack_file(const char *source,const char *destination,int compress,int
         index[i].checksum=checksum(raw,length);
         size_t size=length;void *payload=raw;index[i].encoding=BLOCK_RAW;
         if(compress) {
-            size=ZSTD_compressCCtx(codec,encoded,aligned(ZSTD_compressBound(CB_STORE_BLOCK)),raw,length,1);
+            size=ZSTD_compressCCtx(codec,encoded,aligned(ZSTD_compressBound(CB_STORE_BLOCK)),
+                                   raw,length,CB_STORE_ZSTD_LEVEL);
             if(ZSTD_isError(size)) {fail("Zstd compression failed");goto done;}
             if(aligned(size)<length) {payload=encoded;index[i].encoding=BLOCK_ZSTD;memset((char *)encoded+size,0,aligned(size)-size);}
             else size=length;
@@ -355,11 +372,11 @@ int cb_store_copy(const char *source,const char *destination) {
     int in=-1,out=-1,rc=-1;void *bytes=buffer(BACKGROUND_BATCH);struct stat st;
     struct background_io io={0};
     if(!bytes)return fail("copy allocation failed");
-    in=tier_fd(source,O_RDONLY);if(in<0)goto done;
+    in=tier_fd(source,O_RDONLY,&io);if(in<0)goto done;
     if(fstat(in,&st)||st.st_size<=0||st.st_size%CB_STORE_ALIGN){fail("invalid packed file size");goto done;}
-    out=tier_fd(destination,O_WRONLY|O_CREAT|O_EXCL);if(out<0)goto done;
+    out=tier_fd(destination,O_WRONLY|O_CREAT|O_EXCL,&io);if(out<0)goto done;
     for(uint64_t offset=0;offset<(uint64_t)st.st_size;) {
-        size_t batch=background_batch(foreground_pressure());
+        size_t batch=io.disk?background_batch(foreground_pressure()):BACKGROUND_BATCH;
         size_t n=(uint64_t)st.st_size-offset;if(n>batch)n=batch;
         if(pace_background(&io,n,NULL,1))goto done;
         if(read_full(in,bytes,n,offset)||write_full(out,bytes,n,offset))goto done;
@@ -377,7 +394,7 @@ static int attach_fault_window(struct object *o,const char *source);
 void *cb_store_open(const char *container) {
     struct object *o=calloc(1,sizeof(*o));void *head=buffer(CB_STORE_ALIGN);
     if(!o||!head) {free(o);free(head);fail("snapshot open allocation failed");return NULL;}
-    o->source=tier_fd(container,O_RDONLY);if(o->source<0)goto error;
+    o->source=tier_fd(container,O_RDONLY,NULL);if(o->source<0)goto error;
     if(read_full(o->source,head,CB_STORE_ALIGN,0))goto error;
     struct header h;memcpy(&h,head,sizeof(h));
     if(memcmp(h.magic,CB_MAGIC,8)||h.block_size!=CB_STORE_BLOCK||h.alignment!=CB_STORE_ALIGN
@@ -429,7 +446,7 @@ void *cb_store_open_raw(const char *source) {
     o->source=open(source,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
     if(o->source<0){fail("open raw snapshot %s: %s",source,strerror(errno));goto error;}
 #else
-    o->source=tier_fd(source,O_RDONLY);if(o->source<0)goto error;
+    o->source=tier_fd(source,O_RDONLY,NULL);if(o->source<0)goto error;
 #endif
     if(fstat(o->source,&st)||!S_ISREG(st.st_mode)||st.st_size<=0
         ||st.st_size%CB_STORE_ALIGN||(uint64_t)st.st_size>(1ULL<<40)) {

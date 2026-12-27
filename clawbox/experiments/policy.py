@@ -98,6 +98,41 @@ class SessionState:
             raise PressureCheckpointTimeout(self.checkpoint_failure) from exc
 
 
+@dataclass(slots=True)
+class _VictimScan:
+    """Prices and forecasts live only for one uninterrupted admission-lock pass."""
+    coordinator: PolicyCoordinator
+    now: float = field(default_factory=lambda: time.monotonic())
+    keys: dict[tuple[str, str], tuple] = field(default_factory=dict)
+    prices: dict[tuple, tuple[float, float, float]] = field(default_factory=dict)
+    budgets: dict[tuple, dict] = field(default_factory=dict)
+
+    def key(self, state: SessionState, role: str) -> tuple:
+        identity = state.session_id, role
+        key = self.keys.get(identity)
+        if key is None:
+            key = self.keys[identity] = self.coordinator.snapshot_cost_key(*identity)
+        return key
+
+    def price(self, key: tuple) -> tuple[float, float, float]:
+        price = self.prices.get(key)
+        if price is None:
+            price = self.prices[key] = self.coordinator.snapshot_costs.reclaim_costs(key)
+        return price
+
+    def budget(self, state: SessionState) -> dict:
+        policy = self.coordinator.policy
+        pair = ()
+        if policy.snapshot_timing is not None:
+            pair = (self.key(state, 'tool'),)
+            if policy.runtime_snapshot and not state.shared_runtime and state.runtime_lifecycle is not None:
+                pair += (self.key(state, 'runtime'),)
+        budget = self.budgets.get(pair)
+        if budget is None:
+            budget = self.budgets[pair] = self.coordinator._snapshot_budget(state, reclaim=True, scan=self)
+        return budget
+
+
 @dataclass(frozen=True, slots=True)
 class ReclaimWindow:
     slack_s: float
@@ -479,7 +514,7 @@ class PolicyCoordinator:
                     'seconds': {op: value[0] for op, value in estimates.items()},
                     'samples': {op: value[1] for op, value in estimates.items()}}
 
-    def _snapshot_budget(self, state: SessionState, *, reclaim=False) -> dict:
+    def _snapshot_budget(self, state: SessionState, *, reclaim=False, scan: _VictimScan | None = None) -> dict:
         config = self.policy.snapshot_timing
         if config is None:
             return {'lead_seconds': self.policy.gpu_prewarm_lead_seconds,
@@ -493,10 +528,10 @@ class PolicyCoordinator:
         for role, vm in roles:
             if not reclaim and vm.resident and not state.eviction_in_progress:
                 continue
-            key = self.snapshot_cost_key(state.session_id, role)
+            key = scan.key(state, role) if scan else self.snapshot_cost_key(state.session_id, role)
             if reclaim:
                 # Victim scans and storage deadlines only need the two totals.
-                ck, resume, wait = self.snapshot_costs.reclaim_costs(key)
+                ck, resume, wait = scan.price(key) if scan else self.snapshot_costs.reclaim_costs(key)
                 checkpoint += ck
                 restore += resume
                 queue += wait
@@ -926,16 +961,22 @@ class PolicyCoordinator:
         remaining = self._gpu_response_remaining(wait, now)
         if remaining is None:
             return False
+        return remaining <= self._prewarm_lead(state)
+
+    def _prewarm_lead(self, state: SessionState | None, scan: _VictimScan | None = None) -> float:
         timing = self.policy.snapshot_timing
         if state is None or timing is None:
-            return remaining <= self.policy.gpu_prewarm_lead_seconds
+            return self.policy.gpu_prewarm_lead_seconds
         # Resident pairs have no restore or queue component. Avoid allocating
         # a detailed budget for each one on every victim scan.
-        if (not state.eviction_in_progress and state.lifecycle.resident
-                and (not self.policy.runtime_snapshot or state.shared_runtime
-                     or state.runtime_lifecycle is None or state.runtime_lifecycle.resident)):
-            return remaining <= timing.safety_margin_seconds
-        return remaining <= self._snapshot_budget(state)['lead_seconds']
+        if scan or (not state.eviction_in_progress and state.lifecycle.resident):
+            if (not self.policy.runtime_snapshot or state.shared_runtime
+                    or state.runtime_lifecycle is None or state.runtime_lifecycle.resident):
+                return timing.safety_margin_seconds
+            if scan:
+                _, restore, queue = scan.price(scan.key(state, 'runtime'))
+                return restore + queue + timing.safety_margin_seconds
+        return self._snapshot_budget(state)['lead_seconds']
 
     @staticmethod
     def _snapshot_wait_outcome(wait: ModelWait, now: float) -> dict:
@@ -2652,7 +2693,7 @@ class PolicyCoordinator:
             if gap is None:
                 return None
             readers = {s.session_id: self._memory_samples.get(s.session_id, {}).get('tool_admission')
-                       for _, s in self._gpu_candidates_locked(self._idle_candidates_locked(exclude))}
+                       for _, s in self._gpu_scan_locked(exclude)}
         # NUMA accounting can block. Revalidate the wait, eligibility and the
         # prediction under the condition after reading the cgroups.
         local = {sid: sample()[1] for sid, sample in readers.items() if sample is not None}
@@ -2660,7 +2701,7 @@ class PolicyCoordinator:
             if self._waiter_requests.get(ticket) is not request or not local:
                 return None
             choices = [(local[s.session_id], window, s)
-                       for window, s in self._gpu_candidates_locked(self._idle_candidates_locked(exclude))
+                       for window, s in self._gpu_scan_locked(exclude)
                        if local.get(s.session_id, 0) > 0
                        and self._memory_samples.get(s.session_id, {}).get('tool_admission') is readers[s.session_id]]
             available = sum(size for size, _, _ in choices)
@@ -2670,6 +2711,8 @@ class PolicyCoordinator:
             # Otherwise release the largest first and remeasure on the next pass.
             size, window, victim = max(choices, key=lambda item: (
                 min(gap, item[0]), item[1].net_gib_seconds(item[0]), item[0]))
+            if next(self._gpu_scan_locked(exclude, states=(victim,)), None) is None:
+                return None
             now = time.monotonic()
             victim.snapshot_victim_selection = dict(
                 order='creation_gap', claimed_monotonic_s=now, requester=exclude,
@@ -2701,9 +2744,9 @@ class PolicyCoordinator:
             pending = self._pending_reclaim_locked(scope)
             if pending >= max(1, gap):
                 return []
-            eligible = self._idle_candidates_locked(exclude)
-            if scope == 'warm':
-                eligible = [s for s in eligible if s.lifecycle.sandbox_id in reservations]
+            scan = _VictimScan(self)
+            eligible = list(self._idle_candidates_locked(
+                exclude, scan, reservations=reservations if scope == 'warm' else None))
             if not eligible:
                 return []
             # Rotate a bounded window so repeated pressure cannot keep sampling
@@ -2711,18 +2754,21 @@ class PolicyCoordinator:
             width = max(VICTIM_SAMPLE_BATCH, limit)
             start = self._reclaim_cursor[scope] % len(eligible)
             readers = []
-            rotated = eligible[start:] + eligible[:start]
-            for window, state in self._gpu_candidates_locked(
-                    rotated, urgent=bool(exclude and gap) or scope != 'local', hard=hard, tier=tier):
+            urgent = bool(exclude and gap) or scope != 'local'
+            for offset in range(len(eligible)):
+                index = (start + offset) % len(eligible)
+                state, remaining = eligible[index]
                 reader = self._memory_samples.get(state.session_id, {}).get('tool_admission')
                 if not hasattr(reader, 'reclaim_bytes'):
                     continue
-                cost = (self.snapshot_costs.estimate(
-                    self.snapshot_cost_key(state.session_id, 'tool'), 'checkpoint')[0]
-                    if self.snapshot_costs is not None else 1.)
+                window = self._gpu_window_locked(state, remaining, scan, urgent=urgent, hard=hard, tier=tier)
+                if window is None:
+                    continue
+                cost = (scan.price(scan.key(state, 'tool'))[0]
+                        if self.snapshot_costs is not None else 1.)
                 readers.append((state, reader, tuple(state.model_waits), cost, window))
                 if len(readers) == width:
-                    self._reclaim_cursor[scope] = eligible.index(state) + 1
+                    self._reclaim_cursor[scope] = index + 1
                     break
 
         candidates = []
@@ -2775,8 +2821,7 @@ class PolicyCoordinator:
                 or self._memory_samples.get(sid, {}).get('tool_admission') is not item.reader
                 or (ticket is not None and ticket not in self._waiter_requests)):
             return None
-        eligible = self._idle_candidates_locked(exclude, states=(state,))
-        current = next(self._gpu_candidates_locked(eligible, hard=hard, tier=tier,
+        current = next(self._gpu_scan_locked(exclude, states=(state,), hard=hard, tier=tier,
                        urgent=bool(exclude and gap) or item.scope != 'local'), None)
         if current is None:
             return None
@@ -2984,85 +3029,105 @@ class PolicyCoordinator:
         finally:
             self.release(session_id, amount_mib, wait_class='restore')
 
-    def _idle_candidates_locked(self, exclude: str, *, states=None) -> list[SessionState]:
+    def _idle_candidates_locked(self, exclude: str, scan: _VictimScan, *, states=None, reservations=None):
         if states is None:
             states = self._sessions.values()
-        candidates = [state for state in states
-                      if state.session_id != exclude and state.eviction_eligible
-                      and not state.eviction_in_progress and not state.migration_in_progress
-                      and not state.tool_active and state.lifecycle.resident
-                      and not any(self._gpu_prewarm_protected(w, time.monotonic(), state)
-                                  for w in state.model_waits.values())]
-        if self.policy.eviction in {
-                EvictionPolicy.WAIT_AWARE_PRESSURE, EvictionPolicy.GPU_AWARE_PRESSURE}:
-            # A request remains idle until its actual response is generated.
-            # GPU-aware selection additionally requires a fresh response forecast.
-            candidates = [state for state in candidates
-                          if bool(state.model_waits) and not state.response_ready]
-        return candidates
+        wait_aware = self.policy.eviction in (
+            EvictionPolicy.WAIT_AWARE_PRESSURE, EvictionPolicy.GPU_AWARE_PRESSURE)
+        protect = self.policy.gpu_prewarm == 'eta'
+        for state in states:
+            if (state.session_id == exclude or not state.eviction_eligible
+                    or state.eviction_in_progress or state.migration_in_progress or state.tool_active
+                    or (wait_aware and (not state.model_waits or state.response_ready))
+                    or not state.lifecycle.resident
+                    or (reservations is not None and state.lifecycle.sandbox_id not in reservations)):
+                continue
+            earliest = lead = None
+            stale = False
+            for wait in state.model_waits.values():
+                if wait.gpu_prewarm_started:
+                    break
+                remaining = self._gpu_response_remaining(wait, scan.now)
+                if remaining is None:
+                    stale = True
+                    continue
+                if protect:
+                    if lead is None:
+                        lead = self._prewarm_lead(state, scan)
+                    if remaining <= lead:
+                        break
+                if earliest is None or remaining < earliest:
+                    earliest = remaining
+            else:
+                yield state, None if stale else earliest
 
     def _hard_pressure_locked(self):
         used, free = self._physical_sample_locked()
         return used >= self.progress_budget_bytes or free < self.emergency_free_bytes
 
-    def _gpu_candidates_locked(self, candidates, *, urgent=False, hard=False, tier=None):
-        now = time.monotonic()
-        for state in candidates:
-            remaining = self._pair_response_remaining(state, now)
-            if remaining is None or remaining <= 0:
-                continue
-            budget = self._snapshot_budget(state, reclaim=True)
-            threshold = self.policy.gpu_reclaim_min_remaining_seconds
-            if self.policy.snapshot_cost_aware_reclaim and not hard:
-                threshold = budget['reclaim_threshold_seconds']
+    def _gpu_scan_locked(self, exclude, *, states=None, urgent=False, hard=False, tier=None):
+        scan = _VictimScan(self)
+        for state, remaining in self._idle_candidates_locked(exclude, scan, states=states):
+            window = self._gpu_window_locked(state, remaining, scan, urgent=urgent, hard=hard, tier=tier)
+            if window is not None:
+                yield window, state
+
+    def _gpu_window_locked(self, state, remaining, scan, *, urgent, hard, tier) -> ReclaimWindow | None:
+        threshold = self.policy.gpu_reclaim_min_remaining_seconds
+        if remaining is None or remaining <= 0 or remaining < threshold:
+            return None
+        budget = scan.budget(state)
+        if self.policy.snapshot_cost_aware_reclaim and not hard:
+            threshold = budget['reclaim_threshold_seconds']
             if remaining < threshold:
-                continue
-            checkpoint = budget.get('checkpoint_seconds', 0.)
-            restore = budget.get('restore_seconds', 0.)
-            lead = budget['lead_seconds'] if self.policy.gpu_prewarm == 'eta' else 0.
-            available = remaining - checkpoint
-            idle = max(0., available - lead)
-            if idle < 1. and not (hard or urgent):
-                continue
-            exposed = max(0., restore + budget.get('queue_seconds', 0.) - min(available, lead))
-            vm = state.lifecycle
-            warm = (tier or getattr(vm, 'default_snapshot_tier', None)) == SnapshotTier.WARM
-            store = getattr(vm, 'managed_snapshot_store', None)
-            if store is not None:
-                warm = (getattr(vm, 'uses_tool_warm', False)
-                        and remaining - lead <= store.tool_warm_seconds)
-            if getattr(vm, 'snapshot_storage', None) == 'warm-only':
-                warm = True
-            added = int(getattr(vm, 'snapshot_reservation_bytes', 0) or 0) if warm else 0
-            churn = sum(now - stamp < 30. for stamp in state.short_restores)
-            yield ReclaimWindow(remaining-threshold, idle, added, exposed, checkpoint+restore, churn), state
+                return None
+        checkpoint = budget.get('checkpoint_seconds', 0.)
+        restore = budget.get('restore_seconds', 0.)
+        lead = budget['lead_seconds'] if self.policy.gpu_prewarm == 'eta' else 0.
+        available = remaining - checkpoint
+        idle = max(0., available - lead)
+        if idle < 1. and not (hard or urgent):
+            return None
+        exposed = max(0., restore + budget.get('queue_seconds', 0.) - min(available, lead))
+        vm = state.lifecycle
+        warm = (tier or getattr(vm, 'default_snapshot_tier', None)) == SnapshotTier.WARM
+        store = getattr(vm, 'managed_snapshot_store', None)
+        if store is not None:
+            warm = (getattr(vm, 'uses_tool_warm', False)
+                    and remaining - lead <= store.tool_warm_seconds)
+        if getattr(vm, 'snapshot_storage', None) == 'warm-only':
+            warm = True
+        added = int(getattr(vm, 'snapshot_reservation_bytes', 0) or 0) if warm else 0
+        churn = sum(scan.now - stamp < 30. for stamp in state.short_restores)
+        return ReclaimWindow(remaining-threshold, idle, added, exposed, checkpoint+restore, churn)
 
     def _select_victim_locked(self, *, exclude: str, **pressure) -> SessionState | None:
         if self.policy.reclamation is ReclamationPolicy.RESIDENT:
             return None
-        candidates = self._idle_candidates_locked(exclude)
         if self.policy.eviction is EvictionPolicy.GPU_AWARE_PRESSURE:
             def score(item):
                 window, state = item
                 size = getattr(state.lifecycle, 'configured_memory_bytes', 0) or MIB
                 return window.net_gib_seconds(size), window.slack_s, -state.last_used
-            return max(self._gpu_candidates_locked(candidates, **pressure), key=score,
+            return max(self._gpu_scan_locked(exclude, **pressure), key=score,
                        default=(None, None))[1]
+        candidates = self._idle_candidates_locked(exclude, _VictimScan(self))
         if self.policy.snapshot_victim_order == 'next_use':
             # Order the same safe candidate set; never withhold reclamation
             # because a signal is missing. No token-driven pressure sweeps.
-            now = time.monotonic()
-            ranked = [(self._pair_response_remaining(state, now), state)
-                      for state in candidates]
-            known = [(remaining, state) for remaining, state in ranked
+            candidates = list(candidates)
+            known = [(remaining, state) for state, remaining in candidates
                      if remaining is not None and remaining > 0]
             if known:
                 return max(known, key=lambda item: (item[0], -item[1].last_used))[1]
-        return min(candidates, key=lambda state: state.last_used, default=None)
+        return min((state for state, _ in candidates), key=lambda state: state.last_used, default=None)
 
     def _claim_victim_locked(self, *, exclude: str, **pressure) -> SessionState | None:
         victim = self._select_victim_locked(exclude=exclude, **pressure)
         if victim is not None:
+            if (self.policy.eviction is EvictionPolicy.GPU_AWARE_PRESSURE and
+                    next(self._gpu_scan_locked(exclude, states=(victim,), **pressure), None) is None):
+                return None
             now = time.monotonic()
             victim.snapshot_victim_selection = ({
                 'order': 'next_use', 'claimed_monotonic_s': now,

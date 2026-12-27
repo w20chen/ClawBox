@@ -343,6 +343,38 @@ def test_victim_reads_are_bounded_and_rotate(tmp_path):
         assert len(reads) == 8*i
 
 
+def test_victim_scan_reuses_pair_prices_and_preserves_order(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr('clawbox.experiments.policy.time.monotonic', lambda: 100.)
+    coordinator = _priced_tools(tmp_path, [
+        ('short', 100*MIB, 60, 1), ('first', 100*MIB, 80, 1),
+        ('second', 100*MIB, 80, 1), ('expensive', 100*MIB, 100, 4),
+        ('protected', 100*MIB, 1, 1), ('busy', 100*MIB, 200, 1)])
+    for name in ('first', 'second', 'protected'):
+        coordinator._sessions[name].lifecycle.template = 'short'
+    coordinator.set_tool_active('busy', True)
+    costs = coordinator.snapshot_costs
+    runtime = coordinator.snapshot_cost_key('first', 'runtime')
+    for owner, method in ((coordinator, '_snapshot_budget'), (coordinator, 'snapshot_cost_key'),
+                          (costs, 'reclaim_costs'), (costs, 'estimate'), (costs, '_window')):
+        monkeypatch.setattr(owner, method, Mock(wraps=getattr(owner, method)))
+
+    plan = coordinator.victim_plan('', gap=500*MIB, limit=8)
+    assert [item.state.session_id for item in plan] == ['first', 'second', 'short', 'expensive']
+    assert coordinator._snapshot_budget.call_count == 2
+    assert costs.estimate.call_count == costs._window.call_count == 0
+    prices = [call.args[0] for call in costs.reclaim_costs.call_args_list]
+    assert len(prices) == len(set(prices)) == 3
+    keys = [call.args for call in coordinator.snapshot_cost_key.call_args_list]
+    assert len(keys) == len(set(keys)) and ('protected', 'tool') not in keys
+    assert not any(name == 'busy' for name, role in keys)
+
+    costs.observe(runtime, 'ready', 120.)
+    assert not coordinator.evict_one_for_watermark(candidate=plan[0])
+    assert coordinator.victim_plan('') == []
+
+
 @pytest.mark.parametrize('fail_first', [False, True])
 def test_parallel_restore_gap_is_bounded_and_rechecks_ticket(tmp_path, fail_first):
     from threading import Barrier

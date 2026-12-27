@@ -227,6 +227,61 @@ def test_foreground_checkpoint_holds_background_pack(library, root):
     thread.join(5)
     assert not thread.is_alive() and result == [0] and target.exists()
 
+@pytest.fixture
+def peak_pressure(library):
+    for _ in range(4):
+        assert library.cb_store_foreground_begin() == 0
+    try:
+        yield library
+    finally:
+        for _ in range(4):
+            assert library.cb_store_foreground_end() == 0
+
+
+@pytest.mark.parametrize('operation', ['pack', 'copy'])
+def test_tmpfs_background_avoids_disk_throttle(peak_pressure, tmpfs_root, operation):
+    source, target = tmpfs_root/'source', tmpfs_root/'target'
+    source.write_bytes(os.urandom(8*1024**2))
+    start = time.monotonic()
+    if operation == 'pack':
+        result = peak_pressure.cb_store_pack(bytes(source), bytes(target), 1)
+    else:
+        result = peak_pressure.cb_store_copy(bytes(source), bytes(target))
+    elapsed = time.monotonic() - start
+    assert result == 0, peak_pressure.cb_store_error()
+    assert 8 / elapsed > 40
+    if operation == 'copy':
+        assert source.read_bytes() == target.read_bytes()
+
+
+@pytest.mark.parametrize('disk_source', [False, True])
+def test_mixed_media_still_yield_to_disk_pressure(peak_pressure, tmpfs_root, root, disk_source):
+    source = (root if disk_source else tmpfs_root)/'source'
+    target = (tmpfs_root if disk_source else root)/'target'
+    source.write_bytes(b'X'*1024**2)
+    start = time.monotonic()
+    assert peak_pressure.cb_store_pack(bytes(source), bytes(target), 1) == 0
+    assert time.monotonic() - start >= .09
+
+
+def test_tmpfs_cancel_running_pack_under_pressure(peak_pressure, tmpfs_root):
+    source, target = tmpfs_root/'source', tmpfs_root/'target'
+    source.write_bytes(os.urandom(65536)*384)
+    stop = C.c_uint()
+    pack_job = peak_pressure.cb_store_pack_interruptible
+    pack_job.argtypes = [C.c_char_p, C.c_char_p, C.c_int, C.c_uint64, C.POINTER(C.c_uint)]
+    peak_pressure.cb_store_cancel_pack.argtypes = [C.POINTER(C.c_uint)]
+    with ThreadPoolExecutor(1) as pool:
+        job = pool.submit(pack_job, bytes(source), bytes(target), 1, 0, C.byref(stop))
+        deadline = time.monotonic() + 2
+        while not target.exists():
+            assert not job.done() and time.monotonic() < deadline
+            time.sleep(.0001)
+        assert peak_pressure.cb_store_cancel_pack(C.byref(stop)) == 0
+        assert job.result(timeout=.2) == 2
+    assert not target.exists()
+
+
 def test_background_progress_during_overlapping_checkpoints(library, root):
     lib = library
     source, packed, copied = root/'input', root/'packed', root/'copy'
