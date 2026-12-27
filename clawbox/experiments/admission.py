@@ -68,13 +68,16 @@ class CreateSlot:
     def available(self):
         return self.gate.free > 0 and next(iter(self.gate.waiters), self) is self
 
+    def defer_observation(self):
+        """Unlocked hint only: a busy gate will need a fresh sample at handoff."""
+        return not self.gate.free or bool(self.gate.waiters)
+
     def withdraw(self):
         if self.gate.waiters.pop(self, None) is not None:
             self.gate.wake_next()
 
-    def try_acquire(self, event):
+    def try_acquire(self):
         if not self.available():
-            self.gate.waiters[self] = event
             return False
         self.gate.free -= 1
         self.withdraw()
@@ -82,23 +85,35 @@ class CreateSlot:
         self.held_since = time.monotonic()
         return True
 
-    def wait_for_turn(self, event, deadline, cancelled):
-        """Keep FIFO position across unrelated memory wakeups; recheck RAM on return."""
+    def wait_for_turn(self, event, deadline, cancelled, observe):
+        """Park until FIFO handoff; poll cancellation and refresh RAM outside the lock."""
         condition = self.gate.condition
-        while not self.available() and not cancelled():
-            remaining = None if deadline is None else deadline - time.monotonic()
-            if remaining is not None and remaining <= 0:
-                return
-            event.clear()
-            state = condition._release_save()
-            try:
-                self.report_ready()
-                with span('admission.condition_wait', reasons=['create_slot'], wait_class='create'):
-                    started = time.monotonic()
-                    event.wait(.1 if remaining is None else min(.1, remaining))
+        event.clear()
+        self.gate.waiters[self] = event
+        if self.available():
+            event.set()
+        state = condition._release_save()
+        try:
+            self.report_ready()
+            with span('admission.condition_wait', reasons=['create_slot'], wait_class='create'):
+                started = time.monotonic()
+                try:
+                    while True:
+                        if cancelled is not None and cancelled():
+                            raise AdmissionCancelled(f'creation cancelled for {self.session_id}')
+                        remaining = None if deadline is None else deadline - time.monotonic()
+                        if remaining is not None and remaining <= 0:
+                            return None
+                        if event.is_set():
+                            break
+                        if cancelled is not None:
+                            remaining = .1 if remaining is None else min(.1, remaining)
+                        event.wait(remaining)
+                finally:
                     self.wait_seconds += time.monotonic() - started
-            finally:
-                condition._acquire_restore(state)
+            return observe()
+        finally:
+            condition._acquire_restore(state)
 
     def report_ready(self):
         if self.started is None:
