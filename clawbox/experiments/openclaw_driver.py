@@ -803,6 +803,9 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
     preload_file = launcher_dir + '/policy-preload.py'
     preload_source = Path(__file__).resolve().parents[2] / 'scripts/clawbox-policy-preload.py'
     preload_b64 = base64.b64encode(preload_source.read_bytes()).decode() if preload_enabled else ''
+    client_source = preload_source.with_suffix('.c')
+    client_file = launcher_dir + '/' + client_source.name
+    client_b64 = base64.b64encode(client_source.read_bytes()).decode() if preload_enabled else ''
     completion_setup = ''
     if notify_completion:
         notify_source = Path(__file__).resolve().parents[2] / 'scripts/clawbox-runtime-complete.py'
@@ -844,6 +847,7 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
         + f"printf %s {shlex.quote(launcher_b64)} | base64 -d > {shlex.quote(ssh_launcher + '.py')}; "
         + f"printf %s {shlex.quote(compiler_b64)} | base64 -d > {shlex.quote(compiler_file)}; "
         + (f"printf %s {shlex.quote(preload_b64)} | base64 -d > {shlex.quote(preload_file)}; "
+           f"printf %s {shlex.quote(client_b64)} | base64 -d > {shlex.quote(client_file)}; "
            if preload_enabled else '')
         + f"python3 -S {shlex.quote(compiler_file)} {shlex.quote(ssh_launcher + '.py')} "
           f"{shlex.quote(ssh_launcher)} "

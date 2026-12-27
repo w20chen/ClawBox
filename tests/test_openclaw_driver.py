@@ -619,6 +619,9 @@ def test_openclaw_runner_uses_native_ssh_for_all_workspace_tools(
         if base64.b64decode(encoded).startswith(b"#!/usr/bin/env python3")
     ]
     assert launcher_payloads
+    assert any(b'rights->cmsg_type = SCM_RIGHTS' in base64.b64decode(encoded)
+               for command in commands if 'clawbox-policy-preload.c' in command
+               for encoded in re.findall(r"printf %s ([A-Za-z0-9+/=]+) \|", command))
     assert all(b"\r\n" not in payload for payload in launcher_payloads)
     agent_command = next(command for command in commands if " agent " in command)
     assert "--model vllm/test-model" in agent_command

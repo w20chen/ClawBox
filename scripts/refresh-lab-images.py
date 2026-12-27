@@ -238,7 +238,8 @@ ENV CLAWTUNE_KB_SEED=/opt/clawtune/cold-start/tool-resource
 RUN /opt/clawtune/venv/bin/python -m clawtune_sidecar.predictors.startup_cache \
     --artifact-dir /opt/clawtune/cold-start/tool-resource
 COPY scripts/clawbox-policy-ssh.py /usr/local/lib/clawbox/policy-ssh.py
-COPY scripts/compile-policy-ssh.py /usr/local/lib/clawbox/compile-policy-ssh.py
+COPY scripts/compile-policy-ssh.py scripts/clawbox-policy-preload.c /usr/local/lib/clawbox/
+RUN python3 -S /usr/local/lib/clawbox/compile-policy-ssh.py --build-client
 RUN python3 -S /usr/local/lib/clawbox/compile-policy-ssh.py /usr/local/lib/clawbox/policy-ssh.py /usr/local/bin/ssh
 COPY scripts/initialize-clawtune-state.py /usr/local/bin/initialize-clawtune-state.py
 COPY scripts/runtime-entrypoint.sh /usr/local/bin/runtime-entrypoint
