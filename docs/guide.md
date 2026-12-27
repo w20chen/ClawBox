@@ -1272,6 +1272,14 @@ additional growth space over observed shared residency while borrowed VMs
 are present. For example, 16384 reserves 16 GiB in a 100 GiB pool. Account
 for existing external occupancy before choosing this value.
 
+When using pressure-aware ETA prewarm and positive startup headroom, inspect
+`admission_queue_snapshot.per_domain` in the memory samples. Each domain's
+`last_create_return_headroom_bytes` records the last estimate of growth on
+model return used for a new start. It can remain unchanged between starts.
+Compare it with restore waits, local KV reuse, completed sessions and tools
+per second in the same window. This allowance uses the existing growth
+margin and preparation budget. It reserves no physical memory.
+
 Keep these settings fixed when comparing storage or GPU policies. Reactive
 restore can keep `restore.timing.demand_restore_headroom: true` even with
 GPU forecasts off. Requalify and run with a new ID. No host apply, rebuild

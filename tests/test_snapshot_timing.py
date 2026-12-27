@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from clawbox.experiments.policy import PolicyCoordinator
+from clawbox.experiments.policy import AdmissionRequest, AdmissionTimeout, MIB, PolicyCoordinator
 from clawbox.experiments.snapshot_timing import PreparationQueue, SnapshotCostModel
 from clawbox.experiments.spec import PolicySpec, SnapshotTimingSpec
 from test_gpu_policy import Lifecycle, signal, waiting
@@ -19,6 +19,78 @@ def coordinator(*, gpu_prewarm='eta', snapshot_timing=None, **kwargs):
                         eviction='gpu_aware_pressure', restore='reactive', gpu_prewarm=gpu_prewarm,
                         snapshot_cost_aware_reclaim=True, snapshot_timing=snapshot_timing or timing(), **kwargs)
     return PolicyCoordinator(policy, budget_mib=8192, emergency_free_mib=0, operation_headroom_mib=0)
+
+
+def return_coordinator(*, margin=256, mode='pressure', startup=128):
+    policy = coordinator(snapshot_timing=timing(prewarm_forecast=mode)).policy
+    return PolicyCoordinator(policy, budget_mib=8192, emergency_free_mib=0,
+                             startup_headroom_mib=startup, operation_headroom_mib=0,
+                             restore_growth_margin_mib=margin)
+
+
+def test_only_new_starts_price_fresh_gpu_returns(monkeypatch):
+    now = [100.]
+    monkeypatch.setattr('clawbox.experiments.policy.time.monotonic', lambda: now[0])
+    c = return_coordinator()
+    create = AdmissionRequest('new', 64*MIB, 'create', False, total_bytes=128*MIB)
+    assert c._request_charges(create) == (64*MIB, 128*MIB)
+    waiting(c, 'near')
+    waiting(c, 'far')
+    signal(c, sid='near', remaining_s=15., remaining_p25_s=3.)
+    signal(c, sid='far', remaining_s=12.)
+    # One 6 s cycle for a pair. The early forecast is inside it. The other
+    # pair contributes half. Neither is charged against its own progress.
+    assert c._request_charges(create) == ((64+128+768)*MIB, (128+128+768)*MIB)
+    assert c.queue_snapshot()['last_create_return_headroom_bytes'] == 768*MIB
+    for kind in ('restore', 'tool_admission'):
+        request = AdmissionRequest('near', 64*MIB, kind, False)
+        assert c._request_charges(request) == (64*MIB, 64*MIB)
+    c.complete_model_wait('near', 'request')
+    now[0] += 3.
+    assert c._request_charges(create) == (192*MIB, 256*MIB)
+    assert not c.demand.claims
+
+
+def test_return_allowance_counts_shared_tool_once_and_releases_on_response(monkeypatch):
+    now = [100.]
+    monkeypatch.setattr('clawbox.experiments.policy.time.monotonic', lambda: now[0])
+    c = return_coordinator()
+    waiting(c)
+    c.begin_model_wait('session', 'other')
+    signal(c, remaining_s=60.)
+    signal(c, rid='other', remaining_s=1.)
+    create = AdmissionRequest('new', 64*MIB, 'create', False)
+    assert c._request_charges(create)[0] == (64+128+256)*MIB
+    c.complete_model_wait('session', 'other')
+    now[0] += .2
+    assert c._request_charges(create)[0] == (64+128)*MIB
+
+
+def test_return_allowance_leaves_capacity_for_real_progress():
+    c = return_coordinator()
+    waiting(c)
+    signal(c)
+    with pytest.raises(AdmissionTimeout):
+        c.materialize('new', 7800, lambda: pytest.fail('return space consumed'), 0)
+    for kind in ('restore', 'tool_admission'):
+        c.acquire('session', 7800, 0, wait_class=kind)
+        c.release('session', 7800, wait_class=kind)
+    c.unregister('session')
+    c.materialize('new', 7800, lambda: .01, 0)
+    assert not c.demand.claims
+
+
+@pytest.mark.parametrize('opts,expected', [
+    ({'margin': None}, 128), ({'mode': 'median'}, 128),
+    ({'startup': 0}, 0), ({'margin': 2048}, 128+4096),
+])
+def test_return_allowance_cap_and_disabled_paths(opts, expected):
+    c = return_coordinator(**opts)
+    for i in ('a', 'b'):
+        waiting(c, i)
+        signal(c, sid=i)
+    create = AdmissionRequest('new', 64*MIB, 'create', False)
+    assert c._request_charges(create)[0] == (64+expected)*MIB
 
 
 def test_observed_quantiles_replace_priors_and_do_not_cross_tiers():

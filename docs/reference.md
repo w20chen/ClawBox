@@ -400,8 +400,21 @@ residency. For both demand and ETA restores, reserve the smaller of configured
 memory and that charge rounded up to MiB plus this margin. A zero sample
 retains the configured reservation. Read failures propagate. This estimate
 covers the restore operation only. It does not cap later working-set growth.
-Creation, the speculative preparation cap, global checks, per-Tool accounting
-and emergency floors retain their existing rules. In `sandbox_restored`,
+With ETA prewarm, `prewarm_forecast: pressure` and positive
+`startup_headroom_mib`, the same growth margin also protects returning work
+when deciding whether a new VM can start. Each compute domain estimates one
+margin per eligible VM of a waiting session, once per pair even if several
+calls overlap. Shared Runtime and active Tools are excluded. The earliest
+fresh P25 time to response (median if absent) gets full weight within one
+cycle, and weight cycle / time remaining beyond it. A cycle uses the sum of
+initial checkpoint, restore and queue seconds times the number of VM roles.
+This extra allowance is capped per domain at `prewarm_memory_budget_mib`
+and refreshed on creation checks at `poll_interval_seconds` intervals.
+It affects only the creation check when another runnable pair exists. The
+actual preparation budget remains shared across domains. Tool requests,
+restores and emergency floors keep their normal checks.
+
+In `sandbox_restored`,
 compare `materialization_reservation_mib` with `restore_admission.configured_mib`,
 `checkpoint_charge_bytes` and `restored_charge_bytes` (the latter two are VM
 cgroup charges sampled before checkpoint and after restore). Requalify and
