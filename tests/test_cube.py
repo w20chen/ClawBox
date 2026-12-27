@@ -2297,13 +2297,13 @@ def test_restore_preparation_failure_cleans_partial_hints_before_retry(tmp_path)
     vm.close()
 
 
-@pytest.mark.parametrize("fail_runtime_create,preflight_failure", [
-    (False, None), (True, None), (False, "runtime"), (False, "tool"),
-    (False, "runtime-transport"),
+@pytest.mark.parametrize("fail_runtime_create,preflight_failure,bridge_ready", [
+    (False, None, True), (False, None, False), (True, None, False),
+    (False, "runtime", False), (False, "tool", False), (False, "runtime-transport", False),
 ])
 def test_openclaw_snapshot_pauses_runtime_and_restores_it_before_model_response(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_runtime_create: bool,
-    preflight_failure: str | None,
+    preflight_failure: str | None, bridge_ready: bool,
 ) -> None:
     from clawbox.experiments import base_cache
     monkeypatch.setattr(base_cache, "REGISTRY", tmp_path / "base-cache.json")
@@ -2330,6 +2330,10 @@ def test_openclaw_snapshot_pauses_runtime_and_restores_it_before_model_response(
     class SnapshotCommands(_Commands):
         def run(self, command: str, **kwargs):
             self.owner.command_calls.append((command, kwargs))
+            if 'printf bridge-ready-v1' in command:
+                assert 'nohup' not in command and 'chmod' not in command
+                return SimpleNamespace(exit_code=0 if bridge_ready else 1,
+                                       stdout='bridge-ready-v1' if bridge_ready else '', stderr='')
             if command in {"runtime-preflight", "tool-preflight"}:
                 role = command.removesuffix("-preflight")
                 assert self.owner.template_id == f"{role}-tpl"
@@ -2565,7 +2569,10 @@ def test_openclaw_snapshot_pauses_runtime_and_restores_it_before_model_response(
         })
         endpoint_calls_after_first_admission = created_vm("tool-tpl").endpoint_calls
         bridge_commands = [command for command, _ in tool_vm.command_calls if 'nohup env ' in command]
-        assert len(bridge_commands) >= 2  # Initial start and post-restore preparation.
+        if bridge_ready:
+            assert len(bridge_commands) == 1
+        else:
+            assert len(bridge_commands) >= 2 and 'pkill -x tool-bridge' in bridge_commands[-1]
         assert all('CLAWBOX_GUEST_COLLECTOR_DRAIN_MS=0 ' in command for command in bridge_commands)
         identity_checks_after_first_admission = sum(
             'printf %s "$TASK_ID"' in command
@@ -2693,6 +2700,8 @@ def test_openclaw_snapshot_pauses_runtime_and_restores_it_before_model_response(
         assert all(not c.demand.claims for c in coordinators)
         return
     assert result.status.value == "succeeded", result.model_dump()
+    readiness = next(row for row in event_rows if row['event'] == 'tool_restore_ready')
+    assert readiness['read_only'] is readiness['endpoint_prefetched'] is bridge_ready
     assert [(row["role"], row["exit_code"]) for row in preflight_rows] == [("runtime", 0), ("tool", 0)]
     assert result.provenance["evidence_class"] == "deterministic-managed-replay"
     assert result.provenance["configured_traces"] == [{

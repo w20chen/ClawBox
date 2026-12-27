@@ -250,7 +250,9 @@ def test_late_ssh_completion_after_terminal_stays_local(cancelled):
         'tool.finished', 'runtime.ready']
 
 
-def test_tool_runtime_overlay_is_authenticated_installed_and_timed(tmp_path, monkeypatch):
+@pytest.mark.parametrize('matched', [True, False])
+def test_tool_runtime_overlay_is_authenticated_installed_and_timed(tmp_path, monkeypatch, matched):
+    import subprocess
     from clawbox.experiments.spec import ToolRuntimeOverlaySpec
     from clawbox.experiments.worker import (
         _install_tool_runtime_overlay, _tool_runtime_overlay_bytes,
@@ -273,15 +275,30 @@ def test_tool_runtime_overlay_is_authenticated_installed_and_timed(tmp_path, mon
     class Executor:
         @staticmethod
         def execute(command, timeout):
+            subprocess.run(['/bin/sh', '-n', '-c', command], check=True)
             commands.append((command, timeout))
-            return SimpleNamespace(exit_code=0, stdout="", stderr="")
+            if len(commands) == 1:
+                return SimpleNamespace(exit_code=0 if matched else 1,
+                                       stdout='bridge-ready-v1', stderr='')
+            return SimpleNamespace(exit_code=0, stdout='', stderr='')
 
     _tool_runtime_overlay_bytes.cache_clear()
     evidence = _install_tool_runtime_overlay(
         Client(), "sandbox", Executor(), overlay,
-        emit=events.append, session_id="session",
+        emit=events.append, session_id="session", bridge_options={},
     )
-    assert writes[0][2] == archive.read_bytes()
+    assert evidence['skipped_exact_match'] is evidence['prewarm_preserved'] is matched
+    assert evidence['prewarm_triggered'] is not matched
+    assert 'tool-runtime-overlay.json' in commands[0][0] and 'guest-collector.token' in commands[0][0]
+    assert 'pkill' not in commands[0][0]
+    if matched:
+        assert not writes and len(commands) == 1 and evidence['uploaded_bytes'] == 0
+    else:
+        assert writes[0][2] == archive.read_bytes()
+        install = commands[1][0]
+        assert install.index('sha256sum -c') < install.index('pkill') < install.index('tar -xzf')
+        assert install.index('tar -xzf') < install.index('--prewarm --ready-file')
+        assert 'until test -s /run/clawtune/prewarmed' in install
     assert digest in commands[0][0]
     assert "tool_progress_signals" in commands[0][0]
     assert evidence == events[0]

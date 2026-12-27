@@ -117,13 +117,67 @@ def _tool_runtime_overlay_bytes(path: str, expected_sha256: str,
     return data
 
 
+_COLLECTOR_HEALTH = r'''
+import hashlib, json, socket, struct, sys
+from pathlib import Path
+run = Path('/run/clawtune')
+if len(sys.argv) > 1:
+    marker = Path('/opt/clawbox/tool-runtime-overlay.json')
+    manifest = json.loads(marker.read_bytes())
+    if (marker.is_symlink() or marker.stat().st_mode & 0o222 or marker.stat().st_uid != 0
+            or manifest['schema_version'] != 1 or manifest['sha256'] != sys.argv[1]
+            or manifest['bytes'] != int(sys.argv[2]) or len(manifest['paths']) != 7
+            or not all((Path('/') / name).exists() for name in manifest['paths'])
+            or manifest['bridge_sha256'] != hashlib.sha256(Path('/usr/local/bin/tool-bridge').read_bytes()).hexdigest()):
+        sys.exit(1)
+ready = json.loads((run / 'prewarmed').read_bytes())
+if ready['prewarmed'] is not True or ready['pid'] <= 0:
+    sys.exit(1)
+token = (run / 'guest-collector.token').read_text().strip()
+with socket.socket(socket.AF_UNIX) as client:
+    client.settimeout(2)
+    client.connect(str(run / 'guest-collector.sock'))
+    peer = client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('iII'))
+    if struct.unpack('iII', peer)[0] != ready['pid'] or len(token) < 32:
+        sys.exit(1)
+    client.sendall(json.dumps(dict(v=1, op='health', token=token)).encode() + b'\n')
+    result = json.loads(client.makefile('rb').readline(1024 * 1024))
+    if result['ok'] is not True or result['v'] != 1 or result['state'] != 'ready':
+        sys.exit(1)
+'''
+
+
 def _install_tool_runtime_overlay(client, sandbox, executor, overlay, *,
-                                  emit, session_id: str) -> dict[str, Any]:
+                                  emit, session_id: str, bridge_options=None) -> dict[str, Any]:
     """Install the digest-pinned collector repair before any measured Tool call."""
     started = time.monotonic()
     data = _tool_runtime_overlay_bytes(
         overlay.path, overlay.sha256, overlay.max_mib * 1024 * 1024,
     )
+    health = '/opt/clawtune/venv/bin/python -I -S -c ' + shlex.quote(_COLLECTOR_HEALTH)
+    self_test = (
+        'capabilities=$(/usr/local/bin/tool-bridge --self-test); '
+        "printf %s \"$capabilities\" | grep -q '\"tool_progress_signals\":true'; "
+    )
+    probe = (
+        'set -eu; test -s /opt/clawbox/tool-runtime-overlay.json || exit 0; '
+        + f'{health} {shlex.quote(overlay.sha256)} {len(data)}; ' + self_test
+    )
+    if bridge_options is not None:
+        probe += ('if ! pgrep -x tool-bridge >/dev/null; then ( '
+                  + native_tool_bridge_setup_command(**bridge_options) + ' ); fi; ')
+    probe += ('test /usr/local/bin/tool-bridge -ef "/proc/$(pgrep -x tool-bridge)/exe"; '
+              + native_tool_bridge_setup_command(probe_only=True, **(bridge_options or {})))
+    checked = executor.execute(probe, overlay.install_timeout_seconds)
+    probe_seconds = time.monotonic() - started
+    if checked.exit_code == 0 and checked.stdout == 'bridge-ready-v1':
+        evidence = dict(event='tool_runtime_overlay_installed', session_id=session_id,
+                        sha256=overlay.sha256, bytes=len(data), uploaded_bytes=0,
+                        skipped_exact_match=True, prewarm_preserved=True, prewarm_triggered=False,
+                        probe_seconds=probe_seconds, write_seconds=0., install_seconds=0.,
+                        service_seconds=probe_seconds, exit_code=0)
+        emit(evidence)
+        return evidence
     archive = f"/tmp/clawbox-tool-runtime-overlay-{overlay.sha256[:12]}.tar.gz"
     write_started = time.monotonic()
     client.write_file(sandbox, archive, data)
@@ -138,6 +192,10 @@ def _install_tool_runtime_overlay(client, sandbox, executor, overlay, *,
         # otherwise the old Python modules remain live despite a valid overlay.
         "pkill -x tool-bridge 2>/dev/null || true; "
         "pkill -f '[g]uest_collector_server.py' 2>/dev/null || true; "
+        "remaining=50; while pgrep -x tool-bridge >/dev/null || "
+        "pgrep -f '[g]uest_collector_server.py' >/dev/null; do "
+        "test $remaining -gt 0; remaining=$((remaining-1)); sleep 0.1; done; "
+        "rm -f /opt/clawbox/tool-runtime-overlay.json; "
         "rm -f /run/clawtune/guest-collector.sock "
         "/run/clawtune/guest-collector.token /run/clawtune/prewarmed "
         "/var/log/clawtune-guest-collector.unavailable; "
@@ -148,9 +206,22 @@ def _install_tool_runtime_overlay(client, sandbox, executor, overlay, *,
         "/opt/clawtune/venv/lib/python3.11/site-packages/jsonschema_rs-0.63.2.dist-info; "
         f"tar -xzf {quoted_archive} -C /; "
         "chmod 755 /usr/local/bin/tool-bridge; "
-        "/usr/local/bin/tool-bridge --self-test "
-        "| grep -q '\"tool_progress_signals\":true'; "
-        f"rm -f {quoted_archive}"
+        + self_test
+        + f"rm -f {quoted_archive}; "
+        'kernel_source=/lib/modules/$(uname -r)/build; test -d "$kernel_source"; '
+        'zcat /proc/config.gz | cmp -s - "$kernel_source/.config"; '
+        'mkdir -p /run/clawtune; '
+        'helper=/opt/clawtune-guest/tools/guest_collector_; '
+        'nohup env BCC_KERNEL_SOURCE="$kernel_source" XDG_CACHE_HOME=/opt/clawtune/cache '
+        'PYTHONPATH=/opt/clawbox:/opt/clawtune-guest/services/sidecar/src '
+        '/opt/clawtune/venv/bin/python "${helper}server.py" '
+        '--socket /run/clawtune/guest-collector.sock --token-file /run/clawtune/guest-collector.token '
+        '--artifact-root /var/lib/clawtune/artifacts/tool-resource '
+        '--max-active "${TOOL_MAX_CONCURRENCY:-4}" --prewarm --ready-file /run/clawtune/prewarmed '
+        '</dev/null >/var/log/clawtune-guest-collector.log 2>&1 & collector=$!; '
+        'until test -s /run/clawtune/prewarmed; do kill -0 "$collector" || '
+        '{ tail /var/log/clawtune-guest-collector.log >&2; exit 1; }; sleep 0.1; done; '
+        + health
     )
     install_started = time.monotonic()
     result = executor.execute(command, overlay.install_timeout_seconds)
@@ -160,6 +231,11 @@ def _install_tool_runtime_overlay(client, sandbox, executor, overlay, *,
         "session_id": session_id,
         "sha256": overlay.sha256,
         "bytes": len(data),
+        "uploaded_bytes": len(data),
+        "skipped_exact_match": False,
+        "prewarm_preserved": False,
+        "prewarm_triggered": result.exit_code == 0,
+        "probe_seconds": probe_seconds,
         "write_seconds": write_finished - write_started,
         "install_seconds": finished - install_started,
         "service_seconds": finished - started,
@@ -172,6 +248,21 @@ def _install_tool_runtime_overlay(client, sandbox, executor, overlay, *,
             + (result.stderr or result.stdout)[-1000:]
         )
     return evidence
+
+
+def _probe_restored_bridge(client, sandbox_id, executor, bridge_options, timeout):
+    """Overlap independent reads. A missed speculative endpoint uses normal Cube retries."""
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix='tool-endpoint') as pool:
+        pending = pool.submit(client.probe_tcp_endpoint, sandbox_id, 2222)
+        probe = executor.execute(native_tool_bridge_setup_command(
+            probe_only=True, **bridge_options), timeout)
+        if probe.exit_code or probe.stdout != 'bridge-ready-v1':
+            return None, None
+        try:
+            endpoint = pending.result()
+        except Exception:
+            endpoint = None
+        return probe, endpoint
 
 
 def start_sandbox_pair(tool_lifecycle: CubeSandboxLifecycle,
@@ -214,7 +305,7 @@ def warm_runtime_ssh_route(
             detail["error"] = str(exc)[-1000:]
         else:
             detail["exit_code"] = result.exit_code
-            detail["identity_matches"] = result.stdout.strip() == session_id
+            detail["identity_matches"] = result.stdout.removesuffix('\n') == session_id
             if result.exit_code:
                 detail["stderr"] = result.stderr[-1000:]
             last_error = f"exit={result.exit_code}: " + result.stderr[-1000:]
@@ -2712,18 +2803,25 @@ class ExperimentWorker:
                 0.0, timeline["sandbox_ready"] - timeline["sandbox_create_start"],
             )
             executor = CubeCommandExecutor(self.client, lambda: lifecycle.sandbox, cwd=arm.sandbox.workspace)
-            if arm.execution.tool_runtime_overlay is not None:
-                _install_tool_runtime_overlay(
-                    self.client, lifecycle.sandbox, executor,
-                    arm.execution.tool_runtime_overlay,
-                    emit=events.write, session_id=session_id,
-                )
-            for role, guest, guest_executor in (
-                ("runtime", arm.runtime, runtime_executor),
-                ("tool", arm.sandbox, executor),
-            ):
+            replay_testbed = (arm.inference.backend.value in {'replay', 'serving_sim'}
+                              and arm.sandbox.workspace == '/testbed')
+            system_python = arm.case.case_id in arm.execution.replay_system_python_cases
+            bridge_options = dict(
+                knowledge_environment=kb_env, replay_testbed=replay_testbed,
+                replay_system_python=system_python,
+                require_progress_events=arm.policy.runtime_control.adaptive or admission_eta,
+                require_tool_progress_signals=gpu_scheduler_bridge,
+                command_timeout_seconds=arm.execution.command_timeout_seconds,
+                guest_collector_drain_ms=arm.execution.guest_collector_drain_ms,
+                kb_observation_mode=arm.execution.kb_observation_mode,
+                apt_cache_proxy_url=arm.execution.apt_cache_proxy_url,
+                pypi_cache_index_url=arm.execution.pypi_cache_index_url,
+                allow_internet_access=arm.sandbox.allow_internet_access,
+            )
+
+            def check_environment(role, guest, guest_executor):
                 if not guest.preflight_command:
-                    continue
+                    return
                 preflight = guest_executor.execute(guest.preflight_command, arm.execution.command_timeout_seconds)
                 events.write({"event": "task_environment_checked", "session_id": session_id, "role": role,
                               "exit_code": preflight.exit_code,
@@ -2731,12 +2829,32 @@ class ExperimentWorker:
                 if preflight.exit_code != 0:
                     raise RuntimeError(f"{role} environment preflight failed: " +
                                        (preflight.stderr or preflight.stdout)[-2000:])
+
+            overlay_preserved = False
+            if arm.execution.tool_runtime_overlay is not None:
+                with ThreadPoolExecutor(max_workers=1, thread_name_prefix='tool-overlay') as pool:
+                    installation = pool.submit(
+                        _install_tool_runtime_overlay, self.client, lifecycle.sandbox, executor,
+                        arm.execution.tool_runtime_overlay, emit=events.write, session_id=session_id,
+                        bridge_options=bridge_options if setup_route is not None else None,
+                    )
+                    check_environment('runtime', arm.runtime, runtime_executor)
+                    overlay_preserved = installation.result()['skipped_exact_match']
+            else:
+                check_environment('runtime', arm.runtime, runtime_executor)
+            check_environment('tool', arm.sandbox, executor)
+            pending_endpoint = None
+
             def resolve_native_ssh_route(phase: str) -> NativeSSHRoute:
                 """Resolve CubeSandbox's current route at an operation boundary."""
-                nonlocal route_epoch, ssh_config
+                nonlocal route_epoch, ssh_config, pending_endpoint
                 if lifecycle.sandbox is None:
                     raise RuntimeError("native SSH route requested before Tool start")
-                endpoint = self.client.get_tcp_endpoint(lifecycle.sandbox, 2222, speculative=phase == 'prewarm')
+                pending, pending_endpoint = pending_endpoint, None
+                if pending is not None and pending[0] == route_version():
+                    endpoint = pending[1]
+                else:
+                    endpoint = self.client.get_tcp_endpoint(lifecycle.sandbox, 2222, speculative=phase == 'prewarm')
                 route_epoch += 1
                 route = native_ssh_route(endpoint, epoch=route_epoch)
                 try:
@@ -2772,9 +2890,6 @@ class ExperimentWorker:
                 return self.client.sandbox_id(lifecycle.sandbox), lifecycle._generation, route_epoch
 
             route_cache = ToolRoute(setup_route, route_version)
-            replay_testbed = (arm.inference.backend.value in {'replay', 'serving_sim'}
-                              and arm.sandbox.workspace == '/testbed')
-            system_python = arm.case.case_id in arm.execution.replay_system_python_cases
 
             def prewarm_restored_tool(*, request_id: str) -> None:
                 if setup_route is None:
@@ -2787,29 +2902,36 @@ class ExperimentWorker:
             def prepare_restored_tool(*, execution_id: str | None = None,
                                       request_id: str | None = None) -> None:
                 """Ready a restored Tool for either GPU prewarm or command admission."""
+                nonlocal pending_endpoint
+                pending_endpoint = None
                 speculative = request_id is not None and setup_route is not None
                 attempts = 1 if speculative else 30
                 bridge_ready_started = time.monotonic()
                 bridge_error: Exception | None = None
                 bridge_result = None
-                for bridge_attempt in range(1, attempts + 1):
+                before = route_version()
+                if setup_route is not None and before[0] == setup_route.sandbox_id:
                     try:
-                        # A restored bridge normally resumes intact.
-                        # Probe first; restart only to recover a failed probe.
+                        bridge_result, endpoint = _probe_restored_bridge(
+                            self.client, before[0], executor, bridge_options, 3 if speculative else 60,
+                        )
+                    except Exception as exc:
+                        bridge_error = exc
+                    else:
+                        if before != route_version():
+                            raise LifecycleError('Tool changed during restore probe')
+                        if endpoint is not None:
+                            pending_endpoint = before, endpoint
+                read_only = bridge_result is not None
+                for bridge_attempt in range(1, attempts + 1):
+                    if read_only:
+                        break
+                    try:
                         candidate = executor.execute(
                             native_tool_bridge_setup_command(
-                                knowledge_environment=kb_env,
-                                replay_testbed=replay_testbed,
-                                replay_system_python=system_python,
-                                require_progress_events=arm.policy.runtime_control.adaptive or admission_eta,
-                                require_tool_progress_signals=gpu_scheduler_bridge,
-                                restart=bridge_attempt in (2, 10, 20),
-                                command_timeout_seconds=arm.execution.command_timeout_seconds,
-                                guest_collector_drain_ms=arm.execution.guest_collector_drain_ms,
-                                kb_observation_mode=arm.execution.kb_observation_mode,
-                                apt_cache_proxy_url=arm.execution.apt_cache_proxy_url,
-                                pypi_cache_index_url=arm.execution.pypi_cache_index_url,
-                                allow_internet_access=arm.sandbox.allow_internet_access,
+                                **bridge_options, restart=bridge_attempt in (
+                                    1 if setup_route is not None else 2, 10, 20,
+                                ),
                             ),
                             3 if speculative else 60,
                         )
@@ -2835,6 +2957,7 @@ class ExperimentWorker:
                     **({"execution_id": execution_id} if execution_id is not None else {}),
                     **({"request_id": request_id} if request_id is not None else {}),
                     "attempts": bridge_attempt,
+                    "read_only": read_only, "endpoint_prefetched": pending_endpoint is not None,
                     "service_seconds": time.monotonic() - bridge_ready_started,
                 })
                 coordinator.observe_restore_ready(session_id, 'tool', time.monotonic() - bridge_ready_started)
@@ -2991,25 +3114,15 @@ class ExperimentWorker:
                         "Tool setup could not initialize OpenClaw SSH workspace: "
                         + workspace_result.stderr[-1000:]
                     )
-                tool_bridge_result = executor.execute(native_tool_bridge_setup_command(
-                    knowledge_environment=kb_env,
-                    replay_testbed=replay_testbed,
-                    replay_system_python=system_python,
-                    restart=arm.execution.tool_runtime_overlay is not None,
-                    require_progress_events=arm.policy.runtime_control.adaptive or admission_eta,
-                    require_tool_progress_signals=gpu_scheduler_bridge,
-                    command_timeout_seconds=arm.execution.command_timeout_seconds,
-                    guest_collector_drain_ms=arm.execution.guest_collector_drain_ms,
-                    kb_observation_mode=arm.execution.kb_observation_mode,
-                    apt_cache_proxy_url=arm.execution.apt_cache_proxy_url,
-                    pypi_cache_index_url=arm.execution.pypi_cache_index_url,
-                    allow_internet_access=arm.sandbox.allow_internet_access,
-                ), 60)
-                if tool_bridge_result.exit_code != 0:
-                    raise RuntimeError(
-                        "Tool setup could not start native SSH bridge: "
-                        + tool_bridge_result.stderr[-1000:]
-                    )
+                if not overlay_preserved:
+                    tool_bridge_result = executor.execute(native_tool_bridge_setup_command(
+                        **bridge_options, restart=arm.execution.tool_runtime_overlay is not None,
+                    ), 60)
+                    if tool_bridge_result.exit_code != 0:
+                        raise RuntimeError(
+                            "Tool setup could not start native SSH bridge: "
+                            + tool_bridge_result.stderr[-1000:]
+                        )
                 if setup_route is None:
                     raise RuntimeError("OpenClaw Tool endpoint was not resolved")
                 ssh_target = setup_route.target

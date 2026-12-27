@@ -1091,6 +1091,26 @@ def test_native_tool_bridge_setup_is_explicit_and_waits_for_port() -> None:
     assert "TOOL_EXEC_TIMEOUT_SECONDS=600" in restart
 
 
+@pytest.mark.parametrize('drift', [None, 'host_key', 'authorized_key', 'mode'])
+def test_restore_probe_compares_keys_without_rewriting_them(tmp_path, drift):
+    probe = native_tool_bridge_setup_command(probe_only=True)
+    subprocess.run(['/bin/sh', '-n', '-c', probe], check=True)
+    assert not any(word in probe for word in ('pkill', 'nohup', 'chmod', 'mkdir', 'rm -f'))
+    keys = {'host_key': b'ephemeral host\n', 'authorized_key': b'ephemeral client\n'}
+    for name, data in keys.items():
+        key = tmp_path / name
+        key.write_bytes(data if drift != name else b'another session')
+        key.chmod(0o644 if drift == 'mode' else 0o600)
+    before = {key: (key.stat().st_mtime_ns, key.read_bytes()) for key in tmp_path.iterdir()}
+    checks = probe.split('cd /run/clawbox-ssh; ', 1)[1].split('bridge_listening;', 1)[0]
+    result = subprocess.run(['/bin/sh', '-euc', checks], cwd=tmp_path, env={
+        f'CLAWBOX_TOOL_{name.upper()}_B64': base64.b64encode(data).decode()
+        for name, data in keys.items()
+    })
+    assert (result.returncode == 0) is (drift is None)
+    assert before == {key: (key.stat().st_mtime_ns, key.read_bytes()) for key in tmp_path.iterdir()}
+
+
 def test_native_tool_bridge_setup_only_removes_dev_fd_for_replay() -> None:
     assert "rm -f /dev/fd" not in native_tool_bridge_setup_command()
     assert "rm -f /dev/fd" not in native_tool_bridge_setup_command(restart=True)

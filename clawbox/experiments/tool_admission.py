@@ -85,7 +85,7 @@ class ToolRoute:
 
 
 def native_ssh_identity_command(route: NativeSSHRoute, session_id: str) -> str:
-    """Build the strict identity probe used before Agent Tool execution."""
+    """Exact v1 control frame; older bridges run ':' then the original printf."""
     identity_file = f"/state/openclaw/{session_id}/ssh/id_ed25519"
     known_hosts_file = f"/state/openclaw/{session_id}/ssh/known_hosts"
     endpoint_host = f"[{route.host}]" if ":" in route.host else route.host
@@ -97,7 +97,7 @@ def native_ssh_identity_command(route: NativeSSHRoute, session_id: str) -> str:
         "-o", f"HostKeyAlias={native_ssh_host_key_alias(route.sandbox_id)}",
         "-o", "BatchMode=yes", "-o", "ConnectTimeout=2",
         "-p", str(route.port), f"executor@{endpoint_host}",
-        'printf %s "$TASK_ID"',
+        ': __CLAWBOX_IDENTITY_V1__; printf %s "$TASK_ID"',
     ])
 
 
@@ -116,11 +116,12 @@ def check_tool_identity(runtime_executor, route, session_id, execution_id, timeo
         except Exception as exc:
             last_error = exc
         else:
-            if candidate.exit_code == 0 and candidate.stdout.strip() == session_id:
+            if candidate.exit_code == 0 and candidate.stdout == session_id:
                 events.write({
                     "event": "native_ssh_identity_ready", "session_id": session_id,
                     "execution_id": execution_id, "sandbox_id": route.sandbox_id,
                     "endpoint_epoch": route.epoch, "attempts": attempt,
+                    "identity_probe": "ssh-identity-v1-or-legacy-printf",
                     "service_seconds": time.monotonic() - started,
                 })
                 return

@@ -1,4 +1,6 @@
 """Exercise the live admission callback without starting a VM."""
+import shlex
+import subprocess
 from threading import Lock
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -10,6 +12,25 @@ from clawbox.experiments.openclaw_driver import NativeSSHRoute
 from clawbox.experiments.session_binding import SessionResources
 from clawbox.experiments.spec import AdmissionPolicy
 from clawbox.experiments.tool_completion import ToolReservations
+
+
+def test_identity_frame_is_the_legacy_probe_on_older_bridges():
+    route = NativeSSHRoute('vm', 2222, 2, '127.0.0.1', 2224)
+    args = shlex.split(tool_admission.native_ssh_identity_command(route, 'session'))
+    assert 'StrictHostKeyChecking=yes' in args and 'HostKeyAlias=clawbox-tool-vm' in args
+    assert 'UpdateHostKeys=no' in args and 'BatchMode=yes' in args
+    assert args[-1] == ': __CLAWBOX_IDENTITY_V1__; printf %s "$TASK_ID"'
+    result = subprocess.run(['/bin/sh', '-c', args[-1]], env={'TASK_ID': 'session'},
+                            capture_output=True, check=True)
+    assert result.stdout == b'session'
+
+
+@pytest.mark.parametrize('code,identity', [(255, ''), (0, 'other'), (0, 's '), (1, 's')])
+def test_failed_ssh_identity_does_not_downgrade_or_publish(admission, code, identity):
+    admission.executor.execute.return_value = SimpleNamespace(exit_code=code, stdout=identity)
+    admission.prewarm()
+    assert admission.cache.key is admission.cache.bridge_version is None
+    admission.executor.execute.assert_called_once()
 
 
 @pytest.fixture

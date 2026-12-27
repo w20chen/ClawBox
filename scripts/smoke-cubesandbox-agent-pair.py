@@ -430,18 +430,20 @@ def main() -> int:
             overlay_evidence = _install_tool_runtime_overlay(
                 cube, tool, CubeCommandExecutor(cube, lambda: tool, cwd="/workspace"),
                 overlay, emit=lambda _event: None, session_id=session_id,
+                bridge_options=dict(require_tool_progress_signals=args.tool_progress_probe),
             )
-        setup_result = tool.commands.run(
-            native_tool_bridge_setup_command(
-                restart=args.tool_runtime_overlay is not None,
-                require_tool_progress_signals=args.tool_progress_probe,
-            ), timeout=30, cwd="/workspace",
-        )
-        if setup_result.exit_code != 0:
-            raise RuntimeError(
-                "Tool setup could not start native SSH bridge: "
-                + setup_result.stderr[-1000:]
+        if not overlay_evidence or not overlay_evidence['skipped_exact_match']:
+            setup_result = tool.commands.run(
+                native_tool_bridge_setup_command(
+                    restart=args.tool_runtime_overlay is not None,
+                    require_tool_progress_signals=args.tool_progress_probe,
+                ), timeout=30, cwd="/workspace",
             )
+            if setup_result.exit_code != 0:
+                raise RuntimeError(
+                    "Tool setup could not start native SSH bridge: "
+                    + setup_result.stderr[-1000:]
+                )
         marker = "/run/clawbox-ssh/clawbox-tool-sandbox-id"
         marker_result = tool.commands.run(
             f"printf %s {shlex.quote(tool_id)} > {marker}",

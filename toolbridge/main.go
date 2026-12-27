@@ -87,6 +87,7 @@ var guestCollector guestCollectorAPI
 var guestCollectorError string
 
 const cancelCommandPrefix = "__CLAWBOX_CANCEL__ "
+const identityCommandV1 = `: __CLAWBOX_IDENTITY_V1__; printf %s "$TASK_ID"`
 
 var activeExecutions sync.Map // execution ID -> cancellation channel
 
@@ -210,7 +211,7 @@ func decodeSSHString(payload []byte) (string, error) {
 		return "", errors.New("short SSH string")
 	}
 	size := int(binary.BigEndian.Uint32(payload[:4]))
-	if size < 0 || size > len(payload)-4 {
+	if size < 0 || size != len(payload)-4 {
 		return "", errors.New("invalid SSH string length")
 	}
 	return string(payload[4 : 4+size]), nil
@@ -817,6 +818,26 @@ func runOneShot(encoded string) int {
 	return record.ExitCode
 }
 
+func respondIdentity(channel ssh.Channel) executionLog {
+	started := time.Now()
+	digest := sha256.Sum256([]byte(identityCommandV1))
+	record := executionLog{
+		Timestamp: started.UTC().Format(time.RFC3339Nano), CellID: os.Getenv("CELL_ID"),
+		TaskID: os.Getenv("TASK_ID"), ExecutionID: randomID(), ExecutionSource: "ssh-identity-v1",
+		CommandSHA256: hex.EncodeToString(digest[:]), CommandBytes: len(identityCommandV1),
+		TelemetryState: "control", ExitCode: 1,
+	}
+	if record.TaskID != "" {
+		written, err := io.WriteString(channel, record.TaskID)
+		record.StdoutBytes = int64(written)
+		if err == nil && written == len(record.TaskID) {
+			record.ExitCode = 0
+		}
+	}
+	record.DurationMS = durationMS(time.Since(started))
+	return record
+}
+
 func handleSession(channel ssh.Channel, requests <-chan *ssh.Request, workdir string, timeout time.Duration, outputLimit int64, semaphore chan struct{}) {
 	defer channel.Close()
 	for request := range requests {
@@ -838,10 +859,14 @@ func handleSession(channel ssh.Channel, requests <-chan *ssh.Request, workdir st
 			_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
 			return
 		}
-		// Cancellation is control traffic, not a queued workspace command.
-		semaphore <- struct{}{}
-		defer func() { <-semaphore }()
-		record := runCommand(channel, command, workdir, timeout, outputLimit)
+		var record executionLog
+		if command == identityCommandV1 {
+			record = respondIdentity(channel)
+		} else {
+			semaphore <- struct{}{}
+			defer func() { <-semaphore }()
+			record = runCommand(channel, command, workdir, timeout, outputLimit)
+		}
 		persistExecutionLog(record)
 		_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{uint32(record.ExitCode)}))
 		return
@@ -890,7 +915,7 @@ func handleConnection(raw net.Conn, config *ssh.ServerConfig, workdir string, ti
 
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "--self-test" {
-		fmt.Printf("{\"name\":\"clawbox-tool-bridge\",\"version\":%q,\"arch\":%q,\"progress_events\":true,\"tool_progress_signals\":true,\"collector_drain_zero\":true,\"kb_async_ack\":true}\n", version, runtime.GOARCH)
+		fmt.Printf("{\"name\":\"clawbox-tool-bridge\",\"version\":%q,\"arch\":%q,\"progress_events\":true,\"tool_progress_signals\":true,\"collector_drain_zero\":true,\"kb_async_ack\":true,\"ssh_identity_v1\":true}\n", version, runtime.GOARCH)
 		if runtime.GOARCH != "arm64" {
 			os.Exit(1)
 		}
