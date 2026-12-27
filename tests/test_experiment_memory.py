@@ -292,6 +292,90 @@ def test_prepared_vm_sampling_discovers_only_its_cgroup_processes(tmp_path, monk
     assert sampler.stop()['host_vm_rss_baseline_bytes'] == 25*mmap.PAGESIZE
 
 
+def test_generation_discovery_cache_never_shares_window_baselines(tmp_path):
+    from unittest.mock import Mock
+    from clawbox.experiments.memory import SandboxRSSCache
+
+    group = tmp_path / 'leaf'
+    group.mkdir()
+    process = tmp_path / '123'
+    process.mkdir()
+    (process / 'cmdline').write_bytes(b'cube\0sandbox-a\0')
+    (group / 'cgroup.procs').write_text('123\n')
+    locate = Mock(return_value=group)
+    cache = SandboxRSSCache()
+
+    def update(pages, faults, start=7):
+        write_process_rss(process, pages, start)
+        fields = (process / 'stat').read_text().split(') ')[1].split()
+        fields[7], fields[9] = str(faults), str(2 * faults)
+        (process / 'stat').write_text(f'{process.name} (cube) ' + ' '.join(fields))
+        (process / 'io').write_text(f'read_bytes: {faults * 100}\n')
+        (group / 'memory.current').write_text(str(pages * 1000))
+
+    def begin(generation):
+        sampler = SandboxRSSSampler('sandbox-a', proc_root=tmp_path, generation=generation,
+                                    cache=cache, cgroup_parent=tmp_path, locate_cgroup=locate)
+        sampler.start()
+        return sampler
+
+    update(10, 5)
+    first = begin(1)
+    update(20, 35)
+    second = begin(1)
+    assert locate.call_count == 1
+    update(27, 46)
+    result = second.stop()
+    assert result['host_cgroup_baseline_bytes'] == 20000
+    assert result['host_vm_rss_baseline_bytes'] == 20 * mmap.PAGESIZE
+    assert result['host_vm_minor_faults_delta'] == 11
+    assert result['host_vm_major_faults_delta'] == 22
+    assert result['host_vm_disk_read_bytes_delta'] == 1100
+    assert first.stop()['host_vm_minor_faults_delta'] == 41
+    begin(2).stop()
+    assert locate.call_count == 2
+    update(7, 1, start=99)
+    assert begin(2).stop()['host_vm_rss_baseline_bytes'] == 7 * mmap.PAGESIZE
+    assert locate.call_count == 3
+    process = process.rename(tmp_path / '456')
+    (group / 'cgroup.procs').write_text('456\n')
+    update(45, 8)
+    assert begin(2).stop()['host_vm_rss_baseline_bytes'] == 45 * mmap.PAGESIZE
+    assert locate.call_count == 4
+
+
+def test_rss_cache_parallel_hits_and_destroy_close_all_readers(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import Mock
+    from clawbox.cube.lifecycle import CubeSandboxLifecycle
+
+    lifecycle = CubeSandboxLifecycle(Mock(), template='tpl', node_name='node', ownership=Mock())
+    lifecycle.sandbox_id = 'sandbox-a'
+    process = tmp_path / '123'
+    process.mkdir()
+    (process / 'cmdline').write_bytes(b'sandbox-a')
+    write_process_rss(process)
+    scan = Mock(side_effect=Path.iterdir)
+    monkeypatch.setattr(Path, 'iterdir', lambda path: scan(path))
+
+    def measure(_):
+        sampler = SandboxRSSSampler('sandbox-a', proc_root=tmp_path, cache=lifecycle.rss_cache)
+        sampler.start()
+        streams = list(sampler._rss_reader.files)
+        sampler.close()
+        assert streams and all(stream.closed for stream in streams)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(measure, range(32)))
+    scan.assert_called_once_with(tmp_path)
+    restore = SandboxRSSSampler('sandbox-a', proc_root=tmp_path, cache=lifecycle.rss_cache)
+    lifecycle._restore_fault_sampler = restore
+    stream, = restore._rss_reader.files
+    lifecycle.close()
+    assert stream.closed and lifecycle.rss_cache._targets is None
+    lifecycle.client.kill_sandbox.assert_called_once_with('sandbox-a')
+
+
 def test_active_sampler_reads_fresh_charge_without_reopening_counter(tmp_path, monkeypatch):
     process = tmp_path/'123'; process.mkdir()
     (process/'cmdline').write_bytes(b'cube\0sandbox-a\0')

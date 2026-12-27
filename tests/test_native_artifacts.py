@@ -24,6 +24,61 @@ from clawbox.experiments.native_artifacts import (
 )
 
 
+def test_runtime_stream_r4_schema6_mirrors_and_raw_refusals(tmp_path, monkeypatch):
+    """Reduced r4 direct/sidecar pair, with a late refusal and duplicate raw failure."""
+    direct = tmp_path / 'direct.jsonl'
+    sidecar = tmp_path / 'sidecar.jsonl'
+    identity = dict(schema_version=6, trace_id='trace', span_id='span', session_id='s',
+                    run_id='run', kind='tool', name='exec')
+    start = dict(identity, record_type='span_start', input={'requested_args': {'command': 'echo λ'}})
+    end = dict(identity, record_type='span_end', wall_time_ns='1798222114085468000',
+               duration_sec=0.009139573, status={'code': 'ok', 'message': None},
+               output={'exit_code': 0, 'result': None}, execution={
+                   'mode': 'marker', 'execution_id': None,
+                   'effective_command': '__CBX_EXEC_1__id\necho λ', 'payload_command': 'echo λ',
+               })
+    mirror = dict(end, runtime_id='r', gateway_id='gw', repo='workspace',
+                  execution={'mode': 'launcher', 'execution_id': 'id', 'payload_pid': 123})
+    refused = dict(end, span_id='refused', execution={'execution_id': 'bad'})
+    failure = dict(refused, output={'result': {'details': {
+        'status': 'error', 'error': 'ssh exited with code 125'}}})
+    direct.write_text('\r\n'.join(map(json.dumps, [dict(kind='llm'), start, end, refused])))
+    sidecar.write_text('\n\n'.join(map(json.dumps, [mirror, failure, failure])))
+    paths = [str(direct), str(sidecar)]
+    expected_failures = runtime_request_failures(paths, runtime_id='r')
+    assert len(expected_failures) == 1
+    expected = dict(end, runtime_id='r', runtime_id_source='clawbox_private_collection_scope',
+                    gateway_id='gw', repo='workspace')
+    expected['execution'] = dict(requested_command='echo λ', **end['execution'])
+    expected['execution'].update(execution_id='id',
+        execution_id_source='effective_command_envelope_recovery', payload_pid=123)
+    opens = []
+    original = Path.open
+
+    def track(path, *args, **kwargs):
+        opens.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', track)
+    failures = []
+    spans = _runtime_spans(paths, collection_runtime_id='r', request_failures=failures)
+    assert opens == [direct, sidecar]
+    assert json.dumps(spans) == json.dumps([expected])
+    assert failures == expected_failures
+
+
+@pytest.mark.parametrize('bad,reason', [
+    (b'{"kind":"llm",}', ':3 is not valid JSON'),
+    (b'[]', ':3 must be a JSON object'),
+    (b'\xff', 'is not UTF-8 JSONL'),
+])
+def test_runtime_stream_validates_unrelated_rows(tmp_path, bad, reason):
+    path = tmp_path / 'trace.jsonl'
+    path.write_bytes(b'\xef\xbb\xbf{}\r\n\r\n' + bad)
+    with pytest.raises(ValueError, match=reason):
+        _runtime_spans([str(path)])
+
+
 @pytest.mark.parametrize("name,details,content,reason", [
     ("exec", {"failureKind": "runtime-error", "status": "failed", "exitCode": None},
      'workdir "/workspace" is unavailable: command was not executed', "command_not_executed"),

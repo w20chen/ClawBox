@@ -125,6 +125,9 @@ def test_prewarm_admission_reuses_verified_generation(admission):
     admission.prewarm()
     assert admission.cache.key == ('vm', 1, 2)
     assert admission.run('first')['port'] == 2224
+    sampler = tool_admission.SandboxRSSSampler.call_args.kwargs
+    assert sampler['cache'] is admission.vm.rss_cache
+    assert sampler['generation'] == 1
     admission.bridge.assert_called_once_with(request_id='request')
     admission.resolve.assert_called_once_with('prewarm')
     admission.executor.execute.assert_called_once()

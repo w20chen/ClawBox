@@ -734,6 +734,7 @@ class EventWriter:
         self.activity_tracker = activity_tracker
         self.context = dict(context or {})
         self.session_case_ids = dict(session_case_ids or {})
+        self._encode = json.JSONEncoder(separators=(',', ':')).encode
         self.stream = self.path.open("a", encoding="utf-8", buffering=1024 * 1024)
         self.last_flush = time.monotonic()
         self.closed = False
@@ -813,7 +814,7 @@ class EventWriter:
                 row['case_id'] = case_id
         # Snapshot nested payloads before enqueueing. Encoding and file I/O
         # must not hold the lock shared by all experiment callbacks.
-        payload = json.dumps(row, sort_keys=True, separators=(',', ':'))
+        payload = self._encode(row)
         if self.activity_tracker is not None:
             self.activity_tracker.observe(event, now=monotonic_ns / 1_000_000_000)
         queued_ns = time.monotonic_ns()

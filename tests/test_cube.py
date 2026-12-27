@@ -1183,11 +1183,14 @@ def test_restore_fault_sampling_uses_current_verified_leaf_and_counts_its_time(t
     old_leaf, restored_leaf = tmp_path/'old-leaf', tmp_path/'restored-leaf'
     active_leaf = [old_leaf]
     seen = []
+    closed = []
     class Sampler:
         def __init__(self, sandbox_id, *, cgroup=None):
             assert cgroup == restored_leaf  # Never fall back to a host-wide scan.
             seen.append(sandbox_id)
             now[0] += 2.0
+        def close(self):
+            closed.append(self)
     monkeypatch.setattr(memory, 'SandboxRSSSampler', Sampler)
     vm = CubeSandboxLifecycle(CubeSandboxClient(sandbox_class=_Sandbox),
         template='tpl', node_name='node-a', ownership=_owner(),
@@ -1200,7 +1203,9 @@ def test_restore_fault_sampling_uses_current_verified_leaf_and_counts_its_time(t
     assert seen == [vm.sandbox_id]
     assert vm.timings[-1]['stage_seconds']['restore_fault_observation_s'] == 2.0
     assert vm._first_tool_restore['restore_ready_monotonic_s'] == now[0]
+    pending = vm._restore_fault_sampler
     vm.close()
+    assert closed == [pending]
 
 
 def test_lifecycle_passes_verified_cgroup_to_numa_borrower(tmp_path) -> None:

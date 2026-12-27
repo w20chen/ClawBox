@@ -5,6 +5,48 @@ import pytest
 from clawbox.experiments.control_timing import AgentGapTiming, span, timed_lock, trace_callback
 
 
+def test_event_writer_concurrent_nested_snapshots_and_audit_window(tmp_path):
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from clawbox.experiments.full1280_audit import window
+    from clawbox.experiments.measurements import EventWriter
+
+    path = tmp_path / 'events.jsonl'
+    writer = EventWriter(path, session_case_ids={'session': 'case'})
+    barrier = Barrier(128)
+
+    def produce(worker):
+        detail = {'index': None, 'text': '中文\n"'}
+        row = dict(event='tool_admission_timing', session_id='session', worker=worker, spans=[detail])
+        barrier.wait(timeout=30)
+        for index in range(128):
+            detail['index'] = index
+            writer.write(row)
+            detail['index'] = -1
+        row.clear()
+
+    try:
+        writer.write(dict(event='measurement_window_open', measurement_window_seconds=1,
+                          origin_unix_s=1, offered_schedule=[]))
+        with ThreadPoolExecutor(max_workers=128) as pool:
+            list(pool.map(produce, range(128)))
+        writer.write(dict(event='measurement_window_closed', actual_observed_seconds=1,
+                          reason='done', cutoff_reached=True))
+    finally:
+        writer.close()
+    assert window(path, None)['close_reason'] == 'done'
+    rows = list(map(json.loads, path.read_text().splitlines()))
+    assert [row['sequence_no'] for row in rows] == list(range(128 * 128 + 2))
+    expected = [0] * 128
+    for row in rows[1:-1]:
+        worker = row['worker']
+        assert row['case_id'] == 'case'
+        assert row['spans'] == [{'index': expected[worker], 'text': '中文\n"'}]
+        expected[worker] += 1
+    assert expected == [128] * 128
+
+
 def test_agent_gap_summary_consumes_each_boundary_once(monkeypatch):
     gaps = AgentGapTiming(0)
     assert not any(gaps.summary().values())

@@ -56,7 +56,7 @@ from .clawtune_trace import ClawTuneTraceWriter
 from .model_gateway import ManagedModelGateway, SessionGatewayState
 from .serving_sim_client import ServingSimClient
 from .serving_sim_inputs import serving_sim_case_binding
-from .native_artifacts import collect_and_validate_native_tool_artifacts
+from .native_artifacts import _runtime_spans, collect_and_validate_native_tool_artifacts
 from .numa_borrow import SandboxNumaBorrower, read_numa_anon_bytes
 from .openclaw_driver import (
     NativeSSHConfig, NativeSSHRoute, native_ssh_host_key_alias, native_ssh_route,
@@ -3204,6 +3204,11 @@ class ExperimentWorker:
                     policy_control_path = self.output_root / "policy-control" / f"{session_id}.json"
                     with span('finalize.policy_export'):
                         atomic_json(policy_control_path, outcome['policy_control_records'])
+                    request_failures = []
+                    runtime_spans = _runtime_spans(
+                        outcome['runtime_traces'], collection_runtime_id=session_id,
+                        request_failures=request_failures,
+                    )
                     # A completed Agent call may have triggered eager Tool eviction.
                     # Serialize restore and collection with delayed model-wait and
                     # eager-pause callbacks so the Tool cannot disappear halfway
@@ -3221,7 +3226,7 @@ class ExperimentWorker:
                             runtime_executor=runtime_executor, ssh=ssh_config,
                             session_id=session_id, output_dir=self.output_root,
                             policy_records=outcome["policy_control_records"],
-                            runtime_trace_paths=outcome["runtime_traces"],
+                            runtime_span_records=runtime_spans,
                         )
                         if self.host_knowledge is not None:
                             with span('finalize.kb_drain'):
@@ -3271,10 +3276,6 @@ class ExperimentWorker:
                 # mutating exec/edit, even when every Tool call succeeded.
                 # The explicit Tool summary is the failure signal; task
                 # correctness remains enforced by the Tool-VM validation.
-                from .native_artifacts import runtime_request_failures
-                request_failures = runtime_request_failures(
-                    outcome["runtime_traces"], runtime_id=session_id,
-                )
                 if request_failures:
                     events.write({"event": "runtime_tool_request_failed",
                                   "session_id": session_id, "disposition": "reported",
@@ -3287,22 +3288,17 @@ class ExperimentWorker:
                             "inspect final-answer.json and agent.stderr.log"
                         )
                     from clawbox.replay.tool_outcomes import match_recorded_tool_failures
-                    from .native_artifacts import _runtime_spans
                     harmless_failures: list[dict[str, Any]] = []
                     unexpected_failures: list[dict[str, Any]] = []
                     if arm.inference.backend.value == 'serving_sim':
                         audit = self.serving_sim.validate_tool_outcomes(session_id=session_id,
                             trace_id=simulator_binding['trace_id'],
-                            spans=_runtime_spans(
-                                outcome['runtime_traces'], collection_runtime_id=session_id,
-                            ), reported_failures=agent_tool_failures)
+                            spans=runtime_spans, reported_failures=agent_tool_failures)
                         matched_failures, harmless_failures, unexpected_failures = (
                             audit['matched'], audit['harmless'], audit['unexpected'])
                     else:
                         matched_failures = match_recorded_tool_failures(
-                            trace_path, _runtime_spans(
-                                outcome["runtime_traces"], collection_runtime_id=session_id,
-                            ),
+                            trace_path, runtime_spans,
                             session_id=session_id, reported_failures=agent_tool_failures,
                             harmless_failures=harmless_failures,
                             unexpected_failures=unexpected_failures,

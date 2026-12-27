@@ -429,16 +429,17 @@ def bind_tool_admission(
                         and placement_event.get('release_required', True)
                     )
                 control_marks["cpu_placement"] = time.monotonic()
-                cgroup = (priority_domain.leaves[index, 'tool'] if priority_domain is not None
-                          else locate_cgroup(route.sandbox_id, Path(arm.resources.local_memory_cgroup)))
                 host_sampler = SandboxRSSSampler(route.sandbox_id,
+                    cache=lifecycle.rss_cache, generation=route_cache.key[1],
                     scheduler_vcpus=(tool_sandbox.vcpu
                         if arm.execution.tool_host_scheduler_observation else None),
-                    cgroup=cgroup)
+                    cgroup=(priority_domain.leaves[index, 'tool'] if priority_domain is not None else None),
+                    cgroup_parent=(Path(arm.resources.local_memory_cgroup) if priority_domain is None else None),
+                    locate_cgroup=locate_cgroup)
                 host_sampler.start()
                 control_marks["sampler_start"] = time.monotonic()
                 if access_tracker is not None:
-                    access_tracker.begin(lifecycle, execution_id, cgroup, tool_access_profile_key)
+                    access_tracker.begin(lifecycle, execution_id, host_sampler.cgroup, tool_access_profile_key)
                 with reservation_lock:
                     if execution_scope == "agent-tool":
                         lifecycle.claim_first_tool_after_restore(execution_id)
