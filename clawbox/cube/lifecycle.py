@@ -1220,17 +1220,18 @@ class CubeSandboxLifecycle:
         if self.checkpoint_failure:
             raise LifecycleError(self.checkpoint_failure)
         stage_seconds: dict[str, float] = _StageSeconds()
+        started_wall, started_mono = time.time(), time.monotonic()
         if self.managed_snapshot_store is not None:
             if hasattr(self.managed_snapshot_store, 'wait_lineage'):
-                self.managed_snapshot_store.wait_lineage(
-                    (self.ownership.session_id, self.role), cancel_if_queued=True,
-                )
+                with self._measure_stage(stage_seconds, 'encode_fence_wait_seconds'):
+                    self.managed_snapshot_store.wait_lineage(
+                        (self.ownership.session_id, self.role), cancel_if_queued=True,
+                    )
             self.managed_snapshot_store.check()
         with self._snapshot_access():
             if self.sandbox_id is None or self._state is not SandboxState.SWAPPED:
                 raise LifecycleError("CubeSandbox is not swapped out")
             before = self._state
-            started_wall, started_mono = time.time(), time.monotonic()
             storage_observations: dict[str, Any] = {}
             with self._measure_stage(stage_seconds, "physical_observation_before_s"):
                 host_memory_before = self._observe_physical()

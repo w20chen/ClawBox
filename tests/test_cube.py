@@ -1149,6 +1149,25 @@ def test_incremental_lineage_labels_template_backing_separately(tmp_path) -> Non
     assert manifest["lineage_layer_map"][0]["tier"] == "template"
 
 
+def test_restore_includes_encode_fence_wait(tmp_path, monkeypatch):
+    _Sandbox.items = {}
+    vm = CubeSandboxLifecycle(CubeSandboxClient(sandbox_class=_Sandbox),
+        template='tpl', node_name='node-a', ownership=_owner(), cold_snapshot_root=str(tmp_path/'cold'))
+    vm.start()
+    vm.checkpoint_and_evict()
+    now = [100.0]
+    monkeypatch.setattr(time, 'monotonic', lambda: now[0])
+
+    def wait_lineage(owner, *, cancel_if_queued):
+        assert owner == (vm.ownership.session_id, vm.role) and cancel_if_queued
+        now[0] += 2.5
+
+    vm.managed_snapshot_store = SimpleNamespace(wait_lineage=wait_lineage, check=lambda: None)
+    assert vm.restore() == 2.5
+    assert vm.timings[-1]['stage_seconds']['encode_fence_wait_seconds'] == 2.5
+    assert vm._first_tool_restore['restore_ready_service_seconds'] == 2.5
+
+
 def test_restore_fault_sampling_uses_current_verified_leaf_and_counts_its_time(tmp_path, monkeypatch):
     from clawbox.experiments import memory
     from clawbox.cube import lifecycle as lifecycle_module

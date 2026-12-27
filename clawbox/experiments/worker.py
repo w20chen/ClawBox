@@ -65,7 +65,7 @@ from .openclaw_driver import (
     run_openclaw,
 )
 from .policy import PolicyCoordinator, PolicyEventExecutor, PressureReclaimRejected
-from .control_timing import monitor_gc, span, timed_lock, trace_callback, trace_scope, timing_details, worker_cyclic_gc
+from .control_timing import AgentGapTiming, monitor_gc, span, timed_lock, trace_callback, trace_scope, timing_details, worker_cyclic_gc
 from .pressure import PressureControl, read_domain_oom_kills, verify_leaf_controls
 from .prediction_records import PredictionRecordBuffer, compact_prediction_records
 from .priority import PriorityDomain
@@ -1373,7 +1373,8 @@ class ExperimentWorker:
             if arm_cancel.wait(max(0., arm_started_monotonic+offset-time.monotonic())):
                 raise InterruptedError("arm cancelled before session arrival")
             session_id = f'{arm.arm_id}-{index:04d}'
-            dispatched = time.monotonic()
+            dispatched_ns = time.monotonic_ns()
+            dispatched = dispatched_ns / 1e9
             events.write({
                 "event": "session_dispatched", "session_id": session_id,
                 "qos_class": session_case_for(arm, index).qos_class,
@@ -1387,9 +1388,9 @@ class ExperimentWorker:
                 # Waiting for arrival or a preparation slot has no guest side
                 # effects. Persist the start only when execution can begin, so
                 # an interruption does not discard untouched queued sessions.
-                return recovery.run(session_id, lambda: run_placed_session_impl(index, slot[2]))
+                return recovery.run(session_id, lambda: run_placed_session_impl(index, slot[2], dispatched_ns))
 
-        def run_placed_session_impl(index, preparation_release):
+        def run_placed_session_impl(index, preparation_release, dispatched_ns):
             session_id = f"{arm.arm_id}-{index:04d}"
             domain = session_domain(index)
             session_case = session_case_for(arm, index)
@@ -1437,6 +1438,7 @@ class ExperimentWorker:
                     snapshot_pool, domain.borrower, domain.controller,
                     creation_reserved=placement is not None,
                     creation_preparation_release=preparation_release,
+                    dispatched_ns=dispatched_ns,
                     offered_offset_seconds=offer_offsets[index],
                     telemetry_warmup_pool=telemetry_warmup_pool,
                     managed_store=managed_store,
@@ -2074,7 +2076,15 @@ class ExperimentWorker:
                       session_placement: SessionPlacement | None = None,
                       peer_store=None,
                       peer_cpu=None,
+                      dispatched_ns: int | None = None,
                       ) -> dict[str, Any]:
+        agent_gaps = AgentGapTiming(dispatched_ns)
+
+        def startup_event(row):
+            if row['event'] in ('agent_runnable', 'final_response_observed'):
+                agent_gaps.mark(row['event'])
+            events.write(row)
+
         session_case = session_case_for(arm, index)
         tool_sandbox = resolve_case_sandbox(session_case, arm.sandbox)
         if session_case != arm.case or tool_sandbox != arm.sandbox:
@@ -2092,6 +2102,8 @@ class ExperimentWorker:
         progress_control = (self._runtime_memory
                             if isinstance(self._runtime_memory, PressureControl) else None)
         def progress_event(kind, identifier):
+            if kind == 'model_start':
+                agent_gaps.mark(kind)
             if progress_control:
                 progress_control.event(session_id, kind, identifier)
         verified_creation_roles = set()
@@ -2501,6 +2513,7 @@ class ExperimentWorker:
                 on_request_started=model_wait.on_model_request_started,
                 before_response_ready=model_wait.before_model_response_ready,
             )
+            gateway_session.on_response_delivered = lambda: agent_gaps.mark('model_response_delivered')
             runtime_env["CLAWBOX_MODEL_GATEWAY_TOKEN"] = gateway_session.token
             # CubeSandboxLifecycle snapshots env_vars at construction time.
             # The per-session gateway token is created later so callbacks can
@@ -2872,6 +2885,7 @@ class ExperimentWorker:
                     prediction_provider=prediction_provider, prediction_buffer=prediction_buffer,
                     progress_control=progress_control, progress_event=progress_event,
                     signals=signals, policy_control=self.policy_control, admission_eta=admission_eta,
+                    agent_gaps=agent_gaps,
                     gpu_scheduler_bridge=gpu_scheduler_bridge,
                 )
                 complete_openclaw_tool, abandon_openclaw_tool = bind_tool_completion(
@@ -2881,6 +2895,7 @@ class ExperimentWorker:
                     prediction_buffer=prediction_buffer, progress_control=progress_control,
                     timeline=timeline, progress_event=progress_event,
                     publish_scheduler_tool_event=signals.tool_event,
+                    agent_gaps=agent_gaps,
                 )
 
                 if self.policy_control is None:
@@ -2929,6 +2944,7 @@ class ExperimentWorker:
                     start=record_tool_progress, shared_runtime=protect_shared_runtime,
                     request_timing=events.write, signal=signals.clawtune_signal,
                 )
+                model_wait.wake_runtime_waiters = policy_session.wake_runtime_waiters
                 # The Tool VM is authoritative for mutable state. Mark the
                 # installed shared SSH runtime as initialized so OpenClaw does
                 # not copy its Runtime-local workspace into the Tool.
@@ -3074,8 +3090,7 @@ class ExperimentWorker:
                 def check_cancelled() -> bool:
                     # Reuse the completion poll. A failed pressure victim may
                     # never receive another model response or Tool request.
-                    session_state.check_checkpoint()
-                    return arm_cancel is not None and arm_cancel.is_set()
+                    return model_wait.runtime_wait_cancelled(session_state)
 
                 with trace_scope('session_collection_timing', events.write, session_id):
                     try:
@@ -3116,7 +3131,7 @@ class ExperimentWorker:
                             diagnostic_artifacts=arm.execution.control_timing_details,
                             startup_begin=begin_tool_telemetry_warmup,
                             startup_wait=await_tool_telemetry_warmup,
-                            startup_event=events.write,
+                            startup_event=startup_event,
                             cancelled=check_cancelled,
                             **({"resident_wait": poll_resident_runtime.wait_for_file}
                                if not runtime_snapshot_enabled else {
@@ -3568,6 +3583,7 @@ class ExperimentWorker:
             timeline["time_spans"] = build_time_spans(timeline)
             cleanup_step("session timing event", lambda: events.write({
                 "event": "session_timing", "session_id": session_id,
+                "agent_gaps": agent_gaps.summary(),
                 "time_spans": timeline["time_spans"],
             }))
             if timeline.get("validation_end"):

@@ -43,6 +43,8 @@ class ModelWait:
     agent_pid_before_pause: int | None = None
     generated_model_requests: set[str] = field(default_factory=set)
     generated_model_requests_lock: Lock = field(default_factory=Lock)
+    wake_runtime_waiters: Callable[[], None] | None = None
+    _response_error: Exception | None = field(default=None, init=False)
     _consumes_gpu_signals: bool = field(init=False)
 
     def __post_init__(self) -> None:
@@ -315,9 +317,25 @@ class ModelWait:
         # Restore admission runs outside the Tool HTTP callbacks. Give
         # it its own timing scope so real resource waits do not vanish
         # into the model-return residual when detailed tracing is off.
-        with trace_scope('model_response_timing', self.events.write, self.session_id,
-                         request_id=event.get('request_id'), model_step=step):
-            return self.prepare_model_response(step, message, event)
+        try:
+            with trace_scope('model_response_timing', self.events.write, self.session_id,
+                             request_id=event.get('request_id'), model_step=step):
+                return self.prepare_model_response(step, message, event)
+        except Exception as exc:
+            with self.generated_model_requests_lock:
+                if self._response_error is None:
+                    self._response_error = exc
+            if self.wake_runtime_waiters is not None:
+                self.wake_runtime_waiters()
+            raise
+
+    def runtime_wait_cancelled(self, session_state) -> bool:
+        session_state.check_checkpoint()
+        with self.generated_model_requests_lock:
+            error = self._response_error
+        if error is not None:
+            raise RuntimeError(f"Model response delivery failed: {error}") from error
+        return self.arm_cancel is not None and self.arm_cancel.is_set()
 
     def prepare_model_response(self, step: int | None, message: dict[str, Any],
                                event: dict[str, Any]) -> dict[str, Any]:

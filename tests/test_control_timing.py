@@ -2,7 +2,29 @@ from threading import Lock
 
 import pytest
 
-from clawbox.experiments.control_timing import span, timed_lock, trace_callback
+from clawbox.experiments.control_timing import AgentGapTiming, span, timed_lock, trace_callback
+
+
+def test_agent_gap_summary_consumes_each_boundary_once(monkeypatch):
+    gaps = AgentGapTiming(0)
+    assert not any(gaps.summary().values())
+    monkeypatch.setattr('time.monotonic_ns', lambda: second * 10**9)
+    for second, event in [(2, 'agent_runnable'), (5, 'model_start'),
+                          (7, 'model_response_delivered'), (8, 'tool_request'),
+                          (10, 'tool_admitted'), (11, 'tool_completed'),
+                          (13, 'tool_request'), (14, 'tool_admitted'), (15, 'tool_completed'),
+                          (19, 'model_start'), (20, 'model_response_delivered'),
+                          (22, 'tool_admitted'), (24, 'model_start'),
+                          (26, 'model_response_delivered'), (33, 'final_response_observed')]:
+        gaps.mark(event)
+    assert gaps.summary() == {
+        'dispatch_to_agent_runnable_seconds': 2, 'dispatch_to_agent_runnable_count': 1,
+        'agent_runnable_to_first_model_request_seconds': 3, 'agent_runnable_to_first_model_request_count': 1,
+        'model_response_delivered_to_next_tool_admit_seconds': 5,
+        'model_response_delivered_to_next_tool_admit_count': 2,
+        'tool_completed_to_next_action_seconds': 6, 'tool_completed_to_next_action_count': 2,
+        'last_model_response_to_final_response_seconds': 7, 'last_model_response_to_final_response_count': 1,
+    }
 
 
 def test_timing_keeps_nested_spans_and_emits_after_unlock():

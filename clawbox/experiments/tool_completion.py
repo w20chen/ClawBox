@@ -26,7 +26,7 @@ class ToolReservations:
 def bind_tool_completion(*, reservations: ToolReservations, session_id, coordinator,
                          session_binding, wait_lock, events, lifecycle, access_tracker,
                          priority_domain, prediction_buffer, progress_control, timeline,
-                         progress_event, publish_scheduler_tool_event):
+                         progress_event, publish_scheduler_tool_event, agent_gaps=None):
     """Bind once per session. Resolve the owner again after waiting for migration."""
     reservation_lock = reservations.lock
     active_reservations = reservations.active
@@ -136,6 +136,8 @@ def bind_tool_completion(*, reservations: ToolReservations, session_id, coordina
         if report is not None:
             events.write({"event": "first_tool_after_restore", "session_id": session_id, **report})
         publish_scheduler_tool_event(execution_id, 'tool.finished')
+        if agent_gaps is not None and (request.get('execution_scope') or 'agent-tool') == 'agent-tool':
+            agent_gaps.mark('tool_completed')
         events.write({"event": "tool_completed", "session_id": session_id,
                       "execution_id": execution_id,
                       "execution_scope": str(request.get('execution_scope') or 'agent-tool'),

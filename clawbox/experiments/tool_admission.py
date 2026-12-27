@@ -230,7 +230,7 @@ def bind_tool_admission(
     route_cache: ToolRoute, resolve_native_ssh_route, prepare_restored_tool, restore,
     wait_lock, tool_prewarm_gate, events, priority_domain, access_tracker,
     prediction_provider, prediction_buffer, progress_control, progress_event,
-    signals, policy_control, admission_eta, gpu_scheduler_bridge,
+    signals, policy_control, admission_eta, gpu_scheduler_bridge, agent_gaps=None,
 ):
     """Bind once per session, sharing the reservation ledger with completion."""
     active_reservations = reservations.active
@@ -258,6 +258,8 @@ def bind_tool_admission(
         execution_scope = str(
             request.get("execution_scope") or "agent-tool"
         )
+        if agent_gaps is not None and execution_scope == 'agent-tool':
+            agent_gaps.mark('tool_request')
         command = request.get("command")
         managed_command = (execution_scope == "agent-tool"
                            and request.get("operation") != "filesystem")
@@ -471,6 +473,8 @@ def bind_tool_admission(
         control_marks["bookkeeping"] = time.monotonic()
         control_stages = {name: end - start
                           for (_, start), (name, end) in pairwise(control_marks.items())}
+        if agent_gaps is not None and execution_scope == 'agent-tool':
+            agent_gaps.mark('tool_admitted')
         events.write({
             "event": "tool_admitted", "session_id": session_id,
             "control_stage_seconds": control_stages,

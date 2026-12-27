@@ -1025,8 +1025,65 @@ def test_worker_gpu_boundary_prewarms_both_vms(signal_event, runtime_resident, t
     assert restored == expected
 
 
+def test_demand_restore_failure_wakes_runtime_and_preserves_first_error():
+    from clawbox.experiments.policy_control import PolicyControlSession, _Session
+    from clawbox.experiments.runtime_completion import wait_runtime_completion
+
+    env, _, _, executor = worker_prewarm_environment()
+    policy = PolicyControlSession(Mock(), _Session('session', 'token', Mock(), Mock()))
+    env.wake_runtime_waiters = policy.wake_runtime_waiters
+    env.lifecycle.checkpoint_since = env.runtime_lifecycle.checkpoint_since = Mock(return_value=None)
+    failure = RuntimeError('restore failed')
+    env.restore = Mock(side_effect=failure)
+    state = Mock()
+    waiting = Event()
+
+    def wait(phase, timeout):
+        waiting.set()
+        assert policy.wait_runtime_completion(phase, timeout)
+        return True
+
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            future = pool.submit(wait_runtime_completion, 'agent', 'exit', wait=wait,
+                                 probe=Mock(side_effect=AssertionError), interval_seconds=60,
+                                 deadline=None, cancelled=lambda: env.runtime_wait_cancelled(state))
+            assert waiting.wait(2)
+            with pytest.raises(RuntimeError) as caught:
+                env.before_model_response_ready(1, {}, {'request_id': 'request', 'request_started_at': 1})
+            assert caught.value is failure
+            assert env.restore.call_args.kwargs['speculative'] is False
+            with pytest.raises(RuntimeError, match='Model response delivery failed') as propagated:
+                future.result(timeout=2)
+            assert propagated.value.__cause__ is failure
+            assert policy.wait_runtime_completion('subagents', 0)
+            env.progress_event = Mock(side_effect=ValueError('later'))
+            with pytest.raises(ValueError, match='later'):
+                env.before_model_response_ready(2, {}, {})
+            with pytest.raises(RuntimeError, match='restore failed'):
+                env.runtime_wait_cancelled(state)
+    finally:
+        executor.close()
+
+
+def test_runtime_wait_checks_checkpoint_even_when_arm_cancelled():
+    env, _, _, executor = worker_prewarm_environment()
+    try:
+        state = Mock()
+        env.arm_cancel = Event()
+        assert not env.runtime_wait_cancelled(state)
+        env.arm_cancel.set()
+        assert env.runtime_wait_cancelled(state)
+        state.check_checkpoint.side_effect = RuntimeError('checkpoint failed')
+        with pytest.raises(RuntimeError, match='checkpoint failed'):
+            env.runtime_wait_cancelled(state)
+    finally:
+        executor.close()
+
+
 def test_worker_tool_prewarm_readiness_failure_is_not_reported_ready():
     env, restored, events, executor = worker_prewarm_environment()
+    env.wake_runtime_waiters = Mock()
 
     def fail_readiness(**kwargs):
         raise RuntimeError("Tool bridge unavailable")
@@ -1040,6 +1097,8 @@ def test_worker_tool_prewarm_readiness_failure_is_not_reported_ready():
     with pytest.raises(RuntimeError, match="coalesced policy event failed") as failure:
         executor.check()
     assert str(failure.value.__cause__) == "Tool bridge unavailable"
+    env.wake_runtime_waiters.assert_not_called()
+    assert not env.runtime_wait_cancelled(Mock())
     assert restored == ["runtime", "tool"]
     assert not any(event["event"] == "gpu_pair_prewarm_ready" for event in events)
 
