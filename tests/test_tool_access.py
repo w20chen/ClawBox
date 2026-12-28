@@ -37,6 +37,23 @@ def tracker(steps=2):
     return history, backend, events
 
 
+def test_runtime_tracking_is_opt_in_and_observes_prefetch():
+    history, backend, events = tracker()
+    vm = VM()
+    vm.role = 'runtime'
+    backend.rows[vm] = [(4096, 10)]
+    history.begin(vm, 'ignored', None)
+    assert not backend.armed
+    history.spec.runtime_history = True
+    history.register_prefetch(vm, [4096])
+    assert history.begin(vm, 'restore', None)
+    backend.idle.remove(10)
+    history.finish(vm, 'restore')
+    assert history.profile(vm) == {4096: 1}
+    assert events[-1]['role'] == 'runtime'
+    assert events[-1]['used_prefetched_pages'] == 1
+
+
 def test_read_access_is_hot_but_untouched_resident_page_is_not():
     history, backend, events = tracker()
     vm = VM()

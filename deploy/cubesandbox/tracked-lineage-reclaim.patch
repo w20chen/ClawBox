@@ -1,0 +1,265 @@
+diff --git a/hypervisor/vmm/src/snapshot_lineage.rs b/hypervisor/vmm/src/snapshot_lineage.rs
+index 08a912c42a669818f11b9e5fbe9a41861b646531..a67f58670ec734ad71b1ce66f2d2a73e0f0cd714 100644
+--- a/hypervisor/vmm/src/snapshot_lineage.rs
++++ b/hypervisor/vmm/src/snapshot_lineage.rs
+@@ -28,6 +28,10 @@ pub struct Range {
+ pub struct Layer {
+     pub name: String,
+     pub ranges: Vec<Range>,
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub pending_reclaim: Vec<Range>,
++    #[serde(default, skip_serializing_if = "is_false")]
++    pub needs_sync: bool,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub external_path: Option<PathBuf>,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+@@ -58,6 +62,8 @@ pub struct Lineage {
+     pub effective_private_bytes: u64,
+     #[serde(default)]
+     pub reclaimed_bytes: u64,
++    #[serde(default, skip_serializing_if = "is_false")]
++    pub reclaim_tracked: bool,
+     pub full_base: bool,
+     pub layers: Vec<Layer>,
+     #[serde(skip)]
+@@ -271,11 +277,12 @@ fn normalize_ordered(ranges: impl IntoIterator<Item = Range>) -> io::Result<Vec<
+     Ok(normalized)
+ }
+ 
+-fn subtract_ranges(source: &[Range], covered: &[Range]) -> io::Result<Vec<Range>> {
++fn subtract_ranges(source: &[Range], covered: &[Range]) -> io::Result<(Vec<Range>, Vec<Range>)> {
+     // load() validates each layer in offset order. Keep a replacement that
+     // extends past this source range for the next (possibly disjoint) range.
+     let mut next = 0;
+     let mut retained = Vec::new();
++    let mut removed = Vec::new();
+     for range in source {
+         let end = range_end(range)?;
+         let mut cursor = range.offset;
+@@ -296,7 +303,13 @@ fn subtract_ranges(source: &[Range], covered: &[Range]) -> io::Result<Vec<Range>
+                     length: replacement.offset - cursor,
+                 });
+             }
+-            cursor = cursor.max(replacement_end.min(end));
++            let start = cursor.max(replacement.offset);
++            cursor = replacement_end.min(end);
++            removed.push(Range {
++                gpa: range.gpa + (start - range.offset),
++                offset: start,
++                length: cursor - start,
++            });
+             if cursor == end {
+                 break;
+             }
+@@ -310,7 +323,7 @@ fn subtract_ranges(source: &[Range], covered: &[Range]) -> io::Result<Vec<Range>
+             });
+         }
+     }
+-    normalize_ordered(retained)
++    Ok((normalize_ordered(retained)?, removed))
+ }
+ 
+ // Preserve newest-layer precedence without sorting the accumulated coverage
+@@ -383,6 +396,15 @@ impl Lineage {
+                 return Err(invalid("missing or truncated RAM layer"));
+             }
+             let mut previous_end = 0;
++            for pending in &layer.pending_reclaim {
++                if pending.length == 0 || pending.offset < previous_end
++                    || range_end(pending)? > lineage.logical_bytes
++                {
++                    return Err(invalid("invalid pending RAM reclaim range"));
++                }
++                previous_end = range_end(pending)?;
++            }
++            previous_end = 0;
+             for range in &layer.ranges {
+                 let end = range_end(range)?;
+                 if range.length == 0 || range.offset < previous_end
+@@ -410,9 +432,10 @@ impl Lineage {
+         Self {
+             schema_version: 1, logical_bytes, allocated_bytes: 0,
+             dirty_bytes: None, transferred_bytes: 0, effective_private_bytes: 0,
+-            reclaimed_bytes: 0, full_base: false,
++            reclaimed_bytes: 0, full_base: false, reclaim_tracked: false,
+             layers: vec![Layer {
+                 name: "000000.mem".into(), ranges, external_path: Some(path),
++                pending_reclaim: Vec::new(), needs_sync: false,
+                 layer_id: None, managed: false,
+             }],
+             takeover_markers: Vec::new(),
+@@ -437,14 +460,14 @@ impl Lineage {
+             let mut covered = normalize_ranges(replacements.to_vec())?;
+             let mut retained = Vec::new();
+             for layer in parent.layers.iter().rev() {
+-                let ranges = subtract_ranges(&layer.ranges, &covered)?;
++                let (ranges, removed) = subtract_ranges(&layer.ranges, &covered)?;
+                 covered = merge_coverage(covered, &layer.ranges)?;
+                 if !ranges.is_empty() {
+-                    retained.push((layer, ranges));
++                    retained.push((layer, ranges, removed));
+                 }
+             }
+             retained.reverse();
+-            for (index, (layer, ranges)) in retained.into_iter().enumerate() {
++            for (index, (layer, ranges, removed)) in retained.into_iter().enumerate() {
+                 let name = format!("{:06}.mem", index);
+                 let source = layer.file_path(parent_path);
+                 if let Some(external) = &layer.external_path {
+@@ -453,6 +476,7 @@ impl Lineage {
+                         name,
+                         ranges,
+                         external_path: Some(external.clone()),
++                        pending_reclaim: Vec::new(), needs_sync: false,
+                         layer_id: layer.layer_id.clone(),
+                         managed: layer.managed,
+                     });
+@@ -462,6 +486,8 @@ impl Lineage {
+                     Ok(()) => layers.push(Layer {
+                         name,
+                         ranges,
++                        pending_reclaim: merge_coverage(removed, &layer.pending_reclaim)?,
++                        needs_sync: layer.needs_sync,
+                         external_path: None,
+                         layer_id: None,
+                         managed: false,
+@@ -477,6 +503,7 @@ impl Lineage {
+                             name,
+                             ranges,
+                             external_path: Some(managed_path),
++                            pending_reclaim: Vec::new(), needs_sync: false,
+                             layer_id: Some(layer_id),
+                             managed: true,
+                         });
+@@ -496,6 +523,7 @@ impl Lineage {
+             schema_version, logical_bytes, allocated_bytes: 0,
+             dirty_bytes: None, transferred_bytes: 0, effective_private_bytes: 0,
+             reclaimed_bytes: 0, full_base: parent.is_none(), layers,
++            reclaim_tracked: true,
+             takeover_markers,
+         })
+     }
+@@ -513,20 +541,24 @@ impl Lineage {
+             fs::hard_link(path, layer_dir(path).join(&name))?;
+             self.layers.push(Layer {
+                 name, ranges, external_path: None, layer_id: None, managed: false,
++                pending_reclaim: Vec::new(), needs_sync: true,
+             });
+         }
+         let mut inodes = HashSet::new();
+-        for layer in &self.layers {
++        for layer in &mut self.layers {
+             if layer.external_path.is_some() {
+                 continue;
+             }
+             self.effective_private_bytes += layer.ranges.iter().map(|range| range.length).sum::<u64>();
+-            let file = File::open(layer.file_path(path))?;
+-            let metadata = file.metadata()?;
++            let layer_path = layer.file_path(path);
++            if durable && layer.needs_sync {
++                File::open(&layer_path)?.sync_all()?;
++                layer.needs_sync = false;
++            }
++            let metadata = fs::metadata(layer_path)?;
+             if inodes.insert((metadata.dev(), metadata.ino())) {
+                 self.allocated_bytes += metadata.blocks() * 512;
+             }
+-            if durable { file.sync_all()?; }
+         }
+         let target = sidecar(path);
+         // GC scans both tiers under these locks. Protect references to existing
+@@ -592,7 +624,9 @@ mod tests {
+             schema_version: LINEAGE_SCHEMA_VERSION, logical_bytes: 4096,
+             allocated_bytes: 0, dirty_bytes: Some(0), transferred_bytes: 0,
+             effective_private_bytes: 0, reclaimed_bytes: 0, full_base: false,
++            reclaim_tracked: false,
+             layers: vec![Layer {
++                pending_reclaim: Vec::new(), needs_sync: false,
+                 name: "000000.mem".into(), ranges: vec![Range { gpa: 0x40000000, offset: 0, length: 4096 }],
+                 external_path: Some(layer_path), layer_id: Some("existing".into()), managed: true,
+             }],
+@@ -804,12 +838,63 @@ mod tests {
+         for a in 0..64 {
+             for b in 0..64 {
+                 let (source, covered) = (ranges(a), ranges(b));
+-                assert_eq!(subtract_ranges(&source, &covered).unwrap(), ranges(a & !b));
++                let (kept, removed) = subtract_ranges(&source, &covered).unwrap();
++                assert_eq!(kept, ranges(a & !b));
++                assert_eq!(removed, ranges(a & b));
+                 assert_eq!(merge_coverage(covered, &source).unwrap(), ranges(a | b));
+             }
+         }
+     }
+ 
++    #[test]
++    fn tracked_reclaim_merges_intersections_and_keeps_untouched_layers_clean() {
++        let directory = Directory::new();
++        let page = 4096;
++        let span = |start, count| Range {
++            gpa: 0x40000000 + start * page, offset: start * page, length: count * page,
++        };
++        let layout = vec![span(0, 8)];
++        let checkpoint = |name: &str, parent: Option<(&Path, &Lineage)>, dirty: Vec<Range>, durable| {
++            let path = directory.0.join(name);
++            File::create(&path).unwrap().set_len(8 * page).unwrap();
++            Lineage::inherit(&path, parent, 8 * page, &dirty).unwrap()
++                .publish(&path, dirty, durable).unwrap();
++            let lineage = Lineage::load(&path, &layout, page).unwrap().unwrap();
++            assert!(lineage.reclaim_tracked);
++            (path, lineage)
++        };
++        let (base, first) = checkpoint("base", None, layout.clone(), false);
++        assert!(first.layers[0].needs_sync);
++        let (child, second) = checkpoint("child", Some((&base, &first)), vec![span(2, 2)], true);
++        assert!(second.layers.iter().all(|layer| !layer.needs_sync));
++        assert_eq!(second.layers[0].pending_reclaim, [span(2, 2)]);
++        let (next, mut third) = checkpoint("next", Some((&child, &second)),
++            vec![span(1, 1), span(4, 1)], true);
++        assert_eq!(third.layers[0].pending_reclaim, [span(1, 4)]);
++        assert!(third.layers[1..].iter().all(|layer| layer.pending_reclaim.is_empty()));
++        third.layers[0].pending_reclaim.clear();
++        let (_, fourth) = checkpoint("last", Some((&next, &third)), vec![span(3, 3)], true);
++        assert_eq!(fourth.layers[0].pending_reclaim, [span(5, 1)]);
++        assert_eq!(fourth.layers[1].pending_reclaim, [span(3, 1)]);
++        assert_eq!(fourth.layers[2].pending_reclaim, [span(4, 1)]);
++        assert!(fourth.layers[3].pending_reclaim.is_empty());
++    }
++
++    #[test]
++    fn legacy_manifests_default_to_untracked() {
++        let legacy = serde_json::json!({
++            "schema_version": 1, "logical_bytes": 4096, "allocated_bytes": 4096,
++            "dirty_bytes": null, "transferred_bytes": 4096, "full_base": true,
++            "layers": [{"name": "000000.mem", "ranges": [{"gpa": 0, "offset": 0, "length": 4096}]}]
++        });
++        let lineage: Lineage = serde_json::from_value(legacy).unwrap();
++        assert!(!lineage.reclaim_tracked);
++        assert!(lineage.layers[0].pending_reclaim.is_empty());
++        let encoded = serde_json::to_value(lineage).unwrap();
++        assert!(encoded.get("reclaim_tracked").is_none());
++        assert!(encoded["layers"][0].get("pending_reclaim").is_none());
++    }
++
+     #[test]
+     fn inherited_ranges_are_split_merged_and_renamed_without_overlap() {
+         let directory = Directory::new();
+@@ -903,7 +988,9 @@ mod tests {
+             effective_private_bytes: 0,
+             reclaimed_bytes: 0,
+             full_base: false,
++            reclaim_tracked: false,
+             layers: vec![Layer {
++                pending_reclaim: Vec::new(), needs_sync: false,
+                 name: "000000.mem".into(),
+                 ranges: vec![Range { gpa: 0x40000000, offset: 0, length: page }],
+                 external_path: Some(layer_path),
+@@ -950,7 +1037,9 @@ mod tests {
+             effective_private_bytes: 0,
+             reclaimed_bytes: 0,
+             full_base: false,
++            reclaim_tracked: false,
+             layers: vec![Layer {
++                pending_reclaim: Vec::new(), needs_sync: false,
+                 name: "000000.mem".into(),
+                 ranges: vec![Range { gpa: 0x40000000, offset: 0, length: page }],
+                 external_path: Some(layer_path),

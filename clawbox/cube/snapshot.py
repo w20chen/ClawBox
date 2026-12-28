@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from clawbox.experiments.control_timing import operation
 
-import json
+from .snapshot_lineage import read_lineage
 import os
 from pathlib import Path
 from typing import Any
@@ -40,7 +40,7 @@ def read_snapshot_metadata(path: str) -> dict[str, Any]:
     sidecar = Path(path + ".lineage.json")
     if not sidecar.exists():
         raise RuntimeError("incremental checkpoint did not publish a native RAM lineage")
-    manifest = json.loads(sidecar.read_text(encoding="utf-8"))
+    manifest, compact = read_lineage(sidecar)
     layers = manifest.get("layers")
     if manifest.get("schema_version") not in {1, 2} or not isinstance(layers, list) or not layers:
         raise RuntimeError("invalid native RAM lineage")
@@ -102,6 +102,8 @@ def read_snapshot_metadata(path: str) -> dict[str, Any]:
             and type(item.get("offset")) is int and item["offset"] >= 0
             and type(item.get("length")) is int and item["length"] > 0
         ]
+        range_count, range_bytes = (compact.summaries[index][:2] if compact else
+                                    (len(valid_ranges), sum(item['length'] for item in valid_ranges)))
         lineage_layer_map.append({
             "layer_index": index,
             "identity": identity,
@@ -114,8 +116,8 @@ def read_snapshot_metadata(path: str) -> dict[str, Any]:
                 else "template_external" if external_path is not None
                 else "snapshot_owned"
             ),
-            "range_count": len(valid_ranges),
-            "range_bytes": sum(item["length"] for item in valid_ranges),
+            "range_count": range_count,
+            "range_bytes": range_bytes,
         })
         if external_path is None:
             owned_files.append(file)
@@ -149,7 +151,7 @@ def read_snapshot_metadata(path: str) -> dict[str, Any]:
         stat = file.stat()
         unique[(stat.st_dev, stat.st_ino)] = _allocated_bytes(file, stat)
     reused_base_allocated_bytes = int(manifest.get("reused_base_allocated_bytes", 0))
-    owned_logical_bytes = 0
+    owned_logical_bytes = compact.owned_bytes if compact else 0
     end = 0
     for start, stop in sorted(owned_ranges):
         start = max(start, end)

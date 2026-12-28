@@ -354,6 +354,15 @@ def test_sidecar_readiness_failure_preserves_log_and_original_error(
                 assert timeout == 310
             if "/health/ready" in command:
                 assert timeout == 310
+                loop = command[command.index('deadline=$(('):]
+                result = subprocess.run(['sh', '-c', '''
+                    ticks=0
+                    date() { echo "$ticks"; }
+                    sleep() { echo "$1"; ticks=$((ticks + 60)); }
+                    curl() { return 1; }
+                ''' + loop], capture_output=True, text=True, timeout=2)
+                assert result.returncode == 1
+                assert result.stdout.split() == ['0.025', '0.050', '0.100', '0.100', '0.100']
                 raise original
             if "tail -c 65536" in command:
                 if not diagnostic_available:
@@ -403,8 +412,9 @@ def test_native_ssh_route_requires_cube_mapped_port() -> None:
 @pytest.mark.parametrize("workspace", ["/workspace", "/testbed"])
 @pytest.mark.parametrize("gateway_mode", [None, "api", "replay"])
 @pytest.mark.parametrize("diagnostic_artifacts", [False, True])
+@pytest.mark.parametrize('compile_cache', [None, True])
 def test_openclaw_runner_uses_native_ssh_for_all_workspace_tools(
-    monkeypatch, tmp_path: Path, gateway_mode, workspace, diagnostic_artifacts,
+    monkeypatch, tmp_path: Path, gateway_mode, workspace, diagnostic_artifacts, compile_cache,
 ) -> None:
     commands = []
     startup_events = []
@@ -465,7 +475,7 @@ def test_openclaw_runner_uses_native_ssh_for_all_workspace_tools(
                        "replay_system_python": system_python,
                        "runtime_trace_flush_span_start": diagnostic_artifacts,
                        **({'clawtune_console_mode': 'verbose'} if diagnostic_artifacts else {}),
-                       "runtime_node_compile_cache": diagnostic_artifacts,
+                       **({'runtime_node_compile_cache': compile_cache} if compile_cache is not None else {}),
                        "runtime_fast_module_resolution": not diagnostic_artifacts,
                        "runtime_workdir_validation": 'per_call' if diagnostic_artifacts else 'root_once',
                        "runtime_signal_validation": 'python' if diagnostic_artifacts else 'compiled'},
@@ -609,13 +619,16 @@ def test_openclaw_runner_uses_native_ssh_for_all_workspace_tools(
         if base64.b64decode(encoded).startswith(b"#!/usr/bin/env python3")
     ]
     assert launcher_payloads
+    assert any(b'rights->cmsg_type = SCM_RIGHTS' in base64.b64decode(encoded)
+               for command in commands if 'clawbox-policy-preload.c' in command
+               for encoded in re.findall(r"printf %s ([A-Za-z0-9+/=]+) \|", command))
     assert all(b"\r\n" not in payload for payload in launcher_payloads)
     agent_command = next(command for command in commands if " agent " in command)
     assert "--model vllm/test-model" in agent_command
     assert "CLAWTUNE_RUNTIME_ID=session-a" in agent_command
     assert "CLAWTUNE_GATEWAY_ID=session-a" in agent_command
     assert "--import=/state/openclaw/session-a/bin/openclaw-auth.mjs" in agent_command
-    cache_setting = ('unset NODE_DISABLE_COMPILE_CACHE;' if diagnostic_artifacts
+    cache_setting = ('unset NODE_DISABLE_COMPILE_CACHE;' if compile_cache
                      else 'export NODE_DISABLE_COMPILE_CACHE=1;')
     assert cache_setting in agent_command
     assert agent_command.index('--disable-warning=ExperimentalWarning') < agent_command.index('CLAWBOX_OPENCLAW_NODE_OPTIONS_SET=')
@@ -1088,6 +1101,26 @@ def test_native_tool_bridge_setup_is_explicit_and_waits_for_port() -> None:
     assert "pkill -x tool-bridge" in restart
     assert "guest-collector.sock" in restart
     assert "TOOL_EXEC_TIMEOUT_SECONDS=600" in restart
+
+
+@pytest.mark.parametrize('drift', [None, 'host_key', 'authorized_key', 'mode'])
+def test_restore_probe_compares_keys_without_rewriting_them(tmp_path, drift):
+    probe = native_tool_bridge_setup_command(probe_only=True)
+    subprocess.run(['/bin/sh', '-n', '-c', probe], check=True)
+    assert not any(word in probe for word in ('pkill', 'nohup', 'chmod', 'mkdir', 'rm -f'))
+    keys = {'host_key': b'ephemeral host\n', 'authorized_key': b'ephemeral client\n'}
+    for name, data in keys.items():
+        key = tmp_path / name
+        key.write_bytes(data if drift != name else b'another session')
+        key.chmod(0o644 if drift == 'mode' else 0o600)
+    before = {key: (key.stat().st_mtime_ns, key.read_bytes()) for key in tmp_path.iterdir()}
+    checks = probe.split('cd /run/clawbox-ssh; ', 1)[1].split('bridge_listening;', 1)[0]
+    result = subprocess.run(['/bin/sh', '-euc', checks], cwd=tmp_path, env={
+        f'CLAWBOX_TOOL_{name.upper()}_B64': base64.b64encode(data).decode()
+        for name, data in keys.items()
+    })
+    assert (result.returncode == 0) is (drift is None)
+    assert before == {key: (key.stat().st_mtime_ns, key.read_bytes()) for key in tmp_path.iterdir()}
 
 
 def test_native_tool_bridge_setup_only_removes_dev_fd_for_replay() -> None:

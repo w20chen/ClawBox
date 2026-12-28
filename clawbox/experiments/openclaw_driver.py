@@ -332,7 +332,7 @@ def native_ssh_target(host: str, *, port: int = 22, user: str = "executor") -> s
     return f"{user}@{rendered}:{port}"
 
 
-def native_tool_bridge_setup_command(*, restart: bool = False,
+def native_tool_bridge_setup_command(*, restart: bool = False, probe_only: bool = False,
                                      replay_testbed: bool = False,
                                      replay_system_python: bool = False,
                                      require_progress_events: bool = False,
@@ -434,16 +434,42 @@ def native_tool_bridge_setup_command(*, restart: bool = False,
             "! grep -Fqx '. /etc/profile.d/clawbox-experiment.sh' /root/.bash_profile; then "
             "printf '\\n%s\\n' '. /etc/profile.d/clawbox-experiment.sh' >> /root/.bash_profile; fi; "
         )
-    return (
+    checks = (
         "set -eu; "
         + ("test -x /usr/bin/python3 || { echo 'Selected replay needs /usr/bin/python3 in the Tool image' >&2; exit 1; }; "
            if replay_system_python else "")
         + "bridge_listening() { awk '$2 ~ /:08AE$/ && $4 == \"0A\" "
-        "{ found=1 } END { exit !found }' /proc/net/tcp; }; "
+        "{ found=1 } END { exit !found }' /proc/net/tcp /proc/net/tcp6; }; "
         + progress_check
         + tool_progress_signal_check
         + drain_check
         + kb_check
+        + "kernel_source=/lib/modules/$(uname -r)/build; test -d \"$kernel_source\"; "
+        + "zcat /proc/config.gz | cmp -s - \"$kernel_source/.config\" || "
+        "{ echo 'Guest kernel/header configuration mismatch; rebuild with clawbox experiment images' >&2; exit 1; }; "
+    )
+    if probe_only:
+        if restart:
+            raise ValueError('read-only bridge probe cannot restart')
+        apt_file = '/etc/apt/apt.conf.d/01clawbox-package-cache'
+        apt_check = f'test ! -e {apt_file}; ' if allow_internet_access else ''
+        if apt_cache_proxy_url:
+            apt_check = f'printf %s {shlex.quote(directive)} | cmp -s - {apt_file}; '
+        return (
+            checks + apt_check
+            + f"printf '%s\\n' {shlex.quote(profile)} | cmp -s - /etc/profile.d/clawbox-experiment.sh; "
+            + 'cd /run/clawbox-ssh; '
+            'for key in host_key authorized_key; do '
+            'test -s "$key"; test ! -L "$key"; test "$(stat -c %a "$key")" = 600; done; '
+            'printf %s "$CLAWBOX_TOOL_HOST_KEY_B64" | base64 -d | cmp -s - host_key; '
+            'printf %s "$CLAWBOX_TOOL_AUTHORIZED_KEY_B64" | base64 -d | cmp -s - authorized_key; '
+            'bridge_listening; pgrep -x tool-bridge >/dev/null; '
+            'test -S /run/clawtune/guest-collector.sock; '
+            "grep -q 'guest collector ready' /var/log/tool-bridge.log; "
+            'printf bridge-ready-v1'
+        )
+    return (
+        checks
         + apt_proxy_setup
         + "mkdir -p /etc/profile.d; "
         f"printf '%s\\n' {shlex.quote(profile)} > /etc/profile.d/clawbox-experiment.sh; "
@@ -453,9 +479,6 @@ def native_tool_bridge_setup_command(*, restart: bool = False,
         "printf '%s' \"$CLAWBOX_TOOL_AUTHORIZED_KEY_B64\" | base64 -d > /run/clawbox-ssh/authorized_key; "
         "chmod 600 /run/clawbox-ssh/host_key /run/clawbox-ssh/authorized_key; "
         + restart_command
-        + "kernel_source=/lib/modules/$(uname -r)/build; test -d \"$kernel_source\"; "
-        + "zcat /proc/config.gz | cmp -s - \"$kernel_source/.config\" || "
-        "{ echo 'Guest kernel/header configuration mismatch; rebuild with clawbox experiment images' >&2; exit 1; }; "
         + "if ! bridge_listening; then "
         "nohup env TOOL_BRIDGE_HOST_KEY=/run/clawbox-ssh/host_key "
         "TOOL_BRIDGE_AUTHORIZED_KEY=/run/clawbox-ssh/authorized_key "
@@ -780,6 +803,9 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
     preload_file = launcher_dir + '/policy-preload.py'
     preload_source = Path(__file__).resolve().parents[2] / 'scripts/clawbox-policy-preload.py'
     preload_b64 = base64.b64encode(preload_source.read_bytes()).decode() if preload_enabled else ''
+    client_source = preload_source.with_suffix('.c')
+    client_file = launcher_dir + '/' + client_source.name
+    client_b64 = base64.b64encode(client_source.read_bytes()).decode() if preload_enabled else ''
     completion_setup = ''
     if notify_completion:
         notify_source = Path(__file__).resolve().parents[2] / 'scripts/clawbox-runtime-complete.py'
@@ -821,6 +847,7 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
         + f"printf %s {shlex.quote(launcher_b64)} | base64 -d > {shlex.quote(ssh_launcher + '.py')}; "
         + f"printf %s {shlex.quote(compiler_b64)} | base64 -d > {shlex.quote(compiler_file)}; "
         + (f"printf %s {shlex.quote(preload_b64)} | base64 -d > {shlex.quote(preload_file)}; "
+           f"printf %s {shlex.quote(client_b64)} | base64 -d > {shlex.quote(client_file)}; "
            if preload_enabled else '')
         + f"python3 -S {shlex.quote(compiler_file)} {shlex.quote(ssh_launcher + '.py')} "
           f"{shlex.quote(ssh_launcher)} "
@@ -899,10 +926,10 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
     try:
         ready = runtime_executor.execute(
             prefix + f"deadline=$(( $(date +%s) + {startup_timeout_seconds} )); "
-            + "while [ $(date +%s) -lt $deadline ]; do " + relay_ready
+            + "delay=0.025; while [ $(date +%s) -lt $deadline ]; do " + relay_ready
             + "if curl --max-time 2 -fsS http://127.0.0.1:8765/health/ready "
             + f">/dev/null 2>&1; then cat {shlex.quote(sidecar_timing_file)}; exit 0; fi; "
-            + "sleep 0.5; done; exit 1",
+            + 'sleep "$delay"; case "$delay" in 0.025) delay=0.050;; *) delay=0.100;; esac; done; exit 1',
             startup_timeout_seconds + 10,
         )
         if ready.exit_code:

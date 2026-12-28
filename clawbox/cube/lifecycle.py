@@ -15,6 +15,7 @@ from typing import Any, Mapping
 
 from clawbox.common.execution import LifecycleError
 from clawbox.experiments.control_timing import capture_spans
+from clawbox.experiments.memory import SandboxRSSCache
 
 from .client import CubeSandboxClient, Ownership
 from clawbox.experiments.snapshot_pool import SnapshotKey, SnapshotManifest, WarmSnapshotPool, WarmCapacityError
@@ -160,6 +161,54 @@ class CubeSandboxLifecycle:
         self._warm_paths: set[str] = set()
         self._first_tool_restore: dict[str, Any] | None = None
         self._restore_fault_sampler = None
+        self._runtime_window_lock = Lock()
+        self._runtime_window = None
+        self.rss_cache = SandboxRSSCache()
+
+    def _invalidate_sampling(self):
+        self.rss_cache.invalidate()
+        with self._runtime_window_lock:
+            if self._runtime_window and self._runtime_window['tracker'] is not None:
+                self._runtime_window['tracker'].cancel(self)
+            self._runtime_window = None
+        if self._restore_fault_sampler is not None:
+            self._restore_fault_sampler.close()
+            self._restore_fault_sampler = None
+
+    def begin_runtime_window(self):
+        with self._runtime_window_lock:
+            sampler = self._restore_fault_sampler
+            tracker = None
+            if sampler is not None:
+                sampler.checkpoint_fault_counters()
+                if getattr(self.managed_snapshot_store, 'runtime_history', False):
+                    tracker = self.managed_snapshot_store.tracker
+                    tracker.begin(self, 'runtime_restore', sampler.cgroup)
+            self._runtime_window = dict(generation=self._generation, tracker=tracker,
+                                        start='sandbox_restored', started=time.monotonic())
+
+    def runtime_window_delta(self, start):
+        from clawbox.experiments.memory import sandbox_process_counter_deltas
+        with self._runtime_window_lock:
+            window = self._runtime_window
+            if not window or window['start'] != start or window['generation'] != self._generation:
+                return {}
+            sampler = self._restore_fault_sampler
+            delta = (sampler.checkpoint_fault_counters() if sampler is not None
+                     else sandbox_process_counter_deltas(None, None))
+            now = time.monotonic()
+            report = dict(runtime_fault_window_start=start, runtime_snapshot_generation=self._generation,
+                          runtime_fault_window_seconds=now-window['started'], **delta)
+            if start == 'sandbox_restored':
+                window.update(start='model_relay_reconnected', started=now)
+            else:
+                self._runtime_window = None
+                if window['tracker'] is not None:
+                    window['tracker'].finish(self, 'runtime_restore')
+                if sampler is not None:
+                    sampler.close()
+                    self._restore_fault_sampler = None
+            return report
 
 
     def _commit_managed_snapshot(self, manifest, path):
@@ -674,6 +723,7 @@ class CubeSandboxLifecycle:
                     tier = SnapshotTier.COLD
                 if tier is SnapshotTier.LOCAL:
                     raise ValueError("cannot checkpoint a sandbox to LOCAL")
+                self._invalidate_sampling()
                 self._generation += 1
                 key = SnapshotKey(self.ownership.session_id, self.role, self._generation)
                 if tier is SnapshotTier.WARM:
@@ -1220,17 +1270,19 @@ class CubeSandboxLifecycle:
         if self.checkpoint_failure:
             raise LifecycleError(self.checkpoint_failure)
         stage_seconds: dict[str, float] = _StageSeconds()
+        started_wall, started_mono = time.time(), time.monotonic()
         if self.managed_snapshot_store is not None:
             if hasattr(self.managed_snapshot_store, 'wait_lineage'):
-                self.managed_snapshot_store.wait_lineage(
-                    (self.ownership.session_id, self.role), cancel_if_queued=True,
-                )
+                with self._measure_stage(stage_seconds, 'encode_fence_wait_seconds'):
+                    self.managed_snapshot_store.wait_lineage(
+                        (self.ownership.session_id, self.role), cancel_if_queued=True,
+                    )
             self.managed_snapshot_store.check()
         with self._snapshot_access():
             if self.sandbox_id is None or self._state is not SandboxState.SWAPPED:
                 raise LifecycleError("CubeSandbox is not swapped out")
+            self._invalidate_sampling()
             before = self._state
-            started_wall, started_mono = time.time(), time.monotonic()
             storage_observations: dict[str, Any] = {}
             with self._measure_stage(stage_seconds, "physical_observation_before_s"):
                 host_memory_before = self._observe_physical()
@@ -1248,18 +1300,21 @@ class CubeSandboxLifecycle:
                     with self._measure_stage(stage_seconds, "prepare_cgroup_s"):
                         self.prepare_cgroup()
                 with self._transfer("restore", stage_seconds), self._measure_stage(stage_seconds, "api_restore_s"):
-                    resume_attempted = True
-                    self.sandbox = self.client.connect_sandbox(
-                        self.sandbox_id,
-                        **({"storage_domain": self.storage_domain} if self.storage_domain else {}),
-                        refresh_placement=self.prepare_cgroup,
-                    )
+                    priority = getattr(self.managed_snapshot_store, 'foreground_restore', nullcontext)
+                    with priority():
+                        resume_attempted = True
+                        self.sandbox = self.client.connect_sandbox(
+                            self.sandbox_id,
+                            **({"storage_domain": self.storage_domain} if self.storage_domain else {}),
+                            refresh_placement=self.prepare_cgroup,
+                        )
                 verified = None
                 if self.verify_cgroup is not None:
                     with self._measure_stage(stage_seconds, "verify_cgroup_s"):
                         verified = self.verify_cgroup(self.sandbox_id)
                 if self.managed_snapshot_store is not None:
-                    if getattr(self.managed_snapshot_store, 'restore_fault_history', False):
+                    if (getattr(self.managed_snapshot_store, 'restore_fault_history', False)
+                            or (self.role == 'runtime' and getattr(self.managed_snapshot_store, 'runtime_history', False))):
                         with self._measure_stage(stage_seconds, "restore_fault_history_s"):
                             self.managed_snapshot_store.observe_restore_faults(self)
                     if hasattr(self.managed_snapshot_store, 'clear_prefetch'):
@@ -1358,6 +1413,7 @@ class CubeSandboxLifecycle:
                 raise LifecycleError("CubeSandbox has not been created")
             if self._state is SandboxState.CLOSED:
                 raise LifecycleError("CubeSandbox is closed")
+            self._invalidate_sampling()
             before = self._state
             self._state = SandboxState.RESTORING
             started_wall, started_mono = time.time(), time.monotonic()
@@ -1562,6 +1618,7 @@ class CubeSandboxLifecycle:
         with self._snapshot_access():
             if self._state is SandboxState.CLOSED:
                 return 0.0
+            self._invalidate_sampling()
             before = self._state
             self._state = SandboxState.DESTROYING
             started_wall, started_mono = time.time(), time.monotonic()

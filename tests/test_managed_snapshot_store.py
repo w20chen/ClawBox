@@ -11,11 +11,12 @@ import time
 import pytest
 pytestmark=pytest.mark.skipif(os.name!='posix' or not os.environ.get('CLAWBOX_STORE_LIB'),
                              reason='requires isolated Linux native library')
+RAM_ROOT = os.environ.get('CLAWBOX_STORE_TEST_RAM', '/dev/shm')
 @pytest.fixture
 def store():
     from clawbox.cube.managed_snapshot import SnapshotStore
     from clawbox.experiments.snapshot_pool import WarmSnapshotPool
-    with tempfile.TemporaryDirectory(dir=os.environ['CLAWBOX_STORE_TEST_SSD']) as disk, tempfile.TemporaryDirectory(dir='/dev/shm') as ram:
+    with tempfile.TemporaryDirectory(dir=os.environ['CLAWBOX_STORE_TEST_SSD']) as disk, tempfile.TemporaryDirectory(dir=RAM_ROOT) as ram:
         disk,ram=Path(disk),Path(ram)
         pool=WarmSnapshotPool(8*1024**2,borrow_capacity_bytes=8*1024**2)
         store=SnapshotStore(library=os.environ['CLAWBOX_STORE_LIB'],root=disk/'service',
@@ -268,7 +269,7 @@ def test_cancel_in_flight_pack_while_checkpoint_still_holds_priority(store, reas
     service.check()
 
 
-def test_async_lineage_admission_skips_unprofitable_and_busy_work(store, monkeypatch):
+def test_async_lineage_admission_skips_unprofitable_and_queues_busy_work(store, monkeypatch):
     service, disk, _ = store
     original = service.native.pack
     release = threading.Event()
@@ -309,7 +310,8 @@ def test_async_lineage_admission_skips_unprofitable_and_busy_work(store, monkeyp
     }.items():
         head, source = lineage(owner)
         skipped[owner] = (source, source.read_bytes())
-        assert not service.register_lineage_async(head, owner=owner, owned_bytes=1024**3, **placement)
+        assert service.register_lineage_async(head, owner=owner, owned_bytes=1024**3,
+                                              **placement) == (owner == 'busy')
         assert service.wait_lineage(owner, cancel_if_queued=True) == []
 
     assert calls == 1
@@ -319,7 +321,6 @@ def test_async_lineage_admission_skips_unprofitable_and_busy_work(store, monkeyp
     reasons = {event['owner']: event['reason'] for event in events
                if event['event'] == 'snapshot_lineage_encode_skipped'}
     assert reasons == {
-        repr('busy'): 'encoder_busy',
         repr('unknown'): 'next_use_unknown',
         repr('near'): 'idle_window_too_short',
         repr('stale'): 'next_use_stale',
@@ -327,6 +328,41 @@ def test_async_lineage_admission_skips_unprofitable_and_busy_work(store, monkeyp
 
     release.set()
     service.wait_lineage('accepted')
+
+
+def test_busy_encoder_bounded_priority_latest_generation_and_cancellation(store, monkeypatch):
+    service, _, _ = store
+    monkeypatch.setattr('clawbox.cube.managed_snapshot.ENCODE_QUEUE_LIMIT', 3)
+    running, release = threading.Event(), threading.Event()
+    calls = []
+
+    def encode(snapshot, **kwargs):
+        calls.append(snapshot)
+        running.set()
+        assert release.wait(5)
+        return []
+
+    monkeypatch.setattr(service, 'register_lineage', encode)
+
+    def submit(owner, size, generation=''):
+        return service.register_lineage_async(owner+generation, owner=owner,
+            owned_bytes=size*1024**2, next_use=time.monotonic()+300.)
+
+    assert submit('active', 1) and running.wait(2)
+    try:
+        assert submit('small', 2) and submit('medium', 8) and submit('large', 32, '-old')
+        assert not submit('lowest', 1)
+        assert submit('large', 16, '-new') and submit('cancel', 64)
+        assert set(service._lineage_queue) == {'medium', 'large', 'cancel'}
+        assert service.wait_lineage('cancel', cancel_if_queued=True) == []
+        assert submit('stale', 128)
+        service.update_next_use('stale', None, None, revision=1)
+        assert calls == ['active']
+    finally:
+        release.set()
+    service.wait_lineage('medium')
+    assert calls == ['active', 'large-new', 'medium']
+    assert not service._lineage_queue
 
 
 def test_async_lineage_failure_is_reported_and_raw_source_survives(store, monkeypatch):
@@ -507,6 +543,33 @@ def test_promotion_accounts_for_partial_reads_and_stalled_copies(store):
     service._boot_read_bytes.clear()
     service._promotion_seconds_per_byte.extend([.05/1024**2]*4)
     assert not service._promotion_due(record, deadline)
+
+
+def test_promotion_uses_per_layer_reads_before_role_and_size_bucket(store):
+    import struct
+    from types import SimpleNamespace
+    service, disk, _ = store
+    service.restore_fault_history = True
+    snapshot = disk/'feedback'
+    layers = Path(str(snapshot)+'.layers')
+    layers.mkdir()
+    records = [register(service, layers, name=str(index), data=os.urandom(size))
+               for index, size in enumerate([1024**2]*4+[2*1024**2])]
+    for record in records:
+        service._object_roles[record.object_id] = 'tool'
+    cold, hot, similar, other_role, larger = records
+    service._object_roles[other_role.object_id] = 'runtime'
+    vm = SimpleNamespace(sandbox_id='feedback', role='tool', template='tpl')
+    ranges = [dict(offset=0, gpa=0, length=4096)]
+    for record, demand, prefetch in [(hot, 512*1024, 512*1024)] + [(cold, 4096, 0)]*4:
+        service._arm_fault_windows(vm, snapshot, [dict(name=Path(record.source).name, ranges=ranges)])
+        with open(record.container+'.fault-window', 'r+b') as trace:
+            trace.write(struct.pack('=QQ', 1, 1))
+            trace.seek(1024*8)
+            trace.write(struct.pack('=6Q', 1, 0, demand, 1, 0, prefetch))
+        service.observe_restore_faults(vm)
+    deadline = time.monotonic()+.8
+    assert [service._promotion_due(record, deadline) for record in records] == [False, True, False, True, True]
 
 
 def test_promotion_needs_time_space_and_positive_copy_benefit(store):
@@ -720,10 +783,12 @@ def test_prefetch_respects_split_blocks_and_checks_template_once(store, monkeypa
     assert plans[-1]['planned_bytes'] == 16384
 
 
-def test_prefetch_learns_repeated_blocks_across_distinct_faults(store):
+@pytest.mark.parametrize('runtime_only', [False, True])
+def test_prefetch_learns_repeated_blocks_across_distinct_faults(store, runtime_only):
     from types import SimpleNamespace
     service, disk, _ = store
-    service.restore_fault_history = True
+    service.restore_fault_history = not runtime_only
+    service.runtime_history = runtime_only
     snap = disk/'history'
     layers = Path(str(snap)+'.layers')
     layers.mkdir()
@@ -748,6 +813,14 @@ def test_prefetch_learns_repeated_blocks_across_distinct_faults(store):
     assert json.loads(Path(str(snap)+'.managed-hot.json').read_text()) == [[69632,65536]]
     assert plans[-1]['recurring_fault_blocks'] == 1
     assert plans[-1]['planned_read_bytes'] == 65536
+    service.clear_prefetch(vm)
+    lineage = Path(str(snap)+'.lineage.json')
+    document = json.loads(lineage.read_text())
+    document['layers'][0]['ranges'][0]['gpa'] += 4096
+    lineage.write_text(json.dumps(document))
+    service.prefetch(vm, 65536)
+    assert plans[-1]['recurring_fault_blocks'] == 0
+    assert plans[-1]['restore_fault_pages'] == plans[-1]['planned_read_bytes'] == 0
     service.clear_prefetch(vm)
 
 
@@ -861,7 +934,7 @@ def test_peer_raw_store_needs_no_global_disk(monkeypatch, enabled, budget, expec
     attached = []
     monkeypatch.setattr(SnapshotStore, 'attach_tracker', lambda *args: attached.append(args))
     with tempfile.TemporaryDirectory(dir=os.environ['CLAWBOX_STORE_TEST_SSD']) as disk, \
-            tempfile.TemporaryDirectory(dir='/dev/shm') as ram:
+            tempfile.TemporaryDirectory(dir=RAM_ROOT) as ram:
         roots = {str(i): Path(disk) / str(i) for i in range(2)}
         for path in roots.values():
             path.mkdir()
@@ -889,7 +962,7 @@ def test_peer_export_fences_active_encoder_and_pins_each_node(tmp_path, monkeypa
     from clawbox.cube.peer_packs import pin_peer_packs
     from clawbox.experiments.spec import ManagedSnapshotSpec
     with tempfile.TemporaryDirectory(dir=os.environ['CLAWBOX_STORE_TEST_SSD']) as disk, \
-            tempfile.TemporaryDirectory(dir='/dev/shm') as ram:
+            tempfile.TemporaryDirectory(dir=RAM_ROOT) as ram:
         roots = {str(i): Path(disk)/str(i) for i in range(2)}
         for path in roots.values():
             path.mkdir()
@@ -957,5 +1030,5 @@ def test_demand_only_clears_stale_hints_without_tool_tracker(store, record_fault
     armed = []
     monkeypatch.setattr(service, "_arm_fault_windows", lambda *args: armed.append(args))
     service.prefetch(vm, 0)
-    assert json.loads(hints.read_text()) == []
+    assert not hints.exists()
     assert armed == ([(vm, path, [])] if record_faults else [])

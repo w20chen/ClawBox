@@ -4,7 +4,7 @@ from bisect import bisect_right
 from contextlib import contextmanager
 from collections import deque
 from functools import wraps
-from threading import local
+from threading import Lock, local
 import gc
 import time
 
@@ -25,6 +25,53 @@ _LIGHT_SUMMARIES = _LOCK_WAITS | {
 _LIGHT_STAGES = _WAITS | _LIGHT_SUMMARIES | {
     'callback', 'prepare.total', 'model_response.lifecycle.wait',
 }
+
+
+class AgentGapTiming:
+    """Session-local host observations; consume each pending boundary at most once."""
+
+    names = ('dispatch_to_agent_runnable', 'agent_runnable_to_first_model_request',
+             'model_response_delivered_to_next_tool_admit', 'tool_completed_to_next_action',
+             'last_model_response_to_final_response')
+
+    def __init__(self, dispatched_ns):
+        self._lock = Lock()
+        self._starts = dict.fromkeys(self.names)
+        self._starts['dispatch_to_agent_runnable'] = dispatched_ns
+        self._total_ns = dict.fromkeys(self.names, 0)
+        self._counts = dict.fromkeys(self.names, 0)
+
+    def _finish(self, name, now):
+        start = self._starts[name]
+        if start is not None:
+            self._total_ns[name] += now - start
+            self._counts[name] += 1
+            self._starts[name] = None
+
+    def mark(self, event):
+        with self._lock:
+            now = time.monotonic_ns()
+            if event == 'agent_runnable':
+                self._finish('dispatch_to_agent_runnable', now)
+                self._starts['agent_runnable_to_first_model_request'] = now
+            elif event == 'model_response_delivered':
+                self._starts['model_response_delivered_to_next_tool_admit'] = now
+                self._starts['last_model_response_to_final_response'] = now
+            elif event == 'tool_admitted':
+                self._finish('model_response_delivered_to_next_tool_admit', now)
+            elif event == 'tool_completed':
+                self._starts['tool_completed_to_next_action'] = now
+            elif event in ('tool_request', 'model_start'):
+                self._finish('tool_completed_to_next_action', now)
+                if event == 'model_start':
+                    self._finish('agent_runnable_to_first_model_request', now)
+            elif event == 'final_response_observed':
+                self._finish('last_model_response_to_final_response', now)
+
+    def summary(self):
+        with self._lock:
+            return {**{name + '_seconds': self._total_ns[name] / 1e9 for name in self.names},
+                    **{name + '_count': self._counts[name] for name in self.names}}
 
 
 @contextmanager

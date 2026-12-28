@@ -438,7 +438,13 @@ class CubeSandboxClient:
                 return str(info.get("state", "")).lower() or None
         return None
 
-    def get_tcp_endpoint(self, sandbox: Any, container_port: int = 2222) -> CubeSandboxTcpEndpoint:
+    def probe_tcp_endpoint(self, sandbox_id: str, container_port: int = 2222) -> CubeSandboxTcpEndpoint:
+        """One speculative lookup; close only the transient SDK handle, never a running envd RPC."""
+        handle = self._sandbox_class({'sandboxID': sandbox_id}, self._config)
+        return self.get_tcp_endpoint(handle, container_port, speculative=True)
+
+    def get_tcp_endpoint(self, sandbox: Any, container_port: int = 2222, *,
+                         speculative: bool = False) -> CubeSandboxTcpEndpoint:
         """Ask CubeSandbox for the raw TCP endpoint of a sandbox port.
 
         The ClawBox layer consumes only this semantic contract. It does not
@@ -461,7 +467,7 @@ class CubeSandboxClient:
             raw = read_with_backoff(
                 lambda: getter(container_port),
                 label=(f"TCP endpoint for {self.sandbox_id(sandbox)}:{container_port}"),
-                attempts=self.tcp_endpoint_attempts,
+                attempts=1 if speculative else self.tcp_endpoint_attempts,
                 initial_delay_s=self.tcp_endpoint_initial_delay_s,
                 max_delay_s=self.tcp_endpoint_max_delay_s,
             )

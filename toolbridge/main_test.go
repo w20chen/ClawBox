@@ -2,11 +2,15 @@ package main
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"testing"
@@ -318,6 +322,98 @@ func TestCancellationBypassesOccupiedCommandSlot(t *testing.T) {
 	}
 	if len(cancelled) != 1 || len(semaphore) != 1 {
 		t.Fatal("cancellation did not preserve command slot ownership")
+	}
+}
+
+func TestAuthenticatedSSHIdentity(t *testing.T) {
+	root := t.TempDir()
+	makeKey := func() (ed25519.PrivateKey, ssh.Signer) {
+		_, key, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		signer, err := ssh.NewSignerFromKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key, signer
+	}
+	hostKey, host := makeKey()
+	_, client := makeKey()
+	_, other := makeKey()
+	block, err := ssh.MarshalPrivateKey(hostKey, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(root+"/host", pem.EncodeToMemory(block), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(root+"/authorized", ssh.MarshalAuthorizedKey(client.PublicKey()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	server := loadServerConfig(root+"/host", root+"/authorized")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	t.Setenv("TOOL_BRIDGE_LOG_PATH", root+"/audit")
+	t.Setenv("TASK_ID", "test-session")
+	slots := make(chan struct{}, 1)
+	slots <- struct{}{}
+	dial := func(user string, signer ssh.Signer, pin ssh.PublicKey) (*ssh.Client, error) {
+		go func() {
+			conn, err := listener.Accept()
+			if err == nil {
+				handleConnection(conn, server, root+"/absent", time.Second, 1024, slots)
+			}
+		}()
+		return ssh.Dial("tcp", listener.Addr().String(), &ssh.ClientConfig{
+			User: user, Auth: []ssh.AuthMethod{ssh.PublicKeys(signer)},
+			HostKeyCallback: ssh.FixedHostKey(pin), Timeout: time.Second,
+		})
+	}
+	if _, err := dial("root", client, host.PublicKey()); err == nil {
+		t.Fatal("accepted wrong user")
+	}
+	if _, err := dial("executor", other, host.PublicKey()); err == nil {
+		t.Fatal("accepted wrong client key")
+	}
+	if _, err := dial("executor", client, other.PublicKey()); err == nil {
+		t.Fatal("accepted wrong host key")
+	}
+	connection, err := dial("executor", client, host.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close()
+	session, err := connection.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	timer := time.AfterFunc(3*time.Second, func() { connection.Close() })
+	defer timer.Stop()
+	output, err := session.Output(`: __CLAWBOX_IDENTITY_V1__; printf %s "$TASK_ID"`)
+	if err != nil || string(output) != "test-session" || len(slots) != 1 {
+		t.Fatalf("identity=%q, err=%v", output, err)
+	}
+	data, err := os.ReadFile(root + "/audit")
+	var record executionLog
+	if err != nil || json.Unmarshal(data, &record) != nil || record.TaskID != string(output) ||
+		record.ExecutionSource != "ssh-identity-v1" || record.TelemetryState != "control" ||
+		record.StdoutBytes != int64(len(output)) || record.ExitCode != 0 {
+		t.Fatalf("missing or invalid control audit: %s, err=%v", data, err)
+	}
+}
+
+func TestIdentityRejectsMissingTaskAndTrailingFrame(t *testing.T) {
+	t.Setenv("TASK_ID", "")
+	if record := respondIdentity(&execTestChannel{}); record.ExitCode == 0 || record.StdoutBytes != 0 {
+		t.Fatal("missing task identity reported success")
+	}
+	frame := ssh.Marshal(struct{ Command string }{identityCommandV1})
+	if _, err := decodeSSHString(append(frame, 0)); err == nil {
+		t.Fatal("accepted trailing bytes in control frame")
 	}
 }
 

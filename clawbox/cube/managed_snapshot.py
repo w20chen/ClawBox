@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections import Counter, deque
 from contextlib import ExitStack, contextmanager
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from functools import lru_cache
 from heapq import nsmallest
 import ctypes as C
@@ -20,16 +20,16 @@ import subprocess
 import time
 import uuid
 
-from .snapshot_lineage import layer_path, page_lookup
+from .snapshot_lineage import fault_layers, fault_lookup, layer_path, page_lookup
 
 BLOCK = 65536
 ALIGN = 4096
 CODEC_CONCURRENCY = 4
 # Native checkpoint writes are foreground work.  One background lineage
 # encoder preserves profitable compaction without letting a checkpoint wave
-# compete with four simultaneous full-memory scans and SSD writers. Work is
-# skipped instead of queued when the encoder or predicted idle window is short.
+# compete with four simultaneous full-memory scans and SSD writers.
 BACKGROUND_ENCODE_CONCURRENCY = 1
+ENCODE_QUEUE_LIMIT = 8
 # Fixed setup includes walking sparse extents, writing the index and fsync.
 # Normalize by at least one small increment so tiny objects cannot poison
 # the service estimate for the next multi-GiB checkpoint.
@@ -126,12 +126,13 @@ def release_file_cache(path):
         os.posix_fadvise(stream.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
 
 
-def atomic_json(path: Path, value):
+def atomic_json(path: Path, value, *, sync: bool = True):
     temporary = path.with_name(path.name + '.pending')
     with temporary.open('w', encoding='utf-8') as stream:
         json.dump(value, stream, sort_keys=True)
         stream.flush()
-        os.fsync(stream.fileno())
+        if sync:
+            os.fsync(stream.fileno())
     os.replace(temporary, path)
 
 
@@ -311,7 +312,8 @@ class SnapshotStore:
             domains = {n.node_id: n.numa_node for n in compute}
             if set(domains) != set(storage.local_roots) or len(set(nodes)) != len(domains):
                 raise ValueError('predictive peer storage needs a distinct NUMA node per SSD')
-        if settings.restore_fault_history:
+        runtime_history = bool(settings.runtime_hot_prefetch_mib)
+        if settings.restore_fault_history or runtime_history:
             lib = C.CDLL(settings.library)
             if (not hasattr(lib, 'cb_packed_fault_window_bytes')
                     or lib.cb_packed_fault_window_bytes() != 1032 * 8
@@ -338,7 +340,8 @@ class SnapshotStore:
         result.encoded_placement = settings.encoded_placement
         result.tool_warm_seconds = settings.tool_warm_seconds
         result.restore_fault_history = settings.restore_fault_history
-        if snapshots_enabled and settings.hot_prefetch_mib:
+        result.runtime_history = runtime_history
+        if snapshots_enabled and (settings.hot_prefetch_mib or runtime_history):
             result.attach_tracker(resources.cubelet_storage_root, settings.access_sample_every,
                                   settings.access_sample_pages, settings.access_max_windows,
                                   settings.access_window_seconds)
@@ -353,6 +356,7 @@ class SnapshotStore:
         self.private_storage = 'predictive'
         self.encoded_placement = 'next-use'
         self.restore_fault_history = False
+        self.runtime_history = False
         self._boot_history = {}
         self._fault_windows = {}
         self.root, self.shared = Path(root), Path(shared_root)
@@ -391,10 +395,16 @@ class SnapshotStore:
             thread_name_prefix='snapshot-encode',
         )
         self._pending_lineages = {}
+        self._lineage_queue = {}
+        self._lineage_draining = False
         self._lineage_active_owner = None
         self._encode_seconds_per_byte = deque(maxlen=32)
+        self._encode_savings = deque(maxlen=32)
         self._promotion_seconds_per_byte = deque(maxlen=16)
         self._boot_read_bytes = deque(maxlen=32)
+        self._bucket_reads = {}
+        self._object_reads = {}
+        self._object_roles = {}
         self._lineage_accepting = True
         self._lineage_error = None
         self._lineage_pins = {}
@@ -443,6 +453,8 @@ class SnapshotStore:
         """Let native checkpoint writes preempt background packing I/O."""
         return self.native.foreground_checkpoint()
 
+    foreground_restore = foreground_checkpoint
+
     @contextmanager
     def _codec(self):
         started = time.monotonic()
@@ -487,10 +499,11 @@ class SnapshotStore:
         stored = allocated(record.container)
         with self.lock:
             copies = sorted(self._promotion_seconds_per_byte)
-            reads = sorted(self._boot_read_bytes)
-        # A restore faults only a fraction of a large object. Even assuming
-        # all measured private reads hit this object, can the copy pay off?
-        useful = min(stored, reads[len(reads)//2]) if len(reads) >= 4 else stored
+            role = self._object_roles.get(record.object_id)
+            history = self._object_reads.get(record.object_id)
+            bucket = self._bucket_reads.get((role, stored.bit_length()), ())
+            reads = sorted(history or (bucket if role else self._boot_read_bytes))
+        useful = min(stored, reads[len(reads)//2]) if history or len(reads) >= 4 else stored
         cost = stored/self.reclaim_rate
         if len(copies) >= 4:
             cost = max(cost, copies[(3*len(copies)-1)//4] * max(stored, 1024**2))
@@ -710,9 +723,13 @@ class SnapshotStore:
                         and not tier.startswith('shared_') and next_use is not None
                         and self._promotion_due(record, next_use)):
                     self._promote(record, next_use)
+                stored = allocated(record.container)
+                if _stop is not None and data and stored:
+                    with self.lock:
+                        self._encode_savings.append(1 - max(0, stored-index)/data)
                 self.emit(dict(event='snapshot_object_committed', **asdict(record),
                                encode_cpu_seconds=time.thread_time()-cpu_start,
-                               stored_bytes=allocated(record.container),
+                               stored_bytes=stored,
                                shared_bytes=self.used))
                 return record
 
@@ -837,6 +854,9 @@ class SnapshotStore:
                 with self.lock:
                     if owner is not None:
                         self.owners[owner] = {r.object_id for r in result}
+                        if isinstance(owner, tuple) and len(owner) == 2:
+                            for record in result:
+                                self._object_roles[record.object_id] = owner[1]
                     self._lineage_pins.pop(token, None)
                 if owner is not None:
                     self.collect()
@@ -849,13 +869,58 @@ class SnapshotStore:
                 self.collect()
                 raise
 
+    def _encode_estimate(self, work):
+        samples = sorted(self._encode_seconds_per_byte)
+        cost = samples[(9*len(samples)-1)//10] if samples else 0.
+        if len(samples) < 4:
+            cost = max(cost, 1/INITIAL_ENCODE_RATE)
+        return work * max(cost, 1/self.restore_rate)
+
+    def _drop_queued(self, owner, reason):
+        pending = self._lineage_queue.pop(owner)
+        self._pending_lineages.pop(owner)
+        pending['timing'].update(cancelled=True, reason=reason)
+        pending['future'].set_result([])
+
+    def _drain_lineages(self):
+        while True:
+            with self.lock:
+                self._lineage_active_owner = None
+                if not self._lineage_queue or not self._lineage_accepting:
+                    self._lineage_draining = False
+                    return
+                owner = max(self._lineage_queue, key=lambda key: self._lineage_queue[key]['priority'])
+                pending = self._lineage_queue[owner]
+                placement = pending['placement']
+                deadline = placement.get('next_use')
+                expiry = placement.get('next_use_expires_at')
+                if self._forecast_revisions.get(owner, -1) > placement.get('next_use_revision', 0):
+                    deadline, expiry = self.forecasts[owner]
+                now = time.monotonic()
+                if (deadline is None or (expiry is not None and expiry <= now)
+                        or deadline-now < self._encode_estimate(pending['work'])):
+                    self._drop_queued(owner, 'window_expired')
+                    continue
+                self._lineage_queue.pop(owner)
+                self._lineage_active_owner = owner
+                future = pending['future']
+                future.set_running_or_notify_cancel()
+            try:
+                result = pending['encode']()
+            except BaseException as exc:
+                with self.lock:
+                    if self._lineage_error is None:
+                        self._lineage_error = exc
+                future.set_exception(exc)
+            else:
+                future.set_result(result)
+
     def register_lineage_async(self, snapshot, *, owner, owned_bytes, **placement):
         """Compact a durable native lineage without extending checkpoint time.
 
         Until publication completes the native files remain authoritative and
         unmodified; successful registration atomically tags each source before
-        releasing its redundant staging blocks. Work is accepted only when the
-        encoder is idle and a fresh forecast leaves enough time to finish.
+        releasing its redundant staging blocks. Only queued work is replaceable.
         """
         if owner is None:
             raise ValueError('asynchronous lineage registration requires an owner')
@@ -864,16 +929,17 @@ class SnapshotStore:
             if not self._lineage_accepting:
                 raise RuntimeError('snapshot storage is closing')
             previous = self._pending_lineages.get(owner)
-            if previous is not None:
+            if owner in self._lineage_queue:
+                self._drop_queued(owner, 'superseded')
+            elif previous is not None:
                 raise RuntimeError('snapshot owner already has pending encoding')
             # Only owned, allocated layers are packed. Never price the
             # template, an external ancestor, or the sparse address space.
             work = max(owned_bytes, MIN_ENCODE_WORK)
-            samples = sorted(self._encode_seconds_per_byte)
-            cost = samples[(9*len(samples)-1)//10] if samples else 0.
-            if len(samples) < 4:
-                cost = max(cost, 1/INITIAL_ENCODE_RATE)
-            estimate = work * max(cost, 1/self.restore_rate)
+            estimate = self._encode_estimate(work)
+            savings = sorted(self._encode_savings)
+            ratio = savings[len(savings)//2] if savings else .5
+            priority = (owned_bytes * ratio - index_bytes(owned_bytes), -estimate)
             deadline = placement.get('next_use')
             expiry = placement.get('next_use_expires_at')
             remaining = None if deadline is None else deadline-submitted
@@ -887,10 +953,14 @@ class SnapshotStore:
                 reason = 'no_private_blocks'
             elif remaining < estimate:
                 reason = 'idle_window_too_short'
-            elif self._lineage_active_owner is not None:
-                reason = 'encoder_busy'
             else:
                 reason = None
+                if len(self._lineage_queue) >= ENCODE_QUEUE_LIMIT:
+                    lowest = min(self._lineage_queue, key=lambda key: self._lineage_queue[key]['priority'])
+                    if priority <= self._lineage_queue[lowest]['priority']:
+                        reason = 'queue_full'
+                    else:
+                        self._drop_queued(lowest, 'lower_savings')
             if reason is not None:
                 event = dict(event='snapshot_lineage_encode_skipped', owner=repr(owner),
                     snapshot=str(snapshot), reason=reason, owned_bytes=owned_bytes,
@@ -902,7 +972,6 @@ class SnapshotStore:
                         if self._lineage_active_owner is not None else None))
                 self.emit(event)
                 return False
-            self._lineage_active_owner = owner
             timing = dict(stop=C.c_uint(0), cancelled=False)
 
             def encode():
@@ -913,14 +982,18 @@ class SnapshotStore:
                 finally:
                     timing['cpu_seconds'] = time.thread_time()-cpu
 
-            try:
-                future = self._lineage_pool.submit(encode)
-            except BaseException:
-                self._lineage_active_owner = None
-                raise
-            pending = dict(future=future, submitted=submitted,
-                           snapshot=str(snapshot), timing=timing)
-            self._pending_lineages[owner] = pending
+            future = Future()
+            pending = dict(future=future, timing=timing, encode=encode, priority=priority,
+                           work=work, placement=placement)
+            self._pending_lineages[owner] = self._lineage_queue[owner] = pending
+            if not self._lineage_draining:
+                self._lineage_draining = True
+                try:
+                    self._lineage_pool.submit(self._drain_lineages)
+                except BaseException:
+                    self._lineage_draining = False
+                    self._drop_queued(owner, 'submit_failed')
+                    raise
 
         def completed(done):
             completed_at = time.monotonic()
@@ -929,9 +1002,6 @@ class SnapshotStore:
             queue_seconds = max(0., (started or completed_at)-submitted)
             service_seconds = (max(0., completed_at-started)
                                if started is not None else 0.)
-            with self.lock:
-                if self._lineage_active_owner == owner:
-                    self._lineage_active_owner = None
             if done.cancelled() or (done.exception() is None and timing['cancelled']):
                 self.emit(dict(event='snapshot_lineage_encode_cancelled',
                                owner=repr(owner), snapshot=str(snapshot),
@@ -942,9 +1012,6 @@ class SnapshotStore:
                 return
             error = done.exception()
             if error is not None:
-                with self.lock:
-                    if self._lineage_error is None:
-                        self._lineage_error = error
                 self.emit(dict(event='snapshot_lineage_encode_failed', owner=repr(owner),
                                snapshot=str(snapshot), queue_seconds=queue_seconds,
                                service_seconds=service_seconds, total_seconds=elapsed,
@@ -962,6 +1029,7 @@ class SnapshotStore:
         self.emit(dict(event='snapshot_lineage_encode_submitted', owner=repr(owner),
                        snapshot=str(snapshot), owned_bytes=owned_bytes,
                        concurrency=BACKGROUND_ENCODE_CONCURRENCY,
+                       estimated_saved_bytes=priority[0],
                        estimated_service_seconds=estimate,
                        next_use_remaining_seconds=max(0., remaining)))
         return True
@@ -970,6 +1038,8 @@ class SnapshotStore:
         """Fence publication, or retain raw backing when restore beats encoding."""
         with self.lock:
             pending = self._pending_lineages.get(owner)
+            if cancel_if_queued and owner in self._lineage_queue:
+                self._drop_queued(owner, reason)
         if pending is None:
             return []
         started = time.monotonic()
@@ -978,9 +1048,6 @@ class SnapshotStore:
             if cancel_if_queued and not pending['future'].done():
                 job = pending['timing']
                 job['reason'] = reason
-                if pending['future'].cancel():
-                    status = 'cancelled'
-                    return []
                 if reason in ('restore', 'release'):
                     self.native.check(self.native.lib.cb_store_cancel_pack(job['stop']))
             records = pending['future'].result()
@@ -1179,6 +1246,8 @@ class SnapshotStore:
                         with self.lock:
                             if self.records.get(key) is record:
                                 del self.records[key]
+                                self._object_roles.pop(key, None)
+                                self._object_reads.pop(key, None)
             self._account()
 
     def release_owner(self, owner):
@@ -1199,6 +1268,7 @@ class SnapshotStore:
         from clawbox.experiments.tool_access import ToolAccessHistory, LinuxAccessBackend, BackgroundAccessHistory
         post_restore = self.restore_fault_history
         tracker = ToolAccessHistory(SimpleNamespace(access_history_steps=3,
+            runtime_history=self.runtime_history,
             access_sample_every=1 if post_restore else sample_every, access_max_windows=max_windows,
             access_window_seconds=window_seconds), self.emit,
             backend=LinuxAccessBackend(Path(storage)/'xfs', max_pages=sample_pages))
@@ -1229,13 +1299,15 @@ class SnapshotStore:
                 with path.open('xb') as f:
                     cleanup.callback(path.unlink, missing_ok=True)
                     f.truncate(size)
-                windows.append((path, layer['ranges']))
+                windows.append((path, layer['ranges'], key, allocated(source).bit_length()))
             self._fault_windows[vm.sandbox_id] = windows, cleanup.pop_all()
 
+    def tracks_restore_faults(self, vm):
+        return self.restore_fault_history or (getattr(vm, 'role', None) == 'runtime' and self.runtime_history)
+
     def observe_restore_faults(self, vm):
-        if not self.restore_fault_history:
+        if not self.tracks_restore_faults(vm):
             return
-        from bisect import bisect_right
         pages = set()
         anchors = {} if hasattr(self, 'tracker') else None
         attached = 0
@@ -1243,25 +1315,29 @@ class SnapshotStore:
         packed = 0
         windows, cleanup = self._fault_windows.pop(vm.sandbox_id, ([], ExitStack()))
         with cleanup:
-            for path, ranges in windows:
+            for path, ranges, key, size_bucket in windows:
                 # Offset+1 leaves zero as the sentinel for unused entries.
                 words = memoryview(path.read_bytes()).cast('Q')
                 if not words[0]:
                     continue  # the layer can be completely superseded
                 attached += 1
                 packed += len(words) == 1032
-                spans = sorted((r['offset'], r['length'], r['gpa']) for r in ranges)
-                offsets = [r[0] for r in spans]
+                if self.private_storage == 'predictive':
+                    read_bytes = words[1026] + words[1029]
+                    with self.lock:
+                        bucket = (vm.role, size_bucket)
+                        self._bucket_reads.setdefault(bucket, deque(maxlen=32)).append(read_bytes)
+                        if key is not None:
+                            self._object_roles[key] = vm.role
+                            self._object_reads.setdefault(key, deque(maxlen=8)).append(read_bytes)
+                lookup = fault_lookup(ranges)
                 for i, value in enumerate(words[1024:]):
                     counters[i] += value
                 for word in words[1:1024]:
                     if not word:
                         break
                     offset = word - 1
-                    i = bisect_right(offsets, offset) - 1
-                    if i < 0 or offset >= offsets[i] + spans[i][1] or offset % ALIGN:
-                        raise RuntimeError('invalid private snapshot fault offset')
-                    gpa = spans[i][2] + offset - offsets[i]
+                    gpa = lookup(offset)
                     pages.add(gpa)
                     if anchors is not None:
                         # The guest address of the file block need not be 64 KiB
@@ -1284,13 +1360,11 @@ class SnapshotStore:
         # Publish GPA hints only; native code batches decode before vCPUs resume.
         started = time.monotonic()
         if not budget_bytes:
-            # A demand-only restore still needs a clean hint file and may
-            # collect native fault counters independently of Tool sampling.
             path = vm._replica_memory_path
             if path:
-                atomic_json(Path(path+'.managed-hot.json'), [])
-                if self.restore_fault_history:
-                    layers = json.loads(Path(path+'.lineage.json').read_text())['layers']
+                Path(path+'.managed-hot.json').unlink(missing_ok=True)
+                if self.tracks_restore_faults(vm):
+                    layers = fault_layers(Path(path+'.lineage.json'))
                     self._arm_fault_windows(vm, Path(path), layers)
             return
         cpu_started = time.thread_time()
@@ -1302,8 +1376,8 @@ class SnapshotStore:
         snapshot = Path(path)
         document = json.loads(Path(str(snapshot)+'.lineage.json').read_text())
         learned = {}
-        recurring = 0
-        if self.restore_fault_history:
+        validated = {}
+        if self.tracks_restore_faults(vm):
             with self.lock:
                 history = tuple(self._boot_history.get((vm.role, vm.template), ()))
             # The first fault anywhere in a block can populate its siblings.
@@ -1316,7 +1390,6 @@ class SnapshotStore:
                 for sample in history:
                     votes.update(sample.keys())
                     latest.update(sample)
-                recurring = sum(n >= 2 for n in votes.values())
                 limit = 4 * ((budget_bytes + BLOCK - 1) // BLOCK)
                 learned = {latest[k]: (k, n) for k, n in votes.most_common(limit) if n >= 2}
         # The pager retains one decoded block. Group even disjoint GPA hints
@@ -1347,6 +1420,7 @@ class SnapshotStore:
             prior = learned.get(gpa)
             if prior and prior[0] == first:
                 weight += prior[1]
+                validated[gpa] = (key, prior[1])
             if not weight:
                 continue
             private_hot_pages.add(gpa)
@@ -1381,7 +1455,7 @@ class SnapshotStore:
             remaining = budget_bytes // ALIGN - len(selected_pages)
             if len(pages) > remaining:
                 pages = sorted(pages, key=lambda g: (
-                    -hot.get(g, 0) - learned.get(g, (None, 0))[1], g))[:remaining]
+                    -hot.get(g, 0) - validated.get(g, (None, 0))[1], g))[:remaining]
             selected_pages.update(pages)
             selected_blocks += 1
             read_bytes += cost
@@ -1394,8 +1468,8 @@ class SnapshotStore:
             selected.extend(runs)
             if read_bytes == budget_bytes or len(selected_pages) * ALIGN == budget_bytes:
                 break
-        atomic_json(Path(path+'.managed-hot.json'), selected)
-        if self.restore_fault_history:
+        atomic_json(Path(path+'.managed-hot.json'), selected, sync=False)
+        if self.tracks_restore_faults(vm):
             self._arm_fault_windows(vm, snapshot, document['layers'])
         predicted_pages = selected_pages & private_hot_pages
         self.tracker.register_prefetch(vm, selected_pages, predicted_pages=predicted_pages,
@@ -1404,11 +1478,11 @@ class SnapshotStore:
         self.emit(dict(event='snapshot_hot_prefetch_planned', sandbox_id=vm.sandbox_id,
                        prefetch_profile='role', planning_s=time.monotonic()-started,
                        planning_cpu_s=time.thread_time()-cpu_started,
-                       role=getattr(vm, 'role', None), restore_fault_pages=len(selected_pages.intersection(learned)),
+                       role=getattr(vm, 'role', None), restore_fault_pages=len(selected_pages.intersection(validated)),
                        tool_profile_key=profile_key, profile_source=profile_source,
                        hot_pages=len(candidates), private_hot_pages=len(private_hot_pages),
                        candidate_storage_blocks=len(weights),
-                       recurring_fault_blocks=recurring,
+                       recurring_fault_blocks=len({key for key, _ in validated.values()}),
                        fully_selected_storage_blocks=selected_blocks,
                        planned_pages=len(selected_pages),
                        predicted_planned_pages=len(predicted_pages),
@@ -1437,6 +1511,8 @@ class SnapshotStore:
         from contextlib import ExitStack
         with self.lock:
             self._lineage_accepting = False
+            for owner in list(self._lineage_queue):
+                self._drop_queued(owner, 'shutdown')
             pending = list(self._pending_lineages.values())
         lineage_error = None
         for item in pending:

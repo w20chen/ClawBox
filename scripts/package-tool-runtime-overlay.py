@@ -11,6 +11,7 @@ from pathlib import Path
 import runpy
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import time
 from urllib.request import urlopen
@@ -134,14 +135,40 @@ def extract_image(root: Path, image: str) -> None:
         raise subprocess.CalledProcessError(producer.returncode, producer.args)
 
 
-def bind_archive(archive: Path, baseline: Path, output: Path) -> None:
-    """Use the destination host path, verifying the paired receipt before writing."""
-    import yaml
-
+def verified_receipt(archive: Path) -> dict:
     receipt = json.loads(Path(str(archive) + ".json").read_text(encoding="utf-8"))
     digest = sha256(archive)
     if digest != receipt["sha256"] or archive.stat().st_size != receipt["bytes"]:
         raise ValueError("Tool overlay does not match its receipt")
+    return receipt
+
+
+def bake_manifest(archive: Path, expected: str, output: Path) -> None:
+    """Validate the independent image-build pin and describe only shipped files."""
+    receipt = verified_receipt(archive)
+    if receipt['sha256'] != expected or receipt.get('paths') != list(PATHS):
+        raise ValueError('Tool overlay does not match the image pin or payload paths')
+    with tarfile.open(archive, 'r:gz') as payload:
+        names = set()
+        for member in payload:
+            if (not (member.isdir() or member.isfile()) or '..' in Path(member.name).parts
+                    or not any(member.name == root or member.name.startswith(root + '/') for root in PATHS)):
+                raise ValueError(f'unexpected Tool overlay member: {member.name}')
+            names.add(member.name)
+        if not set(PATHS).issubset(names) or PATHS[3] + '/guest_collector_server.py' not in names:
+            raise ValueError('incomplete Tool overlay')
+        bridge = payload.extractfile(PATHS[0])
+        manifest = dict(schema_version=1, sha256=expected, bytes=receipt['bytes'], paths=PATHS,
+                        bridge_sha256=hashlib.sha256(bridge.read()).hexdigest())
+    output.write_text(json.dumps(manifest, sort_keys=True) + '\n', encoding='utf-8')
+    output.chmod(0o444)
+
+
+def bind_archive(archive: Path, baseline: Path, output: Path) -> None:
+    """Use the destination host path, verifying the paired receipt before writing."""
+    import yaml
+
+    digest = verified_receipt(archive)['sha256']
     data = yaml.safe_load(baseline.read_text(encoding="utf-8"))
     execution = data["execution"]
     settings = execution.get("tool_runtime_overlay") or {}
@@ -161,9 +188,11 @@ def main() -> int:
     source.add_argument("--collector-image", help="immutable Tool image reference")
     source.add_argument("--clawtune-root", type=Path, help="build from this Git checkout and ClawBox")
     source.add_argument("--bind-archive", type=Path, help="verify a staged overlay and write a new baseline")
+    source.add_argument('--bake-manifest', type=Path, help='verify archive and write immutable image marker')
+    parser.add_argument('--expected-sha256', help='independent archive pin for --bake-manifest')
     parser.add_argument("--baseline", type=Path, help="original YAML for --bind-archive")
     parser.add_argument("--validator-wheel", type=Path, help="local copy of the pinned ARM64 wheel")
-    parser.add_argument("--output", required=True, type=Path, help="new archive or new baseline path")
+    parser.add_argument("--output", required=True, type=Path, help="archive, baseline or image marker path")
     parser.add_argument("--guest-collector-helper", type=Path, help="override the image's guest helper")
     args = parser.parse_args()
     if args.validator_wheel and not args.clawtune_root:
@@ -172,6 +201,11 @@ def main() -> int:
         parser.error("--guest-collector-helper requires --collector-image")
     if bool(args.bind_archive) != bool(args.baseline):
         parser.error("supply --baseline and --bind-archive together")
+    if bool(args.bake_manifest) != bool(args.expected_sha256):
+        parser.error('supply --bake-manifest and --expected-sha256 together')
+    if args.bake_manifest:
+        bake_manifest(args.bake_manifest, args.expected_sha256, args.output)
+        return 0
     if args.bind_archive:
         bind_archive(args.bind_archive, args.baseline, args.output)
         return 0

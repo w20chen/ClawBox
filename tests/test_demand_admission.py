@@ -11,6 +11,92 @@ from clawbox.experiments.policy import PolicyCoordinator, AdmissionTimeout
 MIB = 1024**2
 
 
+@pytest.mark.parametrize('head_class', ['restore', 'tool_admission'])
+@pytest.mark.parametrize('blocker', ['configured_memory_budget', 'global_memory_budget'])
+def test_blocked_progress_grants_only_two_fitting_demands_before_head(head_class, blocker):
+    used = [8 * MIB]
+
+    def sample():
+        return used[0], 100 * MIB
+
+    ledger = DemandLedger(sample=sample, capacity=(10 if blocker == 'global_memory_budget' else 100) * MIB)
+    coordinator = PolicyCoordinator(
+        fixture_policy('fixed-resident'), budget_mib=10 if blocker == 'configured_memory_budget' else 100,
+        emergency_free_mib=0, operation_headroom_mib=0, demand_ledger=ledger, physical_sample=sample)
+
+    def wait_blocked(count):
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            with ledger.condition:
+                if len(coordinator._waiter_blockers) == count:
+                    head = coordinator._waiters[0]
+                    assert blocker in coordinator._waiter_blockers[head]
+                    return head
+            time.sleep(.001)
+        pytest.fail('waiters did not reach admission')
+
+    with ThreadPoolExecutor(3) as pool:
+        large = pool.submit(coordinator.acquire, 'large', 10, 5, wait_class=head_class)
+        head = wait_blocked(1)
+        medium = pool.submit(coordinator.acquire, 'medium', 3, 5, wait_class='restore')
+        wait_blocked(2)
+        with pytest.raises(AdmissionTimeout):
+            coordinator.acquire('eta', 1, .03, wait_class='restore', speculative=True)
+        for index, kind in enumerate(('restore', 'tool_admission'), 1):
+            info = {}
+            coordinator.acquire('small', 1, 1, wait_class=kind, admission_info=info)
+            assert info['bypassed_class'] == head_class
+            assert coordinator._waiter_requests[head].demand_bypasses == index
+            coordinator.release('small', 1, wait_class=kind)
+        third = pool.submit(coordinator.acquire, 'third', 1, 5, wait_class='restore')
+        wait_blocked(3)
+        with ledger.condition:
+            assert not ledger.claims and coordinator._waiters[0] is head
+            used[0] = 0
+            coordinator._signal_admission_waiters_locked()
+        large.result(timeout=2)
+        assert not medium.done() and not third.done()
+        coordinator.release('large', 10, wait_class=head_class)
+        medium.result(timeout=2)
+        third.result(timeout=2)
+        coordinator.release('medium', 3, wait_class='restore')
+        coordinator.release('third', 1, wait_class='restore')
+    assert not ledger.claims and not coordinator._waiters
+
+
+def test_blocked_prefix_uses_one_snapshot_and_respects_first_fit(monkeypatch):
+    from clawbox.experiments.policy import AdmissionRequest
+
+    used = [7 * MIB]
+    reads = []
+
+    def sample():
+        assert not ledger.condition._is_owned()
+        reads.append(used[0])
+        return used[0], 100 * MIB
+
+    ledger = DemandLedger(sample=sample, capacity=10 * MIB)
+    coordinator = PolicyCoordinator(fixture_policy('fixed-resident'), budget_mib=10,
+        emergency_free_mib=0, operation_headroom_mib=0, demand_ledger=ledger, physical_sample=sample)
+    for name, size in (('head', 8), ('earlier', 3)):
+        coordinator._waiters.append(name)
+        coordinator._progress_waiters.add(name)
+        coordinator._waiter_requests[name] = AdmissionRequest(name, size * MIB, 'restore', False)
+    coordinator._waiter_blockers['head'] = ('configured_memory_budget',)
+    monkeypatch.setattr(ledger, 'pending_breakdown_without_condition',
+                        lambda scope: pytest.fail('prefix resampled pending claims'))
+    for occupied in (0, 7):
+        used[0] = occupied * MIB
+        probe = coordinator.restore_queue_observation('later', 1, speculative=False)
+        assert probe['reasons'] == ['fifo_predecessor']
+    used[0] = 8 * MIB
+    reads.clear()
+    coordinator.acquire('later', 1, .5, wait_class='restore')
+    assert reads == [8 * MIB, 8 * MIB]
+    assert coordinator._waiter_requests['head'].demand_bypasses == 1
+    coordinator.release('later', 1, wait_class='restore')
+
+
 def test_changed_admission_head_wakes_its_sleeping_predecessor(monkeypatch):
     """Different memory observations must not leave every ticket behind a head."""
     c = PolicyCoordinator(

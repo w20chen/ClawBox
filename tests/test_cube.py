@@ -560,6 +560,10 @@ def test_cube_client_retries_endpoint_publication_after_create() -> None:
         tcp_endpoint_max_delay_s=0,
     )
     sandbox = EventuallyPublishedSandbox({"sandboxID": "sb-7"})
+    with pytest.raises(RuntimeError, match='after 1 attempts'):
+        client.get_tcp_endpoint(sandbox, speculative=True)
+    assert EventuallyPublishedSandbox.endpoint_calls == 1
+    EventuallyPublishedSandbox.endpoint_calls = 0
     endpoint = client.get_tcp_endpoint(sandbox)
     assert endpoint.address == "192.0.2.7:20007"
     assert EventuallyPublishedSandbox.endpoint_calls == 3
@@ -1149,6 +1153,25 @@ def test_incremental_lineage_labels_template_backing_separately(tmp_path) -> Non
     assert manifest["lineage_layer_map"][0]["tier"] == "template"
 
 
+def test_restore_includes_encode_fence_wait(tmp_path, monkeypatch):
+    _Sandbox.items = {}
+    vm = CubeSandboxLifecycle(CubeSandboxClient(sandbox_class=_Sandbox),
+        template='tpl', node_name='node-a', ownership=_owner(), cold_snapshot_root=str(tmp_path/'cold'))
+    vm.start()
+    vm.checkpoint_and_evict()
+    now = [100.0]
+    monkeypatch.setattr(time, 'monotonic', lambda: now[0])
+
+    def wait_lineage(owner, *, cancel_if_queued):
+        assert owner == (vm.ownership.session_id, vm.role) and cancel_if_queued
+        now[0] += 2.5
+
+    vm.managed_snapshot_store = SimpleNamespace(wait_lineage=wait_lineage, check=lambda: None)
+    assert vm.restore() == 2.5
+    assert vm.timings[-1]['stage_seconds']['encode_fence_wait_seconds'] == 2.5
+    assert vm._first_tool_restore['restore_ready_service_seconds'] == 2.5
+
+
 def test_restore_fault_sampling_uses_current_verified_leaf_and_counts_its_time(tmp_path, monkeypatch):
     from clawbox.experiments import memory
     from clawbox.cube import lifecycle as lifecycle_module
@@ -1160,11 +1183,14 @@ def test_restore_fault_sampling_uses_current_verified_leaf_and_counts_its_time(t
     old_leaf, restored_leaf = tmp_path/'old-leaf', tmp_path/'restored-leaf'
     active_leaf = [old_leaf]
     seen = []
+    closed = []
     class Sampler:
         def __init__(self, sandbox_id, *, cgroup=None):
             assert cgroup == restored_leaf  # Never fall back to a host-wide scan.
             seen.append(sandbox_id)
             now[0] += 2.0
+        def close(self):
+            closed.append(self)
     monkeypatch.setattr(memory, 'SandboxRSSSampler', Sampler)
     vm = CubeSandboxLifecycle(CubeSandboxClient(sandbox_class=_Sandbox),
         template='tpl', node_name='node-a', ownership=_owner(),
@@ -1177,7 +1203,9 @@ def test_restore_fault_sampling_uses_current_verified_leaf_and_counts_its_time(t
     assert seen == [vm.sandbox_id]
     assert vm.timings[-1]['stage_seconds']['restore_fault_observation_s'] == 2.0
     assert vm._first_tool_restore['restore_ready_monotonic_s'] == now[0]
+    pending = vm._restore_fault_sampler
     vm.close()
+    assert closed == [pending]
 
 
 def test_lifecycle_passes_verified_cgroup_to_numa_borrower(tmp_path) -> None:
@@ -2269,13 +2297,13 @@ def test_restore_preparation_failure_cleans_partial_hints_before_retry(tmp_path)
     vm.close()
 
 
-@pytest.mark.parametrize("fail_runtime_create,preflight_failure", [
-    (False, None), (True, None), (False, "runtime"), (False, "tool"),
-    (False, "runtime-transport"),
+@pytest.mark.parametrize("fail_runtime_create,preflight_failure,bridge_ready", [
+    (False, None, True), (False, None, False), (True, None, False),
+    (False, "runtime", False), (False, "tool", False), (False, "runtime-transport", False),
 ])
 def test_openclaw_snapshot_pauses_runtime_and_restores_it_before_model_response(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_runtime_create: bool,
-    preflight_failure: str | None,
+    preflight_failure: str | None, bridge_ready: bool,
 ) -> None:
     from clawbox.experiments import base_cache
     monkeypatch.setattr(base_cache, "REGISTRY", tmp_path / "base-cache.json")
@@ -2302,6 +2330,10 @@ def test_openclaw_snapshot_pauses_runtime_and_restores_it_before_model_response(
     class SnapshotCommands(_Commands):
         def run(self, command: str, **kwargs):
             self.owner.command_calls.append((command, kwargs))
+            if 'printf bridge-ready-v1' in command:
+                assert 'nohup' not in command and 'chmod' not in command
+                return SimpleNamespace(exit_code=0 if bridge_ready else 1,
+                                       stdout='bridge-ready-v1' if bridge_ready else '', stderr='')
             if command in {"runtime-preflight", "tool-preflight"}:
                 role = command.removesuffix("-preflight")
                 assert self.owner.template_id == f"{role}-tpl"
@@ -2312,7 +2344,7 @@ def test_openclaw_snapshot_pauses_runtime_and_restores_it_before_model_response(
                     raise RuntimeError("injected preflight transport failure")
                 return SimpleNamespace(exit_code=97 if preflight_failure == role else 0,
                                        stdout="checked", stderr="preflight rejected" if preflight_failure == role else "")
-            if "kill -0 $pid" in command:
+            if 'kill -0 "$pid"' in command:
                 return SimpleNamespace(exit_code=0, stdout="4242", stderr="")
             if 'printf %s "$TASK_ID"' in command:
                 match = re.search(r"/state/openclaw/([^/]+)/ssh/id_ed25519", command)
@@ -2537,7 +2569,10 @@ def test_openclaw_snapshot_pauses_runtime_and_restores_it_before_model_response(
         })
         endpoint_calls_after_first_admission = created_vm("tool-tpl").endpoint_calls
         bridge_commands = [command for command, _ in tool_vm.command_calls if 'nohup env ' in command]
-        assert len(bridge_commands) >= 2  # Initial start and post-restore preparation.
+        if bridge_ready:
+            assert len(bridge_commands) == 1
+        else:
+            assert len(bridge_commands) >= 2 and 'pkill -x tool-bridge' in bridge_commands[-1]
         assert all('CLAWBOX_GUEST_COLLECTOR_DRAIN_MS=0 ' in command for command in bridge_commands)
         identity_checks_after_first_admission = sum(
             'printf %s "$TASK_ID"' in command
@@ -2665,6 +2700,11 @@ def test_openclaw_snapshot_pauses_runtime_and_restores_it_before_model_response(
         assert all(not c.demand.claims for c in coordinators)
         return
     assert result.status.value == "succeeded", result.model_dump()
+    readiness = next(row for row in event_rows if row['event'] == 'tool_restore_ready')
+    assert readiness['read_only'] is bridge_ready
+    assert readiness['endpoint_prefetched'] is True
+    assert [row['phase'] for row in event_rows if row['event'] == 'native_ssh_endpoint_resolved'
+            and row['sequence_no'] < readiness['sequence_no']] == ['setup', 'restore']
     assert [(row["role"], row["exit_code"]) for row in preflight_rows] == [("runtime", 0), ("tool", 0)]
     assert result.provenance["evidence_class"] == "deterministic-managed-replay"
     assert result.provenance["configured_traces"] == [{
@@ -2674,9 +2714,8 @@ def test_openclaw_snapshot_pauses_runtime_and_restores_it_before_model_response(
     assert observation["actual_measured_memory_mib"] == 2.0
     assert observation["admitted_reservation_mib"] == 1
     assert observation["telemetry_validity"] == "valid"
-    # Worker creates the Tool before the Runtime, even though the Runtime is
-    # the long-lived OpenClaw process whose PID is witnessed.
-    tool, runtime = SnapshotSandbox.created
+    assert len(SnapshotSandbox.created) == 2
+    tool, runtime = created_vm('tool-tpl'), created_vm('runtime-tpl')
     assert runtime.pause_calls >= 1
     assert runtime.resume_calls >= 1
     assert tool.pause_calls >= 1
@@ -2688,6 +2727,16 @@ def test_openclaw_snapshot_pauses_runtime_and_restores_it_before_model_response(
         if row.get("event") == "openclaw_agent_pid_observed"
     }
     assert "before_runtime_pause" in pid_phases
+    probes = [command for command, _ in runtime.command_calls if 'kill -0 "$pid"' in command]
+    assert len(probes) == 2
+    assert '/checkpoint' not in probes[0] and '/checkpoint' in probes[1]
+    relay, = [row for row in event_rows if row.get('event') == 'model_relay_reconnected']
+    assert relay['runtime_fault_window_start'] == 'sandbox_restored'
+    assert 'host_vm_major_faults_delta' in relay
+    first, second = [row for row in event_rows if row.get('event') == 'tool_admission_queued']
+    assert first['runtime_fault_window_start'] == 'model_relay_reconnected'
+    assert first['runtime_snapshot_generation'] == relay['runtime_snapshot_generation']
+    assert 'runtime_fault_window_start' not in second
     assert {
         "after_runtime_restore_scheduled", "after_runtime_restore_response",
     } & pid_phases

@@ -721,17 +721,18 @@ def sandbox_process_fault_counters(
         try:
             if sandbox_id.encode() not in (entry / "cmdline").read_bytes():
                 return None
-            fields = (entry / "stat").read_text(encoding="ascii").rsplit(")", 1)[1].split()
+            fields = (entry / "stat").read_bytes().rsplit(b")", 1)[1].split()
             counters = {
                 "minor_faults": int(fields[7]),
                 "major_faults": int(fields[9]),
                 "disk_read_bytes": None,
             }
             try:
-                io = dict(line.split(":", 1) for line in
-                          (entry / "io").read_text(encoding="ascii").splitlines())
-                counters["disk_read_bytes"] = int(io["read_bytes"])
-            except (OSError, ValueError, KeyError):
+                for line in (entry / "io").read_bytes().splitlines():
+                    if line.startswith(b"read_bytes:"):
+                        counters["disk_read_bytes"] = int(line[11:])
+                        break
+            except (OSError, ValueError):
                 pass
             result[(entry.name, int(fields[19]))] = counters
         except (OSError, ValueError, IndexError):
@@ -773,7 +774,7 @@ class ProcessRSSReader:
             for path in paths:
                 stream = (path / 'statm').open('rb', buffering=0)
                 self.files.append(stream)
-                fields = (path / 'stat').read_text().rsplit(')', 1)[1].split()
+                fields = (path / 'stat').read_bytes().rsplit(b')', 1)[1].split()
                 if counters is None or (path.name, int(fields[19])) not in counters:
                     self.valid = False
         except (OSError, ValueError, IndexError):
@@ -858,17 +859,85 @@ class _SandboxSamplingLoop:
 _sandbox_sampling_loop = _SandboxSamplingLoop()
 
 
+@dataclass(frozen=True, slots=True)
+class _SamplerTargets:
+    key: tuple
+    cgroup: Path | None
+    charge: Path | None
+    paths: tuple[Path, ...]
+    identities: frozenset[tuple[str, int]]
+
+
+class SandboxRSSCache:
+    """One lifecycle's discovery slot. No live counters or open files are shared."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._targets: _SamplerTargets | None = None
+
+    def invalidate(self):
+        with self._lock:
+            self._targets = None
+
+    def prepare(self, sandbox_id, generation, proc_root, cgroup, parent, locate):
+        if parent is not None and (cgroup is not None or locate is None):
+            raise ValueError('cgroup parent requires a locator and no explicit leaf')
+        key = (sandbox_id, generation, proc_root, cgroup, parent)
+        with self._lock:
+            cached = self._targets
+            self._targets = None
+            if cached is not None and cached.key == key:
+                try:
+                    charge = int(cached.charge.read_bytes()) if cached.charge else None
+                except OSError:
+                    pass
+                else:
+                    discovered = time.monotonic()
+                    counters = sandbox_process_fault_counters(sandbox_id, cached.paths)
+                    if counters and counters.keys() == cached.identities:
+                        self._targets = cached
+                        return cached, charge, counters, discovered
+
+            if parent is not None:
+                cgroup = locate(sandbox_id, parent)
+            charge_path = cgroup / 'memory.current' if cgroup is not None else None
+            charge = int(charge_path.read_bytes()) if charge_path else None
+            entries = ((proc_root / pid for pid in (cgroup / 'cgroup.procs').read_text().split())
+                       if cgroup is not None else proc_root.iterdir())
+            paths = []
+            for entry in entries:
+                if entry.name.isdigit():
+                    try:
+                        if sandbox_id.encode() in (entry / 'cmdline').read_bytes():
+                            paths.append(entry)
+                    except (FileNotFoundError, PermissionError, ProcessLookupError):
+                        continue
+            discovered = time.monotonic()
+            process_paths = tuple(paths)
+            counters = sandbox_process_fault_counters(sandbox_id, process_paths)
+            targets = _SamplerTargets(key, cgroup, charge_path, process_paths, frozenset(counters or ()))
+            if counters:
+                self._targets = targets
+            return targets, charge, counters, discovered
+
+
 class SandboxRSSSampler:
     """Execution-window host RSS sampler for one CubeSandbox microVM."""
 
     def __init__(self, sandbox_id: str, *, proc_root: Path = Path("/proc"),
                  interval_s: float = 0.05, cgroup: Path | None = None,
-                 scheduler_vcpus: int | None = None) -> None:
+                 scheduler_vcpus: int | None = None, cache: SandboxRSSCache | None = None,
+                 generation: int = 0, cgroup_parent: Path | None = None,
+                 locate_cgroup: Callable[[str, Path], Path] | None = None) -> None:
         started = time.monotonic()
         self.startup_timing = {}
         self.sandbox_id = sandbox_id
-        self.cgroup = cgroup
-        self.charge_baseline = int((cgroup/'memory.current').read_text()) if cgroup else None
+        targets, charge, counters, discovered = (cache or SandboxRSSCache()).prepare(
+            sandbox_id, generation, proc_root, cgroup, cgroup_parent, locate_cgroup)
+        counters_read = time.monotonic()
+        self.cgroup = targets.cgroup
+        self._charge_path = targets.charge
+        self.charge_baseline = charge
         self.charge_peak = self.charge_baseline
         self.charge_last = self.charge_baseline
         self.charge_samples = 0
@@ -878,26 +947,9 @@ class SandboxRSSSampler:
         self.interval_s = interval_s
         self._lock = Lock()
         self._samples: list[int] = []
-        # A Tool is pinned resident for the execution window. Discover its
-        # processes once, not with a host-wide /proc scan every 50 ms per tool.
-        # Bind retained proc descriptors to the discovered process start time.
-        paths = []
-        entries = (tuple(proc_root / pid for pid in (cgroup/'cgroup.procs').read_text().split())
-                   if cgroup is not None else proc_root.iterdir())
-        for entry in entries:
-            if entry.name.isdigit():
-                try:
-                    if sandbox_id.encode() in (entry / "cmdline").read_bytes():
-                        paths.append(entry)
-                except (FileNotFoundError, PermissionError, ProcessLookupError):
-                    continue
-        self._process_paths = tuple(paths)
-        discovered = time.monotonic()
+        self._process_paths = targets.paths
+        self._counter_baseline = counters
         self.startup_timing['charge_and_process_discovery_s'] = discovered-started
-        self._counter_baseline = sandbox_process_fault_counters(
-            sandbox_id, self._process_paths,
-        )
-        counters_read = time.monotonic()
         self.startup_timing['fault_counter_baseline_s'] = counters_read-discovered
         self._rss_reader = ProcessRSSReader(self._process_paths, self._counter_baseline)
         self.baseline_bytes = self._rss_reader.read()
@@ -905,35 +957,56 @@ class SandboxRSSSampler:
         self._scheduler_observation = None
         if scheduler_vcpus is not None:
             from .host_scheduler import HostVcpuSchedulerObservation
-            self._scheduler_observation = HostVcpuSchedulerObservation(
-                sandbox_id, self._process_paths, scheduler_vcpus,
-                process_identities=(tuple(sorted(self._counter_baseline))
-                                    if self._counter_baseline is not None else None))
+            try:
+                self._scheduler_observation = HostVcpuSchedulerObservation(
+                    sandbox_id, self._process_paths, scheduler_vcpus,
+                    process_identities=(tuple(sorted(counters)) if counters is not None else None))
+            except BaseException:
+                self._rss_reader.close()
+                raise
 
     def start(self) -> None:
         started = time.monotonic()
         if self.cgroup is not None:
             try:
-                self._charge_reader = (self.cgroup/'memory.current').open('rb', buffering=0)
+                self._charge_reader = self._charge_path.open('rb', buffering=0)
             except OSError as exc:
                 self.charge_error = str(exc)
-        self._sample()
-        sampled = time.monotonic()
-        self.startup_timing['first_sample_s'] = sampled-started
-        _sandbox_sampling_loop.add(self)
+        try:
+            self._sample()
+            sampled = time.monotonic()
+            self.startup_timing['first_sample_s'] = sampled-started
+            _sandbox_sampling_loop.add(self)
+        except BaseException:
+            self.close()
+            raise
         self.startup_timing['thread_start_s'] = time.monotonic()-sampled
 
-    def stop(self) -> dict[str, int | str | None]:
-        scheduler = (self._scheduler_observation.stop()
-                     if self._scheduler_observation is not None else None)
+    def close(self, *, final_sample: bool = False) -> None:
         with span('sampler.join'):
             _sandbox_sampling_loop.remove(self)
-        with span('sampler.final_sample'):
-            self._sample()
-        self._rss_reader.close()
-        if self._charge_reader is not None:
-            self._charge_reader.close()
-            self._charge_reader = None
+        try:
+            if final_sample:
+                with span('sampler.final_sample'):
+                    self._sample()
+        finally:
+            self._rss_reader.close()
+            if self._charge_reader is not None:
+                self._charge_reader.close()
+                self._charge_reader = None
+
+    def checkpoint_fault_counters(self):
+        current = sandbox_process_fault_counters(self.sandbox_id, self._process_paths)
+        delta = sandbox_process_counter_deltas(self._counter_baseline, current)
+        self._counter_baseline = current
+        return delta
+
+    def stop(self) -> dict[str, int | str | None]:
+        try:
+            scheduler = (self._scheduler_observation.stop()
+                         if self._scheduler_observation is not None else None)
+        finally:
+            self.close(final_sample=True)
         with self._lock:
             samples = tuple(self._samples)
         peak = max(samples) if samples else self.baseline_bytes
@@ -971,7 +1044,7 @@ class SandboxRSSSampler:
             try:
                 with span('sampler.cgroup_read'):
                     charge = int(_read_counter(self._charge_reader) if self._charge_reader is not None
-                                 else (self.cgroup/'memory.current').read_text())
+                                 else self._charge_path.read_bytes())
                 self.charge_last = charge
                 self.charge_peak = max(self.charge_peak, charge)
                 self.charge_samples += 1

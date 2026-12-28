@@ -285,6 +285,23 @@ python scripts/package-tool-runtime-overlay.py \
   --output "$HOME/clawbox-builds/tool-progress-v1/overlay.tgz"
 ```
 
+#### Optionally bake the archive into a new Tool image
+
+Use a digest-pinned **Tool Cube** base and the independently selected SHA256
+from the experiment. The named context must contain `overlay.tgz` and its
+receipt. Build on ARM64; the existing bridge-only target remains the default.
+
+```bash
+docker build --platform linux/arm64 --target full-overlay \
+  --build-context "overlay=$bundle" --build-arg "BASE_IMAGE=$tool_cube_digest" \
+  --build-arg "OVERLAY_SHA256=$overlay_sha256" \
+  -f docker/Dockerfile.swe-rebench-tool-overlay -t "$new_tool_tag" .
+```
+
+Create a new template from the resulting image digest. Its normal Tool
+entrypoint prewarms the installed collector before the snapshot. No session
+keys enter the image. Keep the same archive binding on the host.
+
 #### Select the archive on the experiment host
 
 Transfer `overlay.tgz` and `overlay.tgz.json` together to a new permanent
@@ -308,11 +325,15 @@ method generation pass the bound paper12 baseline before generating the arms.
 Binding keeps each preset's progress and scheduler switches unchanged.
 To revert, select the old baseline and its original archive together.
 
-Every Tool VM receives and verifies the same compressed archive after creation and
-before its environment preflight or first Tool call. The original template and
-image remain unchanged. `max_mib` defaults to 64 MiB and
+The worker authenticates the host archive and checks the immutable manifest,
+live collector health and session bridge before skipping the upload. Keyless
+snapshots start the bridge with this session's keys. Otherwise the worker
+uploads and verifies the archive, replaces the payload and waits for collector
+prewarm before Tool preflight. The original template and image remain unchanged.
+`max_mib` defaults to 64 MiB and
 `install_timeout_seconds` to 30 seconds. Each VM records
-`tool_runtime_overlay_installed` with bytes, write time, install time, total
+`tool_runtime_overlay_installed` with `skipped_exact_match`, `prewarm_preserved`,
+`uploaded_bytes`, probe time, write time, install time, total
 service time, and exit status so startup overhead is directly reportable.
 
 Use the overlay in every arm of a matched comparison, including controls. It is

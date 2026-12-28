@@ -46,6 +46,7 @@ class SessionGatewayState:
                  before_response_ready: Callable[..., dict[str, Any]] | None = None,
                  flush_gate: threading.Semaphore | None = None) -> None:
         self.session_id = session_id
+        self.on_response_delivered: Callable[[], None] | None = None
         self.token = token
         self.url = ""
         self.gateway = ModelGateway(
@@ -246,6 +247,8 @@ class ManagedModelGateway:
                     # the complete body and immediately inspects the record.
                     state.mark_delivery(request_id, delivered=True)
                     self._send(status, body, content_type=content_type)
+                    if status == HTTPStatus.OK and state.on_response_delivered is not None:
+                        state.on_response_delivered()
                 except (TypeError, ValueError, json.JSONDecodeError) as exc:
                     self._send(HTTPStatus.BAD_REQUEST, json.dumps({
                         "error": str(exc),

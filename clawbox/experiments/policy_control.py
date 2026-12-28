@@ -408,6 +408,10 @@ class PolicyControlSession:
         """Forget an already-failed session after its VMs are destroyed."""
         self._server.discard(self.token)
 
+    def wake_runtime_waiters(self) -> None:
+        for notification in self._state.runtime_notifications.values():
+            notification.set()
+
     def wait_runtime_completion(self, phase: str, timeout: float) -> bool:
         notification = self._state.runtime_notifications[phase]
         if notification.wait(timeout):

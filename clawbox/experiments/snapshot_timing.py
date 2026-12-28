@@ -84,16 +84,21 @@ class SnapshotCostModel:
         return self._quantile(values), n, (values[(n-1)//2] + values[n//2]) / 2
 
     def estimate(self, key: tuple, operation: str) -> tuple[float, int]:
-        if operation == 'queue':
-            return self.queue_estimate(key)[:2]
-        values = self._window(key, operation)
+        bucket = self._sample_key(key, operation)
+        with self._lock:
+            values = self._ordered.get(bucket, ())
+            price = self._prices.get(bucket)
         if values:
-            return self._quantile(values), len(values)
-        return {
-            'checkpoint': self.spec.initial_checkpoint_seconds,
-            'restore': self.spec.initial_restore_seconds,
-            'ready': 0.,
-        }[operation], 0
+            return (price if price is not None else self._quantile(values)), len(values)
+        if operation == 'queue':
+            return self.spec.initial_queue_seconds, 0
+        if operation == 'checkpoint':
+            return self.spec.initial_checkpoint_seconds, 0
+        if operation == 'restore':
+            return self.spec.initial_restore_seconds, 0
+        if operation == 'ready':
+            return 0., 0
+        raise KeyError(operation)
 
 
 @dataclass

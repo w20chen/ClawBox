@@ -280,9 +280,11 @@ def test_runtime_completion_is_authenticated_and_does_not_release_tool_admission
 
 
 def test_async_observation_acknowledges_queue_without_waiting_for_commit():
+    from clawbox.experiments.spec import ExecutionSpec
+
     enqueued = []
     class Knowledge:
-        observation_mode = 'async'
+        observation_mode = ExecutionSpec(kb_observation_mode='async').kb_observation_mode
         async def request(self, operation, session, payload):
             assert operation == 'claim', 'observe must not await the commit request'
             return {}

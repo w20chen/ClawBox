@@ -1,4 +1,25 @@
-# Replace only the Tool Bridge binary in an existing immutable SWE-Rebench image.
+# syntax=docker/dockerfile:1
 ARG BASE_IMAGE
-FROM ${BASE_IMAGE}
+FROM ${BASE_IMAGE} AS full-overlay
+ARG BASE_IMAGE
+ARG OVERLAY_SHA256
+ARG OVERLAY_ARCHIVE=overlay.tgz
+ENV PYTHONPATH=/opt/clawbox:/opt/clawtune-guest/services/sidecar/src
+RUN --mount=type=bind,from=overlay,target=/mnt/overlay \
+    --mount=type=bind,source=scripts/package-tool-runtime-overlay.py,target=/mnt/package.py \
+    set -eu; test "${CLAWBOX_VM_ROLE}" = tool; \
+    printf '%s' "$BASE_IMAGE" | grep -Eq '@sha256:[0-9a-f]{64}$'; \
+    archive="/mnt/overlay/${OVERLAY_ARCHIVE}"; \
+    /opt/clawtune/venv/bin/python -I /mnt/package.py --bake-manifest "$archive" \
+      --expected-sha256 "${OVERLAY_SHA256}" --output /opt/clawbox/tool-runtime-overlay.json; \
+    rm -rf /opt/clawtune-guest/services/sidecar/src /opt/clawtune-guest/contracts \
+      /opt/clawtune-guest/tools /opt/clawbox/clawbox \
+      /opt/clawtune/venv/lib/python3.11/site-packages/jsonschema_rs \
+      /opt/clawtune/venv/lib/python3.11/site-packages/jsonschema_rs-0.63.2.dist-info; \
+    tar -xzf "$archive" -C /; chmod 0755 /usr/local/bin/tool-bridge; \
+    capabilities=$(/usr/local/bin/tool-bridge --self-test); \
+    echo "$capabilities" | grep -q '"tool_progress_signals":true'
+LABEL io.clawbox.tool-runtime-overlay.sha256="${OVERLAY_SHA256}"
+
+FROM ${BASE_IMAGE} AS bridge-only
 COPY --from=overlay --chmod=0555 tool-bridge-overlay /usr/local/bin/tool-bridge

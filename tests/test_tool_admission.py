@@ -1,4 +1,6 @@
 """Exercise the live admission callback without starting a VM."""
+import shlex
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Lock
 from types import SimpleNamespace
@@ -11,6 +13,25 @@ from clawbox.experiments.openclaw_driver import NativeSSHRoute
 from clawbox.experiments.session_binding import SessionResources
 from clawbox.experiments.spec import AdmissionPolicy
 from clawbox.experiments.tool_completion import ToolReservations
+
+
+def test_identity_frame_is_the_legacy_probe_on_older_bridges():
+    route = NativeSSHRoute('vm', 2222, 2, '127.0.0.1', 2224)
+    args = shlex.split(tool_admission.native_ssh_identity_command(route, 'session'))
+    assert 'StrictHostKeyChecking=yes' in args and 'HostKeyAlias=clawbox-tool-vm' in args
+    assert 'UpdateHostKeys=no' in args and 'BatchMode=yes' in args
+    assert args[-1] == ': __CLAWBOX_IDENTITY_V1__; printf %s "$TASK_ID"'
+    result = subprocess.run(['/bin/sh', '-c', args[-1]], env={'TASK_ID': 'session'},
+                            capture_output=True, check=True)
+    assert result.stdout == b'session'
+
+
+@pytest.mark.parametrize('code,identity', [(255, ''), (0, 'other'), (0, 's '), (1, 's')])
+def test_failed_ssh_identity_does_not_downgrade_or_publish(admission, code, identity):
+    admission.executor.execute.return_value = SimpleNamespace(exit_code=code, stdout=identity)
+    admission.prewarm()
+    assert admission.cache.key is admission.cache.bridge_version is None
+    admission.executor.execute.assert_called_once()
 
 
 @pytest.fixture
@@ -26,9 +47,9 @@ def admission(monkeypatch, request):
     )
     resources = SessionResources(arm, Mock(), None)
     old = NativeSSHRoute('vm', 2222, 1, '127.0.0.1', 2223)
-    new = NativeSSHRoute('vm', 2222, 2, '127.0.0.1', 2224)
-    cache = tool_admission.ToolRoute(old, needs_preflight=False)
-    vm = Mock(resident=True, sandbox='vm')
+    vm = Mock(resident=True, sandbox='vm', generation=0, epoch=1)
+    cache = tool_admission.ToolRoute(old, lambda: (vm.sandbox, vm.generation, vm.epoch),
+                                    needs_preflight=False)
     priority = Mock(leaves={(0, 'tool'): 'cgroup'})
     priority.acquire_tool_call.return_value = {'release_required': True}
     sampler = Mock(startup_timing={})
@@ -39,13 +60,18 @@ def admission(monkeypatch, request):
     events = Mock()
     bridge = getattr(request, 'param', False)
     signals = Mock(coordinated=bridge, exec_pending={} if bridge else None)
-    resolve = Mock(return_value=new)
+    def endpoint(phase):
+        vm.epoch += 1
+        return NativeSSHRoute(vm.sandbox, 2222, vm.epoch, '127.0.0.1', 2222 + vm.epoch)
+
+    bridge_ready = Mock()
+    resolve = Mock(side_effect=endpoint)
     admit = tool_admission.bind_tool_admission(
         session_id='s', index=0, resources=resources, reservations=reservations,
         lifecycle=vm, tool_sandbox=SimpleNamespace(vcpu=2),
-        client=SimpleNamespace(sandbox_id=str), runtime_executor=executor, runtime_memory=None,
+        runtime_executor=executor, runtime_memory=None,
         route_cache=cache, resolve_native_ssh_route=resolve,
-        prepare_restored_tool=lambda **kw: cache.invalidate(),
+        prepare_restored_tool=bridge_ready,
         restore=lambda *args: setattr(vm, 'resident', True),
         wait_lock=Lock(), tool_prewarm_gate=Lock(), events=events, priority_domain=priority,
         access_tracker=None, prediction_provider=None, prediction_buffer=[],
@@ -53,7 +79,9 @@ def admission(monkeypatch, request):
         policy_control=None, admission_eta=False, gpu_scheduler_bridge=bridge,
     )
     return SimpleNamespace(
-        admit=admit, signals=signals, cache=cache,
+        admit=admit, signals=signals,
+        cache=cache, bridge=bridge_ready,
+        prewarm=lambda: cache.prewarm(bridge_ready, resolve, executor, 's', 'request', 30, events),
         run=lambda key: admit(dict(execution_id=key, command_sha256='digest', operation='exec')),
         vm=vm, resources=resources, reservations=reservations, executor=executor,
         priority=priority, sampler=sampler, resolve=resolve, events=events,
@@ -114,6 +142,52 @@ def test_restore_rechecks_endpoint_once_even_if_sandbox_id_did_not_change(admiss
     admission.executor.execute.assert_called_once()
 
 
+def test_prewarm_admission_reuses_verified_generation(admission):
+    admission.vm.generation += 1
+    admission.prewarm()
+    assert admission.cache.key == ('vm', 1, 2)
+    assert admission.run('first')['port'] == 2224
+    sampler = tool_admission.SandboxRSSSampler.call_args.kwargs
+    assert sampler['cache'] is admission.vm.rss_cache
+    assert sampler['generation'] == 1
+    admission.bridge.assert_called_once_with(request_id='request')
+    admission.resolve.assert_called_once_with('prewarm')
+    admission.executor.execute.assert_called_once()
+
+
+@pytest.mark.parametrize('field', ['generation', 'epoch', 'sandbox'])
+def test_prewarm_rejects_replaced_version(admission, field):
+    admission.prewarm()
+    setattr(admission.vm, field, 'other' if field == 'sandbox' else 7)
+    assert admission.run('first')['port'] != 2224
+    assert admission.resolve.call_count == admission.executor.execute.call_count == 2
+
+
+@pytest.mark.parametrize('failure', ['bridge', 'resolve', 'identity', 'generation'])
+def test_prewarm_failure_retries_synchronously(admission, failure):
+    if failure == 'bridge':
+        admission.bridge.side_effect = TimeoutError()
+    elif failure == 'resolve':
+        admission.resolve.side_effect = RuntimeError('not published')
+    elif failure == 'identity':
+        admission.executor.execute.side_effect = TimeoutError()
+    else:
+        def change_generation(*args):
+            admission.vm.generation += 1
+            return SimpleNamespace(exit_code=0, stdout='s')
+        admission.executor.execute.side_effect = change_generation
+    admission.prewarm()
+    assert admission.cache.key is None and admission.cache.bridge_version is None
+    admission.executor.execute.side_effect = None
+    admission.bridge.side_effect = None
+    admission.resolve.side_effect = None
+    admission.resolve.return_value = NativeSSHRoute('vm', 2222, admission.vm.epoch, '127.0.0.1', 3333)
+    assert admission.run('first')['port'] == 3333
+    admission.bridge.assert_called_with(execution_id='first')
+    admission.resolve.assert_called_with('admit')
+    assert admission.executor.execute.call_args.args[1] == 30
+
+
 @pytest.mark.parametrize('prewarm', [True, False])
 def test_restore_checks_new_identity_during_bridge_and_reuses_it(admission, prewarm):
     entered, finish = Event(), Event()
@@ -139,6 +213,28 @@ def test_restore_checks_new_identity_during_bridge_and_reuses_it(admission, prew
     assert admission.run('first')['port'] == 2224
     admission.executor.execute.assert_called_once()
     admission.resolve.assert_called_once_with('prewarm' if prewarm else 'restore')
+
+
+def test_peer_prewarm_defers_identity_until_admission(admission):
+    admission.cache.prewarm(admission.bridge, admission.resolve, admission.executor, 's', 'llm',
+                            30, admission.events, defer_identity=True)
+    admission.resolve.assert_not_called()
+    admission.executor.execute.assert_not_called()
+    assert admission.run('first')['port'] == 2224
+    admission.resolve.assert_called_once_with('admit')
+    admission.executor.execute.assert_called_once()
+
+
+def test_parallel_prewarm_rejects_replaced_generation(admission):
+    def replace(**kwargs):
+        admission.vm.generation += 1
+
+    with ThreadPoolExecutor(1) as pool, pytest.raises(tool_admission.LifecycleError, match='changed'):
+        admission.cache.prewarm(replace, admission.resolve, admission.executor, 's', 'llm',
+                                30, admission.events, pool=pool)
+    assert admission.cache.route is admission.cache.key is admission.cache.bridge_version is None
+    assert admission.run('first')['port'] == 2225
+    assert admission.executor.execute.call_count == 2
 
 
 @pytest.mark.parametrize('failure', ['identity', 'bridge'])

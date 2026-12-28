@@ -9,9 +9,9 @@ from typing import Any, Literal, TYPE_CHECKING
 
 from .control_timing import operation
 from .numa_borrow import NumaBorrowUnavailable, NumaRebindIncomplete
-from .policy import PressureCheckpointTimeout, PressureReclaimRejected, VICTIM_SAMPLE_BATCH
+from .policy import PressureCheckpointTimeout, PressureReclaimRejected, ReliefBand, VICTIM_SAMPLE_BATCH
 from .snapshot_pool import WarmCapacityError
-from .spec import ReclamationPolicy
+from .spec import EvictionPolicy, ReclamationPolicy
 
 if TYPE_CHECKING:
     from clawbox.cube import CubeSandboxLifecycle
@@ -47,6 +47,7 @@ class WatermarkController:
         self._borrow_cursor = 0
         self.reclaim_executor = None
         self._reclaim_jobs = set()
+        self._early_used = False
         self._stop = Event()
         self._wake = Event()
         self._thread: Thread | None = None
@@ -89,6 +90,11 @@ class WatermarkController:
     def start(self) -> None:
         if self.memory_scheduling == 'joint' and self.coordinator.restore_headroom('restore', False):
             self.coordinator.restore_pressure_event = self._wake
+            reserve = min(self.coordinator.operation_headroom_bytes, (self.high - self.low) // 2)
+            if (reserve > 0 and not self.coordinator.resident_capacity_accounting
+                    and self.arm.policy.reclamation is ReclamationPolicy.SNAPSHOT_PAUSE
+                    and self.arm.policy.eviction is EvictionPolicy.GPU_AWARE_PRESSURE):
+                self.coordinator.relief_band = ReliefBand(self.low, self.high - reserve, self.high)
         self._thread = Thread(target=self._run, name="memory-watermarks", daemon=True)
         self._thread.start()
 
@@ -96,6 +102,7 @@ class WatermarkController:
         self._stop.set()
         self._wake.set()
         self.coordinator.restore_pressure_event = None
+        self.coordinator.relief_band = None
 
     def drain_placement(self) -> None:
         """Finish sampler and Tool-initiated rebinds before bulk VM destruction."""
@@ -325,6 +332,31 @@ class WatermarkController:
                     # controller health check, including during shutdown.
                     self._error = self._error or exc
         self._wake.set()
+
+    def _early_relief(self, local: int, band: ReliefBand) -> None:
+        """Spend at most one spare transfer per LOW cycle; never borrow or queue a claim."""
+        if self._early_used or self._borrow_lock.locked() or self._stop.is_set():
+            return
+        with self._lock:
+            if self.reclaim_executor is None or self._reclaim_jobs:
+                return
+        candidate = self.coordinator.early_relief_candidate(band, local)
+        if candidate is None:
+            return
+
+        def pause():
+            reason = 'local_reserve_below_high'
+            if not self._stop.is_set() and self._reclaim_one(
+                    reason=reason, candidate=candidate, early_band=band):
+                self._decision('reclaim', reason, context='idle_reclaim', attempted_actions=('reclaim',))
+
+        with self._lock:
+            if self.reclaim_executor is None or self._reclaim_jobs or self._stop.is_set():
+                return
+            self._early_used = True
+            job = self.reclaim_executor.submit(pause)
+            self._reclaim_jobs.add(job)
+            job.add_done_callback(self._reclaim_finished)
 
     def _migration_available(self) -> bool:
         # Advisory only. The borrower rechecks under its per-VM lock.
@@ -736,6 +768,8 @@ class WatermarkController:
                 "admission_used_bytes": local, "local_free_bytes": local_free,
                 "combined_live_used_bytes": combined,
             })
+        if local <= self.low:
+            self._early_used = False
         if local <= self.low and above_high:
             above_high = False
             self.coordinator.set_new_session_admission_blocked(False)
@@ -766,6 +800,10 @@ class WatermarkController:
                 else 'blocked_demand_below_high'
             ), context='global_reclaim' if blocked_demand == 'global' else 'idle_reclaim')
             return above_high
+        if self.memory_scheduling == 'joint' and self._thread is not None and self.low < local < self.high:
+            band = self.coordinator.relief_band
+            if band is not None:
+                self._early_relief(local, band)
         if above_high and self.arm.policy.reclamation is ReclamationPolicy.SNAPSHOT_PAUSE:
             if self._joint_relieve_pressure(
                     reason="local_high_watermark", context='idle_reclaim') != "wait":

@@ -15,7 +15,7 @@ int cb_store_pack_interruptible(const char *, const char *, int, uint64_t, unsig
 int cb_store_cancel_pack(unsigned *);
 int cb_store_repack(const char *, const char *, int);
 int cb_store_copy(const char *, const char *);
-/* Active checkpoints pace background reads in bounded batches. Packing
+/* Concurrent checkpoints and restores shrink background read batches. Packing
    remains cancellable at 64 KiB boundaries. Calls may be nested and concurrent. */
 int cb_store_foreground_begin(void);
 int cb_store_foreground_end(void);

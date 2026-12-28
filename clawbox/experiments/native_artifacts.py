@@ -273,54 +273,93 @@ def _runtime_request_failure(record: dict[str, Any]) -> tuple[str, str] | None:
     return None
 
 
-def runtime_request_failures(paths: list[str], *, runtime_id: str) -> list[dict[str, Any]]:
-    """Retain explicit Runtime refusals and transport failures before the join.
-
-    These are request outcomes, not invented native executions. In particular,
-    the sidecar writer can label an error result ``ok`` with exit code zero;
-    inspect its inner result too. Ordinary read/edit diagnostics are not
-    classified here because a recording may intentionally contain those.
-    """
-    failures: list[dict[str, Any]] = []
-    seen: set[tuple] = set()
+def _runtime_files(paths: list[str]):
     for rendered_path in paths:
         path = Path(rendered_path)
         if "tool-resource" in path.parts or path.suffix != ".jsonl":
             continue
         if not path.is_file():
             raise ValueError(f"Runtime ClawTune trace is missing: {path}")
-        for record in _jsonl(path.read_bytes(), str(path)):
-            # ClawTune's plugin-side schema-6 fallback writer scopes records by
-            # its per-Runtime trace directory and filename, but the individual
-            # records do not contain runtime_id.  These paths were collected
-            # from this Runtime's private trace root by the caller.  Continue
-            # to reject an explicitly different identity while accepting the
-            # scoped fallback record.
-            record_runtime_id = record.get("runtime_id")
-            if (record.get("record_type") != "span_end" or record.get("kind") != "tool"
-                    or record_runtime_id not in (None, runtime_id)):
-                continue
-            failure = _runtime_request_failure(record)
-            if failure is None:
-                continue
-            reason, message = failure
-            key = (record.get("session_id"), record.get("trace_id"),
-                   record.get("span_id"), record.get("name"), reason, message)
-            if key in seen:
-                continue
-            seen.add(key)
-            failures.append({
-                "session_id": record.get("session_id"), "run_id": record.get("run_id"),
-                "call_id": record.get("span_id"), "tool": record.get("name"),
-                "execution_id": (record.get("execution") or {}).get("execution_id"),
-                "reason": reason, "message": message,
-            })
-    return failures
+        yield path
+
+
+def _runtime_tools(path: Path):
+    """Validate every line, including non-tool records, without retaining the file."""
+    decode = json.JSONDecoder().decode
+    number = 0
+    try:
+        with path.open(encoding="utf-8") as stream:
+            for chunk in stream:
+                for line in chunk.splitlines():
+                    number += 1
+                    if not line or line.isspace():
+                        continue
+                    try:
+                        record = decode(line.removeprefix("\ufeff"))
+                    except json.JSONDecodeError as exc:
+                        raise ValueError(f"{path}:{number} is not valid JSON") from exc
+                    if not isinstance(record, dict):
+                        raise ValueError(f"{path}:{number} must be a JSON object")
+                    if record.get("kind") == "tool":
+                        yield record
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{path} is not UTF-8 JSONL") from exc
+
+
+def _remember_failure(failures, record, failure):
+    reason, message = failure
+    key = (record.get("session_id"), record.get("trace_id"),
+           record.get("span_id"), record.get("name"), reason, message)
+    if key not in failures:
+        failures[key] = {
+            "session_id": record.get("session_id"), "run_id": record.get("run_id"),
+            "call_id": record.get("span_id"), "tool": record.get("name"),
+            "execution_id": (record.get("execution") or {}).get("execution_id"),
+            "reason": reason, "message": message,
+        }
+
+
+def runtime_request_failures(paths: list[str], *, runtime_id: str) -> list[dict[str, Any]]:
+    """Report raw refusals even for traces that cannot pass the execution join."""
+    failures = {}
+    for path in _runtime_files(paths):
+        for record in _runtime_tools(path):
+            if (record.get("record_type") == "span_end"
+                    and record.get("runtime_id") in (None, runtime_id)):
+                failure = _runtime_request_failure(record)
+                if failure is not None:
+                    _remember_failure(failures, record, failure)
+    return list(failures.values())
+
+
+def _mirror_key(record):
+    return (record.get("trace_id"), record.get("span_id"), record.get("session_id"),
+            record.get("name"), (record.get("status") or {}).get("code"),
+            (record.get("output") or {}).get("exit_code"))
+
+
+def _merge_mirror(current, incoming):
+    def detail(record):
+        return sum(record["execution"].get(key) is not None for key in (
+            "requested_command", "effective_command", "payload_command",
+        ))
+
+    def fill(preferred, fallback):
+        for key, value in fallback.items():
+            if preferred.get(key) is None and value is not None:
+                preferred[key] = value
+
+    if detail(incoming) > detail(current):
+        current, incoming = incoming, current
+    fill(current, incoming)
+    fill(current["execution"], incoming["execution"])
+    return current
 
 
 @operation('finalize.runtime_parse')
 def _runtime_spans(
     paths: list[str], *, collection_runtime_id: str | None = None,
+    request_failures: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Load Runtime ClawTune tool span ends from the copied trace files.
 
@@ -333,7 +372,9 @@ def _runtime_spans(
     on outcome; distinct spans reusing one execution ID remain visible to the
     strict join check.
     """
+    failures = {}
     spans: list[dict[str, Any]] = []
+    positions: dict[str, list[int]] = {}
     rejected_span_keys: set[tuple[str, str, str, str]] = set()
 
     def logical_span_key(record: dict[str, Any]) -> tuple[str, str, str, str]:
@@ -343,36 +384,33 @@ def _runtime_spans(
             record.get("session_id"), execution.get("execution_id"),
         ))
 
-    for rendered_path in paths:
-        path = Path(rendered_path)
-        if "tool-resource" in path.parts or path.suffix != ".jsonl":
-            continue
-        if not path.is_file():
-            raise ValueError(f"Runtime ClawTune trace is missing: {path}")
-        starts: dict[tuple, dict[str, Any]] = {}
-        for record in _jsonl(path.read_bytes(), str(path)):
-            if record.get("runtime_id") is None and collection_runtime_id is not None:
-                record = {
-                    **record,
-                    "runtime_id": collection_runtime_id,
-                    "runtime_id_source": "clawbox_private_collection_scope",
-                }
-            key = tuple(record.get(field) for field in (
-                "gateway_id", "runtime_id", "trace_id", "span_id", "session_id",
-            ))
-            if record.get("record_type") == "span_start" and record.get("kind") == "tool":
-                starts[key] = record
+    for path in _runtime_files(paths):
+        starts: dict[tuple, str | None] = {}
+        for record in _runtime_tools(path):
+            kind = record.get("record_type")
+            if kind not in ("span_start", "span_end"):
                 continue
-            if record.get("record_type") != "span_end" or record.get("kind") != "tool":
+            if record.get("runtime_id") is None and collection_runtime_id is not None:
+                record["runtime_id"] = collection_runtime_id
+                record["runtime_id_source"] = "clawbox_private_collection_scope"
+            key = (record.get("gateway_id"), record.get("runtime_id"), record.get("trace_id"),
+                   record.get("span_id"), record.get("session_id"))
+            if kind == "span_start":
+                payload = record.get("input")
+                args = payload.get("requested_args") if isinstance(payload, dict) else None
+                starts[key] = args.get("command") if isinstance(args, dict) else None
                 continue
             execution = record.get("execution")
+            report = request_failures is not None and record.get("runtime_id") == collection_runtime_id
+            failure = _runtime_request_failure(record) if report else None
+            if failure is not None:
+                _remember_failure(failures, record, failure)
             if not isinstance(execution, dict):
                 continue
-            start = starts.get(key, {})
-            args = (start.get("input") or {}).get("requested_args")
-            if isinstance(args, dict) and isinstance(args.get("command"), str):
-                execution = {"requested_command": args["command"], **execution}
-                record = {**record, "execution": execution}
+            command = starts.get(key)
+            if isinstance(command, str):
+                execution = {"requested_command": command, **execution}
+                record["execution"] = execution
             explicit_id = str(execution.get("execution_id") or "")
             envelope_id = _runtime_envelope_execution_id(
                 execution.get("effective_command")
@@ -396,56 +434,30 @@ def _runtime_spans(
             # and remove every mirror after all trace files have been read.
             # Otherwise the successful-looking fallback becomes an invented
             # native execution with no policy or Tool-side artifact.
-            if _runtime_request_failure(record) is not None:
+            if not report:
+                failure = _runtime_request_failure(record)
+            if failure is not None:
                 key = logical_span_key(record)
                 if all(key):
                     rejected_span_keys.add(key)
                 continue
-            spans.append(record)
-    if rejected_span_keys:
-        spans = [
-            record for record in spans
-            if logical_span_key(record) not in rejected_span_keys
-        ]
-    by_execution: dict[str, list[dict[str, Any]]] = {}
-    for span in spans:
-        execution_id = str(span["execution"]["execution_id"])
-        candidates = by_execution.setdefault(execution_id, [])
-        matching = next((item for item in candidates if (
-            item.get("trace_id"), item.get("span_id"), item.get("session_id"),
-            item.get("name"), (item.get("status") or {}).get("code"),
-            (item.get("output") or {}).get("exit_code"),
-        ) == (
-            span.get("trace_id"), span.get("span_id"), span.get("session_id"),
-            span.get("name"), (span.get("status") or {}).get("code"),
-            (span.get("output") or {}).get("exit_code"),
-        )), None)
-        if matching is None:
-            candidates.append(span)
-            continue
-        current_execution = matching.get("execution") or {}
-        incoming_execution = span.get("execution") or {}
-        current_detail = sum(current_execution.get(key) is not None for key in (
-            "requested_command", "effective_command", "payload_command",
-        ))
-        incoming_detail = sum(incoming_execution.get(key) is not None for key in (
-            "requested_command", "effective_command", "payload_command",
-        ))
-        if incoming_detail > current_detail:
-            preferred, fallback = span, matching
-        else:
-            preferred, fallback = matching, span
-        merged = dict(preferred)
-        for key, value in fallback.items():
-            if merged.get(key) is None and value is not None:
-                merged[key] = value
-        merged_execution = dict(preferred.get("execution") or {})
-        for key, value in (fallback.get("execution") or {}).items():
-            if merged_execution.get(key) is None and value is not None:
-                merged_execution[key] = value
-        merged["execution"] = merged_execution
-        candidates[candidates.index(matching)] = merged
-    return [span for candidates in by_execution.values() for span in candidates]
+            indices = positions.setdefault(explicit_id, [])
+            for index in indices:
+                if _mirror_key(spans[index]) == _mirror_key(record):
+                    spans[index] = _merge_mirror(spans[index], record)
+                    break
+            else:
+                indices.append(len(spans))
+                spans.append(record)
+    if request_failures is not None:
+        request_failures.extend(failures.values())
+    if not rejected_span_keys:
+        return [spans[index] for indices in positions.values() for index in indices]
+    surviving: dict[str, list[dict[str, Any]]] = {}
+    for record in spans:
+        if logical_span_key(record) not in rejected_span_keys:
+            surviving.setdefault(str(record["execution"]["execution_id"]), []).append(record)
+    return [record for group in surviving.values() for record in group]
 
 
 def _runtime_envelope_execution_id(effective_command: Any) -> str | None:
@@ -850,8 +862,11 @@ def collect_and_validate_native_tool_artifacts(
     *, runtime_executor: Any, ssh: NativeSSHConfig, session_id: str,
     output_dir: Path, policy_records: list[dict[str, Any]],
     runtime_trace_paths: list[str] | None = None,
+    runtime_span_records: list[dict[str, Any]] | None = None,
 ) -> NativeToolArtifactCollection:
     """Collect Tool artifacts over direct SSH and fail closed on any gap."""
+    if runtime_trace_paths is not None and runtime_span_records is not None:
+        raise ValueError("supply Runtime trace paths or parsed spans, not both")
     identity_file = f"/state/openclaw/{session_id}/ssh/id_ed25519"
     known_hosts_file = f"/state/openclaw/{session_id}/ssh/known_hosts"
     ssh_executable = openclaw_real_ssh_path(session_id)
@@ -969,12 +984,10 @@ def collect_and_validate_native_tool_artifacts(
                     raise ValueError(f"duplicate PMU artifact identity: {execution_id}")
                 pmu_artifacts[execution_id] = payload
 
-    runtime_span_records = (
-        _runtime_spans(
+    if runtime_trace_paths is not None:
+        runtime_span_records = _runtime_spans(
             runtime_trace_paths, collection_runtime_id=session_id,
         )
-        if runtime_trace_paths is not None else None
-    )
     # The bridge embeds PMU in new cgroup artifacts; accept the standalone
     # artifact as an exact-ID compatibility path for partially rolled images.
     for execution_id, pmu in pmu_artifacts.items():
