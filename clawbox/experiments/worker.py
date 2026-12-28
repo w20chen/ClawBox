@@ -991,7 +991,7 @@ class ExperimentWorker:
                 operation_headroom_mib=policy_operation_headroom_mib(domain_arm),
                 progress_budget_mib=policy_progress_budget_mib(domain_arm),
                 startup_headroom_mib=self._startup_headroom_mib(domain_arm, prediction_provider),
-                restore_growth_margin_mib=domain_arm.resources.restore_growth_margin_mib,
+                restore_growth_margin_mib=None,  # Paper12 H: omit only forecast headroom for new sessions.
                 os_managed_lifecycle=domain_arm.resources.lifecycle_admission == "os-managed",
                 resident_capacity_accounting=domain_arm.resources.resident_capacity_accounting,
                 physical_sample=(domain_sampler.admission_current
