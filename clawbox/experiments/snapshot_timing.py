@@ -106,9 +106,10 @@ class _Preparation:
     probe: Callable[[], dict | None]
     # None means fully prepared. An early return reports only the MiB
     # newly restored by this attempt (zero if the final claim was rejected).
-    operation: Callable[[], int | None]
+    operation: Callable[..., int | None]
     submitted: float
     idle_check: Callable[[dict, dict], bool] | None = None
+    runtime_mib: int = 0
     reserved_mib: int = 0
     active: bool = False
     cancelled: bool = False
@@ -141,16 +142,17 @@ class PreparationQueue:
         self._thread = Thread(target=self._run, name='snapshot-prewarm-clock', daemon=True)
         self._thread.start()
 
-    def submit(self, key: tuple, probe: Callable[[], dict | None], operation: Callable[[], int | None],
-               *, idle_check: Callable[[dict, dict], bool] | None = None):
+    def submit(self, key: tuple, probe: Callable[[], dict | None], operation: Callable[..., int | None],
+               *, idle_check: Callable[[dict, dict], bool] | None = None, runtime_mib: int = 0):
         with self._condition:
             if self._closed:
                 return
             item = self._items.get(key)
             if item is None:
-                self._items[key] = _Preparation(probe, operation, time.monotonic(), idle_check)
+                self._items[key] = _Preparation(probe, operation, time.monotonic(), idle_check, runtime_mib)
             elif not item.cancelled:
                 item.probe, item.operation, item.idle_check = probe, operation, idle_check
+                item.runtime_mib = runtime_mib
             self._condition.notify_all()
 
     def cancel(self, key: tuple):
@@ -181,12 +183,22 @@ class PreparationQueue:
             pending = [(key, item) for key, item in self._items.items()
                        if not item.active and not item.cancelled]
         ranked = []
+        due_runtime_mib = 0
         for key, item in pending:
             plan = item.probe()
             if plan is not None and not plan['complete'] and not plan['blocked'] and plan['slack_seconds'] <= 0:
-                ranked.append((plan['slack_seconds'], item.submitted, key, item, plan))
+                runtime = (item.runtime_mib if item.runtime_mib and len(plan['estimates']) == 2
+                           and plan['reservation_mib'] > item.runtime_mib else 0)
+                due_runtime_mib += runtime
+                # Queue uncertainty can advance eligibility, but a historically
+                # slow queue must not leapfrog a nearer response deadline.
+                priority = plan['slack_seconds']
+                if item.runtime_mib:
+                    priority += max(0., plan['queue_seconds'] - plan['queue_median_sum_seconds'])
+                ranked.append((priority, item.submitted, key, item, plan, runtime))
         checks = {}
-        for _, _, key, item, plan in sorted(ranked, key=lambda row: row[:3]):
+        for priority, _, key, item, plan, runtime in sorted(ranked, key=lambda row: row[:3]):
+            due_runtime_mib -= runtime
             # The plan includes only missing VMs. A previously restored
             # Runtime remains charged separately while Tool is deferred.
             additional = plan['reservation_mib']
@@ -205,7 +217,11 @@ class PreparationQueue:
                     continue
                 if self._active >= self.spec.max_concurrent_prewarms:
                     break
-                if self._reserved_mib + additional > self.spec.prewarm_memory_budget_mib:
+                available = self.spec.prewarm_memory_budget_mib - self._reserved_mib
+                runtime_only = bool(runtime and additional + due_runtime_mib > available)
+                if runtime_only:
+                    additional = runtime
+                if additional > available:
                     continue
                 self._active += 1
                 self._reserved_mib += additional
@@ -213,13 +229,14 @@ class PreparationQueue:
                 item.active = True
             self.emit({'event': 'snapshot_preparation_dispatch', 'session_id': key[0],
                        'request_id': key[1], 'pending_seconds': time.monotonic() - item.submitted,
-                       **plan})
-            self._pool.submit(self._execute, key, item, additional)
+                       **plan, 'runtime_only': runtime_only, 'priority_seconds': priority,
+                       'reservation_mib': additional})
+            self._pool.submit(self._execute, key, item, additional, runtime_only)
 
-    def _execute(self, key, item, additional):
+    def _execute(self, key, item, additional, runtime_only=False):
         retained = None
         try:
-            retained = item.operation()
+            retained = item.operation(runtime_only=True) if runtime_only else item.operation()
         except AdmissionCancelled:
             with self._condition:
                 item.cancelled = True

@@ -400,8 +400,21 @@ residency. For both demand and ETA restores, reserve the smaller of configured
 memory and that charge rounded up to MiB plus this margin. A zero sample
 retains the configured reservation. Read failures propagate. This estimate
 covers the restore operation only. It does not cap later working-set growth.
-Creation, the speculative preparation cap, global checks, per-Tool accounting
-and emergency floors retain their existing rules. In `sandbox_restored`,
+With ETA prewarm, `prewarm_forecast: pressure` and positive
+`startup_headroom_mib`, the same growth margin also protects returning work
+when deciding whether a new VM can start. Each compute domain estimates one
+margin per eligible VM of a waiting session, once per pair even if several
+calls overlap. Shared Runtime and active Tools are excluded. The earliest
+fresh P25 time to response (median if absent) gets full weight within one
+cycle, and weight cycle / time remaining beyond it. A cycle uses the sum of
+initial checkpoint, restore and queue seconds times the number of VM roles.
+This extra allowance is capped per domain at `prewarm_memory_budget_mib`
+and refreshed on creation checks at `poll_interval_seconds` intervals.
+It affects only the creation check when another runnable pair exists. The
+actual preparation budget remains shared across domains. Tool requests,
+restores and emergency floors keep their normal checks.
+
+In `sandbox_restored`,
 compare `materialization_reservation_mib` with `restore_admission.configured_mib`,
 `checkpoint_charge_bytes` and `restored_charge_bytes` (the latter two are VM
 cgroup charges sampled before checkpoint and after restore). Requalify and
@@ -1439,8 +1452,10 @@ charge to admission checks.
 `response_pending`, after Tool checkpoint completes, retain Runtime if a model
 response is already ready. With `amortized`, also retain Runtime when a fresh
 remaining-time forecast is no greater than its measured checkpoint + restore/readiness
-+ safety margin + minimum released seconds. Unknown or expired forecasts allow
-ordinary reclamation. The latter mode requires `restore.timing` and GPU forecasts;
++ safety margin + minimum released seconds. With the default timing options,
+unknown or expired forecasts allow ordinary reclamation. Paper12 enables
+`runtime_respect_prewarm` and retains Runtime when no fresh forecast exists.
+The latter mode requires `restore.timing` and GPU forecasts;
 both modes require `scope: agent_and_tool`. With peer storage, retaining
 Runtime also retains the pair's CPU lease and placement. A later Runtime
 resume can choose a new destination only when both roles are paused.
@@ -1459,7 +1474,7 @@ one already in progress.
 | `initial_queue_seconds` | 0 seconds in the schema, 4 in Paper12 | Estimated restore admission wait per VM until the first observation for its NUMA domain, role and size. |
 | Demand ordering under `demand_restore_headroom` | enabled with the allowance | With HARD above HIGH, the oldest runnable demand restore may pass a creation or speculative queue head up to twice per head. A demand restore blocked by the local budget can be overtaken twice by smaller demand restores within the existing wake batch. Each checks local and global memory again. Speculative work cannot use this path until promoted. In joint mode a confirmed LOCAL-only deficit wakes the controller to reclaim idle VMs before borrowing. See `restore_admission.bypassed_class` and the `demand_restore` decision context. |
 | `prewarm_forecast` | `pressure` | With ETA prewarm, select P25 under local pressure and P50 otherwise. Explicit `median` and `p25` select fixed forecasts for comparisons. Requalify with a new run ID. |
-| `runtime_respect_prewarm` | `false` | Requires `amortized` and ETA prewarm. After Tool pause, retain Runtime unless a fresh forecast exceeds Runtime checkpoint time plus the pair's restore lead (queue, restore, readiness, margin) plus minimum released seconds. Requalify and use a new run ID. No host apply, image rebuild or retraining. |
+| `runtime_respect_prewarm` | `false` in the schema, `true` in Paper12 | Requires `amortized` and ETA prewarm. After Tool pause, retain Runtime unless the earliest fresh median return estimate exceeds Runtime checkpoint time plus the pair's restore lead (queue, restore, readiness, margin) plus minimum released seconds. Requalify and use a new run ID. No host apply, image rebuild or retraining. |
 | `demand_restore_headroom` | `true` | With restore timing, demand restores may use LOCAL node capacity (MiB) above the normal budget, including when pending reservations fill the budget before observed usage reaches it. Creation and speculative restores retain the ordinary budget. A prewarm blocked at that budget yields to actual progress. Once a response is ready for the pair, the same restore ticket can use demand admission after a fresh budget check. The event then reports `promoted_on_response: true` and `speculative: false`. Set `false` to keep demand restores at the ordinary limit. Both modes keep the selected restore reservation, global limits and the emergency floor. The restore event reports speculative status and byte counts for observed usage, checked request and charge (possibly including earlier requests), operation headroom, ordinary and effective budgets. When `pending_upper_bound` is true the check used nominal pending reservations, which can exceed actual growth. Requalify with a new run ID. No host apply, rebuild or retraining. |
 | `interleave_restores` | `false` | For timed snapshots, insert a restore after earlier restores and the next pending Tool request when available. Applies to demand and speculative restores alike. Uses existing admission checks. This can delay Tools. Requalify with a new run ID. No host apply, rebuild or retraining. |
 | `admission_mode` | `queued` | `idle_only` defers preparation while the compute domain has admission waiters. `queued` allows due forecasts to enter the ordinary restore queue before model demand; memory is charged only at admission, while prewarm concurrency and speculative memory budgets cover the queued preparation. Admission order follows the configured demand headroom and interleaving rules. Pressure relief and memory checks still apply. Earlier speculation can delay later demand; this is an experimental scheduling choice, not a demonstrated throughput benefit. A response reuses committed work; session/arm shutdown cancels a pending memory admission. Requires a new run ID and qualification; no host apply, image rebuild or retraining. |
@@ -1506,13 +1521,22 @@ capacity. Checkpoint (including pause fencing), restore service and Runtime
 relay/Tool bridge readiness each additionally distinguish template, compression
 and snapshot tier. No old-run costs are
 silently imported. Current restore preparation is the sum of missing roles'
-restore, readiness and queue estimates plus margin. The queue dispatches due
-pairs by smallest remaining-time-minus-preparation-budget, revalidates ETA before
+restore, readiness and queue estimates plus margin. The full queue estimate
+advances eligibility. The queue dispatches due pairs by smallest priority
+value (normally the slack in seconds) and revalidates ETA before
 claim, and with `admission_mode: idle_only` defers when actual admission requests
 are waiting. `queued` instead starts the ordinary admission wait, allowing it to
 overlap inference. Native restores are not preempted. Resource contention after dispatch may still delay completion;
 sampled queue cost is a historical estimate, not a reservation of future bandwidth.
 Speculative scheduling does not change native GPU timing or authorize Tool work.
+For `pressure` with `queued` and Runtime snapshots without peer handoff,
+priority discounts queue estimates above the observed median sum. A large
+historical tail can advance a request without giving it first place.
+When full pairs would crowd out other due Runtimes or exceed the available
+prewarm budget, a dispatch can restore Runtime alone. It retains Runtime's
+configured MiB until response or cleanup. The remaining Tool can be submitted
+separately. Each dispatch reports `priority_seconds`, `runtime_only` and
+the additional `reservation_mib`. A partial restore does not mark the pair ready.
 With adaptive timing, forecasts for entirely resident pairs do not start empty
 preparation jobs or mark the request prepared. Residency is checked again before
 claiming; checkpoint-in-progress pairs wait for checkpoint completion. A later
@@ -1529,6 +1553,15 @@ not by itself causal latency savings. Inspect `tool_restore_ready`, first Tool
 execution, full memory accounting and matched controls as well. Forecast protocol 2
 uses completed responses for length estimation. The cost model does not learn
 future Tool content or page working sets.
+
+In the OpenClaw worker without peer handoff, a restored Tool invalidates its
+SSH route even when the sandbox ID is unchanged. The startup warmup pool can
+run strict host-key and session checks concurrently with bridge readiness.
+`tool_restore_ready` measures the bridge alone. `native_ssh_identity_ready`
+records the endpoint epoch, attempts and seconds, with `request_id` for
+prewarm or `execution_id` for command admission. These times can overlap.
+A failed speculative probe leaves the route invalid for ordinary admission
+to resolve and verify again. Peer handoff retains verification at admission.
 
 `snapshot_preparation_failed` records the operation/dispatch phase, session and
 request when available, and the original error chain. It does not suppress the

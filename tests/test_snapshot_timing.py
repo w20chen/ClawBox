@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from clawbox.experiments.policy import PolicyCoordinator
+from clawbox.experiments.policy import AdmissionRequest, AdmissionTimeout, MIB, PolicyCoordinator
 from clawbox.experiments.snapshot_timing import PreparationQueue, SnapshotCostModel
 from clawbox.experiments.spec import PolicySpec, SnapshotTimingSpec
 from test_gpu_policy import Lifecycle, signal, waiting
@@ -19,6 +19,78 @@ def coordinator(*, gpu_prewarm='eta', snapshot_timing=None, **kwargs):
                         eviction='gpu_aware_pressure', restore='reactive', gpu_prewarm=gpu_prewarm,
                         snapshot_cost_aware_reclaim=True, snapshot_timing=snapshot_timing or timing(), **kwargs)
     return PolicyCoordinator(policy, budget_mib=8192, emergency_free_mib=0, operation_headroom_mib=0)
+
+
+def return_coordinator(*, margin=256, mode='pressure', startup=128):
+    policy = coordinator(snapshot_timing=timing(prewarm_forecast=mode)).policy
+    return PolicyCoordinator(policy, budget_mib=8192, emergency_free_mib=0,
+                             startup_headroom_mib=startup, operation_headroom_mib=0,
+                             restore_growth_margin_mib=margin)
+
+
+def test_only_new_starts_price_fresh_gpu_returns(monkeypatch):
+    now = [100.]
+    monkeypatch.setattr('clawbox.experiments.policy.time.monotonic', lambda: now[0])
+    c = return_coordinator()
+    create = AdmissionRequest('new', 64*MIB, 'create', False, total_bytes=128*MIB)
+    assert c._request_charges(create) == (64*MIB, 128*MIB)
+    waiting(c, 'near')
+    waiting(c, 'far')
+    signal(c, sid='near', remaining_s=15., remaining_p25_s=3.)
+    signal(c, sid='far', remaining_s=12.)
+    # One 6 s cycle for a pair. The early forecast is inside it. The other
+    # pair contributes half. Neither is charged against its own progress.
+    assert c._request_charges(create) == ((64+128+768)*MIB, (128+128+768)*MIB)
+    assert c.queue_snapshot()['last_create_return_headroom_bytes'] == 768*MIB
+    for kind in ('restore', 'tool_admission'):
+        request = AdmissionRequest('near', 64*MIB, kind, False)
+        assert c._request_charges(request) == (64*MIB, 64*MIB)
+    c.complete_model_wait('near', 'request')
+    now[0] += 3.
+    assert c._request_charges(create) == (192*MIB, 256*MIB)
+    assert not c.demand.claims
+
+
+def test_return_allowance_counts_shared_tool_once_and_releases_on_response(monkeypatch):
+    now = [100.]
+    monkeypatch.setattr('clawbox.experiments.policy.time.monotonic', lambda: now[0])
+    c = return_coordinator()
+    waiting(c)
+    c.begin_model_wait('session', 'other')
+    signal(c, remaining_s=60.)
+    signal(c, rid='other', remaining_s=1.)
+    create = AdmissionRequest('new', 64*MIB, 'create', False)
+    assert c._request_charges(create)[0] == (64+128+256)*MIB
+    c.complete_model_wait('session', 'other')
+    now[0] += .2
+    assert c._request_charges(create)[0] == (64+128)*MIB
+
+
+def test_return_allowance_leaves_capacity_for_real_progress():
+    c = return_coordinator()
+    waiting(c)
+    signal(c)
+    with pytest.raises(AdmissionTimeout):
+        c.materialize('new', 7800, lambda: pytest.fail('return space consumed'), 0)
+    for kind in ('restore', 'tool_admission'):
+        c.acquire('session', 7800, 0, wait_class=kind)
+        c.release('session', 7800, wait_class=kind)
+    c.unregister('session')
+    c.materialize('new', 7800, lambda: .01, 0)
+    assert not c.demand.claims
+
+
+@pytest.mark.parametrize('opts,expected', [
+    ({'margin': None}, 128), ({'mode': 'median'}, 128),
+    ({'startup': 0}, 0), ({'margin': 2048}, 128+4096),
+])
+def test_return_allowance_cap_and_disabled_paths(opts, expected):
+    c = return_coordinator(**opts)
+    for i in ('a', 'b'):
+        waiting(c, i)
+        signal(c, sid=i)
+    create = AdmissionRequest('new', 64*MIB, 'create', False)
+    assert c._request_charges(create)[0] == (64+expected)*MIB
 
 
 def test_observed_quantiles_replace_priors_and_do_not_cross_tiers():
@@ -202,6 +274,23 @@ def test_default_timing_does_not_enable_prewarm_for_reclaim_only():
     assert decision['prewarm_reason'] == 'disabled' and not decision['should_prewarm']
     assert c.prewarm_plan('session', 'request') is None
     assert not c.wait_for_gpu_prewarm('session', 'request', claim=True)
+
+
+def test_queue_tail_advances_eligibility_without_repricing_reclaim():
+    c = pressure_coordinator(initial_queue_seconds=4)
+    state = c._sessions['session']
+    state.lifecycle.resident = False
+    key = c.snapshot_cost_key('session', 'tool')
+    before = c._snapshot_budget(state, reclaim=True)['reclaim_threshold_seconds']
+    for wait in (0., 1., 80.):
+        c.snapshot_costs.observe(key, 'queue', wait)
+    signal(c, remaining_s=15.)
+    budget = c.prewarm_plan('session', 'request')
+    assert budget['queue_seconds'] == 80.
+    assert budget['lead_seconds'] == 82.5
+    assert budget['slack_seconds'] < 0
+    assert c._snapshot_budget(state, reclaim=True)['reclaim_threshold_seconds'] == before
+    assert c.wait_for_gpu_prewarm('session', 'request', claim=True)
 
 
 def test_pressure_follows_memory_blocked_creation_and_clears_on_timeout():
@@ -618,6 +707,32 @@ def dispatch_and_drain(queue):
     assert queue.metrics()['reserved_mib'] == sum(item.reserved_mib for item in queue._items.values())
 
 
+def test_response_cannot_be_requeued_by_an_accepted_inflight_signal(monkeypatch):
+    env, restored, events, executor, event = manual_prewarm(monkeypatch)
+    q = executor.preparation
+    for vm in (env.runtime_lifecycle, env.lifecycle):
+        vm.resident = True
+        vm.checkpoint_since = lambda started: None
+    try:
+        env.on_model_signal(event)
+        assert q.metrics()['pending'] == 1
+
+        def deliver_before_submit(row):
+            events.append(row)
+            if row['event'] == 'gpu_policy_observation':
+                assert row['decision']['accepted']
+                env.prepare_model_response(0, {}, dict(
+                    request_id='request', request_started_at=1., model_generated_at=2.))
+
+        env.events.write = deliver_before_submit
+        env.on_model_signal(dict(event, phase='queued', remaining_s=2.))
+        assert 'request' in env.generated_model_requests
+        dispatch_and_drain(q)
+        assert not restored and q.metrics()['pending'] == q.metrics()['reserved_mib'] == 0
+    finally:
+        executor.close()
+
+
 def test_rejected_claim_reuses_slot_and_bytes_within_dispatch(monkeypatch):
     monkeypatch.setattr(PreparationQueue, '_run', lambda self: None)
     q = PreparationQueue(timing(max_concurrent_prewarms=1), emit=lambda e: None)
@@ -721,6 +836,56 @@ def test_partial_restore_retains_only_runtime_and_charges_tool_on_retry(monkeypa
         assert q.metrics()['reserved_mib'] == 0
     finally:
         executor.close()
+
+
+@pytest.mark.parametrize('response_first', [False, True])
+def test_queued_runtime_uses_remaining_capacity_without_overbooking_tool(monkeypatch, response_first):
+    env, restored, events, executor, event = manual_prewarm(monkeypatch)
+    q = executor.preparation
+    try:
+        q.submit(('occupied', 'r'), lambda: plan(memory=4), lambda: None)
+        dispatch_and_drain(q)
+        q.submit(('occupied', 'r'), lambda: plan(complete=True), lambda: None)
+        env.on_model_signal(event)
+        dispatch_and_drain(q)
+        assert restored == ['runtime'] and q.metrics()['reserved_mib'] == 8
+        assert not any(e['event'] == 'gpu_pair_prewarm_ready' for e in events)
+        assert not env.wait_lock.locked() and not env.tool_prewarm_gate.locked()
+        dispatch_and_drain(q)
+        assert restored == ['runtime']
+        if response_first:
+            q.cancel(('session', 'request'))
+            env.session.coordinator.complete_model_wait('session', 'request')
+            assert q.metrics()['reserved_mib'] == 4
+        q.cancel(('occupied', 'r'))
+        dispatch_and_drain(q)
+        if response_first:
+            assert restored == ['runtime']
+        else:
+            assert restored == ['runtime', 'tool']
+            assert q.metrics()['reserved_mib'] == 8
+            assert sum(e['event'] == 'gpu_pair_prewarm_ready' for e in events) == 1
+            q.cancel(('session', 'request'))
+        assert q.metrics()['reserved_mib'] == 0
+    finally:
+        executor.close()
+
+
+def test_due_runtimes_share_budget_and_queue_tail_does_not_win_priority(monkeypatch):
+    monkeypatch.setattr(PreparationQueue, '_run', lambda self: None)
+    q = PreparationQueue(timing(), emit=lambda e: None)
+    monkeypatch.setattr(q._pool, 'submit', lambda fn, *args: fn(*args))
+    ran = []
+    try:
+        for key, slack, lead_queue in [('later', -6., 8.), ('now', -2., 0.)]:
+            q.submit((key, 'r'), lambda s=slack, t=lead_queue: dict(
+                plan(s, 4096), estimates=[{}, {}], queue_seconds=t, queue_median_sum_seconds=0.),
+                lambda k=key, runtime_only=False: ran.append((k, runtime_only)), runtime_mib=1024)
+        dispatch_and_drain(q)
+        assert ran == [('now', True), ('later', True)]
+        assert q.metrics()['reserved_mib'] == 2048
+    finally:
+        q.close()
 
 
 @pytest.mark.parametrize('stopping', [False, True])

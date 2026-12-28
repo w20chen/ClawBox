@@ -47,15 +47,6 @@ class ToolRoute:
         self.key = None
         self.needs_preflight = True
 
-    def prepare_bridge(self, bridge, **kwargs):
-        self.invalidate()
-        self.bridge_version = None
-        before = self.version()
-        bridge(**kwargs)
-        if self.version() != before:
-            raise LifecycleError('Tool changed during bridge readiness')
-        self.bridge_version = before[:2]
-
     def verify(self, resolve, runtime_executor, session_id, execution_id, timeout, events,
                *, speculative=False):
         before = self.version()
@@ -68,20 +59,59 @@ class ToolRoute:
         if key != self.version() or route.sandbox_id != before[0]:
             raise LifecycleError('Tool changed during SSH resolution')
         check_tool_identity(runtime_executor, route, session_id, execution_id, timeout, events,
-                            speculative=speculative)
+                            request_id=execution_id if speculative else None)
         if key != self.version():
             raise LifecycleError('Tool changed during SSH identity check')
         self.route, self.key, self.needs_preflight = route, key, False
         return route
 
-    def prewarm(self, bridge, resolve, runtime_executor, session_id, request_id, timeout, events):
+    def prewarm(self, bridge, resolve, runtime_executor, session_id, request_id, timeout, events,
+                *, pool=None, defer_identity=False):
         try:
-            self.prepare_bridge(bridge, request_id=request_id)
-            self.verify(resolve, runtime_executor, session_id, request_id, timeout, events,
-                        speculative=True)
+            self.prepare_restored(
+                bridge=lambda: bridge(request_id=request_id), resolve=resolve, pool=pool,
+                runtime_executor=runtime_executor, session_id=session_id, request_id=request_id,
+                execution_id=None, timeout=timeout, events=events,
+            )
+            if pool is None and not defer_identity:
+                self.verify(resolve, runtime_executor, session_id, request_id, timeout, events,
+                            speculative=True)
         except Exception:
             self.invalidate()
             self.bridge_version = None
+            if pool is not None or defer_identity:
+                raise
+
+    def prepare_restored(self, *, bridge, resolve, pool, runtime_executor, session_id,
+                         request_id, execution_id, timeout, events) -> None:
+        """Caller holds the Tool gate or lifecycle lock through both probes."""
+        self.invalidate()
+        self.bridge_version = None
+        before = self.version()
+        if pool is None:
+            bridge()
+            if self.version() != before:
+                raise LifecycleError('Tool changed during bridge readiness')
+            self.bridge_version = before[:2]
+            return
+        route = resolve('prewarm' if request_id is not None else 'restore')
+        key = (route.sandbox_id, before[1], route.epoch)
+        if key != self.version() or route.sandbox_id != before[0]:
+            raise LifecycleError('Tool changed during SSH resolution')
+        # Bridge setup runs in Tool. The SSH probe runs in Runtime, using the
+        # preserved binary and the new endpoint, never the admission shim.
+        probe = pool.submit(check_tool_identity, runtime_executor, route, session_id,
+                            execution_id, timeout, events, request_id=request_id)
+        try:
+            bridge()
+        finally:
+            # Even a failed bridge must not leave an old-generation SSH command
+            # running after the lifecycle fence opens.
+            probe.result()
+        if key != self.version():
+            raise LifecycleError('Tool changed during restore readiness')
+        self.bridge_version = key[:2]
+        self.route, self.key, self.needs_preflight = route, key, False
 
 
 def native_ssh_identity_command(route: NativeSSHRoute, session_id: str) -> str:
@@ -102,24 +132,28 @@ def native_ssh_identity_command(route: NativeSSHRoute, session_id: str) -> str:
 
 
 def check_tool_identity(runtime_executor, route, session_id, execution_id, timeout, events,
-                        *, speculative=False):
+                        *, request_id=None):
     # Use the preserved SSH binary. Calling the Agent shim would recursively
     # request admission while holding this session's lifecycle lock.
     command = native_ssh_identity_command(route, session_id)
     started = time.monotonic()
     last_error = None
     # A previous CubeProxy mapping can remain reachable after restore.
-    limit = 1 if speculative else max(30, min(120, int(timeout * 2)))
+    # A speculative miss leaves the route invalid. Demand resolves it afresh
+    # with the full retry policy instead of tying up a preparation worker.
+    limit = 1 if request_id is not None else max(30, min(120, int(timeout * 2)))
     for attempt in range(1, limit + 1):
         try:
-            candidate = runtime_executor.execute(command, 3 if speculative else 30)
+            candidate = runtime_executor.execute(command, 3 if request_id is not None else 30)
         except Exception as exc:
             last_error = exc
         else:
             if candidate.exit_code == 0 and candidate.stdout == session_id:
                 events.write({
                     "event": "native_ssh_identity_ready", "session_id": session_id,
-                    "execution_id": execution_id, "sandbox_id": route.sandbox_id,
+                    **({"request_id": request_id} if request_id is not None
+                       else {"execution_id": execution_id}),
+                    "sandbox_id": route.sandbox_id,
                     "endpoint_epoch": route.epoch, "attempts": attempt,
                     "identity_probe": "ssh-identity-v1-or-legacy-printf",
                     "service_seconds": time.monotonic() - started,
@@ -278,6 +312,7 @@ def bind_tool_admission(
     wait_lock, tool_prewarm_gate, events, priority_domain, access_tracker,
     prediction_provider, prediction_buffer, progress_control, progress_event,
     signals, policy_control, admission_eta, gpu_scheduler_bridge, agent_gaps=None, runtime_lifecycle=None,
+    identity_pool=None,
 ):
     """Bind once per session, sharing the reservation ledger with completion."""
     active_reservations = reservations.active
@@ -389,6 +424,15 @@ def bind_tool_admission(
                 # Claim the session before routing memory. Otherwise
                 # checkpoint/restore can reset a just-borrowed VM to
                 # LOCAL while this request carries a zero LOCAL claim.
+                def prepare_route():
+                    route_cache.prepare_restored(
+                        bridge=lambda: prepare_restored_tool(execution_id=execution_id),
+                        resolve=resolve_native_ssh_route, pool=identity_pool,
+                        runtime_executor=runtime_executor, session_id=session_id,
+                        request_id=None, execution_id=execution_id,
+                        timeout=arm.execution.command_timeout_seconds, events=events,
+                    )
+
                 (
                     local_amount,
                     accounted_amount,
@@ -400,8 +444,7 @@ def bind_tool_admission(
                     resources.controller, amount,
                     wait_for_admission=wait_for_memory,
                     tool_profile_key=tool_access_profile_key,
-                    on_restored=lambda: route_cache.prepare_bridge(
-                        prepare_restored_tool, execution_id=execution_id),
+                    on_restored=prepare_route,
                 )
                 reservation_acquired = True
                 control_marks["memory_prepare"] = time.monotonic()
@@ -411,7 +454,7 @@ def bind_tool_admission(
                 if current_sandbox is None:
                     raise LifecycleError("Tool VM closed during admission")
                 if route_cache.bridge_version != route_cache.version()[:2]:
-                    route_cache.prepare_bridge(prepare_restored_tool, execution_id=execution_id)
+                    prepare_route()
                 route = route_cache.verify(
                     resolve_native_ssh_route, runtime_executor, session_id, execution_id,
                     arm.execution.command_timeout_seconds, events,

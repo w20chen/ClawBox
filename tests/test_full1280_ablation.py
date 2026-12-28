@@ -41,9 +41,11 @@ def test_all_arms_keep_the_recorded_workload_and_capacity(tmp_path, inputs, vari
     assert (policy.gpu_prewarm == 'off') == (variant == 'naive')
     if variant == 'full':
         assert b == changed
+        assert policy.snapshot_timing.runtime_respect_prewarm is True
         assert launch['collaboration_policy'] == 'cpu-kv'
         assert launch['cpu_kv'].reorder_kv
     else:
+        assert policy.snapshot_timing is None
         assert launch['scheduling_policy'] == 'native' and launch['collaboration_policy'] == 'off'
         assert launch.get('cpu_kv') is None
         before, after = b['environment']['resources'], changed['environment']['resources']

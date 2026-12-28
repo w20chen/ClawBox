@@ -2701,7 +2701,10 @@ def test_openclaw_snapshot_pauses_runtime_and_restores_it_before_model_response(
         return
     assert result.status.value == "succeeded", result.model_dump()
     readiness = next(row for row in event_rows if row['event'] == 'tool_restore_ready')
-    assert readiness['read_only'] is readiness['endpoint_prefetched'] is bridge_ready
+    assert readiness['read_only'] is bridge_ready
+    assert readiness['endpoint_prefetched'] is True
+    assert [row['phase'] for row in event_rows if row['event'] == 'native_ssh_endpoint_resolved'
+            and row['sequence_no'] < readiness['sequence_no']] == ['setup', 'restore']
     assert [(row["role"], row["exit_code"]) for row in preflight_rows] == [("runtime", 0), ("tool", 0)]
     assert result.provenance["evidence_class"] == "deterministic-managed-replay"
     assert result.provenance["configured_traces"] == [{

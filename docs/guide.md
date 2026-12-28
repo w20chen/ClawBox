@@ -1143,7 +1143,7 @@ in the checkpoint's snapshot metrics for the decision source. Runtime
 increments stay on SSD. Check `sandbox_paused.lifecycle_timing.tier_to` and
 the pool's committed bytes for native WARM placement. The encoder's
 `snapshot_storage_usage` excludes raw files. Restored private pages still
-consume VM memory. To test the Runtime decision separately, enable
+consume VM memory. Paper12 enables
 `mechanisms.restore.timing.runtime_respect_prewarm` with amortized Runtime.
 Qualify each configuration and use a fresh run ID. With an existing tiered
 host, these changes need no host apply, template rebuild or retraining.
@@ -1234,7 +1234,16 @@ LLC policies select both explicitly. Remove any fixed
 `median` or `p25` override from a custom baseline to inherit the new forecast.
 Under local pressure the dispatcher prepares a paused VM for the earlier P25 forecast.
 Otherwise it uses the median. Check `prewarm_quantile` and `prewarm_reason`
-in the dispatch event. For a controlled comparison copy the baseline and
+in the dispatch event.
+
+For a shared-SSD run, inspect `snapshot_preparation_dispatch.runtime_only` when
+several responses are due or the pair does not fit. Runtime can reconnect first.
+Tool then needs its own valid forecast and available budget, or a real command.
+Count the final `gpu_pair_prewarm_ready` event once per request. Compare
+`slack_seconds` for eligibility and `priority_seconds` for dispatch order.
+Use a new run ID and qualification for
+the worker change. No host apply, image rebuild or retraining is needed.
+For a controlled comparison copy the baseline and
 change only `prewarm_forecast` to `median` or `p25`. All three modes use the
 median for eviction protection and snapshot placement. Keep the same arrivals,
 checkpoint settings, headroom and preparation limits. Compare Runtime
@@ -1262,6 +1271,14 @@ borrowing and a tiered pool, a positive
 additional growth space over observed shared residency while borrowed VMs
 are present. For example, 16384 reserves 16 GiB in a 100 GiB pool. Account
 for existing external occupancy before choosing this value.
+
+When using pressure-aware ETA prewarm and positive startup headroom, inspect
+`admission_queue_snapshot.per_domain` in the memory samples. Each domain's
+`last_create_return_headroom_bytes` records the last estimate of growth on
+model return used for a new start. It can remain unchanged between starts.
+Compare it with restore waits, local KV reuse, completed sessions and tools
+per second in the same window. This allowance uses the existing growth
+margin and preparation budget. It reserves no physical memory.
 
 Keep these settings fixed when comparing storage or GPU policies. Reactive
 restore can keep `restore.timing.demand_restore_headroom: true` even with
@@ -2467,6 +2484,14 @@ apply. A deferred Tool prewarm retries on subsequent fresh forecasts. Actual
 response delivery always waits for Runtime readiness; Tool commands retain their
 normal admission path.
 
+For an OpenClaw run without peer handoff, check the new SSH endpoint after
+each Tool restore. The worker runs the identity probe from Runtime alongside
+the Tool bridge check. A successful prewarm records `native_ssh_identity_ready`
+with the model request ID before `gpu_pair_prewarm_ready`. The first real Tool
+command reuses the verified route. Compare the interval from model response
+to first Tool start as well as the VM restore time. Use a new run ID and
+qualify the updated worker. No host apply, template rebuild or retraining is needed.
+
 Queue ETA requires a native queue/prefill estimate, recent observed queue-to-first-token
 delays and a fresh engine generation rate. Prefill admission invalidates it until output
 progress establishes a rate. KV waits, preemption, recomputation and expired
@@ -2571,11 +2596,13 @@ eligibility on forecast changes.
 The selected Full1280 baseline uses `runtime_checkpoint: amortized` under
 `mechanisms.idle_reclaim` to avoid checkpointing Runtime immediately before it is
 needed. It keeps `scope: agent_and_tool`, `placement.resume_policy: home`, and the
-measured `restore.timing` configuration. Tool is reclaimed first; Runtime is
-retained if the response has arrived or a fresh forecast leaves insufficient
-time to cover its checkpoint, restore/readiness and minimum released interval.
-An unavailable forecast preserves ordinary reclamation. For an ablation using
-only actual response readiness, select `response_pending`; `always` is the default.
+measured `restore.timing` configuration. After saving Tool, Paper12 retains
+Runtime if the response has arrived or no fresh forecast is available.
+With `runtime_respect_prewarm` enabled, the earliest fresh median return
+must be farther away than the Runtime checkpoint plus the pair's preparation
+lead and the minimum released interval. Compare the actual memory release
+interval with that forecast. The schema default for `runtime_checkpoint` is
+`always`.
 Launch with the same documented `clawbox experiment launch --baseline ...
 --workload ... --run-id ... --detach` workflow and a new run ID; host apply,
 image rebuilding and retraining are unnecessary. Inspect `runtime_checkpoint_decision`

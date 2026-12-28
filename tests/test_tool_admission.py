@@ -1,7 +1,8 @@
 """Exercise the live admission callback without starting a VM."""
 import shlex
 import subprocess
-from threading import Lock
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event, Lock
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -185,6 +186,75 @@ def test_prewarm_failure_retries_synchronously(admission, failure):
     admission.bridge.assert_called_with(execution_id='first')
     admission.resolve.assert_called_with('admit')
     assert admission.executor.execute.call_args.args[1] == 30
+
+
+@pytest.mark.parametrize('prewarm', [True, False])
+def test_restore_checks_new_identity_during_bridge_and_reuses_it(admission, prewarm):
+    entered, finish = Event(), Event()
+    def probe(command, timeout):
+        assert 'StrictHostKeyChecking=yes' in command and '2224' in command
+        entered.set()
+        assert finish.wait(2)
+        return SimpleNamespace(exit_code=0, stdout='s')
+    def bridge():
+        assert entered.wait(2)
+        assert admission.cache.route is None
+        finish.set()
+    admission.executor.execute.side_effect = probe
+    with ThreadPoolExecutor(1) as pool:
+        admission.cache.prepare_restored(
+            bridge=bridge, resolve=admission.resolve, pool=pool,
+            runtime_executor=admission.executor, session_id='s',
+            execution_id=None if prewarm else 'first',
+            request_id='llm' if prewarm else None, timeout=30, events=admission.events)
+    event = admission.events.write.call_args.args[0]
+    assert event['event'] == 'native_ssh_identity_ready'
+    assert event['request_id' if prewarm else 'execution_id'] == ('llm' if prewarm else 'first')
+    assert admission.run('first')['port'] == 2224
+    admission.executor.execute.assert_called_once()
+    admission.resolve.assert_called_once_with('prewarm' if prewarm else 'restore')
+
+
+def test_peer_prewarm_defers_identity_until_admission(admission):
+    admission.cache.prewarm(admission.bridge, admission.resolve, admission.executor, 's', 'llm',
+                            30, admission.events, defer_identity=True)
+    admission.resolve.assert_not_called()
+    admission.executor.execute.assert_not_called()
+    assert admission.run('first')['port'] == 2224
+    admission.resolve.assert_called_once_with('admit')
+    admission.executor.execute.assert_called_once()
+
+
+def test_parallel_prewarm_rejects_replaced_generation(admission):
+    def replace(**kwargs):
+        admission.vm.generation += 1
+
+    with ThreadPoolExecutor(1) as pool, pytest.raises(tool_admission.LifecycleError, match='changed'):
+        admission.cache.prewarm(replace, admission.resolve, admission.executor, 's', 'llm',
+                                30, admission.events, pool=pool)
+    assert admission.cache.route is admission.cache.key is admission.cache.bridge_version is None
+    assert admission.run('first')['port'] == 2225
+    assert admission.executor.execute.call_count == 2
+
+
+@pytest.mark.parametrize('failure', ['identity', 'bridge'])
+def test_failed_prewarm_never_publishes_endpoint_and_admission_rechecks(admission, failure):
+    bridge = Mock()
+    if failure == 'identity':
+        admission.executor.execute.return_value = SimpleNamespace(exit_code=0, stdout='other')
+    else:
+        bridge.side_effect = RuntimeError('bridge failed')
+    with ThreadPoolExecutor(1) as pool, pytest.raises(RuntimeError, match=failure):
+        admission.cache.prepare_restored(
+            bridge=bridge, resolve=admission.resolve, pool=pool,
+            runtime_executor=admission.executor, session_id='s', request_id='llm',
+            execution_id=None, timeout=30, events=admission.events)
+    assert admission.cache.route is None and admission.cache.needs_preflight
+    admission.executor.execute.assert_called_once()
+    admission.executor.execute.return_value = SimpleNamespace(exit_code=0, stdout='s')
+    admission.resolve.return_value = NativeSSHRoute('vm', 2222, 3, '127.0.0.1', 2225)
+    assert admission.run('first')['port'] == 2225
+    assert admission.executor.execute.call_count == 2
 
 
 def test_handoff_during_prediction_uses_current_owner_for_reservation(admission):

@@ -144,6 +144,34 @@ def test_early_pairs_merge_overlapping_requests_and_count_censored_tails():
     assert analyze(events, dict(origin=10., seconds=3.))['early_residency']['at_cutoff'] == 1
 
 
+def test_response_during_checkpoint_uses_claim_once_and_separates_relay_and_pair():
+    events = [
+        event('model_response_ready', 13., request_id='r', response_received_monotonic_s=22.),
+        event('snapshot_response_timing', 16., request_id='r', response_to_runtime_ready_seconds=4.),
+        event('sandbox_paused', 15., service_seconds=3., role='tool', request_ids=[],
+              victim_selection={'request_ids': ['r']}),
+        event('sandbox_paused', 15., service_seconds=2., role='runtime', request_ids=[],
+              victim_selection={'request_ids': ['r']}),
+        event('model_relay_reconnected', 16., request_id='r', service_seconds=1.),
+        event('sandbox_paused', 18., service_seconds=1., role='runtime', request_ids=['next']),
+        event('model_relay_reconnected', 19., request_id='next', service_seconds=.1),
+        event('model_response_ready', 19.5, request_id='next'),
+        event('snapshot_response_timing', 19.6, request_id='next', response_to_runtime_ready_seconds=.1),
+        event('sandbox_paused', 19.9, service_seconds=.1, role='tool', request_ids=['pending']),
+        event('native_ssh_identity_ready', 11., execution_id='startup-warmup', service_seconds=5.),
+        event('native_ssh_identity_ready', 17., execution_id='cmd', service_seconds=2.),
+        event('native_ssh_identity_ready', 19., request_id='next', service_seconds=1.),
+    ]
+    report = analyze(events, dict(origin=10., seconds=10.))
+    assert report['affected_responses'] == report['affected_runtime_responses'] == 2
+    assert report['affected_from_claim_only'] == report['affected_missing_response_timing'] == 1
+    assert report['runtime_relay_matched'] == 2 and report['runtime_relay_in_time'] == 1
+    assert report['affected_ready_in_time'] == 0
+    assert report['timings']['response_to_runtime_ready_affected']['mean'] == pytest.approx(2.05)
+    assert report['timings']['ssh_identity_prewarm']['mean'] == 1.
+    assert report['timings']['ssh_identity_admission']['mean'] == 2.
+
+
 def test_agent_time_includes_swap_and_ignores_future_cleanup():
     def op(name, t, **values):
         return event(name, t, role='runtime', service_seconds=2.,

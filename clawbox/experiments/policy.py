@@ -364,6 +364,7 @@ class PolicyCoordinator:
                  emergency_free_mib: int, operation_headroom_mib: int,
                  progress_budget_mib: int | None = None,
                  startup_headroom_mib: int = 0,
+                 restore_growth_margin_mib: int | None = None,
                  os_managed_lifecycle: bool = False,
                  resident_capacity_accounting: bool = False,
                  demand_ledger: DemandLedger | None = None,
@@ -389,6 +390,13 @@ class PolicyCoordinator:
         self.operation_headroom_bytes = operation_headroom_mib * MIB
         self.operation_headroom_mib = operation_headroom_mib
         self.startup_headroom_bytes = (0 if resident_capacity_accounting else startup_headroom_mib * MIB)
+        timing = policy.snapshot_timing
+        self._return_growth_bytes = (
+            (restore_growth_margin_mib or 0) * MIB
+            if self.startup_headroom_bytes and policy.gpu_prewarm == 'eta'
+            and timing and timing.prewarm_forecast == 'pressure' else 0)
+        self._return_headroom_bytes = 0
+        self._return_refresh_at = 0.
         self.reclaim_cache = reclaim_cache
         self._last_cache_reclaim = float("-inf")
         self._cache_reclaim_running = False
@@ -579,7 +587,11 @@ class PolicyCoordinator:
         # seen on the next tick. Never authorize work from this unlocked hint.
         state = self._sessions.get(session_id)
         wait = state.model_waits.get(wait_id) if state else None
-        if (self.snapshot_costs is not None and wait and not wait.gpu_prewarm_complete
+        if wait is None:
+            # A cancellation can race a clock tick that already copied the
+            # item. No need to contend for the shared admission lock.
+            return None
+        if (self.snapshot_costs is not None and not wait.gpu_prewarm_complete
                 and not state.eviction_in_progress and state.lifecycle.resident
                 and (not self.policy.runtime_snapshot or state.shared_runtime
                      or state.runtime_lifecycle is None or state.runtime_lifecycle.resident)):
@@ -1506,9 +1518,51 @@ class PolicyCoordinator:
         return (wait_class == 'restore' and not speculative
                 and timing is not None and timing.demand_restore_headroom)
 
+    def _return_headroom_locked(self) -> int:
+        """Estimate near-term growth after GPU responses for new starts only.
+
+        A lazy restore releases its reservation before the guest has faulted
+        its working set back in. Keep a growth allowance for the next burst
+        of returns. Sample at the preparation cadence, without cgroup reads
+        or updating the admission ledger on each token.
+        """
+        now = time.monotonic()
+        if now < self._return_refresh_at:
+            return self._return_headroom_bytes
+        timing = self.policy.snapshot_timing
+        limit = timing.prewarm_memory_budget_mib * MIB
+        cycle = (timing.initial_checkpoint_seconds + timing.initial_restore_seconds
+                 + timing.initial_queue_seconds)
+        growth = 0.
+        for state in self._sessions.values():
+            if not state.model_waits or state.tool_active or state.response_ready:
+                continue
+            # Concurrent calls share a Tool. Price the earliest fresh return
+            # once and exclude Runtime when it cannot be swapped independently.
+            eta = math.inf
+            for wait in state.model_waits.values():
+                remaining = self._gpu_response_remaining(wait, now)
+                if remaining is not None:
+                    eta = min(eta, self._early_remaining(wait, now)
+                              if wait.gpu_response_early_s is not None else remaining)
+            if eta == math.inf:
+                continue
+            roles = 1 + int(self.policy.runtime_snapshot and not state.shared_runtime
+                            and state.runtime_lifecycle is not None)
+            horizon = cycle * roles
+            growth += self._return_growth_bytes * roles * (horizon / max(horizon, eta))
+            if growth >= limit:
+                break
+        self._return_headroom_bytes = min(limit, math.ceil(growth))
+        self._return_refresh_at = now + timing.poll_interval_seconds
+        return self._return_headroom_bytes
+
     def _request_charges(self, request: AdmissionRequest) -> tuple[int, int]:
-        extra = (self.startup_headroom_bytes if request.wait_class == 'create'
-                 and self._startup_headroom_needed(request.session_id) else 0)
+        extra = 0
+        if request.wait_class == 'create' and self._startup_headroom_needed(request.session_id):
+            extra = self.startup_headroom_bytes
+            if self._return_growth_bytes:
+                extra += self._return_headroom_locked()
         total = request.amount_bytes if request.total_bytes is None else request.total_bytes
         return request.amount_bytes + extra, total + extra
 
@@ -2488,6 +2542,7 @@ class PolicyCoordinator:
                 'admission_queue_oldest_seconds': max(
                     (now-r.queued_monotonic_s for _, r in requests), default=0.),
                 'admission_queue_last_blockers': dict(blockers),
+                'last_create_return_headroom_bytes': self._return_headroom_bytes,
                 'registered_sessions': len(session_states),
                 'model_waiting_sessions': sum(
                     bool(state.model_waits) and not state.response_ready

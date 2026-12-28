@@ -250,16 +250,17 @@ def _install_tool_runtime_overlay(client, sandbox, executor, overlay, *,
     return evidence
 
 
-def _probe_restored_bridge(client, sandbox_id, executor, bridge_options, timeout):
+def _probe_restored_bridge(client, sandbox_id, executor, bridge_options, timeout, *, prefetch_endpoint):
     """Overlap independent reads. A missed speculative endpoint uses normal Cube retries."""
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix='tool-endpoint') as pool:
-        pending = pool.submit(client.probe_tcp_endpoint, sandbox_id, 2222)
+    with (ThreadPoolExecutor(max_workers=1, thread_name_prefix='tool-endpoint')
+          if prefetch_endpoint else nullcontext()) as pool:
+        pending = pool.submit(client.probe_tcp_endpoint, sandbox_id, 2222) if pool else None
         probe = executor.execute(native_tool_bridge_setup_command(
             probe_only=True, **bridge_options), timeout)
         if probe.exit_code or probe.stdout != 'bridge-ready-v1':
             return None, None
         try:
-            endpoint = pending.result()
+            endpoint = pending.result() if pending is not None else None
         except Exception:
             endpoint = None
         return probe, endpoint
@@ -1094,6 +1095,7 @@ class ExperimentWorker:
                 operation_headroom_mib=policy_operation_headroom_mib(domain_arm),
                 progress_budget_mib=policy_progress_budget_mib(domain_arm),
                 startup_headroom_mib=self._startup_headroom_mib(domain_arm, prediction_provider),
+                restore_growth_margin_mib=domain_arm.resources.restore_growth_margin_mib,
                 os_managed_lifecycle=domain_arm.resources.lifecycle_admission == "os-managed",
                 resident_capacity_accounting=domain_arm.resources.resident_capacity_accounting,
                 physical_sample=(domain_sampler.admission_current
@@ -2902,6 +2904,8 @@ class ExperimentWorker:
                 return self.client.sandbox_id(lifecycle.sandbox), lifecycle._generation, route_epoch
 
             route_cache = ToolRoute(setup_route, route_version)
+            identity_pool = (telemetry_warmup_pool if setup_route is not None
+                             and session_binding is None else None)
 
             def prewarm_restored_tool(*, request_id: str) -> None:
                 if setup_route is None:
@@ -2909,7 +2913,8 @@ class ExperimentWorker:
                     return
                 route_cache.prewarm(prepare_restored_tool, resolve_native_ssh_route,
                                     runtime_executor, session_id, request_id,
-                                    arm.execution.command_timeout_seconds, events)
+                                    arm.execution.command_timeout_seconds, events, pool=identity_pool,
+                                    defer_identity=session_binding is not None)
 
             def prepare_restored_tool(*, execution_id: str | None = None,
                                       request_id: str | None = None) -> None:
@@ -2926,6 +2931,7 @@ class ExperimentWorker:
                     try:
                         bridge_result, endpoint = _probe_restored_bridge(
                             self.client, before[0], executor, bridge_options, 3 if speculative else 60,
+                            prefetch_endpoint=identity_pool is None and not (speculative and session_binding is not None),
                         )
                     except Exception as exc:
                         bridge_error = exc
@@ -2969,7 +2975,8 @@ class ExperimentWorker:
                     **({"execution_id": execution_id} if execution_id is not None else {}),
                     **({"request_id": request_id} if request_id is not None else {}),
                     "attempts": bridge_attempt,
-                    "read_only": read_only, "endpoint_prefetched": pending_endpoint is not None,
+                    "read_only": read_only,
+                    "endpoint_prefetched": identity_pool is not None or pending_endpoint is not None,
                     "service_seconds": time.monotonic() - bridge_ready_started,
                 })
                 coordinator.observe_restore_ready(session_id, 'tool', time.monotonic() - bridge_ready_started)
@@ -3050,6 +3057,7 @@ class ExperimentWorker:
                     lifecycle=lifecycle, tool_sandbox=tool_sandbox,
                     runtime_executor=runtime_executor, runtime_memory=getattr(self, '_runtime_memory', None),
                     route_cache=route_cache, resolve_native_ssh_route=resolve_native_ssh_route,
+                    identity_pool=identity_pool,
                     prepare_restored_tool=prepare_restored_tool, restore=self._restore_with_one_victim,
                     wait_lock=wait_lock, tool_prewarm_gate=tool_prewarm_gate, events=events,
                     priority_domain=priority_domain, access_tracker=getattr(managed_store, "tracker", None),

@@ -7,6 +7,10 @@
 | `full` | 使用 GPU 返回预测选择换出和预恢复时机，按预计下次使用时间安排压缩快照的冷热位置。CPU 将工具进度和恢复预测发送给 GPU，用于 KV 块替换、暂停排序和空闲预留借用。 |
 | `naive` | 两个 VM 保持常驻。使用原生 GPU 调度，关闭双向调度提示、换出、预恢复、页预取和压缩。保留工具预测、监测和正常资源准入。 |
 
+两组使用相同的物理预算、水位和静态启动留量。主组还在创建新 VM 时估算已有任务在模型返回后的内存增长。每个可换出的 VM 按 256 MiB 计算，近期返回取全额，较远的预测按时间折减。每个计算节点最多额外留出 64 GiB，实际预恢复仍共用原有的 64 GiB 预算。查看 `memory_sample` 中 `admission_queue_snapshot.per_domain` 下的 `last_create_return_headroom_bytes`。这个估计只影响新建准入，已有任务可以继续申请内存。比较时同时报告启动数、在途数和完成数，避免把准入节奏变化全部归因于换出速度。
+
+主组在保存 Tool 后，按最新的模型返回时间预测再次判断是否保存 Runtime。剩余时间须大于 Runtime 保存时间、两台 VM 的预恢复提前量和 1 秒释放时间之和。预测缺失或过期时保留 Runtime。提前量包括恢复准入、恢复服务、重连和安全余量。后续预测仍会变化，实际释放可能不足 1 秒。用 `runtime_checkpoint_decision` 核对决定，并按角色报告实际释放时间和恢复是否及时。
+
 在已经部署的 kunpeng 上从仓库根目录执行。先核对 [环境与资源](guide.md#full1280-paper-comparison-on-kunpeng)。下面生成 900 秒筛选输入。正式组将 `seconds` 改为 3600，重新生成两份输入，使用新目录和运行 ID。每次生成均在 `ablation.json` 保存输入和输出摘要。
 
 ```bash
@@ -68,6 +72,10 @@ cli=(bash scripts/clawbox --sudo --output-root "$input/results" experiment)
 用 `--native-phases "$trial/candidate-native-phases.jsonl"` 复查原生快照长尾。使用同一次实验独占 Cube 服务期间采集、覆盖收尾阶段的日志。`native.phases` 以各阶段开始时刻落在窗口内为准。每个阶段的 `seconds` 包括失败和跨窗结束的耗时，`ok_in_window` 仅包含截止前成功的耗时。各阶段嵌套，耗时不能相加。`checkpoint_requests` 按 prepare 和 total 的请求 ID 并集计数。`exceptions` 追踪失败、跨窗结束和单边记录，缺失的结束记录没有耗时。两个阶段均未落盘的请求不能由该日志识别，应结合上层调用日志复核。
 
 ### Runtime 恢复时间预测
+
+按会话和请求去重统计 `affected_responses`。换出过程中模型可能已返回，记录保存结果时等待列表会变空。报告优先采用换出决策时的请求列表，缺少该列表时采用保存事件的请求列表。`affected_from_claim_only` 统计只靠决策记录找回且有响应计时的请求，`affected_missing_response_timing` 另列缺少窗内响应计时的请求。跨版本比较需要用同一版分析器重算两组原始事件。
+
+用 `runtime_relay_in_time / runtime_relay_matched` 衡量 Runtime 在模型响应前完成重连和进程检查的比例。分母要求发生 Runtime 换出，有响应计时、响应接收和重连记录。将分母与 `affected_runtime_responses` 比较以核对覆盖范围。`affected_ready_in_time` 要求整对 VM 提前就绪，口径更严格。`timings.ssh_identity_prewarm` 和 `timings.ssh_identity_admission` 分别统计在预恢复和工具请求期间成功完成的 SSH 身份检查，单位为秒，排除初始启动。检查可与桥接服务准备重叠。
 
 预恢复在普通内存水位下排队，模型返回后可以使用按需恢复的预留空间。用同一个历史分布估算两者会把提前等待错算到模型返回之后。900 秒中位数预测对照中，按模型返回时间复核的 45 次返回后启动的恢复，平均预测 8.60 秒，实测 0.97 秒。该对照使用修复前实现。
 
