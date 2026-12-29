@@ -108,6 +108,9 @@ class ReclaimVictim:
     estimates: dict[str, int]
     checkpoint_s: float
     slack_s: float
+    # Positive only for a batch intended to make room for a new session.
+    release_s: float = 0.
+    roundtrip_s: float = 0.
 
 
 @dataclass(frozen=True, slots=True)
@@ -405,9 +408,9 @@ class PolicyCoordinator:
                 getattr(vm, 'snapshot_compression', 'none'), getattr(tier, 'value', tier) or 'cold')
 
     def observe_restore_cost(self, session_id, role, key, service_seconds, queue_seconds,
-                             *, promoted_at=None, restored_charge_bytes=None):
+                             *, promoted_at=None, restored_charge_bytes=None, total_seconds=None):
         if self.snapshot_costs is not None:
-            self.snapshot_costs.observe(key, 'restore', service_seconds)
+            self.snapshot_costs.observe(key, 'restore', service_seconds, total_seconds=total_seconds)
             self.snapshot_costs.observe(key, 'queue', queue_seconds)
             with self._condition:
                 self._restore_cost_keys[session_id, role] = key, promoted_at
@@ -490,7 +493,7 @@ class PolicyCoordinator:
                     'seconds': {op: value[0] for op, value in estimates.items()},
                     'samples': {op: value[1] for op, value in estimates.items()}}
 
-    def _snapshot_budget(self, state: SessionState, *, reclaim=False) -> dict:
+    def _snapshot_budget(self, state: SessionState, *, reclaim=False, creation=False) -> dict:
         config = self.policy.snapshot_timing
         if config is None:
             return {'lead_seconds': self.policy.gpu_prewarm_lead_seconds,
@@ -527,10 +530,11 @@ class PolicyCoordinator:
         lead = restore + queue + config.safety_margin_seconds
         result = {'lead_seconds': lead,
                   'reclaim_threshold_seconds': max(self.policy.gpu_reclaim_min_remaining_seconds,
-                    # Admission congestion is endogenous to memory pressure. It
-                    # advances restore preparation, but must not make that same
-                    # pressure suppress the idle reclaim needed to relieve it.
+                    # Only optional new starts must also cover the full
+                    # preparation queue. Existing work still has to progress
+                    # when that queue grows under memory pressure.
                     checkpoint + restore + config.safety_margin_seconds
+                    + (queue if creation else 0.)
                     + config.minimum_released_seconds)}
         if not reclaim:
             result.update(checkpoint_seconds=checkpoint, restore_seconds=restore,
@@ -1587,6 +1591,50 @@ class PolicyCoordinator:
                 return 'global'
             return 'local' if reasons else None
 
+    def blocked_creation(self, info: dict, *, low_bytes: int | None = None,
+                         requester: str = '') -> str | None:
+        """Measure the actual head's shortage, including outstanding commitments.
+
+        Ordinary creation never borrows the demand-restore reserve. Revalidate
+        after unlocked sampling: a placement ticket can time out in 200 ms.
+        """
+        if (not self._waiter_requests.creation_count or self._target_creation
+                or not self.policy.snapshot_cost_aware_reclaim):
+            return None
+        sampled = self._admission_snapshot(0, 0, existing_progress=False)
+        with self._condition:
+            ticket = self._admission_head_locked(*sampled)
+            req = self._waiter_requests.get(ticket)
+            if requester and (req is None or req.session_id != requester):
+                # A progress request can bypass creation during sampling.
+                # Avoid falling through to an unrestricted synchronous save
+                # on behalf of the displaced creation ticket.
+                if any(r.session_id == requester and r.wait_class == 'create'
+                       for r in self._waiter_requests.values()):
+                    info['displaced'] = True
+                return None
+            if req is None or req.wait_class != 'create':
+                return None
+            info['ticket'] = ticket
+            state = {}
+            self._queued_pressure_locked(req, *sampled, info=state)
+            if (self._waiter_requests.get(ticket) is not req
+                    or 'checked_charge_bytes' not in state):
+                return None
+            local = max(state['checked_charge_bytes'] - state['effective_budget_bytes'],
+                        state['emergency_free_bytes'] - state['local_available_bytes'])
+            # Once HIGH is latched, fitting the ordinary budget alone is not
+            # sufficient. The controller clears the latch at the actual LOW.
+            if low_bytes is not None and self.creation_watermark_blocked():
+                local = max(local, state['local_used_bytes'] - low_bytes)
+            # Relieving a local deficit also helps the global ledger. Never
+            # add the two deficits or count another node's RAM as local.
+            gap = local if local > 0 else state['global_deficit_bytes']
+            if gap <= 0:
+                return None
+            info.update(gap_bytes=gap, scope='local' if local > 0 else 'global')
+            return req.session_id
+
     def resource_feedback(self) -> dict:
         """Read the existing LOCAL admission ledger; never add a second queue."""
         physical, global_sample, pending = self._admission_snapshot(
@@ -1713,6 +1761,11 @@ class PolicyCoordinator:
         if admission_info is not None:
             admission_info.update(local_used_bytes=used, local_available_bytes=available,
                                   emergency_free_bytes=self.emergency_free_bytes,
+                                  global_deficit_bytes=max(
+                                      0, self.demand.free_floor - global_available,
+                                      global_used + global_pending + self.demand.margin
+                                      + global_additional + self.operation_headroom_bytes
+                                      - self.demand.capacity),
                                   checked_charge_bytes=charged,
                                   checked_request_bytes=additional_bytes,
                                   pending_upper_bound=upper_bound_fits,
@@ -2764,7 +2817,8 @@ class PolicyCoordinator:
             return self._pending_reclaim_locked(scope) >= max(1, gap)
 
     def victim_plan(self, exclude: str, *, scope: str = 'local', gap: int = 0,
-                    limit: int = 1, reservations=None) -> list[ReclaimVictim] | None:
+                    limit: int = 1, reservations=None,
+                    creation: bool = False) -> list[ReclaimVictim] | None:
         """Choose measured GPU victims. None delegates to the original selector."""
         if self.policy.reclamation is ReclamationPolicy.RESIDENT:
             return []
@@ -2786,21 +2840,28 @@ class PolicyCoordinator:
             start = self._reclaim_cursor[scope] % len(eligible)
             readers = []
             rotated = eligible[start:] + eligible[:start]
-            for slack, state in self._gpu_candidates_locked(rotated):
+            for slack, state in self._gpu_candidates_locked(rotated, creation=creation):
                 reader = self._memory_samples.get(state.session_id, {}).get('tool_admission')
                 if not hasattr(reader, 'reclaim_bytes'):
                     continue
-                cost = (self.snapshot_costs.estimate(
-                    self.snapshot_cost_key(state.session_id, 'tool'), 'checkpoint')[0]
-                    if self.snapshot_costs is not None else 1.)
-                readers.append((state, reader, tuple(state.model_waits), cost, slack))
+                cost, restore, _ = (self.snapshot_costs.reclaim_costs(
+                    self.snapshot_cost_key(state.session_id, 'tool'))
+                    if self.snapshot_costs is not None else (1., 0., 0.))
+                release = 0.
+                if creation:
+                    # Slack already prices both roles and their queues.
+                    release = slack + self.policy.snapshot_timing.minimum_released_seconds
+                    if release <= 0:
+                        continue
+                readers.append((state, reader, tuple(state.model_waits), cost, slack,
+                                release, cost + restore))
                 if len(readers) == width:
                     self._reclaim_cursor[scope] = eligible.index(state) + 1
                     break
 
         candidates = []
         measured = False
-        for state, reader, requests, cost, slack in readers:
+        for state, reader, requests, cost, slack, release, roundtrip in readers:
             vm = state.lifecycle
             borrower = getattr(vm, 'numa_borrower', None)
             try:
@@ -2813,8 +2874,9 @@ class PolicyCoordinator:
             measured = True
             estimates['warm'] = reservations.get(getattr(vm, 'sandbox_id', None), 0)
             if estimates[scope] >= MIB:
-                candidates.append(ReclaimVictim(state, reader, requests, scope, estimates, cost, slack))
-        if not measured and scope != 'warm':
+                candidates.append(ReclaimVictim(state, reader, requests, scope, estimates,
+                                                cost, slack, release, roundtrip))
+        if not measured and scope != 'warm' and not creation:
             return None
 
         # Tool pauses first. Runtime may stay live after its recheck.
@@ -2824,6 +2886,8 @@ class PolicyCoordinator:
             def score(item):
                 value = item.estimates[scope]
                 useful = min(remaining, value) if gap else value
+                if creation:
+                    return useful * item.release_s / max(item.roundtrip_s, 1e-6), value, item.slack_s
                 shared = item.estimates['shared_anon'] if scope == 'warm' else 0
                 return useful / max(item.checkpoint_s, 1e-6), shared, item.slack_s
             best = max(candidates, key=score)
@@ -2832,6 +2896,12 @@ class PolicyCoordinator:
             if remaining <= 0:
                 break
             candidates.remove(best)
+            if creation:
+                # Never add two footprints that cannot coexist before prewarm.
+                candidates = [other for other in candidates
+                              if max(best.checkpoint_s, other.checkpoint_s)
+                              < min(best.checkpoint_s + best.release_s,
+                                    other.checkpoint_s + other.release_s)]
         return plan
 
     def _claim_measured_victim_locked(self, item: ReclaimVictim, exclude: str,
@@ -2844,13 +2914,22 @@ class PolicyCoordinator:
                 or self._memory_samples.get(sid, {}).get('tool_admission') is not item.reader
                 or (ticket is not None and ticket not in self._waiter_requests)):
             return None
+        creation = item.release_s > 0.
+        # A worker checked the actual pressure outside this lock. Reject a
+        # replaced ticket or a new progress waiter before fencing the victim.
+        if creation and (not self._waiters or self._waiters[0] is not ticket
+                         or self._progress_waiters):
+            return None
         eligible = self._idle_candidates_locked(exclude, states=(state,))
-        if not any(self._gpu_candidates_locked(eligible)):
+        fresh = next(self._gpu_candidates_locked(eligible, creation=creation), None)
+        if fresh is None:
             return None
         state.eviction_in_progress = True
         self.demand.reclaiming[self.demand_scope, sid] = item.estimates
         state.snapshot_victim_selection = dict(
-            order='bytes_per_second', pressure_scope=item.scope,
+            order='released_byte_seconds_per_cost' if creation else 'bytes_per_second',
+            expected_release_seconds=(fresh[0] + self.policy.snapshot_timing.minimum_released_seconds
+                                      if creation else None), pressure_scope=item.scope,
             local_bytes=item.estimates['local'], estimated_bytes=item.estimates[item.scope],
             shared_anon_bytes=item.estimates['shared_anon'], in_flight_bytes=pending,
             gap_bytes=gap, checkpoint_seconds=item.checkpoint_s, slack_seconds=item.slack_s,
@@ -2930,8 +3009,8 @@ class PolicyCoordinator:
                             ('tool', tool_elapsed, tool_checkpoint_cost),
                             ('runtime', runtime_elapsed, time.monotonic() - runtime_checkpoint_started)):
                         if elapsed is not None:
-                            self.snapshot_costs.observe(self.snapshot_cost_key(victim.session_id, role),
-                                                        'checkpoint', max(elapsed, cost))
+                            key = self.snapshot_cost_key(victim.session_id, role)
+                            self.snapshot_costs.observe(key, 'checkpoint', elapsed, total_seconds=cost)
             paused = sum(v is not None for v in (tool_elapsed, runtime_elapsed))
             with self._condition:
                 self.pause_count += paused
@@ -3061,14 +3140,16 @@ class PolicyCoordinator:
                           if bool(state.model_waits) and not state.response_ready]
         return candidates
 
-    def _gpu_candidates_locked(self, candidates):
+    def _gpu_candidates_locked(self, candidates, *, creation=False):
         now = time.monotonic()
         for state in candidates:
             remaining = self._pair_response_remaining(state, now)
             if remaining is None or remaining <= 0:
                 continue
-            threshold = (self._snapshot_budget(state, reclaim=True)['reclaim_threshold_seconds']
-                         if self.policy.snapshot_cost_aware_reclaim else self.policy.gpu_reclaim_min_remaining_seconds)
+            threshold = self.policy.gpu_reclaim_min_remaining_seconds
+            if self.policy.snapshot_cost_aware_reclaim:
+                budget = self._snapshot_budget(state, reclaim=True, creation=creation)
+                threshold = budget['reclaim_threshold_seconds']
             if remaining >= threshold:
                 yield remaining - threshold, state
 

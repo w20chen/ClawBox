@@ -1283,6 +1283,14 @@ estimate. A resident VM waiting for a model no longer adds a recovery margin.
 Check the estimate against saved and restored charges, outstanding claims,
 queue waits, starts and completions. It reserves no physical memory.
 
+For a Paper12 swap run, inspect `sandbox_paused.victim_selection` for
+`released_byte_seconds_per_cost`. Compare the requester's measured shortfall
+(`gap_bytes`) with `estimated_bytes` and `in_flight_bytes`. Check each actual
+release against the next admission sample. Two independent Tools can pause
+at once on a node, and admission can proceed after the first one frees enough
+memory. Report checkpoint and restore medians separately for the whole run.
+The recent service medians only control whether to issue a second pause.
+
 Keep these settings fixed when comparing storage or GPU policies. Reactive
 restore can keep `restore.timing.demand_restore_headroom: true` even with
 GPU forecasts off. Requalify and run with a new ID. No host apply, rebuild

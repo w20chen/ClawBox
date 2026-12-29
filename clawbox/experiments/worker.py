@@ -3636,8 +3636,8 @@ class ExperimentWorker:
                 checkpoint_charge_bytes=lifecycle.checkpoint_charge_bytes,
                 restored_charge_bytes=lifecycle.charge_sample())
         if cost_key is not None:
-            coordinator.observe_restore_cost(session_id, role, cost_key,
-                max(elapsed, time.monotonic() - resume_started - reservation_wait), reservation_wait,
+            coordinator.observe_restore_cost(session_id, role, cost_key, elapsed, reservation_wait,
+                total_seconds=max(0., time.monotonic() - resume_started - reservation_wait),
                 promoted_at=admission_info.get('promoted_monotonic_s'),
                 restored_charge_bytes=admission_info.get('restored_charge_bytes'))
         events.write({"event": "sandbox_restored", "session_id": session_id,

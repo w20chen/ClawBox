@@ -11,6 +11,10 @@ A、B、C 保留两个 VM、工具预测、监测和正常准入。D、E、F 根
 
 六组使用相同的物理预算、水位和静态启动留量。选点和最终放行都按尚未兑现的恢复需求估算额外余量。等待模型的普通常驻 VM 不计入恢复需求。已换出 VM 按保存前占用、同类虚机近期就绪占用及预计返回时间估算。恢复时已有的内存承诺不重复收取，恢复后按实测占用扣减，对剩余缺页增长短时保护。每个计算节点的额外估计上限仍为 64 GiB，无额外物理分配。检查 `session_placement.candidates` 的 `creation_bytes`、`startup_headroom_bytes`、`return_headroom_bytes` 和 `operation_headroom_bytes`，并对照 `creation_admission` 的最终判定。启动数、在途数和完成数分别报告。
 
+D、E、F 的新建队头受内存阻塞时，先计算本节点实际缺口，包括紧急空闲底线以及触发高水位后回到低水位的距离。本地已满足时再看全局缺口。优先选择能长时间释放更多有用内存且保存和恢复成本低的 Tool。仅合并预测释放区间重叠的候选。每节点最多并行处理两个独立会话，共用原有的 8 个快照传输槽。已开始的换出只减少后续回收计划量。任一虚机释放后即可重新测量，实际满足准入条件才放行。按需恢复优先，队头失效或模型即将返回时取消尚未开始的操作。
+
+在 `sandbox_paused.victim_selection` 中查找 `order=released_byte_seconds_per_cost`，核对 `gap_bytes`、`estimated_bytes`、`in_flight_bytes` 和 `expected_release_seconds`。每节点分别取最近 32 次观测的中位数。checkpoint 或 restore 达到 0.95 秒，或恢复准入等待达到 1 秒时，普通新建回收降至单个，已有操作正常结束。缓解后再允许并行。整窗是否达标仍须用原始事件验收。
+
 换出组在保存 Tool 后，按最新的模型返回时间预测再次判断是否保存 Runtime。剩余时间须大于 Runtime 保存时间、两台 VM 的预恢复提前量和 1 秒释放时间之和。预测缺失或过期时保留 Runtime。提前量包括恢复准入、恢复服务、重连和安全余量。后续预测仍会变化，实际释放可能不足 1 秒。用 `runtime_checkpoint_decision` 核对决定，并按角色报告实际释放时间和恢复是否及时。
 
 在已经部署的 kunpeng 上从仓库根目录执行。先核对 [环境与资源](guide.md#full1280-paper-comparison-on-kunpeng)。下面生成 900 秒筛选输入。正式组将 `seconds` 改为 3600，重新生成各组输入，使用新目录和运行 ID。每次生成均在 `ablation.json` 保存输入和输出摘要。

@@ -463,6 +463,26 @@ only the bounded sampled hot set and loads other blocks on demand.
 checkpointing with a common cost score. For active Tool admission/progress it
 tries borrowing that Tool first and one safe idle checkpoint only as fallback.
 For idle/model-wait pressure it tries one safe checkpoint before borrowing.
+An exception applies to a new session at the head of the queue under joint
+scheduling with GPU cost-aware eviction, measured timing and at least six
+snapshot transfer slots. The controller prices its actual LOCAL shortfall
+(including the emergency floor and the distance to LOW while HIGH is latched)
+or, once LOCAL fits, the global shortfall. It prefers the largest product of
+useful bytes and expected release seconds per second of Tool checkpoint,
+restore and readiness. The forecast must cover both configured roles,
+including restore queues, readiness, the safety margin and minimum release.
+Only overlapping release intervals contribute to the same batch.
+
+In the two-domain Paper12 profile, at most two such jobs per domain share the
+existing eight snapshot transfer slots. Each job saves Tool before deciding
+whether to save Runtime. A domain issues at most one job at a time if its last
+`sample_window` observations for either service have a median of at least
+0.95 s or the median restore admission wait reaches 1 s. Each series uses
+the available samples until full. In-flight operations finish normally.
+Workers recheck the creation ticket, pressure and forecast before claiming
+a VM. An intervening progress request takes priority. Actual usage is checked
+again on release without waiting for the entire batch.
+
 For confirmed LOCAL-only demand restore pressure, the controller can select a
 batch up to `snapshot_transfer_concurrency` (defaults to the pool transfer limit).
 GPU-aware selection keeps forecast eligibility and ranks measured Tools by

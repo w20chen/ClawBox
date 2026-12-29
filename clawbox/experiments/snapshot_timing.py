@@ -22,6 +22,11 @@ class SnapshotCostModel:
         # Publish one immutable sorted window per sample, outside the read path.
         self._ordered: dict[tuple, tuple[float, ...]] = {}
         self._prices: dict[tuple, float] = {}
+        # The I/O path is shared across templates. Per-template quantiles
+        # remain appropriate for ETA, but are too sparse to pace extra saves.
+        self._recent = {op: deque(maxlen=spec.sample_window)
+                        for op in ('checkpoint', 'restore', 'queue')}
+        self._slow: set[str] = set()
         self._lock = Lock()
 
     @staticmethod
@@ -33,18 +38,36 @@ class SnapshotCostModel:
             return role, capacity, operation
         return (*key, operation)
 
-    def observe(self, key: tuple, operation: str, seconds: float) -> None:
+    def observe(self, key: tuple, operation: str, seconds: float, *, total_seconds=None) -> None:
         if not math.isfinite(seconds) or seconds < 0:
             raise ValueError('snapshot timing sample must be finite and nonnegative')
+        if total_seconds is not None and (not math.isfinite(total_seconds) or total_seconds < 0):
+            raise ValueError('snapshot total time must be finite and nonnegative')
         bucket = self._sample_key(key, operation)
         with self._lock:
             values = self._samples.get(bucket)
             if values is None:
                 values = self._samples[bucket] = deque(maxlen=self.spec.sample_window)
-            values.append(seconds)
+            # ETA includes controller work. Pace extra saves with the same
+            # per-operation service time that is published in the event log.
+            values.append(max(seconds, total_seconds) if total_seconds is not None else seconds)
             self._ordered[bucket] = tuple(sorted(values))
             if operation in ('queue', 'checkpoint', 'restore', 'ready'):
                 self._prices[bucket] = self._quantile(self._ordered[bucket])
+            if operation in self._recent:
+                window = self._recent[operation]
+                window.append(seconds)
+                # Same nearest-rank p50 as full1280_audit. Keep a 50 ms
+                # buffer on service and also watch restore admission waits.
+                limit = 1.0 if operation == 'queue' else .95
+                if sum(v < limit for v in window) * 2 < len(window):
+                    self._slow.add(operation)
+                else:
+                    self._slow.discard(operation)
+
+    def parallel_reclaim_ok(self) -> bool:
+        with self._lock:
+            return not self._slow
 
     def reclaim_costs(self, key: tuple) -> tuple[float, float, float]:
         """Read the same service and queue quantiles without building a forecast report."""

@@ -111,12 +111,13 @@ def test_reclaim_uses_longest_fresh_response_eta(monkeypatch):
     assert c.victim_for_restore("other") is None
 
 
-def _priced_tools(tmp_path, tools):
+def _priced_tools(tmp_path, tools, **options):
     from types import SimpleNamespace
     from clawbox.experiments.memory_charge import MemoryChargeSample
     from clawbox.experiments.spec import SnapshotTimingSpec
     c = coordinator(snapshot_timing=SnapshotTimingSpec(
-        initial_checkpoint_seconds=1, initial_restore_seconds=1, prewarm_memory_budget_mib=4096))
+        initial_checkpoint_seconds=1, initial_restore_seconds=1, prewarm_memory_budget_mib=4096),
+        **options)
     for sid, size, eta, cost in tools:
         waiting(c, sid)
         state = c._sessions[sid]

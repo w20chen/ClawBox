@@ -47,6 +47,8 @@ class WatermarkController:
         self._borrow_cursor = 0
         self.reclaim_executor = None
         self._reclaim_jobs = set()
+        self._creation_scan = Lock()
+        self._creation_jobs = set()
         self._stop = Event()
         self._wake = Event()
         self._thread: Thread | None = None
@@ -314,9 +316,68 @@ class WatermarkController:
                 return bool(available)
         return pause(plan[0])
 
+    def _reclaim_creation_gap(self, reason: str, exclude: str) -> str | None:
+        """Overlap ordinary Tool saves only for a measured creation shortfall.
+
+        None leaves pressure without a creation ticket on the normal path.
+        No reservation or victim fence is held by queued jobs.
+        """
+        c = self.coordinator
+        if self.reclaim_executor is None or c.snapshot_costs is None:
+            return None
+        # Two NUMA domains share the pool. Keep workers for demand restores.
+        slots = self.shared_pool.snapshot_transfer_concurrency
+        width = min(2, (slots - 2) // 2)
+        if width < 2:
+            return None
+        deficit = {}
+        requester = c.blocked_creation(deficit, low_bytes=self.low, requester=exclude)
+        if requester is None:
+            # The head may now fit. Never evict on a stale creation signal.
+            return 'wait' if deficit else None
+        if not self._creation_scan.acquire(blocking=False):
+            return 'wait'
+        try:
+            if not c.snapshot_costs.parallel_reclaim_ok():
+                width = 1
+            with self._lock:
+                available = width - len(self._creation_jobs)
+                if available <= 0 or self._stop.is_set():
+                    return 'wait'
+            scope = deficit['scope']
+            plan = c.victim_plan(requester, scope=scope, gap=deficit['gap_bytes'],
+                                 limit=available, creation=True)
+            if plan is None:
+                return None
+
+            def pause(candidate):
+                current = {}
+                if (self._stop.is_set() or c.blocked_creation(current, low_bytes=self.low) != requester
+                        or current['ticket'] is not deficit['ticket'] or current['scope'] != scope):
+                    return False
+                return self._reclaim_one(reason=reason, exclude=requester,
+                                         candidate=candidate, scope=scope,
+                                         gap=current['gap_bytes'], ticket=current['ticket'])
+
+            with self._lock:
+                executor = self.reclaim_executor
+                if self._stop.is_set() or executor is None:
+                    return 'wait'
+                if not plan:
+                    return 'wait' if self._creation_jobs else 'unavailable'
+                for candidate in plan:
+                    job = executor.submit(pause, candidate)
+                    self._creation_jobs.add(job)
+                    self._reclaim_jobs.add(job)
+                    job.add_done_callback(self._reclaim_finished)
+            return 'reclaim'
+        finally:
+            self._creation_scan.release()
+
     def _reclaim_finished(self, job):
         with self._lock:
             self._reclaim_jobs.discard(job)
+            self._creation_jobs.discard(job)
             if not job.cancelled():
                 try:
                     job.result()
@@ -430,10 +491,19 @@ class WatermarkController:
                 attempted.append(action)
                 if deficit is not None:
                     reclaimed = self._reclaim_restore_gap(exclude, reason, deficit)
-                elif context == 'global_reclaim':
-                    reclaimed = self._reclaim_one(reason=reason, exclude=exclude, scope='global')
                 else:
-                    reclaimed = self._reclaim_one(reason=reason, exclude=exclude)
+                    creation = (self._reclaim_creation_gap(reason, exclude)
+                                if context in ('idle_reclaim', 'global_reclaim') else None)
+                    if creation == 'wait':
+                        self._decision('wait', 'creation_recheck', context=context,
+                                       attempted_actions=tuple(attempted))
+                        return 'wait'
+                    reclaimed = creation == 'reclaim'
+                    if creation is None:
+                        if context == 'global_reclaim':
+                            reclaimed = self._reclaim_one(reason=reason, exclude=exclude, scope='global')
+                        else:
+                            reclaimed = self._reclaim_one(reason=reason, exclude=exclude)
                 if reclaimed:
                     self._decision(
                         'reclaim', reason, context=context,
