@@ -139,6 +139,7 @@ def test_hint_durability_and_demand_fault_sample(tmp_path, monkeypatch):
     service.restore_fault_history = True
     service.native = SimpleNamespace(lib=SimpleNamespace(cb_fault_window_bytes=lambda: 1032*8))
     service._fault_windows = {}
+    service._fault_epochs = {}
     service._boot_history = {}
     service.lock = RLock()
     service.emit = Mock()

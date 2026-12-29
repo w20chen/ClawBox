@@ -5,7 +5,7 @@ on the native mapping path. Restores allocate private local VM memory in C.
 """
 from __future__ import annotations
 
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from contextlib import ExitStack, contextmanager
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import lru_cache
@@ -20,7 +20,9 @@ import subprocess
 import time
 import uuid
 
-from .snapshot_lineage import fault_layers, fault_lookup, layer_path, page_lookup
+from .fault_profile import FaultEpoch, PROFILE
+from .snapshot_lineage import (PreparedPages, fault_layers, fault_lookup, layer_path, page_lookup,
+                               planning_document)
 
 BLOCK = 65536
 ALIGN = 4096
@@ -36,6 +38,18 @@ ENCODE_QUEUE_LIMIT = 8
 MIN_ENCODE_WORK = 16 * 1024**2
 INITIAL_ENCODE_RATE = 64 * 1024**2
 CONFIG_PATH = Path('/run/clawbox-snapshot-store.json')
+
+
+@dataclass(frozen=True, slots=True)
+class _Plan:
+    hints: bytes
+    pages: PreparedPages
+    metrics: dict
+
+
+def _identity(path):
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
 
 
 def reserve_local_budget(resources):
@@ -359,6 +373,10 @@ class SnapshotStore:
         self.runtime_history = False
         self._boot_history = {}
         self._fault_windows = {}
+        self._fault_epochs = {}
+        self._plans = OrderedDict()
+        self._plan_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='snapshot-plan')
+        self._plan_slots = BoundedSemaphore(8)
         self.root, self.shared = Path(root), Path(shared_root)
         self.cold = Path(cold_root) if cold_root else None
         self.registry = self.root/'objects'
@@ -502,7 +520,7 @@ class SnapshotStore:
             role = self._object_roles.get(record.object_id)
             history = self._object_reads.get(record.object_id)
             bucket = self._bucket_reads.get((role, stored.bit_length()), ())
-            reads = sorted(history or (bucket if role else self._boot_read_bytes))
+            reads = sorted(map(sum, history) if history else (bucket if role else self._boot_read_bytes))
         useful = min(stored, reads[len(reads)//2]) if history or len(reads) >= 4 else stored
         cost = stored/self.reclaim_rate
         if len(copies) >= 4:
@@ -1277,6 +1295,8 @@ class SnapshotStore:
     def _arm_fault_windows(self, vm, snapshot, layers):
         import fcntl
         windows = []
+        self.discard_fault_epoch(vm)
+        seen = set()
         with ExitStack() as cleanup:
             for layer in layers:
                 if not layer.get('ranges'):
@@ -1296,9 +1316,16 @@ class SnapshotStore:
                 else:
                     size = self.native.lib.cb_fault_window_bytes()
                 path = Path(str(source) + '.fault-window')
+                if path in seen:
+                    continue
+                seen.add(path)
                 with path.open('xb') as f:
                     cleanup.callback(path.unlink, missing_ok=True)
                     f.truncate(size)
+                profile = Path(str(path)+'.v1')
+                with profile.open('xb') as stream:
+                    cleanup.callback(profile.unlink, missing_ok=True)
+                    stream.truncate(PROFILE.size)
                 windows.append((path, layer['ranges'], key, allocated(source).bit_length()))
             self._fault_windows[vm.sandbox_id] = windows, cleanup.pop_all()
 
@@ -1314,22 +1341,23 @@ class SnapshotStore:
         counters = [0] * 8
         packed = 0
         windows, cleanup = self._fault_windows.pop(vm.sandbox_id, ([], ExitStack()))
-        with cleanup:
+        epoch = FaultEpoch(getattr(vm, '_generation', None))
+        with cleanup, epoch.cleanup:
             for path, ranges, key, size_bucket in windows:
                 # Offset+1 leaves zero as the sentinel for unused entries.
-                words = memoryview(path.read_bytes()).cast('Q')
-                if not words[0]:
+                words = epoch.attach(path)
+                if words is None:
                     continue  # the layer can be completely superseded
                 attached += 1
                 packed += len(words) == 1032
                 if self.private_storage == 'predictive':
-                    read_bytes = words[1026] + words[1029]
+                    demand_bytes = words[1026]
                     with self.lock:
                         bucket = (vm.role, size_bucket)
-                        self._bucket_reads.setdefault(bucket, deque(maxlen=32)).append(read_bytes)
+                        self._bucket_reads.setdefault(bucket, deque(maxlen=32)).append(demand_bytes)
                         if key is not None:
                             self._object_roles[key] = vm.role
-                            self._object_reads.setdefault(key, deque(maxlen=8)).append(read_bytes)
+                            self._object_reads.setdefault(key, deque(maxlen=8)).append((demand_bytes, words[1029]))
                 lookup = fault_lookup(ranges)
                 for i, value in enumerate(words[1024:]):
                     counters[i] += value
@@ -1343,38 +1371,146 @@ class SnapshotStore:
                         # The guest address of the file block need not be 64 KiB
                         # aligned. Keep a real faulting address as the hint.
                         anchors.setdefault(gpa - offset % BLOCK, gpa)
+            verified = epoch.sample('verified')
+            if attached:
+                epoch.cleanup = epoch.cleanup.pop_all()
+                with self.lock:
+                    self._fault_epochs[vm.sandbox_id] = epoch
         if pages:
             with self.lock:
                 if anchors:
                     self._boot_history.setdefault((vm.role, vm.template), deque(maxlen=8)).append(anchors)
                 if self.private_storage == 'predictive':
-                    self._boot_read_bytes.append(counters[2]+counters[5])
+                    self._boot_read_bytes.append(counters[2])
         self.emit(dict(event='restore_fault_sample', sandbox_id=vm.sandbox_id, role=vm.role,
                        private_layers=len(windows), attached_layers=attached, packed_layers=packed,
                        pages=len(pages), demand_decode_s=counters[6]/1e9, prefetch_decode_s=counters[7]/1e9,
                        demand_faults=counters[0], demand_service_s=counters[1]/1e9,
                        demand_read_bytes=counters[2], prefetch_ranges=counters[3],
-                       prefetch_service_s=counters[4]/1e9, prefetch_read_bytes=counters[5]))
+                       prefetch_service_s=counters[4]/1e9, prefetch_read_bytes=counters[5], **verified))
+
+    def discard_fault_epoch(self, vm):
+        with self.lock:
+            epoch = self._fault_epochs.pop(vm.sandbox_id, None)
+            if epoch is not None:
+                epoch.cleanup.close()
+
+    def fault_stage(self, vm, stage):
+        with self.lock:
+            epoch = self._fault_epochs.get(vm.sandbox_id)
+            if epoch is None:
+                return {}
+            if epoch.generation != vm._generation:
+                self.discard_fault_epoch(vm)
+                return {}
+            if stage != 'steady' and (epoch.stage, stage) not in {('verified', 'relay'), ('relay', 'tool_q')}:
+                return {}
+            report = epoch.sample(stage)
+            if stage == 'steady':
+                self.discard_fault_epoch(vm)
+        self.emit(dict(event='snapshot_uffd_stage', sandbox_id=vm.sandbox_id, role=vm.role, **report))
+        return report
+
+    def prepare_prefetch(self, vm, path, budget_bytes):
+        """Queue best-effort work; neither pause nor restore waits for its result."""
+        if not path or not (budget_bytes or self.tracks_restore_faults(vm)):
+            return None
+        if not self._plan_slots.acquire(blocking=False):
+            return None
+        key = (vm.sandbox_id, vm._generation, str(path), budget_bytes)
+        try:
+            future = self._plan_pool.submit(self._prepare_prefetch, vm, key)
+        except RuntimeError:
+            self._plan_slots.release()
+            return None
+        future.add_done_callback(lambda _: self._plan_slots.release())
+        return future
+
+    def _prepare_prefetch(self, vm, key):
+        sandbox, generation, path, budget = key
+        sidecar = Path(path+'.lineage.json')
+        try:
+            identity = _identity(sidecar)
+            if identity[-1] > 16 << 20 or budget > 128 << 20:
+                return False
+            document = planning_document(sidecar, prefetch=bool(budget))
+            plans = {}
+            if budget:
+                latest = getattr(self.tracker, 'latest_profile_key', lambda _: None)(vm)
+                for profile_key in dict.fromkeys((None, latest)):
+                    plans[profile_key] = self._build_plan(vm, Path(path), document, budget, profile_key)
+            if (vm.sandbox_id, vm._generation) != (sandbox, generation) or _identity(sidecar) != identity:
+                return False
+            layers = [layer for layer in document['layers'] if layer.get('ranges')]
+            weight = identity[-1] + sum(128*len(plan.pages.selected) + len(plan.hints)
+                                       for plan in plans.values())
+            with self.lock:
+                self._plans[key] = identity, layers, plans, weight
+                self._plans.move_to_end(key)
+                while len(self._plans) > 16 or sum(entry[3] for entry in self._plans.values()) > 64 << 20:
+                    self._plans.popitem(last=False)
+            return True
+        except (OSError, ValueError, KeyError, RuntimeError):
+            return False
+
+    def _cached_plan(self, vm, path, budget, profile_key):
+        generation = getattr(vm, '_generation', None)
+        if generation is None:
+            return None
+        key = (vm.sandbox_id, generation, path, budget)
+        with self.lock:
+            entry = self._plans.get(key)
+            if entry is None:
+                return None
+            self._plans.move_to_end(key)
+        identity, layers, plans, _ = entry
+        if _identity(Path(path+'.lineage.json')) != identity:
+            return None
+        if not budget:
+            return layers, None
+        source = self.tracker.profile_source(vm, profile_key)
+        plan = plans.get(None if source == 'vm_history' else profile_key)
+        if plan is None or plan.metrics['profile_source'] != source:
+            return None
+        return layers, plan
 
     def prefetch(self, vm, budget_bytes, profile_key=None):
-        # Publish GPA hints only; native code batches decode before vCPUs resume.
         started = time.monotonic()
-        if not budget_bytes:
-            path = vm._replica_memory_path
-            if path:
-                Path(path+'.managed-hot.json').unlink(missing_ok=True)
-                if self.tracks_restore_faults(vm):
-                    layers = fault_layers(Path(path+'.lineage.json'))
-                    self._arm_fault_windows(vm, Path(path), layers)
-            return
-        cpu_started = time.thread_time()
-        hot = self.tracker.profile(vm, profile_key)
-        profile_source = self.tracker.profile_source(vm, profile_key)
         path = vm._replica_memory_path
         if not path:
             return
         snapshot = Path(path)
-        document = json.loads(Path(str(snapshot)+'.lineage.json').read_text())
+        if not budget_bytes:
+            Path(path+'.managed-hot.json').unlink(missing_ok=True)
+            if self.tracks_restore_faults(vm):
+                cached = self._cached_plan(vm, path, 0, None)
+                layers = cached[0] if cached else fault_layers(Path(path+'.lineage.json'))
+                self._arm_fault_windows(vm, snapshot, layers)
+            return
+        cpu_started = time.thread_time()
+        cached = self._cached_plan(vm, path, budget_bytes, profile_key)
+        if cached:
+            layers, plan = cached
+        else:
+            document = planning_document(Path(path+'.lineage.json'), prefetch=True)
+            layers = document['layers']
+            plan = self._build_plan(vm, snapshot, document, budget_bytes, profile_key)
+        hints = Path(path+'.managed-hot.json')
+        temporary = hints.with_name(hints.name+'.pending')
+        temporary.write_bytes(plan.hints)
+        os.replace(temporary, hints)
+        if self.tracks_restore_faults(vm):
+            self._arm_fault_windows(vm, snapshot, layers)
+        self.tracker.register_prefetch(vm, plan.pages, profile_key=profile_key,
+                                       profile_source=plan.metrics['profile_source'])
+        self.emit(dict(event='snapshot_hot_prefetch_planned', sandbox_id=vm.sandbox_id,
+                       prefetch_profile='role', planning_s=time.monotonic()-started,
+                       planning_cpu_s=time.thread_time()-cpu_started, plan_cache_hit=bool(cached),
+                       role=getattr(vm, 'role', None), tool_profile_key=profile_key, **plan.metrics))
+
+    def _build_plan(self, vm, snapshot, document, budget_bytes, profile_key):
+        hot = self.tracker.profile(vm, profile_key)
+        profile_source = self.tracker.profile_source(vm, profile_key)
         learned = {}
         validated = {}
         if self.tracks_restore_faults(vm):
@@ -1392,7 +1528,7 @@ class SnapshotStore:
                     latest.update(sample)
                 limit = 4 * ((budget_bytes + BLOCK - 1) // BLOCK)
                 learned = {latest[k]: (k, n) for k, n in votes.most_common(limit) if n >= 2}
-        # The pager retains one decoded block. Group even disjoint GPA hints
+        # Group even disjoint GPA hints
         # for the same open layer and file block together so no intervening
         # read can evict it. Charge the full read, including unused pages.
         lookup = page_lookup(snapshot, document) if hot or learned else None
@@ -1468,27 +1604,21 @@ class SnapshotStore:
             selected.extend(runs)
             if read_bytes == budget_bytes or len(selected_pages) * ALIGN == budget_bytes:
                 break
-        atomic_json(Path(path+'.managed-hot.json'), selected, sync=False)
-        if self.tracks_restore_faults(vm):
-            self._arm_fault_windows(vm, snapshot, document['layers'])
         predicted_pages = selected_pages & private_hot_pages
-        self.tracker.register_prefetch(vm, selected_pages, predicted_pages=predicted_pages,
-                                       profile_key=profile_key,
-                                       profile_source=profile_source)
-        self.emit(dict(event='snapshot_hot_prefetch_planned', sandbox_id=vm.sandbox_id,
-                       prefetch_profile='role', planning_s=time.monotonic()-started,
-                       planning_cpu_s=time.thread_time()-cpu_started,
-                       role=getattr(vm, 'role', None), restore_fault_pages=len(selected_pages.intersection(validated)),
-                       tool_profile_key=profile_key, profile_source=profile_source,
+        pages = PreparedPages(frozenset(selected_pages), frozenset(predicted_pages),
+                              frozenset(selected_pages-predicted_pages))
+        metrics = dict(restore_fault_pages=len(selected_pages.intersection(validated)),
+                       profile_source=profile_source,
                        hot_pages=len(candidates), private_hot_pages=len(private_hot_pages),
                        candidate_storage_blocks=len(weights),
                        recurring_fault_blocks=len({key for key, _ in validated.values()}),
                        fully_selected_storage_blocks=selected_blocks,
                        planned_pages=len(selected_pages),
                        predicted_planned_pages=len(predicted_pages),
-                       spatial_prefetch_pages=len(selected_pages-private_hot_pages),
+                       spatial_prefetch_pages=len(pages.spatial),
                        planned_bytes=len(selected_pages)*ALIGN, planned_read_bytes=read_bytes,
-                       budget_bytes=budget_bytes))
+                       budget_bytes=budget_bytes)
+        return _Plan(json.dumps(selected).encode(), pages, metrics)
 
     def clear_prefetch(self, vm):
         pending = self._fault_windows.pop(vm.sandbox_id, None)
@@ -1509,7 +1639,9 @@ class SnapshotStore:
     def close(self):
         import fcntl, shutil
         from contextlib import ExitStack
+        self._plan_pool.shutdown(wait=True, cancel_futures=True)
         with self.lock:
+            self._plans.clear()
             self._lineage_accepting = False
             for owner in list(self._lineage_queue):
                 self._drop_queued(owner, 'shutdown')
@@ -1524,6 +1656,12 @@ class SnapshotStore:
                 lineage_error = lineage_error or exc
         self._lineage_pool.shutdown(wait=True)
         with self.lock:
+            for epoch in self._fault_epochs.values():
+                epoch.cleanup.close()
+            self._fault_epochs.clear()
+            for _, cleanup in self._fault_windows.values():
+                cleanup.close()
+            self._fault_windows.clear()
             self._pending_lineages.clear()
         self._stop.set()
         with self._lifecycle:

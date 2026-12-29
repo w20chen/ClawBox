@@ -18,6 +18,8 @@ from weakref import WeakKeyDictionary
 
 import numpy as np
 
+from clawbox.cube.snapshot_lineage import PreparedPages
+
 from .page_access import (
     PAGEMAP_PRESENT, PAGEMAP_PFN_MASK, _LineageRange, _PageIdleSegment,
     _coalesce_scan_ranges, discover_virtual_ranges, validate_page_idle_host,
@@ -511,6 +513,10 @@ re-arms an existing PFN, which would erase the first window's accesses.
                 self.on_sample(vm, hot)
             return hot is not None
 
+    def latest_profile_key(self, vm):
+        with self._lock:
+            return self._last_window.get(vm, (None,))[0]
+
     def profile(self, vm, profile_key=None):
         with self._lock:
             profiles = self._key_profiles.get(vm, {})
@@ -537,12 +543,16 @@ re-arms an existing PFN, which would erase the first window's accesses.
         if not self.enabled(vm):
             return
         with self._lock:
-            pages = frozenset(map(int, pages))
-            predicted = (pages if predicted_pages is None
-                         else frozenset(map(int, predicted_pages)) & pages)
+            if isinstance(pages, PreparedPages):
+                pages, predicted, spatial = pages.selected, pages.predicted, pages.spatial
+            else:
+                pages = frozenset(map(int, pages))
+                predicted = (pages if predicted_pages is None
+                             else frozenset(map(int, predicted_pages)) & pages)
+                spatial = pages-predicted
             self._prefetch_plans[vm] = dict(
                 generation=vm._generation, pages=pages,
-                predicted_pages=predicted, spatial_pages=pages-predicted,
+                predicted_pages=predicted, spatial_pages=spatial,
                 profile_key=profile_key, profile_source=profile_source)
 
     def score(self, vm, item):
@@ -694,6 +704,9 @@ represent the tool's accesses. Keep the previous valid profile instead.
             if window:
                 window['cancelled'] = True
                 window['done'].set()
+
+    def latest_profile_key(self, vm):
+        return self.tracker.latest_profile_key(vm)
 
     def profile(self, vm, profile_key=None):
         return self.tracker.profile(vm, profile_key)

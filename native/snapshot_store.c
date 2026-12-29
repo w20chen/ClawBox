@@ -57,6 +57,7 @@ struct object {
     struct entry *index;
     int raw_source;
     _Atomic uint64_t *faults;
+    _Atomic uint64_t *profile, *seen;
     _Atomic size_t recorded;
 };
 #ifndef CB_PAGER_CACHE_BLOCKS
@@ -448,7 +449,7 @@ error:free(head);cb_store_close(o);return NULL;
 /* The host creates an optional bounded per-private-layer trace. Store page
  * offsets, never guest data. Only real demand faults feed future restores. */
 /* One attachment marker, 1023 sampled offsets and counters covering ALL
- * populate calls until the host samples the window at VM verification. */
+ * populate calls over the lifetime of this object. */
 enum { DEMAND_COUNT=1024, DEMAND_NS, DEMAND_READ, PREFETCH_COUNT, PREFETCH_NS,
        PREFETCH_READ, FAULT_WORDS, DEMAND_DECODE=FAULT_WORDS, PREFETCH_DECODE, PACKED_WORDS };
 #define FAULT_BYTES (FAULT_WORDS * sizeof(uint64_t))
@@ -461,6 +462,27 @@ static uint64_t monotonic_ns(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC,&t);
     return (uint64_t)t.tv_sec*1000000000ULL+t.tv_nsec;
+}
+static int attach_profile(struct object *object,const char *source) {
+    char *path=NULL;
+    if(asprintf(&path,"%s%s",source,CB_FAULT_PROFILE_V1_SUFFIX)<0)return fail("fault profile path");
+    int fd=open(path,O_CLOEXEC|O_NOFOLLOW|O_RDWR);
+    int err=errno;
+    free(path);
+    if(fd<0)return err==ENOENT?0:fail("open fault profile: %s",strerror(err));
+    struct stat st;
+    size_t bytes=CB_PROFILE_WORDS*sizeof(uint64_t);
+    if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_size!=(off_t)bytes||st.st_nlink!=1){
+        close(fd);return fail("invalid snapshot fault profile");
+    }
+    void *profile=mmap(NULL,bytes,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+    close(fd);
+    if(profile==MAP_FAILED)return fail("map fault profile: %s",strerror(errno));
+    object->profile=profile;
+    object->seen=calloc(2*((object->blocks+63)/64),sizeof(*object->seen));
+    if(!object->seen)return fail("fault bitmap allocation failed");
+    atomic_store(&object->profile[CB_PROFILE_ATTACHED],1);
+    return 0;
 }
 void *cb_store_open_raw(const char *source) {
     struct object *o=calloc(1,sizeof(*o));struct stat st;
@@ -499,6 +521,7 @@ static int attach_fault_window(struct object *o,const char *source) {
         close(fd);
         if(buf==MAP_FAILED)return fail("map fault window: %s",strerror(errno));
         o->faults=buf;
+        if(attach_profile(o,source))return -1;
         atomic_init(&o->recorded,0);
         atomic_store(&o->faults[0],1);
     }else if(err!=ENOENT)return fail("open fault window: %s",strerror(err));
@@ -509,19 +532,27 @@ void cb_store_close(void *handle) {
     struct object *o=handle;if(!o)return;
     if(o->source>=0)close(o->source);
     if(o->faults)munmap(o->faults,trace_size(o));
+    if(o->profile)munmap(o->profile,CB_PROFILE_WORDS*sizeof(uint64_t));
+    free(o->seen);
     free(o->index);free(o);
 }
 /* Immutable source, no shared decoded cache and no global lock. Each VM owns
  * its anonymous restored pages; the fd pins its source until restore teardown. */
+static int payload_read(int fd,void *data,size_t bytes,uint64_t offset,_Atomic uint64_t *profile) {
+    uint64_t start=profile?monotonic_ns():0;
+    int result=read_full(fd,data,bytes,offset);
+    if(profile)atomic_fetch_add_explicit(&profile[CB_PROFILE_IO_NS],monotonic_ns()-start,memory_order_relaxed);
+    return result;
+}
 static int unpack_block(struct object *object,uint64_t block,unsigned char *raw,size_t bytes,
-                        ZSTD_DCtx *decoder,_Atomic uint64_t *decode_ns) {
+                        ZSTD_DCtx *decoder,_Atomic uint64_t *decode_ns,_Atomic uint64_t *profile) {
     const struct entry *entry=&object->index[block];
     if(entry->encoding==BLOCK_ZERO)memset(raw,0,bytes);
     else if(entry->encoding==BLOCK_RAW) {
-        if(read_full(object->source,raw,bytes,entry->offset))return -1;
+        if(payload_read(object->source,raw,bytes,entry->offset,profile))return -1;
     } else {
         _Alignas(CB_STORE_ALIGN) unsigned char encoded[CB_STORE_BLOCK];
-        if(read_full(object->source,encoded,aligned(entry->bytes),entry->offset))return -1;
+        if(payload_read(object->source,encoded,aligned(entry->bytes),entry->offset,profile))return -1;
         uint64_t start_ns=decode_ns?monotonic_ns():0;
         size_t result=decoder?ZSTD_decompressDCtx(decoder,raw,bytes,encoded,entry->bytes):
                               ZSTD_decompress(raw,bytes,encoded,entry->bytes);
@@ -542,7 +573,7 @@ int cb_store_read(void *handle,uint64_t offset,uint64_t length,void *destination
             /* Sparse holes read as zeroes. The source size, offset, buffer and
              * request length are aligned, so disk-backed reads stay O_DIRECT. */
             if(read_full(o->source,raw,bytes,start))return -1;
-        } else if(unpack_block(o,block,raw,bytes,NULL,NULL))return -1;
+        } else if(unpack_block(o,block,raw,bytes,NULL,NULL,NULL))return -1;
         size_t n=bytes-(offset-start);if(n>length)n=length;
         memcpy(destination,raw+(offset-start),n);
         destination=(char *)destination+n;offset+=n;length-=n;
@@ -670,6 +701,15 @@ static unsigned char *cached_block(struct pager *pager,const struct mapping *map
                                    uint64_t first,uint64_t last,int exact) {
     struct object *object=map->object;
     uint64_t block_index=block/CB_STORE_BLOCK;
+    _Atomic uint64_t *profile=object->profile;
+    if(profile){
+        profile+=exact*CB_PROFILE_STRIDE;
+        uint64_t mask=UINT64_C(1)<<(block_index%64);
+        _Atomic uint64_t *word=&object->seen[2*(block_index/64)+exact];
+        if(!(atomic_load_explicit(word,memory_order_relaxed)&mask) &&
+           !(atomic_fetch_or_explicit(word,mask,memory_order_relaxed)&mask))
+            atomic_fetch_add_explicit(&profile[CB_PROFILE_UNIQUE],1,memory_order_relaxed);
+    }
     unsigned index=pager->recent;
     do {
         struct cache_slot *slot=&pager->slots[index];
@@ -678,12 +718,14 @@ static unsigned char *cached_block(struct pager *pager,const struct mapping *map
             slot->referenced=1;
             pager->recent=index;
             pager->hits++;
+            if(profile)atomic_fetch_add_explicit(&profile[CB_PROFILE_HITS],1,memory_order_relaxed);
             return pager->decoded+index*CB_STORE_BLOCK;
         }
         index=(index+1)%CB_PAGER_CACHE_BLOCKS;
     } while(index!=pager->recent);
 
     pager->misses++;
+    if(profile)atomic_fetch_add_explicit(&profile[CB_PROFILE_MISSES],1,memory_order_relaxed);
     index=clock_victim(pager);
     struct cache_slot *slot=&pager->slots[index];
     slot->object=NULL;
@@ -697,10 +739,10 @@ static unsigned char *cached_block(struct pager *pager,const struct mapping *map
     _Atomic uint64_t *metrics=object->faults;
     size_t payload=bytes;
     if(object->raw_source){
-        if(read_full(object->source,data+start,bytes,block+start))return NULL;
+        if(payload_read(object->source,data+start,bytes,block+start,profile))return NULL;
     }else{
         _Atomic uint64_t *decode=metrics?&metrics[exact?PREFETCH_DECODE:DEMAND_DECODE]:NULL;
-        if(unpack_block(object,block_index,data,bytes,pager->decoder,decode))return NULL;
+        if(unpack_block(object,block_index,data,bytes,pager->decoder,decode,profile))return NULL;
         payload=aligned(object->index[block_index].bytes);
     }
     if(metrics)atomic_fetch_add_explicit(&metrics[exact?PREFETCH_READ:DEMAND_READ],payload,memory_order_relaxed);
@@ -730,6 +772,8 @@ static int populate(struct pager *p,struct mapping *m,uintptr_t address,uintptr_
     if(!decoded)return -1;
     uintptr_t destination=m->address+(first-m->offset);
     uint64_t cursor=covered && covered->start==destination && covered->len==last-first?last:first;
+    _Atomic uint64_t *profile=m->object->profile;
+    uint64_t copied=0,copy_start=profile && cursor<last?monotonic_ns():0;
     /* The common demand fault fills one complete private range, just like
      * a prefetch. UFFDIO_COPY never replaces present pages. A previously
      * prefetched or guest-written page can split the range: finish the
@@ -737,25 +781,33 @@ static int populate(struct pager *p,struct mapping *m,uintptr_t address,uintptr_
     if(last-cursor>4096) {
         struct uffdio_copy range={.dst=destination,
             .src=(uintptr_t)decoded+first-block,.len=last-first};
-        if(!ioctl(p->fd,UFFDIO_COPY,&range))cursor=last;
+        if(!ioctl(p->fd,UFFDIO_COPY,&range)){copied=range.len;cursor=last;}
         else if(errno!=EEXIST && errno!=EAGAIN)
             return fail("userfault range copy failed: %s",strerror(errno));
         else if(range.copy>0){
             if((uint64_t)range.copy>range.len || range.copy%CB_STORE_ALIGN)
                 return fail("invalid partial userfault copy");
             cursor+=range.copy;
+            copied=range.copy;
         }
     }
     for(;cursor<last;cursor+=4096) {
         struct uffdio_copy copy={.dst=m->address+cursor-m->offset,
             .src=(uintptr_t)decoded+cursor-block,.len=4096};
-        if(ioctl(p->fd,UFFDIO_COPY,&copy)&&errno!=EEXIST)
+        if(!ioctl(p->fd,UFFDIO_COPY,&copy))copied+=CB_STORE_ALIGN;
+        else if(errno!=EEXIST)
             return fail("userfault copy failed: %s",strerror(errno));
     }
     if(covered)*covered=(struct uffdio_range){.start=destination,.len=last-first};
     if(metrics) {
+        uint64_t finish=monotonic_ns();
+        if(copy_start){
+            profile+=exact*CB_PROFILE_STRIDE;
+            atomic_fetch_add_explicit(&profile[CB_PROFILE_COPY_NS],finish-copy_start,memory_order_relaxed);
+            atomic_fetch_add_explicit(&profile[CB_PROFILE_COPY_BYTES],copied,memory_order_relaxed);
+        }
         atomic_fetch_add_explicit(&metrics[exact?PREFETCH_COUNT:DEMAND_COUNT],1,memory_order_relaxed);
-        atomic_fetch_add_explicit(&metrics[exact?PREFETCH_NS:DEMAND_NS],monotonic_ns()-start,memory_order_relaxed);
+        atomic_fetch_add_explicit(&metrics[exact?PREFETCH_NS:DEMAND_NS],finish-start,memory_order_relaxed);
     }
     return 0;
 }

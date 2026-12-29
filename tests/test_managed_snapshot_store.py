@@ -1032,3 +1032,104 @@ def test_demand_only_clears_stale_hints_without_tool_tracker(store, record_fault
     service.prefetch(vm, 0)
     assert not hints.exists()
     assert armed == ([(vm, path, [])] if record_faults else [])
+
+
+def _profile_vm(service, disk):
+    from clawbox.cube.lifecycle import CubeSandboxLifecycle
+    vm = CubeSandboxLifecycle(None, template='t', node_name='n', ownership=None, role='runtime',
+                              managed_snapshot_store=service, snapshot_hot_prefetch_bytes=0)
+    vm.sandbox_id = 'epoch'
+    vm._generation = 3
+    vm._replica_memory_path = str(disk/'vm')
+    service.private_storage = 'raw'
+    service.restore_fault_history = True
+    layers = disk/'vm.layers'
+    layers.mkdir()
+    (layers/'part').write_bytes(bytes(65536))
+    (disk/'vm.lineage.json').write_text(json.dumps(dict(schema_version=2, logical_bytes=65536,
+        layers=[dict(name='part', ranges=[dict(offset=0, gpa=0, length=65536)])])))
+    return vm
+
+
+def test_profile_incremental_and_independent_of_process_io(store):
+    import mmap
+    import struct
+    from unittest.mock import Mock
+    service, disk, _ = store
+    vm = _profile_vm(service, disk)
+    events = []
+    service.emit = events.append
+    service.prefetch(vm, 0)
+    trace = disk/'vm.layers/part.fault-window'
+    extra = Path(str(trace)+'.v1')
+    with trace.open('r+b') as stream, extra.open('r+b') as more, \
+            mmap.mmap(stream.fileno(), 0) as legacy, mmap.mmap(more.fileno(), 0) as profile:
+        def advance(count):
+            struct.pack_into('=Q', legacy, 0, 1)
+            struct.pack_into('=6Q', legacy, 8192, count, 100*count, count*4096, 1, 10, 65536)
+            struct.pack_into('=13Q', profile, 0, 1, count//2, count-count//2, 1, 8*count,
+                             count*5, count*8192, 0, 1, 1, 1, 2, 4096)
+        advance(1)
+        service.observe_restore_faults(vm)
+        service.clear_prefetch(vm)
+        assert not trace.exists() and not extra.exists()
+        assert events[-1]['uffd_stage'] == 'verified'
+        assert events[-1]['uffd_prefetch_copy_bytes_delta'] == 4096
+        assert events[-1]['uffd_physical_read_bytes_delta'] == 4096
+        vm._restore_fault_sampler = Mock()
+        vm._restore_fault_sampler.checkpoint_fault_counters.return_value = dict(host_vm_disk_read_bytes_delta=42)
+        vm.begin_runtime_window()
+        advance(3)
+        relay = vm.runtime_window_delta('sandbox_restored')
+        assert relay['uffd_stage'] == 'relay' and relay['uffd_demand_copy_bytes_delta'] == 16384
+        assert relay['host_vm_disk_read_bytes_delta'] == 42 and relay['uffd_physical_read_bytes_delta'] == 8192
+        assert relay['uffd_cache_hit_rate'] == .5 and not relay['uffd_unique_blocks_delta']
+        advance(6)
+        tool = vm.runtime_window_delta('model_relay_reconnected')
+        assert tool['uffd_stage'] == 'tool_q' and tool['uffd_demand_faults_delta'] == 3
+        assert tool['uffd_prefetch_copy_bytes_delta'] == 0
+        advance(7)
+        vm._invalidate_sampling()
+        assert events[-1]['uffd_stage'] == 'steady' and events[-1]['uffd_demand_faults_delta'] == 1
+        assert not service._fault_epochs and not service._boot_history
+
+
+@pytest.mark.parametrize('budget', [0, 64 << 20])
+def test_offline_plan_identity_budget_and_fallback(store, monkeypatch, budget):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from clawbox.cube import managed_snapshot as module
+    service, disk, _ = store
+    vm = _profile_vm(service, disk)
+    events = []
+    service.emit = events.append
+    service.tracker = SimpleNamespace(profile=Mock(return_value={0: 1}), profile_source=lambda *_: 'vm_history',
+                                      register_prefetch=Mock(), close=lambda: None)
+    assert service.prepare_prefetch(vm, vm._replica_memory_path, budget).result(timeout=5)
+    assert service.tracker.profile.call_count == bool(budget)
+    load = 'planning_document' if budget else 'fault_layers'
+    reader = Mock(wraps=getattr(module, load))
+    monkeypatch.setattr(module, load, reader)
+    service.prefetch(vm, budget)
+    reader.assert_not_called()
+    assert service.tracker.profile.call_count == bool(budget)
+    hints = disk/'vm.managed-hot.json'
+    if budget:
+        assert json.loads(hints.read_text()) == [[0, 65536]] and events[-1]['plan_cache_hit']
+    else:
+        assert not hints.exists()
+    service.clear_prefetch(vm)
+    vm._generation += 1
+    service.prefetch(vm, budget)
+    service.clear_prefetch(vm)
+    assert reader.call_count == 1
+    vm._generation -= 1
+    sidecar = disk/'vm.lineage.json'
+    replacement = disk/'other'
+    replacement.write_text(sidecar.read_text().replace('"gpa": 0', '"gpa": 65536'))
+    replacement.replace(sidecar)
+    service.prefetch(vm, budget)
+    assert reader.call_count == 2
+    if budget:
+        assert not events[-1]['plan_cache_hit'] and json.loads(hints.read_text()) == []
+    service.clear_prefetch(vm)

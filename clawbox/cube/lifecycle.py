@@ -165,9 +165,14 @@ class CubeSandboxLifecycle:
         self._runtime_window = None
         self.rss_cache = SandboxRSSCache()
 
+    def _fault_stage(self, stage):
+        store = self.managed_snapshot_store
+        return store.fault_stage(self, stage) if hasattr(store, 'fault_stage') else {}
+
     def _invalidate_sampling(self):
         self.rss_cache.invalidate()
         with self._runtime_window_lock:
+            self._fault_stage('steady')
             if self._runtime_window and self._runtime_window['tracker'] is not None:
                 self._runtime_window['tracker'].cancel(self)
             self._runtime_window = None
@@ -199,6 +204,7 @@ class CubeSandboxLifecycle:
             now = time.monotonic()
             report = dict(runtime_fault_window_start=start, runtime_snapshot_generation=self._generation,
                           runtime_fault_window_seconds=now-window['started'], **delta)
+            report.update(self._fault_stage('relay' if start == 'sandbox_restored' else 'tool_q'))
             if start == 'sandbox_restored':
                 window.update(start='model_relay_reconnected', started=now)
             else:
@@ -210,6 +216,10 @@ class CubeSandboxLifecycle:
                     self._restore_fault_sampler = None
             return report
 
+
+    def _prepare_prefetch(self, path):
+        if hasattr(self.managed_snapshot_store, 'prepare_prefetch'):
+            self.managed_snapshot_store.prepare_prefetch(self, path, self.snapshot_hot_prefetch_bytes)
 
     def _commit_managed_snapshot(self, manifest, path):
         store = self.managed_snapshot_store
@@ -284,6 +294,7 @@ class CubeSandboxLifecycle:
             self._first_tool_restore = None
             return {
                 **marker,
+                **(self._fault_stage('steady') if self.role != 'runtime' else {}),
                 "first_tool_after_restore_seconds": max(0.0, tool_seconds),
                 "restore_ready_to_first_tool_complete_seconds": max(
                     0.0, completed - marker["restore_ready_monotonic_s"]),
@@ -845,6 +856,7 @@ class CubeSandboxLifecycle:
                 self._snapshot_tier = tier
                 self._tier = tier
                 self._state = SandboxState.SWAPPED
+                self._prepare_prefetch(path)
                 if tier is SnapshotTier.WARM and self.snapshot_pool is not None:
                     # Close the commit/state-publication race with a concurrent
                     # GPU deadline update that deliberately skipped the pool.
@@ -967,6 +979,7 @@ class CubeSandboxLifecycle:
                         self._snapshot_tier = tier
                         self._tier = tier
                         self._state = SandboxState.SWAPPED
+                        self._prepare_prefetch(path)
                         if tier is SnapshotTier.WARM and self.snapshot_pool is not None:
                             self.snapshot_pool.update_next_use(
                                 key, self._snapshot_next_use_monotonic_s,
@@ -1177,6 +1190,7 @@ class CubeSandboxLifecycle:
                 self._tier = SnapshotTier.COLD
                 self._snapshot_tier = SnapshotTier.COLD
                 self._replica_memory_path = destination
+                self._prepare_prefetch(destination)
                 self._record(
                     "spill", before, before, started_wall, started_mono,
                     host_memory_before=host_memory_before,
@@ -1264,6 +1278,7 @@ class CubeSandboxLifecycle:
             self.storage_domain = target
             self.storage_domain_root = str(domain_root)
             self._replica_memory_path = result["memory_path"]
+            self._prepare_prefetch(self._replica_memory_path)
             return result
 
     def restore(self, *, tool_profile_key=None) -> float:
@@ -1378,6 +1393,8 @@ class CubeSandboxLifecycle:
                 return elapsed
             except Exception as exc:
                 remote_state = None
+                if hasattr(self.managed_snapshot_store, 'discard_fault_epoch'):
+                    self.managed_snapshot_store.discard_fault_epoch(self)
                 if resume_attempted:
                     try:
                         remote_state = self.client.get_sandbox_state(self.sandbox)

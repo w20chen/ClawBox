@@ -7,10 +7,18 @@ from dataclasses import dataclass
 from functools import lru_cache
 import heapq
 import json
+import struct
 from pathlib import Path
 from typing import Any, Mapping
 
 PAGE = 4096
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedPages:
+    selected: frozenset[int]
+    predicted: frozenset[int]
+    spatial: frozenset[int]
 
 
 def _load_indexer():
@@ -74,17 +82,25 @@ def read_lineage(sidecar: Path, *, faults=False):
     return json.loads(sidecar.read_text(encoding=encoding)), None
 
 
-def fault_layers(sidecar: Path):
+def planning_document(sidecar: Path, *, prefetch: bool):
     document, index = read_lineage(sidecar, faults=True)
     layers = document['layers']
     if index is not None:
         words = memoryview(index.spans).cast('Q')
         start = 0
-        for layer, (_, _, count) in zip(layers, index.summaries, strict=True):
+        for layer, (original, _, count) in zip(layers, index.summaries, strict=True):
             stop = start + 3*count
             layer['ranges'] = words[start:stop]
+            if prefetch and (original != count or any(
+                    words[pos+2] + words[pos+1] > words[pos+5]
+                    for pos in range(start, stop-3, 3))):
+                return json.loads(sidecar.read_bytes())
             start = stop
-    return layers
+    return document
+
+
+def fault_layers(sidecar: Path):
+    return planning_document(sidecar, prefetch=False)['layers']
 
 
 def fault_lookup(ranges):
@@ -145,7 +161,11 @@ def _validated_intervals(snapshot: Path, document: dict):
             if path.is_symlink() or stat.st_size != logical:
                 raise RuntimeError(f"missing or truncated lineage layer for page preparation: {path}")
             validated.add(path)
-        for item in layer.get("ranges") or []:
+        runs = layer.get('ranges') or []
+        if isinstance(runs, memoryview):
+            runs = (dict(offset=offset, length=length, gpa=gpa)
+                    for offset, length, gpa in struct.iter_unpack('=QQQ', runs))
+        for item in runs:
             if type(item) is not dict and not isinstance(item, Mapping):
                 raise RuntimeError(f"invalid lineage range in {sidecar}")
             gpa, offset, length = item.get("gpa"), item.get("offset"), item.get("length")
@@ -196,6 +216,10 @@ def page_lookup(snapshot: Path, document: dict):
             position = bisect_right(starts, gpa) - 1
             if position >= 0:
                 distance = gpa - starts[position]
+                if isinstance(runs, memoryview):
+                    if distance < runs[position*3+1]:
+                        return index, path, runs[position*3] + distance
+                    continue
                 run = runs[position]
                 if distance < run['length']:
                     return index, path, run['offset'] + distance

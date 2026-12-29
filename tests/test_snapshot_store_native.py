@@ -380,12 +380,16 @@ def test_demand_range_preserves_modified_prefetch_and_fills_holes(library, root,
     page = 4096
     data = b''.join(bytes([i+1])*page for i in range(16))
     lib = library
-    if packed:
-        obj = lib.cb_store_open(os.fsencode(pack(lib, root, data)))
-    else:
-        source = root/'increment'
+    source = pack(lib, root, data) if packed else root/'increment'
+    if not packed:
         source.write_bytes(data)
-        obj = lib.cb_store_open_raw(os.fsencode(source))
+    assert lib.cb_fault_window_bytes() == 1030*8
+    assert lib.cb_packed_fault_window_bytes() == 1032*8
+    trace = Path(str(source)+'.fault-window')
+    trace.write_bytes(bytes((1032 if packed else 1030)*8))
+    extra = Path(str(trace)+'.v1')
+    extra.write_bytes(bytes(13*8))
+    obj = (lib.cb_store_open if packed else lib.cb_store_open_raw)(os.fsencode(source))
     assert obj, lib.cb_store_error()
     view = mmap.mmap(-1, len(data), flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
     addr = C.addressof(C.c_char.from_buffer(view))
@@ -405,6 +409,15 @@ def test_demand_range_preserves_modified_prefetch_and_fills_holes(library, root,
         lib.cb_pager_close(pager)
         view.close()
         lib.cb_store_close(obj)
+    words = memoryview(trace.read_bytes()).cast('Q')
+    assert list(words[:3]) == [1, fault+1, 0]
+    assert words[1024] == words[1027] == 1 and words[1026] == 0
+    assert words[1029] == (page if packed else len(data))
+    profile = memoryview(extra.read_bytes()).cast('Q')
+    assert list(profile[:5]) == [1, 1, 0, 1, 0]
+    assert profile[5] and profile[6] == 15*page
+    assert list(profile[7:10]) == [0, 1, 1]
+    assert profile[10] and profile[11] and profile[12] == page
 
 
 def test_split_prefetch_reads_each_layer_block_once(library, root):
@@ -481,6 +494,8 @@ def test_concurrent_pagers_share_bounded_fault_samples(library, root):
     path = pack(lib, root, b'P'*65536)
     trace = Path(str(path) + '.fault-window')
     trace.write_bytes(bytes(lib.cb_packed_fault_window_bytes()))
+    profile = Path(str(trace)+'.v1')
+    profile.write_bytes(bytes(13*8))
     obj = lib.cb_store_open(os.fsencode(path))
     assert obj, lib.cb_store_error()
     ready = threading.Barrier(4, timeout=10)
@@ -507,6 +522,9 @@ def test_concurrent_pagers_share_bounded_fault_samples(library, root):
     words = memoryview(trace.read_bytes()).cast('Q')
     assert set(words[1:1024]) == {1, page+1, 2*page+1, 3*page+1}
     assert words[1024] == 4*count and words[1026] == 4*page
+    counters = memoryview(profile.read_bytes()).cast('Q')
+    assert list(counters[1:4]) == [4*(count-1), 4, 1]
+    assert counters[6] == 4*count*page
 
 
 def test_adjacent_generations_prefetch_fault_and_recheckpoint(library, root):

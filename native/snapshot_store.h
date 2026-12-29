@@ -4,6 +4,12 @@
 #include <stddef.h>
 #define CB_STORE_BLOCK 65536U
 #define CB_STORE_ALIGN 4096U
+#define CB_FAULT_PROFILE_V1_SUFFIX ".fault-window.v1"
+enum cb_fault_profile_v1 {
+    CB_PROFILE_ATTACHED, CB_PROFILE_HITS, CB_PROFILE_MISSES, CB_PROFILE_UNIQUE,
+    CB_PROFILE_IO_NS, CB_PROFILE_COPY_NS, CB_PROFILE_COPY_BYTES,
+    CB_PROFILE_STRIDE = 6, CB_PROFILE_WORDS = 1 + 2 * CB_PROFILE_STRIDE
+};
 /* Immutable checksummed blocks, direct disk I/O, private anonymous restore.
    Explicit tmpfs tiers retain ordinary memory-file I/O. */
 int cb_store_pack(const char *, const char *, int);

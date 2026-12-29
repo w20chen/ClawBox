@@ -82,6 +82,11 @@ static void test_clock(struct object *source,struct object *other) {
 }
 
 static void test_batch(struct object *source,int error) {
+    _Atomic uint64_t legacy[FAULT_WORDS]={0},profile[CB_PROFILE_WORDS]={0},seen[4]={0};
+    source->faults=legacy;
+    source->profile=profile;
+    source->seen=seen;
+    atomic_init(&source->recorded,0);
     struct pager *pager=cb_pager_create();
     unsigned char *view=buffer(BLOCK);
     assert(pager && view);
@@ -99,6 +104,10 @@ static void test_batch(struct object *source,int error) {
     partial=error;
     assert(!drain_faults(pager) && wakes==FAULT_BATCH);
     assert(reads==1 && pager->hits==FAULT_BATCH-1 && pager->misses==1);
+    assert(legacy[DEMAND_COUNT]==FAULT_BATCH && legacy[DEMAND_READ]==BLOCK);
+    assert(profile[CB_PROFILE_HITS]==FAULT_BATCH-1 && profile[CB_PROFILE_MISSES]==1);
+    assert(profile[CB_PROFILE_UNIQUE]==1 && profile[CB_PROFILE_COPY_BYTES]==(error?BLOCK-PAGE:BLOCK));
+    assert(!legacy[PREFETCH_COUNT] && !profile[CB_PROFILE_STRIDE+CB_PROFILE_COPY_BYTES]);
     assert(copies==(error?16:1));
     for(unsigned index=0;index<16;index++){
         assert(wake_order[index]==(uintptr_t)view+index*PAGE);
@@ -112,6 +121,9 @@ static void test_batch(struct object *source,int error) {
     assert(write(writer,messages,sizeof(*messages))==sizeof(*messages) && drain_faults(pager)<0);
     assert(write(writer,messages,1)==1 && drain_faults(pager)<0);
     destroy(pager);
+    source->faults=NULL;
+    source->profile=NULL;
+    source->seen=NULL;
     free(view);
 }
 
