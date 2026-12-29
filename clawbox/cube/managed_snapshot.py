@@ -21,6 +21,7 @@ import time
 import uuid
 
 from .fault_profile import FaultEpoch, PROFILE
+from .snapshot_qos import SnapshotQoS
 from clawbox.experiments.snapshot_pool import WarmCapacityError
 from .snapshot_lineage import (PreparedPages, fault_layers, fault_lookup, layer_path, page_lookup,
                                planning_document)
@@ -402,6 +403,9 @@ class SnapshotStore:
             raise ValueError('snapshot watermarks require 0 < low < high < 1')
         self.reclaim_rate, self.restore_rate = reclaim_rate, restore_rate
         self.emit, self.lock = emit, RLock()
+        self.qos = SnapshotQoS()
+        self._promoting = {}
+        self._qos_idle = Condition(self.lock)
         # Packing and tier migration are independent across snapshot objects.
         # Keep a small fixed bound so a checkpoint wave does not become a
         # single-file queue, while retaining a deterministic memory ceiling.
@@ -451,6 +455,8 @@ class SnapshotStore:
         if pool is not None:
             pool.set_managed_store_charge(self.workspace)
             pool.managed_store_reclaim = self.reclaim_for_borrow
+            if self.qos.enabled:
+                pool.managed_store_pressure = self.set_node_pressure
         import psutil
         atomic_json(self.root/'store.json', dict(
             owner=dict(pid=os.getpid(), create_time=psutil.Process().create_time()),
@@ -480,6 +486,42 @@ class SnapshotStore:
         return self.native.foreground_checkpoint()
 
     foreground_restore = foreground_checkpoint
+
+    @contextmanager
+    def emergency_reclaim(self):
+        if not self.qos.enabled:
+            yield
+            return
+        token = 'reclaim-' + uuid.uuid4().hex
+        try:
+            self.set_node_pressure(token, True)
+            yield
+        finally:
+            self.set_node_pressure(token, False)
+
+    def set_node_pressure(self, node, high):
+        with self.lock:
+            if not self.qos.enabled or high == (node in self.qos.high):
+                return
+            if high:
+                self.qos.high.add(node)
+                pending = self._pending_lineages.get(self._lineage_active_owner)
+                if pending and not pending['future'].done():
+                    job = pending['timing']
+                    job['reason'] = 'qos_high'
+                    self.native.check(self.native.lib.cb_store_cancel_pack(job['stop']))
+                    self.qos.shed += 1
+                for target, cancel in self._promoting.items():
+                    if cancel.is_set():
+                        continue
+                    cancel.set()
+                    target.unlink(missing_ok=True)
+                    self.qos.shed += 1
+            else:
+                self.qos.high.remove(node)
+                self._qos_idle.notify_all()
+            event = dict(event='snapshot_qos_pressure', compute_node=node, **self.qos.metrics())
+        self.emit(event)
 
     @contextmanager
     def _codec(self):
@@ -790,7 +832,7 @@ class SnapshotStore:
                                shared_bytes=self.used))
                 return record
 
-    def transition(self, record, tier, *, forecast=False):
+    def transition(self, record, tier, *, forecast=False, speculative=False):
         import fcntl
         if tier not in {'ssd', 'shared_raw', 'shared_compressed', 'local_compressed'}:
             raise ValueError('unknown snapshot tier')
@@ -826,16 +868,37 @@ class SnapshotStore:
                                     deadline = self._deadline(record.object_id)
                                     if deadline is None or not self._promotion_due(record, deadline):
                                         return False
-                                if record.encoding == 'zstd' and tier != 'shared_raw':
-                                    self.native.copy(record.container, target, node)
-                                else:
-                                    self.native.repack(record.container, target,
-                                                       tier != 'shared_raw', node)
+                                cancel = None
+                                if speculative:
+                                    with self.lock:
+                                        if self.qos.blocked(promotion=True):
+                                            return False
+                                        cancel = self._promoting[target] = Event()
+                                try:
+                                    if record.encoding == 'zstd' and tier != 'shared_raw':
+                                        self.native.copy(record.container, target, node)
+                                    else:
+                                        self.native.repack(record.container, target,
+                                                           tier != 'shared_raw', node)
+                                except RuntimeError:
+                                    if cancel is None or not cancel.is_set():
+                                        raise
+                                finally:
+                                    if cancel is not None:
+                                        with self.lock:
+                                            self._promoting.pop(target)
+                                if cancel is not None and cancel.is_set():
+                                    target.unlink(missing_ok=True)
+                                    return False
                             if tier == 'ssd':
                                 release_file_cache(target)
                             self.native.verify(target, record.logical_bytes)
                             moved = allocated(target)
                             abort = None
+                            if speculative:
+                                with self.lock:
+                                    if self.qos.blocked(promotion=True):
+                                        abort = 'qos_pressure'
                             if forecast:
                                 deadline = self._deadline(record.object_id)
                                 if deadline is None or not self._promotion_due(record, deadline, copied=True):
@@ -860,6 +923,12 @@ class SnapshotStore:
                             previous, previous_tier = Path(record.container), record.tier
                             record.__dict__.update(updated.__dict__)
                             published = True
+                            with self.lock:
+                                if speculative:
+                                    self.qos.promoted(record.object_id, time.monotonic()-started,
+                                                      moved, deadline if forecast else time.monotonic())
+                                elif tier == 'ssd':
+                                    self.qos.feedback(record.object_id, 0, self.restore_rate)
                             previous.unlink()
                     except WarmCapacityError:
                         if not published and forecast and self.runtime_warm_promotion:
@@ -948,14 +1017,22 @@ class SnapshotStore:
         pending['timing'].update(cancelled=True, reason=reason)
         pending['future'].set_result([])
 
+    def _queue_priority(self, pending, now):
+        if self.qos.enabled and now - pending['submitted'] >= 1.:
+            return (1, -pending['submitted'])
+        return (0, *pending['priority'])
+
     def _drain_lineages(self):
         while True:
             with self.lock:
                 self._lineage_active_owner = None
+                while self._lineage_queue and self._lineage_accepting and self.qos.high:
+                    self._qos_idle.wait()
                 if not self._lineage_queue or not self._lineage_accepting:
                     self._lineage_draining = False
                     return
-                owner = max(self._lineage_queue, key=lambda key: self._lineage_queue[key]['priority'])
+                now = time.monotonic()
+                owner = max(self._lineage_queue, key=lambda key: self._queue_priority(self._lineage_queue[key], now))
                 pending = self._lineage_queue[owner]
                 placement = pending['placement']
                 deadline = placement.get('next_use')
@@ -1019,11 +1096,14 @@ class SnapshotStore:
                 reason = 'no_private_blocks'
             elif remaining < estimate:
                 reason = 'idle_window_too_short'
+            elif self.qos.blocked():
+                reason = 'qos_pressure'
             else:
                 reason = None
                 if len(self._lineage_queue) >= ENCODE_QUEUE_LIMIT:
-                    lowest = min(self._lineage_queue, key=lambda key: self._lineage_queue[key]['priority'])
-                    if priority <= self._lineage_queue[lowest]['priority']:
+                    lowest = min(self._lineage_queue, key=lambda key: self._queue_priority(
+                        self._lineage_queue[key], submitted))
+                    if (0, *priority) <= self._queue_priority(self._lineage_queue[lowest], submitted):
                         reason = 'queue_full'
                     else:
                         self._drop_queued(lowest, 'lower_savings')
@@ -1050,7 +1130,7 @@ class SnapshotStore:
 
             future = Future()
             pending = dict(future=future, timing=timing, encode=encode, priority=priority,
-                           work=work, placement=placement)
+                           work=work, placement=placement, submitted=submitted)
             self._pending_lineages[owner] = self._lineage_queue[owner] = pending
             if not self._lineage_draining:
                 self._lineage_draining = True
@@ -1160,7 +1240,7 @@ class SnapshotStore:
         import fcntl
         with self._object_lock(record.object_id):
             with self.lock:
-                if self.records.get(record.object_id) is not record:
+                if self.records.get(record.object_id) is not record or self.qos.blocked(promotion=True):
                     return False
             estimate = self._promotion_estimate(record)
             amount = estimate['stored']
@@ -1178,7 +1258,8 @@ class SnapshotStore:
                        blocked=blocked)
         if self.capacity-self.headroom()+amount > self.capacity*self.high:
             return False
-        return self.transition(record, 'shared_compressed', forecast=deadlines is not None)
+        return self.transition(record, 'shared_compressed', forecast=deadlines is not None,
+                               speculative=self.qos.enabled)
 
     def rebalance(self):
         """Earlier valid forecasts may replace later idle backing objects."""
@@ -1187,7 +1268,11 @@ class SnapshotStore:
         with self._operation(), self._placement_lock:
             deadlines = self._deadlines()
             with self.lock:
-                records = list(self.records.values())
+                self.qos.expire(self.restore_rate)
+                records = [] if self.qos.blocked(promotion=True) else list(self.records.values())
+            if not records:
+                self.make_room(0, deadlines=deadlines)
+                return
             victims = sorted((r for r in records if r.tier.startswith('shared_')),
                              key=lambda r: deadlines.get(r.object_id, float('inf')), reverse=True)
             candidates = [(deadlines[r.object_id], r) for r in records
@@ -1201,8 +1286,18 @@ class SnapshotStore:
                     return -gain / max(estimate['stored'], 1), deadline
                 return 0., deadline
 
-            for deadline, record in sorted(candidates, key=priority):
-                self._promote(record, deadline, deadlines=deadlines, victims=victims, blocked=blocked)
+            ranked = sorted(candidates, key=priority)
+            if self.qos.enabled:
+                with self.lock:
+                    groups = self.qos.fair_order(ranked, self.owners)
+            else:
+                groups = [(None, ranked)]
+            for owner, group in groups:
+                for deadline, record in group:
+                    moved = self._promote(record, deadline, deadlines=deadlines, victims=victims, blocked=blocked)
+                    if moved and self.qos.enabled:
+                        self.qos.ages[owner] = 0
+                        break
             self.make_room(0, deadlines=deadlines)
 
     def storage_usage(self):
@@ -1232,6 +1327,9 @@ class SnapshotStore:
                             result['pinned_'+tier+(
                                 '_cached_bytes' if tier == 'ssd' else '_bytes')] += (
                                 cached if tier == 'ssd' else size)
+        if self.qos.enabled:
+            with self.lock:
+                result.update(self.qos.metrics())
         return result
 
     def _deadline(self, key):
@@ -1326,6 +1424,7 @@ class SnapshotStore:
                                 self._object_roles.pop(key, None)
                                 self._object_reads.pop(key, None)
                                 self._layer_late.pop(key, None)
+                                self.qos.feedback(key, 0, self.restore_rate)
             self._account()
 
     def release_owner(self, owner):
@@ -1390,7 +1489,8 @@ class SnapshotStore:
             self._fault_windows[vm.sandbox_id] = windows, cleanup.pop_all()
 
     def tracks_restore_faults(self, vm):
-        return self.restore_fault_history or (getattr(vm, 'role', None) == 'runtime' and self.runtime_history)
+        return (self.restore_fault_history or (getattr(vm, 'role', None) == 'runtime' and self.runtime_history)
+                or (self.private_storage == 'predictive' and self.qos.enabled))
 
     def observe_restore_faults(self, vm):
         if not self.tracks_restore_faults(vm):
@@ -1409,6 +1509,7 @@ class SnapshotStore:
                 if words is None:
                     continue  # the layer can be completely superseded
                 attached += 1
+                epoch.keys.append(key)
                 if vm.role == 'runtime' and self.runtime_warm_promotion:
                     epoch.runtime_layers.append((key, size_bucket, words[1026]))
                 packed += len(words) == 1032
@@ -1469,6 +1570,9 @@ class SnapshotStore:
                 return {}
             report = epoch.sample(stage)
             if stage == 'steady':
+                for key, (legacy, _) in zip(epoch.keys, epoch.layers):
+                    if key in self.qos.pending:
+                        self.qos.feedback(key, memoryview(legacy).cast('Q')[1026], self.restore_rate)
                 if vm.role == 'runtime':
                     self._runtime_late.append(max(0, epoch.previous['physical_read_bytes'] - epoch.verified_bytes))
                     for (legacy, _), (key, bucket, verified) in zip(epoch.layers, epoch.runtime_layers):
@@ -1712,6 +1816,7 @@ class SnapshotStore:
         with self.lock:
             self._plans.clear()
             self._lineage_accepting = False
+            self._qos_idle.notify_all()
             for owner in list(self._lineage_queue):
                 self._drop_queued(owner, 'shutdown')
             pending = list(self._pending_lineages.values())
@@ -1758,6 +1863,9 @@ class SnapshotStore:
             self._object_locks.clear()
             if self.pool is not None:
                 self.pool.set_managed_store_charge(0); self.pool.managed_store_reclaim = None
+                self.pool.managed_store_pressure = None
+            if self.qos.board is not None:
+                self.qos.board.close()
             if self.guard:
                 self.guard.close(); self.guard = None
         if lineage_error is not None:

@@ -51,8 +51,18 @@ struct header {
     uint64_t reserved[2];
 };
 struct entry { uint64_t offset, checksum; uint32_t bytes, encoding; };
+enum { QOS_SLOTS=256, QOS_PID_BITS=22, QOS_TTL_MS=2000 };
+struct pressure_board {
+    char magic[8];
+    _Atomic uint64_t yields, slots[QOS_SLOTS];
+};
+struct demand_lease { _Atomic uint64_t *slot; uint64_t token; };
+static atomic_uint local_demand;
+static uint64_t monotonic_ns(void);
 struct object {
     int source;
+    int disk;
+    struct pressure_board *pressure;
     uint64_t size, blocks, data_offset;
     struct entry *index;
     int raw_source;
@@ -169,17 +179,91 @@ int cb_store_cancel_pack(unsigned *stop) {
     return 0;
 }
 #define BACKGROUND_BATCH (1024U*1024U)
-static unsigned foreground_pressure(void) {
+static struct pressure_board *map_pressure(void) {
+    const char *path=getenv("CB_STORE_QOS_SHM_PATH");
+    if(!path || path[0]!='/')return NULL;
+    int fd=open(path,O_CLOEXEC|O_NOFOLLOW|O_RDWR|O_CREAT|O_NONBLOCK,0600);
+    if(fd<0)return NULL;
+    struct pressure_board *board=NULL;
+    struct stat st;
+    if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_nlink!=1)goto done;
+    if(!st.st_size){
+        for(unsigned attempt=0;flock(fd,LOCK_EX|LOCK_NB);attempt++){
+            if(errno!=EWOULDBLOCK || attempt>=8)goto done;
+            nanosleep(&(struct timespec){.tv_nsec=100000},NULL);
+        }
+        if(fstat(fd,&st))goto done;
+        if(!st.st_size){
+            struct pressure_board empty={.magic="CBQOS001"};
+            if(pwrite(fd,&empty,sizeof(empty),0)!=(ssize_t)sizeof(empty))goto done;
+            st.st_size=sizeof(empty);
+        }
+    }
+    if(st.st_size!=(off_t)sizeof(*board))goto done;
+    board=mmap(NULL,sizeof(*board),PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+    if(board==MAP_FAILED)board=NULL;
+    else if(memcmp(board->magic,"CBQOS001",8)||!atomic_is_lock_free(board->slots)){
+        munmap(board,sizeof(*board));board=NULL;
+    }
+done:
+    close(fd);
+    return board;
+}
+static int lease_live(uint64_t token,uint64_t now) {
+    uint64_t stamp=token>>QOS_PID_BITS;
+    return token && stamp<=now && now-stamp<QOS_TTL_MS;
+}
+static struct demand_lease demand_begin(struct pressure_board *board) {
+    if(board){
+        uint64_t now=monotonic_ns()/1000000, pid=(unsigned)getpid();
+        uint64_t token=(now<<QOS_PID_BITS)|pid;
+        for(unsigned probe=0;probe<QOS_SLOTS;probe++){
+            _Atomic uint64_t *slot=&board->slots[(pid+probe)%QOS_SLOTS];
+            uint64_t old=atomic_load_explicit(slot,memory_order_relaxed);
+            uint64_t stamp=old>>QOS_PID_BITS;
+            if(old && stamp+QOS_TTL_MS>now && stamp<=now+QOS_TTL_MS)continue;
+            if(atomic_compare_exchange_strong(slot,&old,token))
+                return (struct demand_lease){slot,token};
+        }
+    }
+    atomic_fetch_add(&local_demand,1);
+    return (struct demand_lease){0};
+}
+static void demand_end(struct demand_lease lease) {
+    if(lease.slot)atomic_compare_exchange_strong(lease.slot,&lease.token,0);
+    else atomic_fetch_sub(&local_demand,1);
+}
+static unsigned demand_pressure(struct pressure_board *board) {
+    unsigned active=atomic_load_explicit(&local_demand,memory_order_relaxed);
+    if(board){
+        uint64_t now=monotonic_ns()/1000000;
+        for(unsigned index=0;index<QOS_SLOTS && active<4;index++)
+            active+=lease_live(atomic_load_explicit(&board->slots[index],memory_order_relaxed),now);
+    }
+    return active;
+}
+struct background_io { size_t credit; unsigned pressure; int disk; struct pressure_board *board; };
+static unsigned foreground_pressure(struct background_io *io) {
     unsigned active=atomic_load_explicit(&foreground_operations,memory_order_acquire);
+    if(io->disk && demand_pressure(io->board))return 4;
     return active>4?4:active;
 }
 static size_t background_batch(unsigned pressure) {
     return BACKGROUND_BATCH/(pressure>2?4:pressure>1?2:1);
 }
-struct background_io { size_t credit; unsigned pressure; int disk; };
 static int pace_background(struct background_io *io,size_t bytes,unsigned *stop,int copy) {
     if(cancelled(stop))return 2;
-    unsigned active=foreground_pressure();
+    if(io->disk && demand_pressure(io->board)){
+        if(io->board)atomic_fetch_add_explicit(&io->board->yields,1,memory_order_relaxed);
+        const struct timespec tick={.tv_nsec=250000};
+        for(unsigned ticks=copy?4:32;ticks && !cancelled(stop);ticks--){
+            nanosleep(&tick,NULL);
+            if(!demand_pressure(io->board))break;
+        }
+        if(cancelled(stop))return 2;
+    }
+    unsigned active=atomic_load_explicit(&foreground_operations,memory_order_acquire);
+    if(active>4)active=4;
     if(!active){io->credit=0;io->pressure=0;return 0;}
     if(!io->disk) {
         if(bytes>io->credit) {
@@ -208,7 +292,7 @@ static int pace_background(struct background_io *io,size_t bytes,unsigned *stop,
     int unlock=pthread_mutex_unlock(&foreground_lock);
     if(error)return fail("snapshot foreground wait: %s",strerror(error));
     if(unlock)return fail("snapshot foreground unlock: %s",strerror(unlock));
-    io->pressure=foreground_pressure();
+    io->pressure=foreground_pressure(io);
     size_t batch=background_batch(io->pressure);
     io->credit=io->pressure && bytes<batch?batch-bytes:0;
     return cancelled(stop)?2:0;
@@ -235,10 +319,16 @@ static int tier_fd(const char *path,int flags,struct background_io *io) {
 /* Group direct I/O only. Keep block boundaries for cancellation, random
  * access, checksums and independent zstd frames. Charge buffers in register. */
 #define PACK_RUN (3U * CB_STORE_BLOCK)
+static int check_destination(int fd) {
+    struct stat info;
+    if(fstat(fd,&info))return fail("stat snapshot destination: %s",strerror(errno));
+    return info.st_nlink?0:fail("snapshot move cancelled");
+}
 static int pack_file(const char *source,const char *destination,int compress,int repack,uint64_t limit,
                      unsigned *stop) {
     int in=-1,out=-1,rc=-1; void *raw=NULL,*encoded=NULL,*metadata=NULL;
     const int batch=compress && !repack;
+    const int interruptible_move=repack && (getenv("CB_STORE_QOS_SHM_PATH") || getenv("CB_STORE_QOS"));
     char *input=NULL,*output=NULL;
     uint64_t input_start=0,input_end=0;
     size_t pending=0;
@@ -281,6 +371,7 @@ static int pack_file(const char *source,const char *destination,int compress,int
     memset(metadata,0,h.data_offset);memcpy(metadata,&h,sizeof(h));
     struct entry *index=(struct entry *)((char *)metadata+CB_STORE_ALIGN);
     out=tier_fd(destination,O_RDWR|O_CREAT|O_EXCL,&io);if(out<0) goto done;
+    if(io.disk)io.board=map_pressure();
     uint64_t cursor=h.data_offset;
     memset(raw,0,CB_STORE_BLOCK);
     uint64_t zero_hash=checksum(raw,CB_STORE_BLOCK);
@@ -288,6 +379,7 @@ static int pack_file(const char *source,const char *destination,int compress,int
     uint64_t tail_zero_hash=tail?checksum(raw,tail):zero_hash;
     for(uint64_t i=0;i<h.blocks;i++) {
         if(cancelled(stop)){rc=2;goto done;}
+        if(interruptible_move && !(i%16) && check_destination(out))goto done;
         uint64_t start=i*CB_STORE_BLOCK;size_t length=h.logical_size-start<CB_STORE_BLOCK?h.logical_size-start:CB_STORE_BLOCK;
         if(repack) {
             struct entry *e=&old_index[i];
@@ -332,7 +424,7 @@ static int pack_file(const char *source,const char *destination,int compress,int
                 /* Never batch across a complete sparse block. The last
                  * partial block may contain more extents, so read it all. */
                 input_end=((uint64_t)hole+CB_STORE_BLOCK-1)/CB_STORE_BLOCK*CB_STORE_BLOCK;
-                unsigned pressure=io.disk?foreground_pressure():0;
+                unsigned pressure=io.disk?foreground_pressure(&io):0;
                 size_t run=pressure>2?CB_STORE_BLOCK:pressure==2?2*CB_STORE_BLOCK:PACK_RUN;
                 if(input_end>start+run)input_end=start+run;
                 if(input_end>h.logical_size)input_end=h.logical_size;
@@ -377,6 +469,7 @@ static int pack_file(const char *source,const char *destination,int compress,int
 done:
     if(in>=0)close(in);
     if(out>=0){close(out);if(rc)unlink(destination);}
+    if(io.board)munmap(io.board,sizeof(*io.board));
     ZSTD_freeCCtx(codec);
     free(input);free(output);free(encoded);free(metadata);free(old_index);free(old_payload);return rc;
 }
@@ -397,14 +490,17 @@ int cb_store_repack(const char *source,const char *destination,int compress) {
 int cb_store_copy(const char *source,const char *destination) {
     int in=-1,out=-1,rc=-1;void *bytes=buffer(BACKGROUND_BATCH);struct stat st;
     struct background_io io={0};
+    const int interruptible_move=getenv("CB_STORE_QOS_SHM_PATH") || getenv("CB_STORE_QOS");
     if(!bytes)return fail("copy allocation failed");
     in=tier_fd(source,O_RDONLY,&io);if(in<0)goto done;
     if(fstat(in,&st)||st.st_size<=0||st.st_size%CB_STORE_ALIGN){fail("invalid packed file size");goto done;}
     out=tier_fd(destination,O_WRONLY|O_CREAT|O_EXCL,&io);if(out<0)goto done;
+    if(io.disk)io.board=map_pressure();
     for(uint64_t offset=0;offset<(uint64_t)st.st_size;) {
-        size_t batch=io.disk?background_batch(foreground_pressure()):BACKGROUND_BATCH;
+        size_t batch=io.disk?background_batch(foreground_pressure(&io)):BACKGROUND_BATCH;
         size_t n=(uint64_t)st.st_size-offset;if(n>batch)n=batch;
         if(pace_background(&io,n,NULL,1))goto done;
+        if(interruptible_move && check_destination(out))goto done;
         if(read_full(in,bytes,n,offset)||write_full(out,bytes,n,offset))goto done;
         offset+=n;
     }
@@ -413,6 +509,7 @@ int cb_store_copy(const char *source,const char *destination) {
 done:
     if(in>=0)close(in);
     if(out>=0){close(out);if(rc)unlink(destination);}
+    if(io.board)munmap(io.board,sizeof(*io.board));
     free(bytes);return rc;
 }
 
@@ -507,6 +604,9 @@ error:cb_store_close(o);return NULL;
 }
 static int attach_fault_window(struct object *o,const char *source) {
     struct stat st;
+    struct statfs fs;
+    o->disk=!fstatfs(o->source,&fs) && fs.f_type!=TMPFS_MAGIC;
+    if(o->disk)o->pressure=map_pressure();
     size_t size=trace_size(o);
     char *trace=NULL;
     if(asprintf(&trace,"%s.fault-window",source)<0)return fail("fault trace path");
@@ -531,6 +631,7 @@ uint64_t cb_store_size(void *handle){return ((struct object *)handle)->size;}
 void cb_store_close(void *handle) {
     struct object *o=handle;if(!o)return;
     if(o->source>=0)close(o->source);
+    if(o->pressure)munmap(o->pressure,sizeof(*o->pressure));
     if(o->faults)munmap(o->faults,trace_size(o));
     if(o->profile)munmap(o->profile,CB_PROFILE_WORDS*sizeof(uint64_t));
     free(o->seen);
@@ -538,21 +639,25 @@ void cb_store_close(void *handle) {
 }
 /* Immutable source, no shared decoded cache and no global lock. Each VM owns
  * its anonymous restored pages; the fd pins its source until restore teardown. */
-static int payload_read(int fd,void *data,size_t bytes,uint64_t offset,_Atomic uint64_t *profile) {
+static int payload_read(struct object *object,void *data,size_t bytes,uint64_t offset,
+                        _Atomic uint64_t *profile,int demand) {
     uint64_t start=profile?monotonic_ns():0;
-    int result=read_full(fd,data,bytes,offset);
+    struct demand_lease lease={0};
+    if(demand && object->disk)lease=demand_begin(object->pressure);
+    int result=read_full(object->source,data,bytes,offset);
+    if(demand && object->disk)demand_end(lease);
     if(profile)atomic_fetch_add_explicit(&profile[CB_PROFILE_IO_NS],monotonic_ns()-start,memory_order_relaxed);
     return result;
 }
 static int unpack_block(struct object *object,uint64_t block,unsigned char *raw,size_t bytes,
-                        ZSTD_DCtx *decoder,_Atomic uint64_t *decode_ns,_Atomic uint64_t *profile) {
+                        ZSTD_DCtx *decoder,_Atomic uint64_t *decode_ns,_Atomic uint64_t *profile,int demand) {
     const struct entry *entry=&object->index[block];
     if(entry->encoding==BLOCK_ZERO)memset(raw,0,bytes);
     else if(entry->encoding==BLOCK_RAW) {
-        if(payload_read(object->source,raw,bytes,entry->offset,profile))return -1;
+        if(payload_read(object,raw,bytes,entry->offset,profile,demand))return -1;
     } else {
         _Alignas(CB_STORE_ALIGN) unsigned char encoded[CB_STORE_BLOCK];
-        if(payload_read(object->source,encoded,aligned(entry->bytes),entry->offset,profile))return -1;
+        if(payload_read(object,encoded,aligned(entry->bytes),entry->offset,profile,demand))return -1;
         uint64_t start_ns=decode_ns?monotonic_ns():0;
         size_t result=decoder?ZSTD_decompressDCtx(decoder,raw,bytes,encoded,entry->bytes):
                               ZSTD_decompress(raw,bytes,encoded,entry->bytes);
@@ -573,7 +678,7 @@ int cb_store_read(void *handle,uint64_t offset,uint64_t length,void *destination
             /* Sparse holes read as zeroes. The source size, offset, buffer and
              * request length are aligned, so disk-backed reads stay O_DIRECT. */
             if(read_full(o->source,raw,bytes,start))return -1;
-        } else if(unpack_block(o,block,raw,bytes,NULL,NULL,NULL))return -1;
+        } else if(unpack_block(o,block,raw,bytes,NULL,NULL,NULL,0))return -1;
         size_t n=bytes-(offset-start);if(n>length)n=length;
         memcpy(destination,raw+(offset-start),n);
         destination=(char *)destination+n;offset+=n;length-=n;
@@ -739,10 +844,10 @@ static unsigned char *cached_block(struct pager *pager,const struct mapping *map
     _Atomic uint64_t *metrics=object->faults;
     size_t payload=bytes;
     if(object->raw_source){
-        if(payload_read(object->source,data+start,bytes,block+start,profile))return NULL;
+        if(payload_read(object,data+start,bytes,block+start,profile,!exact))return NULL;
     }else{
         _Atomic uint64_t *decode=metrics?&metrics[exact?PREFETCH_DECODE:DEMAND_DECODE]:NULL;
-        if(unpack_block(object,block_index,data,bytes,pager->decoder,decode,profile))return NULL;
+        if(unpack_block(object,block_index,data,bytes,pager->decoder,decode,profile,!exact))return NULL;
         payload=aligned(object->index[block_index].bytes);
     }
     if(metrics)atomic_fetch_add_explicit(&metrics[exact?PREFETCH_READ:DEMAND_READ],payload,memory_order_relaxed);

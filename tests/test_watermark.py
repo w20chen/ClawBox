@@ -10,6 +10,18 @@ from test_gpu_policy import _priced_tools, signal
 from test_numa_joint import controller
 
 
+def test_snapshot_shed_high_hysteresis_and_emergency():
+    watermark, _, _ = controller('joint', idle=True)
+    watermark.coordinator.emergency_free_bytes = 2*MIB
+    events = []
+    watermark.shared_pool.managed_store_pressure = lambda *args: events.append(args)
+    above = False
+    for used, free in [(32, 5), (30, 5), (28, 5), (27, 1), (27, 5)]:
+        watermark.sampler.pressure_usage = lambda _: (used*MIB, free*MIB)
+        above = watermark._sample_once(.1, above)
+    assert events == [('n0', high) for high in (True, True, False, True, False)]
+
+
 def setup_pressure(tmp_path):
     coordinator = _priced_tools(tmp_path, [('idle', MIB, 120, 1), ('other', MIB, 100, 1)])
     watermark, _, events = controller('joint')

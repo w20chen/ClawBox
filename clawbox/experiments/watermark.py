@@ -117,6 +117,9 @@ class WatermarkController:
     def stop(self) -> None:
         self.request_stop()
         self.drain_placement()
+        notify = getattr(self.shared_pool, 'managed_store_pressure', None)
+        if notify:
+            notify(self.node_id, False)
         with self._lock:
             jobs = tuple(self._reclaim_jobs)
         if jobs:
@@ -705,6 +708,10 @@ class WatermarkController:
         local, shared, combined = self.sampler.tier_usage()
         charged_local = local
         local, local_free = self.sampler.pressure_usage(charged_local)
+        notify = getattr(self.shared_pool, 'managed_store_pressure', None)
+        if notify:
+            emergency = local_free < getattr(self.coordinator, 'emergency_free_bytes', 0)
+            notify(self.node_id, emergency or local >= self.high or (above_high and local > self.low))
         accounted_excess = self.shared_pool.observe_shared_live(shared)
         if accounted_excess:
             try:

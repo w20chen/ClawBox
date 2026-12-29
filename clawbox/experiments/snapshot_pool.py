@@ -138,6 +138,7 @@ class WarmSnapshotPool:
         self._cache_reservations: dict[str, int] = {}
         self._managed_store_charge = 0
         self.managed_store_reclaim = None
+        self.managed_store_pressure = None
         self._physical_shared_cache = None
         self._physical_shared_node = None
         self._physical_shared_limit = None

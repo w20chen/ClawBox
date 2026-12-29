@@ -18,6 +18,7 @@ class FaultEpoch:
         self.cleanup = ExitStack()
         self.generation = generation
         self.layers = []
+        self.keys = []
         self.initial = []
         self.previous = {}
         self.stage = 'restore'

@@ -29,6 +29,97 @@ def register(store,disk,name='input',data=b'A'*65536,**kwargs):
     path=disk/name;path.write_bytes(data)
     return store.register(path,**kwargs)
 
+
+@pytest.fixture
+def qos_store(monkeypatch, tmp_path, request):
+    monkeypatch.setenv('CB_STORE_QOS_SHM_PATH', str(tmp_path/'.qos-pressure.v1'))
+    return request.getfixturevalue('store')
+
+
+def test_qos_high_preempts_encoding_and_recovers_after_all_nodes(qos_store):
+    service, disk, _ = qos_store
+    head = disk/'vm'
+    source = disk/'vm.layers'/'delta'
+    source.parent.mkdir()
+    source.write_bytes(b'X'*65536)
+    (disk/'vm.lineage.json').write_text(json.dumps(dict(layers=[dict(name='delta')])))
+    def submit():
+        return service.register_lineage_async(head, owner='vm', owned_bytes=65536,
+                                              next_use=time.monotonic()+60)
+    notify = service.pool.managed_store_pressure
+    with service.foreground_checkpoint():
+        assert submit()
+        until = time.monotonic()+3
+        while not list(service.cold.iterdir()):
+            assert time.monotonic() < until
+            time.sleep(.001)
+        notify(0, True)
+        assert not service.wait_lineage('vm')
+    assert source.read_bytes() == b'X'*65536 and not list(service.cold.iterdir())
+    notify(1, True)
+    notify(0, False)
+    assert not submit()
+    assert service.storage_usage()['qos_shed_count'] >= 2
+    notify(1, False)
+    assert submit() and len(service.wait_lineage('vm')) == 1
+
+
+def test_urgent_reservations_release_shed_on_failure(qos_store):
+    from types import SimpleNamespace
+    from clawbox.experiments.policy import checkpoint_reservations
+    service, _, _ = qos_store
+    lifecycle = SimpleNamespace(managed_snapshot_store=service)
+    with pytest.raises(RuntimeError, match='pause failed'):
+        with checkpoint_reservations([lifecycle], None, urgent=True):
+            with service.emergency_reclaim():
+                assert len(service.qos.high) == 2
+            assert service.qos.blocked()
+            raise RuntimeError('pause failed')
+    assert not service.qos.blocked()
+
+
+def test_qos_high_cancels_warm_copy_without_publishing(qos_store, monkeypatch):
+    service, disk, _ = qos_store
+    record = register(service, disk, data=os.urandom(1 << 20))
+    service.owners['vm'] = {record.object_id}
+    service.update_next_use('vm', time.monotonic()+.4, None)
+    monkeypatch.setattr(service, '_promotion_due', lambda *args, **kwargs: True)
+    copy = service.native.copy
+    def preempt(*args):
+        copy(*args)
+        service.set_node_pressure(0, True)
+    monkeypatch.setattr(service.native, 'copy', preempt)
+    service.rebalance()
+    assert record.tier == 'ssd' and not list(service.shared.iterdir()) and not service.pending
+    service.rebalance()
+    assert record.tier == 'ssd'
+    monkeypatch.setattr(service.native, 'copy', copy)
+    service.set_node_pressure(0, False)
+    service.rebalance()
+    assert record.tier == 'shared_compressed' and record.object_id in service.qos.pending
+    assert service.transition(record, 'ssd') and service.qos.outcomes[-1][0] is False
+
+
+def test_qos_aging_preserves_small_queued_work_and_rotates_vms(qos_store, monkeypatch):
+    service, disk, _ = qos_store
+    small = dict(submitted=1., priority=(1, 0))
+    large = dict(submitted=2., priority=(1 << 30, 0))
+    assert service._queue_priority(small, 2.1) > service._queue_priority(large, 2.1)
+    records = [register(service, disk, name=str(index)) for index in range(3)]
+    service.owners.update(big={record.object_id for record in records[:2]}, small={records[2].object_id})
+    service.update_next_use('big', time.monotonic()+.1, None)
+    service.update_next_use('small', time.monotonic()+.2, None)
+    order = []
+    def promote(record, *args, **kwargs):
+        order.append(record)
+        return len(order) == 1
+    monkeypatch.setattr(service, '_promote', promote)
+    service.rebalance()
+    assert order == [records[0], records[2]]
+    order.clear()
+    service.rebalance()
+    assert order[0] is records[2]
+
 def test_transitions_pin_sources_and_collection(store):
     service,disk,_=store
     record=register(service,disk,home_node=-1)

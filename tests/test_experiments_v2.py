@@ -443,8 +443,11 @@ def raw_spec() -> dict:
     }
 
 
+@pytest.mark.parametrize('qos', [False, True])
 @pytest.mark.parametrize('enabled', [False, True])
-def test_runtime_placement_yaml_and_legacy_arm_identity(enabled):
+def test_runtime_placement_yaml_and_legacy_arm_identity(enabled, qos, monkeypatch, tmp_path):
+    if qos:
+        monkeypatch.setenv('CB_STORE_QOS_SHM_PATH', str(tmp_path/'.qos-pressure.v1'))
     raw = raw_spec()
     raw['resources']['managed_snapshot'] = dict(runtime_warm_admission=enabled, runtime_warm_promotion=enabled)
     raw['policies'][1].update(runtime_recheck_after_tool=enabled, runtime_keep_local=enabled)

@@ -222,10 +222,14 @@ class PressureCheckpointTimeout(PressureReclaimRejected):
 
 
 @contextmanager
-def checkpoint_reservations(lifecycles, tier):
+def checkpoint_reservations(lifecycles, tier, *, urgent=False):
     """Admit the whole pair before pause; preserve configured tiered fallback."""
     lifecycles = [vm for vm in lifecycles if vm is not None]
-    with ExitStack() as reservations:
+    with ExitStack() as pressure, ExitStack() as reservations:
+        if urgent:
+            store = getattr(lifecycles[0], 'managed_snapshot_store', None)
+            if getattr(store, 'emergency_reclaim', None) is not None:
+                pressure.enter_context(store.emergency_reclaim())
         try:
             for vm in lifecycles:
                 reserve = getattr(vm, "reserve_checkpoint", None)
@@ -3033,7 +3037,9 @@ class PolicyCoordinator:
         checkpoint_started = time.monotonic()
         victim.runtime_checkpoint_decision = None
         try:
-            with checkpoint_reservations((victim.lifecycle, runtime), tier) as tier:
+            urgent = early_band is None and (gap > 0 or scope == 'global' or reason in {
+                'cube_restore_capacity', 'memory_admission', 'restore_local_deficit'})
+            with checkpoint_reservations((victim.lifecycle, runtime), tier, urgent=urgent) as tier:
                 reservations_ready = True
                 # Validate and fence Runtime before checkpointing either half
                 # of the pair.  If the waiting Agent has already exited, leave
