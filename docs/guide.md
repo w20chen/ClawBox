@@ -32,6 +32,13 @@ is 5 seconds. If the installed router lacks native pause ranking, rebuild
 with `bash serving_sim/routers/dynamo_shim_d66/build.sh` before qualification.
 GPU response forecasts guide reclamation and ETA preparation. Under
 pressure the controller can prepare earlier using the lower quartile.
+For D, E and F, inspect `session_placement.return_pressure_wait_seconds`
+alongside the admission queue. While fresh GPU first-token samples exist,
+the pressure policy spaces new starts on a busy node to preserve capacity
+for returning work. A, B and C keep ordinary resident admission. Compare
+first-response deadlines as well as completions because pacing can delay
+new sessions. Check `tool_route_ready` for readiness through both the bridge
+and SSH identity verification.
 
 The controller packs eligible private increments in the background and moves
 compressed objects according to predicted next use. Restore uses direct

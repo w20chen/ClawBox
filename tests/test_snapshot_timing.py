@@ -955,6 +955,25 @@ def test_queued_runtime_uses_remaining_capacity_without_overbooking_tool(monkeyp
         executor.close()
 
 
+def test_wide_forecast_advances_runtime_then_rechecks_tool_even_when_budget_fits(monkeypatch):
+    env, restored, events, executor, event = manual_prewarm(monkeypatch)
+    q = executor.preparation
+    try:
+        env.session.coordinator.set_new_session_admission_blocked(True)
+        env.on_model_signal(dict(event, remaining_s=20., remaining_p25_s=4.))
+        dispatch_and_drain(q)
+        assert restored == ['runtime'] and q.metrics()['reserved_mib'] == 4
+        dispatch_and_drain(q)
+        assert restored == ['runtime']
+        env.on_model_signal(dict(event, remaining_s=2., remaining_p25_s=1.))
+        dispatch_and_drain(q)
+        assert restored == ['runtime', 'tool'] and q.metrics()['reserved_mib'] == 8
+        q.cancel(('session', 'request'))
+        assert q.metrics()['reserved_mib'] == 0
+    finally:
+        executor.close()
+
+
 def test_due_runtimes_share_budget_and_queue_tail_does_not_win_priority(monkeypatch):
     monkeypatch.setattr(PreparationQueue, '_run', lambda self: None)
     q = PreparationQueue(timing(), emit=lambda e: None)

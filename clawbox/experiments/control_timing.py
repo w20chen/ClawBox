@@ -12,7 +12,8 @@ _state = local()
 _gc_intervals = deque(maxlen=512)
 _details_enabled = True
 _WAITS = {'admission.condition_wait', 'admission.eviction_wait',
-          'placement.cpu_capacity_wait', 'placement.arbitration_wait'}
+          'placement.cpu_capacity_wait', 'placement.arbitration_wait',
+          'placement.return_pressure_wait'}
 _LOCK_WAITS = {'admission.lock.acquire', 'admission.condition.reacquire',
                'admission.lifecycle_reacquire'}
 _LIGHT_SUMMARIES = _LOCK_WAITS | {

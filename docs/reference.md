@@ -1497,6 +1497,35 @@ resume can choose a new destination only when both roles are paused.
 Tool reclamation and all memory admission limits remain in force. Response delivery
 waits for the existing checkpoint fence, including when Runtime is retained.
 Explicit qualification/page-profile checkpoints retain their prescribed pair scope.
+
+With GPU-aware reclamation, ETA and `prewarm_forecast: pressure`, new
+session placement also responds to return pressure. Each node keeps up to
+`sample_window` observations from initial enqueue to first token on the
+same A engine. Samples expire after `gpu_signal_max_age_seconds`. Without
+fresh observations the placement delay is zero. Otherwise the next start on
+that node aims to follow the previous successful admission by the larger of
+two intervals, bounded between zero and one initial checkpoint plus restore
+cycle. One interval is the measured first-token quantile minus initial
+checkpoint time. The other is the cycle multiplied by the deficit in idle
+CPU capacity for two VM pairs, measured in pair units. Each pair costs its
+vCPU count capped at half the node CPUs. Missing CPU telemetry contributes
+zero. In-flight admissions can overlap. A waiting placement can choose another
+eligible node and rechecks load within 200 ms. The delay precedes the memory
+request, affects only new starts and cannot trigger eviction. The timing
+report records this wait as `placement.return_pressure_wait`. Include it in
+end-to-end latency. Compare the separate `creation_spacing_seconds`,
+`gpu_first_token_quantile_seconds` and `return_pressure_wait_seconds` fields.
+
+For repeated Runtime saves with pressure and `runtime_respect_prewarm`,
+use the earliest available P25 or median return and require a released
+interval at least as long as one estimated Runtime round trip. For queued
+home-node preparation with independent VMs, when only P25 makes the pair
+due and Tool alone can still wait, prepare Runtime first and recheck Tool
+on the next probe. Its configured capacity stays available until requested.
+`tool_restore_ready` records the bridge phase. `tool_route_ready` measures
+the full interval through endpoint resolution, bridge and verified SSH identity.
+Only a successful route updates the Tool readiness estimate. These changes
+require fresh qualification and a new ID without rebuilding host or images.
 `runtime_checkpoint_decision` events record each second-stage decision and its reason.
 Change the baseline and use a new run ID; no host apply, template rebuild or retraining
 is needed. This controls whether to start Runtime checkpoint, not cancellation of

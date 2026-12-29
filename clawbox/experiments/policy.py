@@ -40,6 +40,7 @@ class Pausable(Protocol):
 @dataclass(slots=True)
 class ModelWait:
     started_monotonic_s: float
+    first_enqueued: tuple[str, float] | None = None
     gpu_native_phase: tuple | None = None
     gpu_forecast_phase: tuple | None = None
     gpu_response_estimate_s: float | None = None
@@ -76,6 +77,7 @@ class SessionState:
     shared_runtime: bool = False
     snapshot_next_use_revision: int = 0
     runtime_checkpoint_decision: dict | None = None
+    runtime_saves: int = 0
     snapshot_victim_selection: dict | None = None
     checkpoint_failure: str | None = None
     restoring_role: str | None = None
@@ -389,6 +391,11 @@ class PolicyCoordinator:
         self._target_creation = (policy.reuse_paused_capacity and not policy.runtime_snapshot
                                  and policy.eviction is EvictionPolicy.GPU_AWARE_PRESSURE)
         self._gpu_updates_lock = Lock()
+        self._first_tokens = (
+            deque(maxlen=timing.sample_window)
+            if timing and timing.prewarm_forecast == 'pressure'
+            and policy.gpu_prewarm == 'eta' and policy.eviction is EvictionPolicy.GPU_AWARE_PRESSURE
+            else None)
         self._gpu_updates: list[tuple[Future, Callable]] = []
         self._gpu_last_queued_log_monotonic_s = float("-inf")
         self._gpu_queued_logs_suppressed = 0
@@ -575,7 +582,16 @@ class PolicyCoordinator:
             admission_mode = (self.policy.snapshot_timing.admission_mode
                               if self.policy.snapshot_timing is not None else 'idle_only')
             remaining, quantile, reason = self._prewarm_forecast(wait, now, budget)
+            # With a wide forecast, advance just the response relay. Reprice
+            # the Tool independently on the next fresh preparation probe.
+            split = False
+            if (quantile == 'p25' and len(budget.get('estimates', ())) == 2
+                    and self._gpu_response_remaining(wait, now) > budget['lead_seconds']):
+                tool = budget['estimates'][0]['seconds']
+                split = remaining > (tool['restore'] + tool['ready'] + tool['queue']
+                                     + budget['margin_seconds'])
             return {**budget, 'remaining_seconds': remaining,
+                    'early_runtime_only': split,
                     'forecast_sequence': wait.forecast_sequence,
                     'forecast_age_seconds': max(0., now - wait.gpu_response_observed_monotonic_s),
                     'forecast_rate_s_per_token': wait.forecast_rate,
@@ -710,6 +726,20 @@ class PolicyCoordinator:
                 signature = (role, engine, str(phase), event.get('layer'))
                 phase_changed = wait.gpu_native_phase != signature
                 wait.gpu_native_phase = signature
+            if self._first_tokens is not None and role == 'A' and phase in ('queued', 'first_token'):
+                # Use two native timestamps on the same engine. Neither a
+                # refreshed queue rank nor a recompute resets the start.
+                stamp = event.get('t')
+                if type(stamp) in (float, int) and math.isfinite(stamp):
+                    if phase == 'queued' and wait.first_enqueued is None:
+                        wait.first_enqueued = engine, stamp
+                    elif phase == 'first_token' and wait.first_enqueued is not None:
+                        source, start = wait.first_enqueued
+                        age = event.get('signal_age_seconds', 0.)
+                        if (source == engine and stamp >= start and type(age) in (float, int)
+                                and 0 <= age < self.policy.gpu_signal_max_age_seconds):
+                            self._first_tokens.append((received - age, stamp - start))
+                        wait.first_enqueued = None
             if phase == "response_forecast":
                 estimate, validity = event.get("remaining_s"), event.get("valid_for_s")
                 age = event.get("signal_age_seconds", 0.)
@@ -834,6 +864,30 @@ class PolicyCoordinator:
         if publication is not None:
             self._publish_snapshot_next_use(*publication)
         return response
+
+    def creation_spacing(self, now, utilization, cores, vcpus):
+        """Price another cold start while current GPU turns are returning.
+
+        Read under the domain's admission condition. Only placement uses
+        this soft delay. It cannot request eviction or stop existing work.
+        """
+        samples = self._first_tokens
+        if not samples:
+            return 0., None
+        timing = self.policy.snapshot_timing
+        values = sorted(v for t, v in samples if now - t < self.policy.gpu_signal_max_age_seconds)
+        if not values:
+            return 0., None
+        ttft = values[math.ceil(timing.quantile * len(values)) - 1]
+        # Leave space for one returning pair alongside a starting pair.
+        # Bound the interval by one save/restore cycle even at saturation.
+        cycle = timing.initial_checkpoint_seconds + timing.initial_restore_seconds
+        cpu_gap = 0.
+        if utilization is not None and vcpus:
+            idle = cores * (1. - utilization)
+            cpu_gap = cycle * max(0., 2. - idle / min(vcpus, cores / 2))
+        gpu_gap = ttft - timing.initial_checkpoint_seconds
+        return min(cycle, max(cpu_gap, gpu_gap)), ttft
 
     def gpu_signal_metrics(self) -> dict[str, Any]:
         """Return aggregate acceptance/logging counts, including the final tail."""
@@ -3004,6 +3058,8 @@ class PolicyCoordinator:
                     if victim.runtime_before_pause is not None:
                         victim.runtime_before_pause()
                     runtime_elapsed = victim.checkpoint(runtime, tier)
+                    if runtime_elapsed is not None:
+                        victim.runtime_saves += 1
                 if self.snapshot_costs is not None:
                     for role, elapsed, cost in (
                             ('tool', tool_elapsed, tool_checkpoint_cost),
@@ -3068,6 +3124,18 @@ class PolicyCoordinator:
                 checkpoint = self.snapshot_costs.estimate(key, 'checkpoint')[0]
                 threshold = checkpoint + lead + config.minimum_released_seconds
                 decision.update(restore_lead_seconds=lead)
+                if state.runtime_saves and config.prewarm_forecast == 'pressure':
+                    # A repeatedly dirtied Runtime is expensive to freeze.
+                    # Require one additional round trip of useful residency
+                    # before the early return, with the Tool already released.
+                    early = min((self._early_remaining(w, now) for w in state.model_waits.values()
+                                 if w.gpu_response_early_s is not None
+                                 and self._gpu_response_remaining(w, now) is not None), default=None)
+                    decision.update(median_remaining_seconds=remaining, previous_saves=state.runtime_saves,
+                                    early_remaining_seconds=early, runtime_roundtrip_seconds=cost)
+                    if early is not None:
+                        remaining = min(remaining, early)
+                    threshold += max(0., cost - config.minimum_released_seconds)
             decision.update(remaining_seconds=remaining, threshold_seconds=threshold)
             if remaining is None:
                 decision['reason'] = 'forecast_unavailable'

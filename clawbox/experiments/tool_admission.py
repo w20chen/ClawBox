@@ -38,24 +38,41 @@ class ToolRoute:
         self.route = None
         self.needs_preflight = True
 
-    def prepare_restored(self, *, bridge, resolve, pool, runtime_executor, session_id,
+    def prepare_restored(self, *, bridge, resolve, pool, runtime_executor, coordinator, session_id,
                          request_id, execution_id, timeout, events) -> None:
         """Caller holds the Tool gate or lifecycle lock through both probes."""
+        started = time.monotonic()
         self.invalidate()
+        phase = 'prewarm' if request_id is not None else 'restore'
         if pool is None:
+            # Verify before the admission wait can release the lifecycle lock.
+            # Memory queueing and a later command's arrival are not route costs.
             bridge()
-            return
-        route = resolve('prewarm' if request_id is not None else 'restore')
-        # Bridge setup runs in Tool. The SSH probe runs in Runtime, using the
-        # preserved binary and the new endpoint, never the admission shim.
-        probe = pool.submit(check_tool_identity, runtime_executor, route, session_id,
-                            execution_id, timeout, events, request_id=request_id)
-        try:
-            bridge()
-        finally:
-            # Even a failed bridge must not leave an old-generation SSH command
-            # running after the lifecycle fence opens.
-            probe.result()
+            route = resolve(phase)
+            check_tool_identity(runtime_executor, route, session_id, execution_id,
+                                timeout, events, request_id=request_id)
+        else:
+            route = resolve(phase)
+            # Bridge setup runs in Tool, the independent SSH probe in Runtime.
+            probe = pool.submit(check_tool_identity, runtime_executor, route, session_id,
+                                execution_id, timeout, events, request_id=request_id)
+            try:
+                bridge()
+            finally:
+                # Even a failed bridge must not leave an old-generation SSH command
+                # running after the lifecycle fence opens.
+                probe.result()
+        # One elapsed interval includes route resolution and the slower parallel
+        # branch. The bridge-only event is still used for stage reporting.
+        elapsed = time.monotonic() - started
+        coordinator.observe_restore_ready(session_id, 'tool', elapsed)
+        events.write({
+            'event': 'tool_route_ready', 'session_id': session_id,
+            **({'request_id': request_id} if request_id is not None
+               else {'execution_id': execution_id}),
+            'sandbox_id': route.sandbox_id, 'endpoint_epoch': route.epoch,
+            'service_seconds': elapsed,
+        })
         self.route = route
         self.needs_preflight = False
 
@@ -171,10 +188,9 @@ def prepare_tool_admission(
                            if tool_profile_key is not None else {})
         restore(
             arm, session_id, lifecycle, coordinator, events, **restore_options)
-        # The reservation wait releases the caller's lifecycle lock. Make
-        # the restored bridge ready and invalidate the old SSH route first;
-        # otherwise another admission can observe resident=True and reuse
-        # the pre-checkpoint endpoint while this request waits for memory.
+        # The reservation wait releases the caller's lifecycle lock. Replace
+        # the old route first so another admission cannot reuse the previous
+        # generation's endpoint while this request waits for memory.
         if on_restored is not None:
             on_restored()
 
@@ -379,8 +395,8 @@ def bind_tool_admission(
                 )
                 reservation_acquired = True
                 control_marks["memory_prepare"] = time.monotonic()
-                # Resolve only after the active mark and memory
-                # reservation. Restore may replace the mapping.
+                # Recheck the cached mapping after the reservation wait.
+                # A successful restore already verified the current endpoint.
                 current_sandbox = lifecycle.sandbox
                 if current_sandbox is None:
                     raise LifecycleError("Tool VM closed during admission")

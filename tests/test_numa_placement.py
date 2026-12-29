@@ -31,6 +31,48 @@ def scheduler(*, used=(0,0), cpu=(0.,0.), overcommit=1, capacity=20):
     return SessionPlacement(domains,cpu_overcommit=overcommit,monitor=monitor,emit=events.append),ledger,events
 
 
+def test_pressure_spacing_uses_fresh_native_first_tokens_and_measured_cpu():
+    from test_gpu_policy import signal, waiting
+    from test_snapshot_timing import return_coordinator
+    c = return_coordinator()
+    waiting(c)
+    assert c.creation_spacing(time.monotonic(), 1., 16, 2) == (0., None)
+    for seq, (phase, stamp) in enumerate([('queued', 4.), ('queued', 5.), ('first_token', 6.)]):
+        signal(c, event=phase, signal_sequence=seq, t=stamp)
+    now = time.monotonic()
+    assert c.creation_spacing(now, 0., 16, 2) == (1., 2.)
+    assert c.creation_spacing(now, .8125, 16, 2) == (1.5, 2.)
+    assert c.creation_spacing(now, 1., 16, 2) == (3., 2.)
+    assert c.creation_spacing(now + c.policy.gpu_signal_max_age_seconds, 1., 16, 2) == (0., None)
+    assert len(c._first_tokens) == 1
+
+
+@pytest.mark.parametrize('role,engine,age', [('P', 'A', 0.), ('A', 'other', 0.), ('A', 'A', 60.)])
+def test_no_spacing_from_partial_or_stale_signals(role, engine, age):
+    from test_gpu_policy import signal, waiting
+    from test_snapshot_timing import return_coordinator
+    c = return_coordinator()
+    waiting(c)
+    signal(c, event='queued', t=1.)
+    signal(c, event='first_token', t=5., role=role, engine_id=engine, signal_age_seconds=age)
+    assert c.creation_spacing(time.monotonic(), 1., 16, 2) == (0., None)
+
+
+def test_pacing_prefers_free_node_and_waits_without_holding_memory(monkeypatch):
+    from clawbox.experiments.control_timing import timing_details, trace_scope
+    s, ledger, events = scheduler(overcommit=10)
+    for domain in s.domains.values():
+        monkeypatch.setattr(domain.coordinator, 'creation_spacing', lambda *args: (.05, 1.))
+    assert s.acquire('one', vcpus=1, memory_mib=1, timeout=1) == 'n0'
+    assert s.acquire('two', vcpus=1, memory_mib=1, timeout=1) == 'n1'
+    s._last_creation['n0'] = time.monotonic()
+    with timing_details(False), trace_scope('session_placement_timing', events.append, 'next'):
+        assert s.acquire('next', vcpus=1, memory_mib=1, timeout=1, fixed='n0') == 'n0'
+    assert events[-1]['queue_wait_seconds_by_reason']['placement.return_pressure_wait'] > .02
+    assert events[-2]['return_pressure_wait_seconds'] > .02
+    assert ledger.pending() == 3*MIB
+
+
 @pytest.mark.parametrize('fixed', [None, 'n0'])
 def test_arbitration_wait_is_queue_in_light_timing(fixed):
     from clawbox.experiments.control_timing import timing_details, trace_scope

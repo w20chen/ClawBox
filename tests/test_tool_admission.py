@@ -1,5 +1,6 @@
 """Exercise the live admission callback without starting a VM."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from threading import Event, Lock
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -45,7 +46,10 @@ def admission(monkeypatch, request):
         lifecycle=vm, tool_sandbox=SimpleNamespace(vcpu=2),
         client=SimpleNamespace(sandbox_id=str), runtime_executor=executor, runtime_memory=None,
         route_cache=cache, resolve_native_ssh_route=resolve,
-        prepare_restored_tool=lambda **kw: cache.invalidate(),
+        prepare_restored_tool=lambda execution_id: cache.prepare_restored(
+            bridge=lambda: None, resolve=resolve, pool=None, coordinator=resources.coordinator,
+            runtime_executor=executor, session_id='s', request_id=None,
+            execution_id=execution_id, timeout=arm.execution.command_timeout_seconds, events=events),
         restore=lambda *args: setattr(vm, 'resident', True),
         wait_lock=Lock(), tool_prewarm_gate=Lock(), events=events, priority_domain=priority,
         access_tracker=None, prediction_provider=None, prediction_buffer=[],
@@ -109,56 +113,115 @@ def test_restore_rechecks_endpoint_once_even_if_sandbox_id_did_not_change(admiss
     admission.vm.resident = False
     assert admission.run('first')['port'] == 2224
     assert admission.run('second')['epoch'] == 2
-    admission.resolve.assert_called_once_with('admit')
+    admission.resolve.assert_called_once_with('restore')
     probe.assert_called_once()
     admission.executor.execute.assert_called_once()
+    admission.resources.coordinator.observe_restore_ready.assert_called_once()
+
+
+def test_failed_restore_probe_clears_activity_without_reserving_growth(admission, monkeypatch):
+    admission.vm.resident = False
+    monkeypatch.setattr(tool_admission, 'check_tool_identity', Mock(side_effect=RuntimeError('identity')))
+    with pytest.raises(RuntimeError, match='identity'):
+        admission.run('first')
+    c = admission.resources.coordinator
+    c.observe_restore_ready.assert_not_called()
+    c.begin_tool_admission.assert_not_called()
+    c.release.assert_not_called()
+    assert [item.args for item in c.set_tool_active.call_args_list] == [('s', True), ('s', False)]
+    assert not admission.reservations.pending and not admission.reservations.active
+    assert admission.cache.route is None and admission.cache.needs_preflight
 
 
 @pytest.mark.parametrize('prewarm', [True, False])
-def test_restore_checks_new_identity_during_bridge_and_reuses_it(admission, prewarm):
-    entered, finish = Event(), Event()
+@pytest.mark.parametrize('order', ['bridge-first', 'identity-first', 'serial'])
+def test_restore_times_verified_route_once_and_reuses_it(admission, prewarm, order, monkeypatch):
+    entered, bridge_done, verified = Event(), Event(), Event()
+    coordinator = admission.resources.coordinator
+    now = 100.
+    monkeypatch.setattr(tool_admission, 'time', SimpleNamespace(monotonic=lambda: now))
+
+    def resolve(phase):
+        nonlocal now
+        assert admission.cache.route is None
+        assert bridge_done.is_set() == (order == 'serial')
+        now += 1.
+        return admission.resolve(phase)
+
     def probe(command, timeout):
+        nonlocal now
         assert 'StrictHostKeyChecking=yes' in command and '2224' in command
         entered.set()
-        assert finish.wait(2)
+        if order == 'bridge-first':
+            assert bridge_done.wait(2)
+        now = 108. if order == 'serial' else 106.
         return SimpleNamespace(exit_code=0, stdout='s')
+
+    def observe_event(event):
+        if event['event'] == 'native_ssh_identity_ready':
+            coordinator.observe_restore_ready.assert_not_called()
+            verified.set()
+
     def bridge():
-        assert entered.wait(2)
+        nonlocal now
+        if order == 'identity-first':
+            assert verified.wait(2)
+        elif order == 'bridge-first':
+            assert entered.wait(2)
+        else:
+            assert not entered.is_set()
         assert admission.cache.route is None
-        finish.set()
+        coordinator.observe_restore_ready.assert_not_called()
+        now = 109. if order == 'identity-first' else 102.
+        bridge_done.set()
+
+    admission.events.write.side_effect = observe_event
     admission.executor.execute.side_effect = probe
-    with ThreadPoolExecutor(1) as pool:
+    with (nullcontext() if order == 'serial' else ThreadPoolExecutor(1)) as pool:
         admission.cache.prepare_restored(
-            bridge=bridge, resolve=admission.resolve, pool=pool,
+            bridge=bridge, resolve=resolve, pool=pool, coordinator=coordinator,
             runtime_executor=admission.executor, session_id='s',
             execution_id=None if prewarm else 'first',
             request_id='llm' if prewarm else None, timeout=30, events=admission.events)
-    event = admission.events.write.call_args.args[0]
-    assert event['event'] == 'native_ssh_identity_ready'
-    assert event['request_id' if prewarm else 'execution_id'] == ('llm' if prewarm else 'first')
+    expected = {'serial': 8., 'identity-first': 9., 'bridge-first': 6.}[order]
+    identity, ready = [call.args[0] for call in admission.events.write.call_args_list]
+    assert identity['event'] == 'native_ssh_identity_ready'
+    assert ready['event'] == 'tool_route_ready'
+    assert ready['service_seconds'] == expected
+    assert ready['endpoint_epoch'] == 2
+    key = 'request_id' if prewarm else 'execution_id'
+    assert identity[key] == ready[key] == ('llm' if prewarm else 'first')
     assert admission.run('first')['port'] == 2224
+    coordinator.observe_restore_ready.assert_called_once_with('s', 'tool', expected)
     admission.executor.execute.assert_called_once()
     admission.resolve.assert_called_once_with('prewarm' if prewarm else 'restore')
 
 
 @pytest.mark.parametrize('failure', ['identity', 'bridge'])
-def test_failed_prewarm_never_publishes_endpoint_and_admission_rechecks(admission, failure):
+@pytest.mark.parametrize('parallel', [True, False])
+def test_failed_prewarm_never_publishes_endpoint_and_admission_rechecks(admission, failure, parallel):
     bridge = Mock()
     if failure == 'identity':
         admission.executor.execute.return_value = SimpleNamespace(exit_code=0, stdout='other')
     else:
         bridge.side_effect = RuntimeError('bridge failed')
-    with ThreadPoolExecutor(1) as pool, pytest.raises(RuntimeError, match=failure):
+    with (ThreadPoolExecutor(1) if parallel else nullcontext()) as pool, pytest.raises(RuntimeError, match=failure):
         admission.cache.prepare_restored(
             bridge=bridge, resolve=admission.resolve, pool=pool,
+            coordinator=admission.resources.coordinator,
             runtime_executor=admission.executor, session_id='s', request_id='llm',
             execution_id=None, timeout=30, events=admission.events)
     assert admission.cache.route is None and admission.cache.needs_preflight
-    admission.executor.execute.assert_called_once()
+    admission.resources.coordinator.observe_restore_ready.assert_not_called()
+    assert not any(call.args[0]['event'] == 'tool_route_ready'
+                   for call in admission.events.write.call_args_list)
+    probes = int(parallel or failure != 'bridge')
+    assert admission.executor.execute.call_count == probes
     admission.executor.execute.return_value = SimpleNamespace(exit_code=0, stdout='s')
     admission.resolve.return_value = NativeSSHRoute('vm', 2222, 3, '127.0.0.1', 2225)
     assert admission.run('first')['port'] == 2225
-    assert admission.executor.execute.call_count == 2
+    assert admission.executor.execute.call_count == probes + 1
+    admission.resources.coordinator.observe_restore_ready.assert_not_called()
 
 
 def test_handoff_during_prediction_uses_current_owner_for_reservation(admission):

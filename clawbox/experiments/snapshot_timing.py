@@ -236,7 +236,8 @@ class PreparationQueue:
                 if self._active >= self.spec.max_concurrent_prewarms:
                     break
                 available = self.spec.prewarm_memory_budget_mib - self._reserved_mib
-                runtime_only = bool(runtime and additional + due_runtime_mib > available)
+                runtime_only = bool(runtime and (plan.get('early_runtime_only')
+                                                 or additional + due_runtime_mib > available))
                 if runtime_only:
                     additional = runtime
                 if additional > available:

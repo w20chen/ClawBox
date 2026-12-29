@@ -74,7 +74,9 @@ class SessionPlacement:
         self._cpu_sample_lock = Lock()
         self.emit = emit
         self.condition = next(iter(domains.values())).coordinator.demand.condition
-        self.capacity = {key: len(parse_cpu_list(d.cpus))*cpu_overcommit for key, d in domains.items()}
+        self.cores = {key: len(parse_cpu_list(d.cpus)) for key, d in domains.items()}
+        self.capacity = {key: cores*cpu_overcommit for key, cores in self.cores.items()}
+        self._last_creation = {key: float('-inf') for key in domains}
         self.sessions = {}
         self.suspended = {}
         self.waiting = set()
@@ -147,6 +149,7 @@ class SessionPlacement:
     def _acquire(self, session_id, *, vcpus, memory_mib, timeout, fixed=None,
                  template_id=None):
         started = time.monotonic()
+        pacing_wait = 0.
         keys = [fixed] if fixed is not None else list(self.domains)
         if not any(vcpus <= self.capacity[k] for k in keys):
             raise ValueError('VM pair exceeds placement CPU capacity; increase execution.placement_cpu_overcommit or compute CPUs')
@@ -171,6 +174,7 @@ class SessionPlacement:
                 if remaining <= 0:
                     raise AdmissionTimeout(f'NUMA placement timed out for {session_id}')
                 candidates = []
+                retry_in = None
                 for key in keys:
                     domain = self.domains[key]
                     c = domain.coordinator
@@ -178,6 +182,13 @@ class SessionPlacement:
                         item[1] for item in self.sessions.values() if item[0] == key
                     )
                     if offered+vcpus > self.capacity[key]:
+                        continue
+                    now = time.monotonic()
+                    spacing, ttft = c.creation_spacing(
+                        now, cpu[key].get('cpu_utilization'), self.cores[key], vcpus)
+                    delay = self._last_creation[key] + spacing - now
+                    if delay > 0:
+                        retry_in = min(retry_in, delay) if retry_in is not None else delay
                         continue
                     sampled_at, used, pending, reasons, startup, returning = self._placement_memory(
                         key, memory_mib, session_id)
@@ -196,10 +207,24 @@ class SessionPlacement:
                                     feedback_sample_age_seconds=max(0,time.monotonic()-sampled_at))
                     evidence['outstanding_bytes_kind'] = 'nominal_upper_bound'
                     evidence['template_id'] = template_id
+                    evidence['creation_spacing_seconds'] = spacing
+                    evidence['gpu_first_token_quantile_seconds'] = ttft
                     candidates.append((bool(reasons), (cpu_pressure+memory_pressure)/2, key, evidence))
                 if not candidates:
-                    with span('placement.cpu_capacity_wait'):
-                        self.condition.wait(min(.2, remaining))
+                    if retry_in is None:
+                        with span('placement.cpu_capacity_wait'):
+                            self.condition.wait(min(.2, remaining))
+                    else:
+                        # Model notifications can arrive thousands of times per
+                        # second. Recheck CPU load on its normal sample cadence.
+                        before = time.monotonic()
+                        self.condition.release()
+                        try:
+                            with span('placement.return_pressure_wait'):
+                                time.sleep(min(.2, retry_in, remaining))
+                        finally:
+                            self.condition.acquire()
+                        pacing_wait += time.monotonic() - before
                     continue
                 # A feasible node always wins. With none feasible, use the
                 # existing admission queue/reclamation briefly, then resample
@@ -229,8 +254,10 @@ class SessionPlacement:
                 raise
             try:
                 with self.condition:
+                    self._last_creation[key] = time.monotonic()
                     self._memory_feedback.clear()  # The new claim changes ranking immediately.
                 self.emit({'event':'session_placement', 'session_id':session_id, 'compute_domain':key,
+                           'return_pressure_wait_seconds': pacing_wait,
                            'after_pause_session':admission_info.get('after_pause_session'),
                            'creation_admission': admission_info,
                            'score':score, 'wait_seconds':time.monotonic()-started,

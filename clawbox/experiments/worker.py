@@ -2745,7 +2745,7 @@ class ExperimentWorker:
                     resolve=resolve_native_ssh_route,
                     pool=(telemetry_warmup_pool if setup_route is not None
                           and session_binding is None else None),
-                    runtime_executor=runtime_executor, session_id=session_id,
+                    runtime_executor=runtime_executor, coordinator=coordinator, session_id=session_id,
                     execution_id=execution_id, request_id=request_id,
                     timeout=arm.execution.command_timeout_seconds, events=events,
                 )
@@ -2799,7 +2799,6 @@ class ExperimentWorker:
                     "attempts": bridge_attempt,
                     "service_seconds": time.monotonic() - bridge_ready_started,
                 })
-                coordinator.observe_restore_ready(session_id, 'tool', time.monotonic() - bridge_ready_started)
 
             exit_mismatches = 0
             model_steps = 0
