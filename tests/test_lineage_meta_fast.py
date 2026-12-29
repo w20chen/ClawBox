@@ -135,6 +135,7 @@ def test_hint_durability_and_demand_fault_sample(tmp_path, monkeypatch):
     sync.assert_called_once()
     sync.reset_mock()
     service = SnapshotStore.__new__(SnapshotStore)
+    service.async_uffd_prefetch = False
     service.private_storage = 'raw'
     service.restore_fault_history = True
     service.native = SimpleNamespace(lib=SimpleNamespace(cb_fault_window_bytes=lambda: 1032*8))

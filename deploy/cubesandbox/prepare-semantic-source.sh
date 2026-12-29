@@ -29,6 +29,7 @@ PRIVATE_DESTROY_PATCH_FILE=$SCRIPT_DIR/private-destroy.patch
 TRACKED_LINEAGE_PATCH_FILE=$SCRIPT_DIR/tracked-lineage-reclaim.patch
 TRACKED_RECLAIM_PATCH_FILE=$SCRIPT_DIR/tracked-private-reclaim.patch
 ASYNC_PREFETCH_PATCH_FILE=$SCRIPT_DIR/async-uffd-prefetch.patch
+KVM_COW_WRITE_PATCH_FILE=$SCRIPT_DIR/kvm-cow-write-slim.patch
 STREAM_SYNC_PATCH_FILE=$SCRIPT_DIR/snapshot-stream-sync.patch
 CGROUP_TIMING_PATCH_FILE=$SCRIPT_DIR/cgroup-destroy-timing.patch
 CGROUP_DRAIN_PATCH_FILE=$SCRIPT_DIR/cgroup-drain-before-reuse.patch
@@ -170,7 +171,8 @@ PRE_DESTROY_PATCH_FILES=(
 )
 PRE_TRACKED_PATCH_FILES=("${PRE_DESTROY_PATCH_FILES[@]}" "$PRIVATE_DESTROY_PATCH_FILE")
 PRE_ASYNC_PATCH_FILES=("${PRE_TRACKED_PATCH_FILES[@]}" "$TRACKED_LINEAGE_PATCH_FILE" "$TRACKED_RECLAIM_PATCH_FILE")
-PATCH_FILES=("${PRE_ASYNC_PATCH_FILES[@]}" "$ASYNC_PREFETCH_PATCH_FILE")
+PRE_SLIM_PATCH_FILES=("${PRE_ASYNC_PATCH_FILES[@]}" "$ASYNC_PREFETCH_PATCH_FILE")
+PATCH_FILES=("${PRE_SLIM_PATCH_FILES[@]}" "$KVM_COW_WRITE_PATCH_FILE")
 for patch_file in "${PATCH_FILES[@]}"; do
   [[ -f "$patch_file" ]] || { echo "missing CubeSandbox patch: $patch_file" >&2; exit 1; }
 done
@@ -180,6 +182,13 @@ PATCHSET_DIGEST=$(
   done | sha256sum | awk '{print $1}'
 )
 PATCHSET_ID="$CUBE_SOURCE_TAG $PATCHSET_DIGEST"
+
+previous_async_patchset() {
+  local digest
+  digest=$(sha256sum "${PRE_SLIM_PATCH_FILES[@]}" | awk '{print $1}' | sha256sum | awk '{print $1}')
+  [[ "$(cat "$PATCHSET_STAMP")" == "$CUBE_SOURCE_TAG $digest" ]] &&
+    git -C "$SOURCE_DIR" apply --reverse --check "$ASYNC_PREFETCH_PATCH_FILE" >/dev/null 2>&1
+}
 
 previous_sync_patchset() {
   local digest
@@ -273,12 +282,18 @@ check_restore_stack() (
   trap 'rm -f "$scratch/index" "$scratch/index.lock"; rmdir "$scratch"' EXIT
   export GIT_INDEX_FILE="$scratch/index"
   git -C "$SOURCE_DIR" add -- hypervisor/vmm/src/{memory_manager,lib,warm_blocks,seccomp_filters}.rs
+  if [[ -f "$SOURCE_DIR/hypervisor/vmm/src/cold_snapshot_write.rs" ]]; then
+    git -C "$SOURCE_DIR" add -- hypervisor/vmm/src/cold_snapshot_write.rs
+  fi
+  if git -C "$SOURCE_DIR" apply --reverse --check "$KVM_COW_WRITE_PATCH_FILE" >/dev/null 2>&1; then
+    git -C "$SOURCE_DIR" add -- hypervisor/vmm/src/snapshot_lineage.rs
+    git -C "$SOURCE_DIR" apply --cached --reverse "$KVM_COW_WRITE_PATCH_FILE"
+  fi
   if git -C "$SOURCE_DIR" apply --reverse --check "$ASYNC_PREFETCH_PATCH_FILE" >/dev/null 2>&1; then
     git -C "$SOURCE_DIR" add -- hypervisor/vmm/src/{vm,unified_snapshot}.rs
     git -C "$SOURCE_DIR" apply --cached --reverse "$ASYNC_PREFETCH_PATCH_FILE"
   fi
-  if git -C "$SOURCE_DIR" apply --reverse --check "$DIRECT_CHECKPOINT_PATCH_FILE" >/dev/null 2>&1; then
-    git -C "$SOURCE_DIR" add -- hypervisor/vmm/src/cold_snapshot_write.rs
+  if git -C "$SOURCE_DIR" apply --cached --reverse --check "$DIRECT_CHECKPOINT_PATCH_FILE" >/dev/null 2>&1; then
     git -C "$SOURCE_DIR" apply --cached --reverse "$DIRECT_CHECKPOINT_PATCH_FILE"
   fi
   git -C "$SOURCE_DIR" apply --cached --reverse "$UNIFIED_RAW_DIRECT_PATCH_FILE"
@@ -286,12 +301,20 @@ check_restore_stack() (
   git -C "$SOURCE_DIR" apply --cached --reverse --check "$WARM_BLOCKS_PATCH_FILE"
 )
 
+finish_write_patch() {
+  if ! git -C "$SOURCE_DIR" apply --reverse --check "$KVM_COW_WRITE_PATCH_FILE" >/dev/null 2>&1; then
+    git -C "$SOURCE_DIR" apply --check "$KVM_COW_WRITE_PATCH_FILE"
+    git -C "$SOURCE_DIR" apply "$KVM_COW_WRITE_PATCH_FILE"
+  fi
+  git -C "$SOURCE_DIR" diff --check
+  printf '%s\n' "$PATCHSET_ID" > "$PATCHSET_STAMP"
+  rm -f "$PATCHSET_PENDING"
+}
+
 finish_patchset() {
   local patch_file
   if git -C "$SOURCE_DIR" apply --reverse --check "$ASYNC_PREFETCH_PATCH_FILE" >/dev/null 2>&1; then
-    git -C "$SOURCE_DIR" diff --check
-    printf '%s\n' "$PATCHSET_ID" > "$PATCHSET_STAMP"
-    rm -f "$PATCHSET_PENDING"
+    finish_write_patch
     return
   fi
   for patch_file in "$STREAM_SYNC_PATCH_FILE" "$CGROUP_TIMING_PATCH_FILE" "$CGROUP_DRAIN_PATCH_FILE" "$CLEANUP_TIMING_PATCH_FILE" "$LINEAGE_METRICS_PATCH_FILE" "$LINEAR_LINEAGE_PATCH_FILE" "$SPARSE_RECLAIM_PATCH_FILE" "$LOCAL_RETIRE_PATCH_FILE" "$BOUNDED_RECLAIM_PATCH_FILE" "$STARTUP_NETWORK_PATCH_FILE" "$DIRECT_CHECKPOINT_PATCH_FILE" "$COALESCE_RECLAIM_PATCH_FILE" "$REUSE_NO_RECLAIM_PATCH_FILE" "$PRIVATE_DESTROY_PATCH_FILE"; do
@@ -365,9 +388,7 @@ finish_patchset() {
   done
   git -C "$SOURCE_DIR" apply --check "$ASYNC_PREFETCH_PATCH_FILE"
   git -C "$SOURCE_DIR" apply "$ASYNC_PREFETCH_PATCH_FILE"
-  git -C "$SOURCE_DIR" diff --check
-  printf '%s\n' "$PATCHSET_ID" > "$PATCHSET_STAMP"
-  rm -f "$PATCHSET_PENDING"
+  finish_write_patch
 }
 
 require_current_patchset() {
@@ -390,7 +411,7 @@ require_current_patchset() {
 if [[ -d "$SOURCE_DIR/.git" ]]; then
   if [[ -f "$PATCHSET_STAMP" ]] && {
     [[ "$(cat "$PATCHSET_STAMP")" == "$PATCHSET_ID" ]] ||
-    previous_sync_patchset ||
+    previous_async_patchset || previous_sync_patchset ||
     previous_destroy_patchset destroy || previous_destroy_patchset reuse || previous_destroy_patchset forced ||
     previous_uncoalesced_patchset || previous_buffered_checkpoint_patchset || previous_unbounded_patchset || previous_snapshot_patchset linear || previous_snapshot_patchset drain ||
     previous_snapshot_patchset lineage || previous_snapshot_patchset timing ||
@@ -482,10 +503,11 @@ apply_upstream_pagemap_fix() {
   # Three-way apply uses the index as "ours". The preceding ClawBox patches
   # are intentionally uncommitted, so stage only the overlapping paths first.
   git -C "$SOURCE_DIR" add -- "${overlapping_files[@]}"
-  git -C "$SOURCE_DIR" diff --binary "$base_revision".."$tip_revision" | \
+  git -C "$SOURCE_DIR" diff --binary --diff-filter=a "$base_revision".."$tip_revision" | \
     git -C "$SOURCE_DIR" apply --3way -
-  git -C "$SOURCE_DIR" reset -- "${overlapping_files[@]}" \
-    hypervisor/vmm/src/pagemap_anon_bench.rs
+  git -C "$SOURCE_DIR" reset -- "${overlapping_files[@]}"
+  git -C "$SOURCE_DIR" diff --binary --diff-filter=A "$base_revision".."$tip_revision" | \
+    git -C "$SOURCE_DIR" apply -
   echo "applied upstream CubeSandbox PR #1343 pagemap bit-61 fix: $SOURCE_DIR"
 }
 

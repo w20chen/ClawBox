@@ -54,6 +54,41 @@ def read(lib,obj,offset,length):
     return output.raw
 
 
+@pytest.mark.parametrize('packed', [False, True])
+def test_sparse_zero_override_masks_nonzero_parent(library, root, packed):
+    from clawbox.cube.snapshot_lineage import authoritative_ranges
+
+    snapshot = root/'delta'
+    folder = root/'delta.layers'
+    folder.mkdir()
+    size = 3 * 65536
+    parent = folder/'000000.mem'
+    parent.write_bytes(b'P' * size)
+    with snapshot.open('xb') as stream:
+        stream.truncate(size)
+    os.link(snapshot, folder/'000001.mem')
+    assert snapshot.stat().st_blocks == 0
+    document = dict(schema_version=1, logical_bytes=size, layers=[
+        dict(name=parent.name, ranges=[dict(gpa=0, offset=0, length=size)]),
+        dict(name='000001.mem', ranges=[dict(gpa=65536, offset=65536, length=65536)])])
+    restored = bytearray(b'?' * size)
+    for run in authoritative_ranges(snapshot, document):
+        path = run.path
+        if packed:
+            target = root/(path.name+'.packed')
+            if not target.exists():
+                assert library.cb_store_pack(os.fsencode(path), os.fsencode(target), 1) == 0
+            handle = library.cb_store_open(os.fsencode(target))
+        else:
+            handle = library.cb_store_open_raw(os.fsencode(path))
+        assert handle, library.cb_store_error()
+        try:
+            restored[run.gpa:run.gpa+run.length] = read(library, handle, run.offset, run.length)
+        finally:
+            library.cb_store_close(handle)
+    assert restored == b'P' * 65536 + bytes(65536) + b'P' * 65536
+
+
 def test_async_prefetch_under_real_faults(root):
     binary = root/'prefetch'
     subprocess.run(['gcc', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
