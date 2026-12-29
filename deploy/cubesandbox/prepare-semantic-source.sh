@@ -31,6 +31,7 @@ TRACKED_RECLAIM_PATCH_FILE=$SCRIPT_DIR/tracked-private-reclaim.patch
 ASYNC_PREFETCH_PATCH_FILE=$SCRIPT_DIR/async-uffd-prefetch.patch
 KVM_COW_WRITE_PATCH_FILE=$SCRIPT_DIR/kvm-cow-write-slim.patch
 ASYNC_PRIVATE_PATCH_FILE=$SCRIPT_DIR/bounded-async-private-reclaim.patch
+DEVICE_PROXY_PATCH_FILE=$SCRIPT_DIR/device-restore-and-proxy-hardening.patch
 STREAM_SYNC_PATCH_FILE=$SCRIPT_DIR/snapshot-stream-sync.patch
 CGROUP_TIMING_PATCH_FILE=$SCRIPT_DIR/cgroup-destroy-timing.patch
 CGROUP_DRAIN_PATCH_FILE=$SCRIPT_DIR/cgroup-drain-before-reuse.patch
@@ -174,7 +175,8 @@ PRE_TRACKED_PATCH_FILES=("${PRE_DESTROY_PATCH_FILES[@]}" "$PRIVATE_DESTROY_PATCH
 PRE_ASYNC_PATCH_FILES=("${PRE_TRACKED_PATCH_FILES[@]}" "$TRACKED_LINEAGE_PATCH_FILE" "$TRACKED_RECLAIM_PATCH_FILE")
 PRE_SLIM_PATCH_FILES=("${PRE_ASYNC_PATCH_FILES[@]}" "$ASYNC_PREFETCH_PATCH_FILE")
 PRE_PRIVATE_ASYNC_PATCH_FILES=("${PRE_SLIM_PATCH_FILES[@]}" "$KVM_COW_WRITE_PATCH_FILE")
-PATCH_FILES=("${PRE_PRIVATE_ASYNC_PATCH_FILES[@]}" "$ASYNC_PRIVATE_PATCH_FILE")
+PRE_DEVICE_PROXY_PATCH_FILES=("${PRE_PRIVATE_ASYNC_PATCH_FILES[@]}" "$ASYNC_PRIVATE_PATCH_FILE")
+PATCH_FILES=("${PRE_DEVICE_PROXY_PATCH_FILES[@]}" "$DEVICE_PROXY_PATCH_FILE")
 for patch_file in "${PATCH_FILES[@]}"; do
   [[ -f "$patch_file" ]] || { echo "missing CubeSandbox patch: $patch_file" >&2; exit 1; }
 done
@@ -184,6 +186,13 @@ PATCHSET_DIGEST=$(
   done | sha256sum | awk '{print $1}'
 )
 PATCHSET_ID="$CUBE_SOURCE_TAG $PATCHSET_DIGEST"
+
+previous_private_async_patchset() {
+  local digest
+  digest=$(sha256sum "${PRE_DEVICE_PROXY_PATCH_FILES[@]}" | awk '{print $1}' | sha256sum | awk '{print $1}')
+  [[ "$(cat "$PATCHSET_STAMP")" == "$CUBE_SOURCE_TAG $digest" ]] &&
+    git -C "$SOURCE_DIR" apply --reverse --check "$ASYNC_PRIVATE_PATCH_FILE" >/dev/null 2>&1
+}
 
 previous_slim_patchset() {
   local digest
@@ -319,6 +328,10 @@ finish_write_patch() {
     git -C "$SOURCE_DIR" apply --check "$ASYNC_PRIVATE_PATCH_FILE"
     git -C "$SOURCE_DIR" apply "$ASYNC_PRIVATE_PATCH_FILE"
   fi
+  if ! git -C "$SOURCE_DIR" apply --reverse --check "$DEVICE_PROXY_PATCH_FILE" >/dev/null 2>&1; then
+    git -C "$SOURCE_DIR" apply --check "$DEVICE_PROXY_PATCH_FILE"
+    git -C "$SOURCE_DIR" apply "$DEVICE_PROXY_PATCH_FILE"
+  fi
   git -C "$SOURCE_DIR" diff --check
   printf '%s\n' "$PATCHSET_ID" > "$PATCHSET_STAMP"
   rm -f "$PATCHSET_PENDING"
@@ -424,7 +437,7 @@ require_current_patchset() {
 if [[ -d "$SOURCE_DIR/.git" ]]; then
   if [[ -f "$PATCHSET_STAMP" ]] && {
     [[ "$(cat "$PATCHSET_STAMP")" == "$PATCHSET_ID" ]] ||
-    previous_slim_patchset || previous_async_patchset || previous_sync_patchset ||
+    previous_private_async_patchset || previous_slim_patchset || previous_async_patchset || previous_sync_patchset ||
     previous_destroy_patchset destroy || previous_destroy_patchset reuse || previous_destroy_patchset forced ||
     previous_uncoalesced_patchset || previous_buffered_checkpoint_patchset || previous_unbounded_patchset || previous_snapshot_patchset linear || previous_snapshot_patchset drain ||
     previous_snapshot_patchset lineage || previous_snapshot_patchset timing ||

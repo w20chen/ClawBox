@@ -1,0 +1,813 @@
+diff --git a/CubeMaster/pkg/localcache/redis_cache.go b/CubeMaster/pkg/localcache/redis_cache.go
+index 6b5d47f..ea7d772 100644
+--- a/CubeMaster/pkg/localcache/redis_cache.go
++++ b/CubeMaster/pkg/localcache/redis_cache.go
+@@ -337,6 +337,23 @@ func (l *local) getNodeMetricFromRedis(ctx context.Context, key string) (*node.N
+ 	return n, true, nil
+ }
+ 
++func GetResumeProxyPolicy(ctx context.Context, sandboxID string) (*types.SandboxProxyMap, bool) {
++	values, err := redis.Strings(wrapredis.GetRedis().Do("HMGET", rediskey.SandboxProxy(sandboxID),
++		"HostIP", "AllowPublicTraffic", "TrafficAccessToken", "MaskRequestHost", "CreatedAt", "SandboxPort"))
++	if err != nil {
++		log.G(ctx).Warnf("resume: read proxy policy for %s: %v", sandboxID, err)
++		return nil, false
++	}
++	if len(values) != 6 || values[0] == "" {
++		return nil, false
++	}
++	return &types.SandboxProxyMap{
++		SandboxID: sandboxID, AllowPublicTraffic: values[1] == "true",
++		TrafficAccessToken: values[2], MaskRequestHost: values[3],
++		CreatedAt: values[4], SandboxPort: values[5],
++	}, true
++}
++
+ func (l *local) getByPassProsyFromRedis(ctx context.Context, key string) (*types.SandboxProxyMap, error) {
+ 	mapvalues, err := redis.StringMap(wrapredis.GetRedis().Do("HGETALL", key))
+ 	if err != nil {
+diff --git a/CubeMaster/pkg/localcache/redis_cache_test.go b/CubeMaster/pkg/localcache/redis_cache_test.go
+index d20a3ea..d5d8b7a 100644
+--- a/CubeMaster/pkg/localcache/redis_cache_test.go
++++ b/CubeMaster/pkg/localcache/redis_cache_test.go
+@@ -9,6 +9,7 @@ import (
+ 
+ 	"github.com/alicebob/miniredis/v2"
+ 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
++	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/rediskey"
+ 	proxytypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
+ )
+ 
+@@ -53,4 +54,32 @@ func TestSandboxProxyMapMaskRequestHostRoundTrip(t *testing.T) {
+ 	if _, leaked := got.ContainerToHostPorts["MaskRequestHost"]; leaked {
+ 		t.Fatal("MaskRequestHost leaked into ContainerToHostPorts")
+ 	}
++
++	t.Run("resume reads only explicit current policy", func(t *testing.T) {
++		const id = "resume-1"
++		key := rediskey.SandboxProxy(id)
++		server.HSet(rediskey.LegacySandboxProxy(id), "HostIP", "old", "AllowPublicTraffic", "true")
++		check := func(found, public bool) {
++			t.Helper()
++			policy, ok := GetResumeProxyPolicy(context.Background(), id)
++			if ok != found || (policy != nil && policy.AllowPublicTraffic != public) {
++				t.Fatalf("expected found=%v public=%v", found, public)
++			}
++			if found && (policy == nil || policy.SandboxID != id || policy.TrafficAccessToken != "keep" || policy.MaskRequestHost != "mask" || policy.CreatedAt != "123") {
++				t.Fatal("lost resume metadata")
++			}
++		}
++		check(false, false)
++		server.HSet(key, "HostIP", "current", "TrafficAccessToken", "keep", "MaskRequestHost", "mask", "CreatedAt", "123")
++		check(true, false)
++		for _, value := range []string{"true", "false", "1", "invalid"} {
++			server.HSet(key, "AllowPublicTraffic", value)
++			check(true, value == "true")
++		}
++		server.Del(key)
++		if err := server.Set(key, "wrong type"); err != nil {
++			t.Fatal(err)
++		}
++		check(false, false)
++	})
+ }
+diff --git a/CubeMaster/pkg/service/sandbox/sandbox_resume_pause.go b/CubeMaster/pkg/service/sandbox/sandbox_resume_pause.go
+index 6ce6b11..71ea080 100644
+--- a/CubeMaster/pkg/service/sandbox/sandbox_resume_pause.go
++++ b/CubeMaster/pkg/service/sandbox/sandbox_resume_pause.go
+@@ -1210,15 +1210,18 @@ func refreshProxyMapAfterResume(ctx context.Context, sandboxID, hostIP string, c
+ 		return fmt.Errorf("missing sandboxID/hostIP/create response")
+ 	}
+ 
++	sandboxIP := strings.TrimSpace(cubeRsp.GetSandboxIP())
++	if sandboxIP == "" {
++		return fmt.Errorf("cubelet create response missing SandboxIP")
++	}
+ 	proxy := &proxytypes.SandboxProxyMap{
+ 		HostIP:             hostIP,
+ 		SandboxID:          sandboxID,
+-		SandboxIP:          strings.TrimSpace(cubeRsp.GetSandboxIP()),
++		SandboxIP:          sandboxIP,
+ 		SandboxPort:        "8080",
+-		CreatedAt:          strconv.FormatInt(time.Now().UnixNano(), 10),
+-		AllowPublicTraffic: true,
++		AllowPublicTraffic: false,
+ 	}
+-	if prev, ok := getSandboxProxyMapFn(ctx, sandboxID); ok && prev != nil {
++	if prev, ok := getSandboxProxyMapFn(ctx, sandboxID); ok && prev != nil && prev.SandboxID == sandboxID {
+ 		proxy.AllowPublicTraffic = prev.AllowPublicTraffic
+ 		proxy.TrafficAccessToken = prev.TrafficAccessToken
+ 		proxy.MaskRequestHost = prev.MaskRequestHost
+@@ -1229,8 +1232,8 @@ func refreshProxyMapAfterResume(ctx context.Context, sandboxID, hostIP string, c
+ 			proxy.SandboxPort = prev.SandboxPort
+ 		}
+ 	}
+-	if proxy.SandboxIP == "" {
+-		return fmt.Errorf("cubelet create response missing SandboxIP")
++	if proxy.CreatedAt == "" {
++		proxy.CreatedAt = strconv.FormatInt(time.Now().UnixNano(), 10)
+ 	}
+ 
+ 	if cfg := config.GetConfig(); cfg != nil && cfg.CubeletConf != nil && cfg.CubeletConf.EnableExposedPort {
+diff --git a/CubeMaster/pkg/service/sandbox/sandbox_resume_proxy_test.go b/CubeMaster/pkg/service/sandbox/sandbox_resume_proxy_test.go
+index d2223be..c904579 100644
+--- a/CubeMaster/pkg/service/sandbox/sandbox_resume_proxy_test.go
++++ b/CubeMaster/pkg/service/sandbox/sandbox_resume_proxy_test.go
+@@ -93,7 +93,10 @@ func TestRefreshProxyMapAfterResumeRequiresSandboxIP(t *testing.T) {
+ 		getSandboxProxyMapFn = origGet
+ 		setSandboxProxyMapFn = origSet
+ 	}()
+-	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) { return nil, false }
++	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) {
++		t.Fatal("must not read without SandboxIP")
++		return nil, false
++	}
+ 	setSandboxProxyMapFn = func(context.Context, *proxytypes.SandboxProxyMap) error {
+ 		t.Fatal("must not write without SandboxIP")
+ 		return nil
+@@ -103,3 +106,41 @@ func TestRefreshProxyMapAfterResumeRequiresSandboxIP(t *testing.T) {
+ 		t.Fatal("expected error for missing SandboxIP")
+ 	}
+ }
++
++func TestResumeProxyPolicy(t *testing.T) {
++	get, set := getSandboxProxyMapFn, setSandboxProxyMapFn
++	t.Cleanup(func() { getSandboxProxyMapFn, setSandboxProxyMapFn = get, set })
++	public := &proxytypes.SandboxProxyMap{SandboxID: "sb-1", AllowPublicTraffic: true}
++	for _, test := range []struct {
++		name       string
++		prev       *proxytypes.SandboxProxyMap
++		ok, public bool
++		token      string
++	}{
++		{"public", public, true, true, ""},
++		{"private", &proxytypes.SandboxProxyMap{SandboxID: "sb-1", TrafficAccessToken: "keep"}, true, false, "keep"},
++		{"missing", nil, false, false, ""},
++		{"failed read", public, false, false, ""},
++		{"nil record", nil, true, false, ""},
++		{"wrong sandbox", &proxytypes.SandboxProxyMap{SandboxID: "sb-2", AllowPublicTraffic: true, TrafficAccessToken: "foreign"}, true, false, ""},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			reads, writes := 0, 0
++			getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) {
++				reads++
++				return test.prev, test.ok
++			}
++			setSandboxProxyMapFn = func(_ context.Context, proxy *proxytypes.SandboxProxyMap) error {
++				writes++
++				if proxy.AllowPublicTraffic != test.public || proxy.TrafficAccessToken != test.token || proxy.CreatedAt == "" {
++					t.Fatal("incorrect resumed proxy policy")
++				}
++				return nil
++			}
++			err := refreshProxyMapAfterResume(context.Background(), "sb-1", "10.0.0.2", &cubebox.RunCubeSandboxResponse{SandboxIP: "192.168.1.62"})
++			if err != nil || reads != 1 || writes != 1 {
++				t.Fatalf("err=%v reads=%d writes=%d", err, reads, writes)
++			}
++		})
++	}
++}
+diff --git a/CubeMaster/pkg/service/sandbox/sandbox_run.go b/CubeMaster/pkg/service/sandbox/sandbox_run.go
+index 1fd5833..9580e60 100644
+--- a/CubeMaster/pkg/service/sandbox/sandbox_run.go
++++ b/CubeMaster/pkg/service/sandbox/sandbox_run.go
+@@ -42,7 +42,7 @@ import (
+ )
+ 
+ var setSandboxProxyMapFn = localcache.SetSandboxProxyMap
+-var getSandboxProxyMapFn = localcache.GetSandboxProxyMap
++var getSandboxProxyMapFn = localcache.GetResumeProxyPolicy
+ 
+ type createSandboxContext struct {
+ 	selctx           *selctx.SelectorCtx
+diff --git a/hypervisor/vmm/src/device_manager.rs b/hypervisor/vmm/src/device_manager.rs
+index 2e2edae..ccfcd51 100644
+--- a/hypervisor/vmm/src/device_manager.rs
++++ b/hypervisor/vmm/src/device_manager.rs
+@@ -75,7 +75,6 @@ use std::path::PathBuf;
+ use std::result;
+ use std::sync::{Arc, Mutex};
+ use std::time::Instant;
+-use tokio::task::JoinHandle;
+ use tracer::trace_scoped;
+ use vfio_ioctls::{VfioContainer, VfioDevice, VfioDeviceFd};
+ use virtio_devices::fs::{BackendFsConfig, FsEvent};
+@@ -100,7 +99,7 @@ use vm_memory::{Address, GuestAddress, GuestUsize, MmapRegion};
+ use vm_memory::{GuestAddressSpace, GuestMemory};
+ use vm_migration::{
+     protocol::MemoryRangeTable, snapshot_from_id, state_from_id, Migratable, MigratableError,
+-    Pausable, Snapshot, SnapshotDataSection, Snapshottable, Transportable,
++    Pausable, Snapshot, Snapshottable, Transportable,
+ };
+ use vm_virtio::AccessPlatform;
+ use vm_virtio::VirtioDeviceType;
+@@ -135,7 +134,8 @@ const WATCHDOG_DEVICE_NAME: &str = "__watchdog";
+ const VFIO_DEVICE_NAME_PREFIX: &str = "_vfio";
+ const VFIO_USER_DEVICE_NAME_PREFIX: &str = "_vfio_user";
+ const VIRTIO_PCI_DEVICE_NAME_PREFIX: &str = "_virtio-pci";
+-const MAX_WORKER_THREADS: usize = 5;
++
++mod migration;
+ 
+ /// Errors associated with device manager
+ #[derive(Debug)]
+@@ -797,8 +797,8 @@ impl DeviceRelocation for AddressManager {
+ }
+ 
+ #[derive(Serialize, Deserialize)]
+-struct DeviceManagerState {
+-    device_tree: DeviceTree,
++struct DeviceManagerState<Tree = DeviceTree> {
++    device_tree: Tree,
+     device_id_cnt: Wrapping<usize>,
+ }
+ 
+@@ -1305,16 +1305,16 @@ impl DeviceManager {
+         Ok(())
+     }
+ 
+-    fn state(&self) -> DeviceManagerState {
+-        DeviceManagerState {
+-            device_tree: self.device_tree.lock().unwrap().clone(),
+-            device_id_cnt: self.device_id_cnt,
+-        }
+-    }
+-
+-    fn set_state(&mut self, state: &DeviceManagerState) {
+-        *self.device_tree.lock().unwrap() = state.device_tree.clone();
++    pub(crate) fn restore_manager(
++        &mut self,
++        snapshot: &Snapshot,
++    ) -> result::Result<(), MigratableError> {
++        let state: DeviceManagerState = snapshot.to_state(DEVICE_MANAGER_SNAPSHOT_ID)?;
++        *self.device_tree.lock().unwrap() = state.device_tree;
+         self.device_id_cnt = state.device_id_cnt;
++        self.create_devices(None, None, None)
++            .map_err(|e| MigratableError::Restore(anyhow!("Could not create devices {:?}", e)))?;
++        Ok(())
+     }
+ 
+     fn get_msi_iova_space(&mut self) -> (u64, u64) {
+@@ -4464,86 +4464,8 @@ impl DeviceManager {
+         true
+     }
+ 
+-    pub fn restore_device_node(
+-        &mut self,
+-        device_groups: (Vec<DeviceNode>, Vec<DeviceNode>),
+-        snapshot: Snapshot,
+-    ) -> std::result::Result<(), MigratableError> {
+-        let total_nodes = device_groups.0.len() + device_groups.1.len();
+-        let work_thread_num = if total_nodes > MAX_WORKER_THREADS {
+-            MAX_WORKER_THREADS
+-        } else {
+-            total_nodes
+-        };
+-
+-        let rt = tokio::runtime::Builder::new_multi_thread()
+-            .worker_threads(work_thread_num)
+-            .enable_all()
+-            .build()
+-            .unwrap();
+-
+-        rt.block_on(async move {
+-            // Process device groups in order to ensure correct restoration sequence
+-            let groups = [device_groups.0, device_groups.1];
+-            for nodes in groups {
+-                let mut thread_pool: Vec<JoinHandle<Result<(), MigratableError>>> = vec![];
+-
+-                for node in nodes {
+-                    if let Some(migratable) = node.migratable {
+-                        debug!("Restoring {} from DeviceManager", node.id);
+-                        if let Some(snapshot) = snapshot.snapshots.get(&node.id).cloned() {
+-                            thread_pool.push(tokio::spawn(async move {
+-                                let mut guard = migratable.lock().unwrap();
+-                                guard.pause()?;
+-                                guard.restore(*snapshot)?;
+-                                Ok(())
+-                            }));
+-                        } else {
+-                            return Err(MigratableError::Restore(anyhow!(
+-                                "Missing device {}",
+-                                node.id
+-                            )));
+-                        }
+-                    }
+-                }
+-
+-                // Wait for all devices in current group to complete before processing next group
+-                for t in thread_pool {
+-                    t.await.unwrap()?;
+-                }
+-            }
+-            Ok(())
+-        })
+-    }
+-
+-    pub fn restore_devices(
+-        &mut self,
+-        snapshot: Snapshot,
+-    ) -> std::result::Result<(), MigratableError> {
+-        // Finally, restore all devices associated with the DeviceManager.
+-        // It's important to restore devices in the right order, that's why
+-        // the device tree is the right way to ensure we restore a child before
+-        // its parent node.
+-        let devices_children: Vec<_> = self
+-            .device_tree
+-            .lock()
+-            .unwrap()
+-            .breadth_first_traversal_children()
+-            .rev()
+-            .cloned()
+-            .collect();
+-
+-        let devices_parent: Vec<_> = self
+-            .device_tree
+-            .lock()
+-            .unwrap()
+-            .breadth_first_traversal_parent()
+-            .rev()
+-            .cloned()
+-            .collect();
+-
+-        let device_groups = (devices_children, devices_parent);
+-        self.restore_device_node(device_groups, snapshot)?;
++    pub fn restore_devices(&mut self, snapshot: Snapshot) -> result::Result<(), MigratableError> {
++        migration::restore_devices(&self.device_tree, snapshot)?;
+ 
+         // The devices have been fully restored, we can now update the
+         // restoring state of the DeviceManager.
+@@ -4860,76 +4782,11 @@ impl Snapshottable for DeviceManager {
+     }
+ 
+     fn snapshot(&mut self) -> std::result::Result<Snapshot, MigratableError> {
+-        // We aggregate all devices snapshots.
+-        let devices: Vec<_> = self
+-            .device_tree
+-            .lock()
+-            .unwrap()
+-            .iter()
+-            .map(|(_, node)| node.clone())
+-            .collect();
+-
+-        let work_thread_num = if devices.len() > MAX_WORKER_THREADS {
+-            MAX_WORKER_THREADS
+-        } else {
+-            // always greater than 0
+-            devices.len()
+-        };
+-        let rt = tokio::runtime::Builder::new_multi_thread()
+-            .worker_threads(work_thread_num)
+-            .enable_all()
+-            .build()
+-            .unwrap();
+-
+-        let mut snapshot = rt.block_on(async move {
+-            let snapshot = Arc::new(tokio::sync::Mutex::new(Snapshot::new(
+-                DEVICE_MANAGER_SNAPSHOT_ID,
+-            )));
+-            let mut thread_pool = vec![];
+-
+-            for device_node in devices.into_iter() {
+-                if let Some(migratable) = device_node.migratable {
+-                    let snapshot_arc = snapshot.clone();
+-                    thread_pool.push(tokio::spawn(async move {
+-                        // sync::Mutex is safe since vm has been paused and vmm action is serial.
+-                        let device_snapshot = migratable.lock().unwrap().snapshot()?;
+-                        snapshot_arc.lock().await.add_snapshot(device_snapshot);
+-                        Ok(())
+-                    }));
+-                }
+-            }
+-            for t in thread_pool {
+-                t.await.unwrap()?;
+-            }
+-            if let Ok(mutex) = Arc::try_unwrap(snapshot) {
+-                Ok(mutex.into_inner())
+-            } else {
+-                Err(MigratableError::Snapshot(anyhow!(
+-                    "Could not unwrap snapshot mutex"
+-                )))
+-            }
+-        })?;
+-
+-        // Then we store the DeviceManager state.
+-        snapshot.add_data_section(SnapshotDataSection::new_from_state(
+-            DEVICE_MANAGER_SNAPSHOT_ID,
+-            &self.state(),
+-        )?);
+-
+-        Ok(snapshot)
++        migration::snapshot_devices(&self.device_tree, self.device_id_cnt)
+     }
+ 
+-    fn restore(&mut self, snapshot: Snapshot) -> std::result::Result<(), MigratableError> {
+-        // Let's first restore the DeviceManager.
+-
+-        self.set_state(&snapshot.to_state(DEVICE_MANAGER_SNAPSHOT_ID)?);
+-
+-        // Now that DeviceManager is updated with the right states, it's time
+-        // to create the devices based on the configuration.
+-        self.create_devices(None, None, None)
+-            .map_err(|e| MigratableError::Restore(anyhow!("Could not create devices {:?}", e)))?;
+-
+-        Ok(())
++    fn restore(&mut self, snapshot: Snapshot) -> result::Result<(), MigratableError> {
++        self.restore_manager(&snapshot)
+     }
+ }
+ 
+diff --git a/hypervisor/vmm/src/device_manager/migration.rs b/hypervisor/vmm/src/device_manager/migration.rs
+new file mode 100644
+index 0000000..0bd651c
+--- /dev/null
++++ b/hypervisor/vmm/src/device_manager/migration.rs
+@@ -0,0 +1,240 @@
++use super::{DeviceManagerState, DeviceTree, DEVICE_MANAGER_SNAPSHOT_ID};
++use anyhow::anyhow;
++use once_cell::sync::Lazy;
++use std::num::Wrapping;
++use std::sync::Mutex;
++use vm_migration::{MigratableError, Snapshot, SnapshotDataSection};
++
++const INLINE_LIMIT: usize = 12;
++const MAX_WORKERS: usize = 5;
++static WORKERS: Lazy<tokio::runtime::Runtime> = Lazy::new(|| {
++    tokio::runtime::Builder::new_multi_thread()
++        .worker_threads(MAX_WORKERS)
++        .thread_name("device-state")
++        .build()
++        .unwrap()
++});
++
++fn run_group<Job: Send + 'static, Output: Send + 'static>(
++    jobs: Vec<Job>,
++    run: fn(Job) -> Result<Output, MigratableError>,
++    mut collect: impl FnMut(Output),
++) -> Result<(), MigratableError> {
++    if jobs.len() <= INLINE_LIMIT {
++        for job in jobs {
++            collect(run(job)?);
++        }
++        return Ok(());
++    }
++
++    let handles: Vec<_> = jobs
++        .into_iter()
++        .map(|job| WORKERS.spawn(async move { run(job) }))
++        .collect();
++    WORKERS.block_on(async {
++        let mut result = Ok(());
++        for handle in handles {
++            let output = handle.await.unwrap();
++            if result.is_ok() {
++                result = output.map(&mut collect);
++            }
++        }
++        result
++    })
++}
++
++pub(super) fn snapshot_devices(
++    tree: &Mutex<DeviceTree>,
++    device_id_cnt: Wrapping<usize>,
++) -> Result<Snapshot, MigratableError> {
++    let devices = tree
++        .lock()
++        .unwrap()
++        .iter()
++        .filter_map(|(_, node)| node.migratable.clone())
++        .collect();
++    let mut snapshot = Snapshot::new(DEVICE_MANAGER_SNAPSHOT_ID);
++    run_group(
++        devices,
++        |device| device.lock().unwrap().snapshot(),
++        |state| snapshot.add_snapshot(state),
++    )?;
++    snapshot.add_data_section(SnapshotDataSection::new_from_state(
++        DEVICE_MANAGER_SNAPSHOT_ID,
++        &DeviceManagerState {
++            device_tree: &*tree.lock().unwrap(),
++            device_id_cnt,
++        },
++    )?);
++    Ok(snapshot)
++}
++
++pub(super) fn restore_devices(
++    tree: &Mutex<DeviceTree>,
++    mut snapshot: Snapshot,
++) -> Result<(), MigratableError> {
++    for children in [true, false] {
++        let jobs = {
++            let tree = tree.lock().unwrap();
++            let nodes = if children {
++                tree.breadth_first_traversal_children()
++            } else {
++                tree.breadth_first_traversal_parent()
++            };
++            nodes
++                .rev()
++                .filter_map(|node| {
++                    let device = node.migratable.clone()?;
++                    debug!("Restoring {} from DeviceManager", node.id);
++                    Some(
++                        snapshot
++                            .snapshots
++                            .remove(&node.id)
++                            .map(|state| (device, state))
++                            .ok_or_else(|| {
++                                MigratableError::Restore(anyhow!("Missing device {}", node.id))
++                            }),
++                    )
++                })
++                .collect::<Result<Vec<_>, _>>()?
++        };
++        run_group(
++            jobs,
++            |(device, state)| {
++                let mut guard = device.lock().unwrap();
++                guard.pause()?;
++                guard.restore(*state)
++            },
++            |()| {},
++        )?;
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::device_tree::DeviceNode;
++    use std::collections::HashSet;
++    use std::sync::{Arc, Barrier};
++    use std::thread;
++    use vm_migration::{Migratable, Pausable, Snapshottable, Transportable};
++
++    #[test]
++    fn small_groups_stay_on_caller() {
++        for count in [0, 1, INLINE_LIMIT] {
++            let mut seen = Vec::new();
++            run_group(
++                (0..count).collect(),
++                |index| Ok((index, thread::current().id())),
++                |pair| seen.push(pair),
++            )
++            .unwrap();
++            assert_eq!(
++                seen,
++                (0..count)
++                    .map(|index| (index, thread::current().id()))
++                    .collect::<Vec<_>>()
++            );
++        }
++    }
++
++    #[test]
++    fn large_groups_reuse_bounded_workers_and_collect_in_order() {
++        let batch = || {
++            let barrier = Arc::new(Barrier::new(MAX_WORKERS));
++            let mut workers = HashSet::new();
++            let mut next = 0;
++            run_group(
++                (0..INLINE_LIMIT + 1)
++                    .map(|index| (index, barrier.clone()))
++                    .collect(),
++                |(index, barrier)| {
++                    if index < MAX_WORKERS {
++                        barrier.wait();
++                    }
++                    Ok((index, thread::current().id()))
++                },
++                |(index, worker)| {
++                    assert_eq!(index, next);
++                    next += 1;
++                    workers.insert(worker);
++                },
++            )
++            .unwrap();
++            assert_eq!(next, INLINE_LIMIT + 1);
++            assert_eq!(workers.len(), MAX_WORKERS);
++            workers
++        };
++        assert_eq!(batch(), batch());
++    }
++
++    struct Device(&'static str, Arc<Mutex<Vec<String>>>);
++    impl Pausable for Device {
++        fn pause(&mut self) -> Result<(), MigratableError> {
++            self.1.lock().unwrap().push(format!("pause {}", self.0));
++            Ok(())
++        }
++    }
++    impl Snapshottable for Device {
++        fn snapshot(&mut self) -> Result<Snapshot, MigratableError> {
++            Snapshot::new_from_state(self.0, &self.0)
++        }
++        fn restore(&mut self, state: Snapshot) -> Result<(), MigratableError> {
++            assert_eq!(state.to_state::<String>(self.0)?, self.0);
++            self.1.lock().unwrap().push(format!("restore {}", self.0));
++            Ok(())
++        }
++    }
++    impl Transportable for Device {}
++    impl Migratable for Device {}
++
++    #[test]
++    fn device_wire_format_and_child_barrier() {
++        let events = Arc::new(Mutex::new(Vec::new()));
++        let mut tree = DeviceTree::new();
++        let mut expected = Snapshot::new(DEVICE_MANAGER_SNAPSHOT_ID);
++        for id in ["parent", "a", "b"] {
++            let device = Arc::new(Mutex::new(Device(id, events.clone())));
++            let mut node = DeviceNode::new(id.into(), Some(device), None, None);
++            if id == "parent" {
++                node.children = vec!["a".into(), "b".into()];
++            } else {
++                node.parent = Some("parent".into());
++            }
++            tree.insert(id.into(), node);
++            expected.add_snapshot(Snapshot::new_from_state(id, &id).unwrap());
++        }
++        expected.add_data_section(
++            SnapshotDataSection::new_from_state(
++                DEVICE_MANAGER_SNAPSHOT_ID,
++                &DeviceManagerState {
++                    device_tree: tree.clone(),
++                    device_id_cnt: Wrapping(3),
++                },
++            )
++            .unwrap(),
++        );
++        let tree = Mutex::new(tree);
++        let bytes = serde_json::to_vec(&snapshot_devices(&tree, Wrapping(3)).unwrap()).unwrap();
++        assert_eq!(bytes, serde_json::to_vec(&expected).unwrap());
++        restore_devices(&tree, serde_json::from_slice(&bytes).unwrap()).unwrap();
++        assert_eq!(
++            *events.lock().unwrap(),
++            [
++                "pause b",
++                "restore b",
++                "pause a",
++                "restore a",
++                "pause parent",
++                "restore parent"
++            ]
++        );
++        events.lock().unwrap().clear();
++        expected.snapshots.remove("b");
++        assert!(
++            matches!(restore_devices(&tree, expected), Err(MigratableError::Restore(error)) if error.to_string() == "Missing device b")
++        );
++        assert!(events.lock().unwrap().is_empty());
++    }
++}
+diff --git a/hypervisor/vmm/src/vm.rs b/hypervisor/vmm/src/vm.rs
+index eb471cb..e547562 100644
+--- a/hypervisor/vmm/src/vm.rs
++++ b/hypervisor/vmm/src/vm.rs
+@@ -2772,7 +2772,7 @@ impl Snapshottable for Vm {
+         Ok(vm_snapshot)
+     }
+ 
+-    fn restore(&mut self, snapshot: Snapshot) -> std::result::Result<(), MigratableError> {
++    fn restore(&mut self, mut snapshot: Snapshot) -> std::result::Result<(), MigratableError> {
+         event!("vm", "restoring");
+ 
+         let current_state = self
+@@ -2787,22 +2787,16 @@ impl Snapshottable for Vm {
+         self.load_clock_from_snapshot(&snapshot)
+             .map_err(|e| MigratableError::Restore(anyhow!("Error restoring clock: {:?}", e)))?;
+ 
+-        if let Some(device_manager_snapshot) = snapshot.snapshots.get(DEVICE_MANAGER_SNAPSHOT_ID) {
+-            self.device_manager
+-                .lock()
+-                .unwrap()
+-                .restore(*device_manager_snapshot.clone())?;
+-        } else {
+-            return Err(MigratableError::Restore(anyhow!(
+-                "Missing device manager snapshot"
+-            )));
+-        }
++        let devices = snapshot.snapshots.remove(DEVICE_MANAGER_SNAPSHOT_ID).ok_or_else(|| {
++            MigratableError::Restore(anyhow!("Missing device manager snapshot"))
++        })?;
++        self.device_manager.lock().unwrap().restore_manager(&devices)?;
+ 
+-        if let Some(cpu_manager_snapshot) = snapshot.snapshots.get(CPU_MANAGER_SNAPSHOT_ID) {
++        if let Some(cpu_manager_snapshot) = snapshot.snapshots.remove(CPU_MANAGER_SNAPSHOT_ID) {
+             self.cpu_manager
+                 .lock()
+                 .unwrap()
+-                .restore(*cpu_manager_snapshot.clone())?;
++                .restore(*cpu_manager_snapshot)?;
+         } else {
+             return Err(MigratableError::Restore(anyhow!(
+                 "Missing CPU manager snapshot"
+@@ -2812,16 +2806,7 @@ impl Snapshottable for Vm {
+         #[cfg(target_arch = "aarch64")]
+         self.restore_vgic_and_enable_interrupt(&snapshot)?;
+ 
+-        if let Some(device_manager_snapshot) = snapshot.snapshots.get(DEVICE_MANAGER_SNAPSHOT_ID) {
+-            self.device_manager
+-                .lock()
+-                .unwrap()
+-                .restore_devices(*device_manager_snapshot.clone())?;
+-        } else {
+-            return Err(MigratableError::Restore(anyhow!(
+-                "Missing device manager snapshot"
+-            )));
+-        }
++        self.device_manager.lock().unwrap().restore_devices(*devices)?;
+ 
+         // Now we can start all vCPUs from here.
+         self.cpu_manager
+@@ -2850,6 +2835,35 @@ impl Snapshottable for Vm {
+     }
+ }
+ 
++#[derive(Serialize)]
++struct SnapshotWithMetadata<'a> {
++    id: &'a str,
++    snapshots: &'a BTreeMap<String, Box<Snapshot>>,
++    snapshot_data: &'a HashMap<String, vm_migration::SnapshotDataSection>,
++    metadata: vm_migration::SnapshotMetadata,
++}
++
++fn with_metadata(snapshot: &Snapshot, snapshot_type: vm_migration::SnapshotType) -> SnapshotWithMetadata<'_> {
++    SnapshotWithMetadata {
++        id: &snapshot.id,
++        snapshots: &snapshot.snapshots,
++        snapshot_data: &snapshot.snapshot_data,
++        metadata: vm_migration::SnapshotMetadata { snapshot_type },
++    }
++}
++
++#[test]
++fn borrowed_metadata_matches_snapshot_wire_format() {
++    use vm_migration::SnapshotType;
++    let mut snapshot = Snapshot::new_from_state("vm", &42).unwrap();
++    snapshot.add_snapshot(Snapshot::new_from_state("device", &"state").unwrap());
++    for snapshot_type in [SnapshotType::Full, SnapshotType::Incremental] {
++        let bytes = serde_json::to_vec(&with_metadata(&snapshot, snapshot_type)).unwrap();
++        snapshot.metadata = Some(vm_migration::SnapshotMetadata { snapshot_type });
++        assert_eq!(bytes, serde_json::to_vec(&snapshot).unwrap());
++    }
++}
++
+ impl Transportable for Vm {
+     fn send(
+         &self,
+@@ -2880,11 +2894,11 @@ impl Transportable for Vm {
+             .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+ 
+         // Serialize and write the snapshot config
+-        let vm_config = serde_json::to_string(self.config.lock().unwrap().deref())
++        let mut buffer = serde_json::to_vec(self.config.lock().unwrap().deref())
+             .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+ 
+         snapshot_config_file
+-            .write_all(vm_config.as_bytes())
++            .write_all(&buffer)
+             .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+ 
+         // Ensure config data is flushed to disk for cross-machine pause-snapshot.
+@@ -2905,17 +2919,12 @@ impl Transportable for Vm {
+             .open(snapshot_state_path)
+             .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+ 
+-        // Clone the snapshot and add metadata.
+-        let mut snapshot_with_meta = snapshot.clone();
+-        snapshot_with_meta.metadata = Some(vm_migration::SnapshotMetadata {
+-            snapshot_type: config.snapshot_type,
+-        });
+-
+-        let vm_state = serde_json::to_vec(&snapshot_with_meta)
++        buffer.clear();
++        serde_json::to_writer(&mut buffer, &with_metadata(snapshot, config.snapshot_type))
+             .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+ 
+         snapshot_state_file
+-            .write_all(&vm_state)
++            .write_all(&buffer)
+             .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+         // Ensure state data is flushed to disk for cross-machine pause-snapshot.
+ 
+@@ -2927,15 +2936,10 @@ impl Transportable for Vm {
+ 
+         // Tell the memory manager to also send/write its own snapshot.
+         if let Some(memory_manager_snapshot) = snapshot.snapshots.get(MEMORY_MANAGER_SNAPSHOT_ID) {
+-            let mm_config = SnapshotConfig {
+-                destination_url: destination_url.clone(),
+-                snapshot_type: config.snapshot_type,
+-                memory_vol_url: config.memory_vol_url.clone(),
+-            };
+             crate::checkpoint_metrics::measure("memory.send_total", destination_url, None, || self.memory_manager
+                 .lock()
+                 .unwrap()
+-                .send(&memory_manager_snapshot.clone(), &mm_config))?;
++                .send(memory_manager_snapshot, config))?;
+         } else {
+             return Err(MigratableError::Restore(anyhow!(
+                 "Missing memory manager snapshot"
