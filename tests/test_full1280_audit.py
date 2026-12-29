@@ -4,7 +4,7 @@ import pytest
 
 from clawbox.experiments.full1280_audit import (
     analyze, before_first_checkpoint, breakdown, cohort, early_residency, gpu_summary, native_summary, paired,
-    runtime_signal_summary, thunderagent_summary, tool_evidence, window,
+    main, runtime_signal_summary, thunderagent_summary, tool_evidence, window,
 )
 
 
@@ -82,6 +82,98 @@ def event(name, t, **kwargs):
 
 def span(name, start, end, **kwargs):
     return dict(name=name, start_unix_s=start, end_unix_s=end, **kwargs)
+
+
+def swap_op(kind, start, duration, generation=1, role='tool'):
+    return event('sandbox_paused' if kind == 'checkpoint' else 'sandbox_restored',
+                 start+duration, role=role, service_seconds=duration,
+                 materialization_reservation_wait_seconds=0.,
+                 lifecycle_timing=dict(started_unix_s=start, completed_unix_s=start+duration,
+                                       snapshot_generation=generation, status='ok'))
+
+
+def test_swap_latency_checks_raw_individual_times_and_concurrent_lifecycles():
+    # Both pauses are logged late. The lifecycle itself completed in the window.
+    rows = [dict(swap_op('checkpoint', 1, .9999999), wall_time_ns=12_000_000_000),
+            dict(swap_op('checkpoint', 1.5, 1.1, role='runtime'), wall_time_ns=12_000_000_000),
+            swap_op('restore', 3, .5), swap_op('restore', 3.5, .6, role='runtime')]
+    gate = analyze(rows, dict(origin=0, seconds=10))['swap']['latency_gate']
+    assert gate['passed'] and gate['all'] == gate['paired']
+    assert gate['all']['checkpoint']['p50'] == .9999999  # nearest rank, no rounding
+    assert gate['all']['checkpoint']['p95'] == 1.1
+    assert gate['concurrency']['checkpoint']['peak'] == 2
+    assert gate['concurrency']['restore'] == dict(peak=1, mean=pytest.approx(.11))
+    rows[2:] = [swap_op('restore', 3, 1.), swap_op('restore', 5, 1.1, role='runtime')]
+    gate = analyze(rows, dict(origin=0, seconds=10))['swap']['latency_gate']
+    assert not gate['passed'] and not gate['paired']['restore']['passed']
+
+
+@pytest.mark.parametrize('paired,unmatched', [(.5, 1.), (1., .5)])
+def test_swap_latency_requires_both_cohorts_and_exact_pair_identity(paired, unmatched):
+    rows = [swap_op('checkpoint', 1, paired), swap_op('restore', 3, .7),
+            swap_op('checkpoint', 5, unmatched, 2), swap_op('checkpoint', 6, unmatched, 3),
+            swap_op('restore', 7, .5, 2, 'runtime'),
+            dict(swap_op('restore', 8, .5, 3), session_id='arm-0002')]
+    gate = analyze(rows, dict(origin=0, seconds=10))['swap']['latency_gate']
+    assert gate['unmatched'] == dict(checkpoint=2, restore=2)
+    assert gate['paired']['checkpoint']['n'] == 1
+    assert gate['paired']['checkpoint']['passed'] == (paired < 1)
+    assert gate['all']['checkpoint']['passed'] == (unmatched < 1)
+    assert not gate['passed']
+
+
+def test_swap_latency_audits_missing_evidence_and_window_boundaries():
+    rows = [swap_op('checkpoint', 1, .3), swap_op('restore', 2, .4),
+            swap_op('checkpoint', -.5, 1., 2), swap_op('restore', 9., 2., 2),
+            swap_op('restore', 4., 1., 3)]
+    rows[-1]['lifecycle_timing']['status'] = 'error'
+    bounds = dict(origin=0, seconds=10)
+    report = analyze(rows, bounds)
+    assert report['anomalies'] == {'spans_origin.checkpoint': 1, 'spans_cutoff.restore': 1,
+                                    'failed.restore': 1}
+    assert report['swap']['latency_gate']['all']['restore']['n'] == 1
+    assert not analyze(rows, dict(bounds, requested=20))['swap']['latency_gate']['passed']
+    assert not analyze(rows, dict(bounds, close_reason='missing_close'))['swap']['latency_gate']['passed']
+    rows.extend([swap_op('checkpoint', 4., .5, None), swap_op('restore', 5., .5, None),
+                 dict(swap_op('checkpoint', 7., .3, 5), lifecycle_timing=None),
+                 dict(swap_op('restore', 8., .4, 5), service_seconds=float('nan'))])
+    gate = analyze(rows, bounds)['swap']['latency_gate']
+    assert gate['paired']['checkpoint']['n'] == 1
+    assert gate['evidence_errors'] == {'missing_identity.checkpoint': 1, 'missing_identity.restore': 1,
+                                       'missing_timing.checkpoint': 1, 'missing_timing.restore': 1}
+    assert not gate['passed']
+
+
+def test_swap_latency_rejects_inconsistent_timing_and_ambiguous_save():
+    rows = [swap_op('checkpoint', 1, .3), swap_op('restore', 2, .4),
+            swap_op('checkpoint', 3, .2, 2), swap_op('checkpoint', 4, .2, 2),
+            swap_op('restore', 5, .4, 2), swap_op('restore', 6, .3, 3)]
+    rows[-1]['lifecycle_timing']['service_seconds'] = 1.3
+    gate = analyze(rows, dict(origin=0, seconds=10))['swap']['latency_gate']
+    assert gate['evidence_errors'] == {'missing_timing.restore': 1, 'duplicate_identity.checkpoint': 1}
+    assert gate['paired']['checkpoint']['n'] == 1
+    assert not gate['passed']
+
+
+def test_swap_latency_cli_requires_opt_in_and_writes_report_before_failure(monkeypatch, tmp_path):
+    source = tmp_path/'events.jsonl'
+    opened = event('measurement_window_open', 0., origin_unix_s=0., measurement_window_seconds=10.,
+                   offered_schedule=[])
+    closed = event('measurement_window_closed', 10., actual_observed_seconds=10.,
+                   cutoff_reached=True, reason='cutoff')
+
+    def audit(output, rows, *flags):
+        source.write_text(''.join(json.dumps(e)+'\n' for e in [opened, *rows, closed]))
+        monkeypatch.setattr('sys.argv', ['audit', str(source), '--out', str(tmp_path/output), *flags])
+        main()
+
+    audit('resident.json', [])
+    with pytest.raises(SystemExit) as exc:
+        audit('empty.json', [], '--require-swap-p50')
+    assert exc.value.code == 1
+    empty = json.loads((tmp_path/'empty.json').read_text())['swap']['latency_gate']
+    assert not empty['passed'] and empty['paired']['restore']['n'] == 0
+    audit('fast.json', [swap_op('checkpoint', 1, .8), swap_op('restore', 2, .9)], '--require-swap-p50')
 
 
 def test_common_prefix_uses_service_start_and_separates_late_controller_errors():

@@ -9,8 +9,8 @@ binary hashes and receipts with every run.
 
 ## Paper12 configuration
 
-Use [the two-arm comparison](../../../../docs/full1280-controls.zh-CN.md)
-to derive `full` and `naive` in separate output directories. Both use 1,280
+Use [the six-arm comparison](../../../../docs/full1280-controls.zh-CN.md)
+to derive A through F in separate output directories. All use 1,280
 explicit arrivals, the same 502 SWE-rebench cases, seed 20261025, C0,
 predicted Tool admission, two 6A clusters with calibrated timing and the
 same templates and resource budgets. The screen is 900 s. Use 3,600 s
@@ -23,12 +23,14 @@ for the paper runs.
 | GPU | Qwen36-r2 on two 6A clusters. No Return Cache. |
 | Replay | Collector in the Tool image, five pinned system-Python cases and the prepared preflight bundle. |
 
-The full policy combines CPU-KV scheduling with free-block reordering,
+F combines CPU-KV scheduling with free-block reordering,
 a 5 s pause horizon, GPU-aware reclaim, pressure-aware ETA preparation,
 amortized Runtime checkpoints and home restore. It uses direct SSD reads,
-background block compression and placement by expected next use. The
-resident control uses native GPU scheduling without cross-device signals
-or VM swapping. Keep both profiles on the same build.
+background block compression and placement by expected next use. A uses native GPU scheduling without cross-device signals
+or VM swapping. B and C retain resident sandboxes with ThunderAgent, without
+and with CPU feedback respectively. D and E retain F's swap policy with native
+and ThunderAgent scheduling respectively, both without CPU feedback.
+Keep the six arms on one build.
 
 The previous [16-engine and LLC profiles](../../../../archive/experiments/README.md)
 are historical. The simulator uses logical CPUs 240, 242, 244, 246, 248, 250, 252 and 254 so its two
@@ -66,7 +68,7 @@ one second of actual release because subsequent forecasts can change.
    Use the pinned bundle and direct library in the baseline. The collector
    is in the images. Reinstalling an overlay would change the startup cost.
 2. Follow the [control guide](../../../../docs/full1280-controls.zh-CN.md).
-   For the one-hour window derive `--variant full --seconds 3600` and a fresh
+   For the one-hour window derive `--variant F --seconds 3600` and a fresh
    output directory. Validate, qualify and run with the derived pair.
 3. Check both simulator configs, native failures and late completions,
    the full window, dispatches and cleanup. Report completed agent tools

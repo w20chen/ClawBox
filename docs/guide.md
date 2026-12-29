@@ -1036,7 +1036,11 @@ before starting a new run. Inspect `snapshot_lineage_encode_cancelled`,
 accepted compaction, raw fallback and residual restore waiting.
 
 Use `python -m scripts.prepare_full1280_ablation` to generate the Paper12
-`full` or `naive` input pair. Their difference covers the full policy.
+[A–F comparisons](full1280-controls.zh-CN.md) from one source baseline.
+A/B/C retain resident sandboxes. D/E/F enable predictive swapping. Each row uses
+native scheduling, ThunderAgent and ThunderAgent with CPU feedback in that order.
+Use `--variant F --seconds 900` for the full screen. For D/E/F add
+`--require-swap-p50` to the audit and inspect `swap.latency_gate` before promotion.
 Attributing an effect to compression requires a separate controlled
 comparison with identical placement, history and prefetch settings.
 

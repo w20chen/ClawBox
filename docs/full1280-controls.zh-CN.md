@@ -1,24 +1,26 @@
 # Full1280 论文对照实验
 
-使用同一提交、同一套模板和 [Paper12 输入](../configs/experiments/full1280/paper12/README.md)。只维护下面两组。生成器固定检查两个 6A 集群、原生模型计时、1280 个既定到达时间和无额外在途会话上限。
+使用同一提交、同一套模板和 [Paper12 输入](../configs/experiments/full1280/paper12/README.md)。从同一套输入生成六组。生成器检查两个 6A 集群、原生模型计时、1,280 个既定到达时间和无额外在途会话上限。
 
-| 组别 | 执行方式 |
-| --- | --- |
-| `full` | 使用 GPU 返回预测选择换出和预恢复时机，按预计下次使用时间安排压缩快照的冷热位置。CPU 将工具进度和恢复预测发送给 GPU，用于 KV 块替换、暂停排序和空闲预留借用。 |
-| `naive` | 两个 VM 保持常驻。使用原生 GPU 调度，关闭双向调度提示、换出、预恢复、页预取和压缩。保留工具预测、监测和正常资源准入。 |
+| 沙箱策略 | 原生 GPU 调度 | ThunderAgent | ThunderAgent 加 CPU 反馈 |
+| --- | --- | --- | --- |
+| 常驻 | A 朴素基线 | B | C |
+| 预测换出 | D | E | F 完整策略 |
 
-两组使用相同的物理预算、水位和静态启动留量。主组还在创建新 VM 时估算已有任务在模型返回后的内存增长。每个可换出的 VM 按 256 MiB 计算，近期返回取全额，较远的预测按时间折减。每个计算节点最多额外留出 64 GiB，实际预恢复仍共用原有的 64 GiB 预算。查看 `memory_sample` 中 `admission_queue_snapshot.per_domain` 下的 `last_create_return_headroom_bytes`。这个估计只影响新建准入，已有任务可以继续申请内存。比较时同时报告启动数、在途数和完成数，避免把准入节奏变化全部归因于换出速度。
+A、B、C 保留两个 VM、工具预测、监测和正常准入。D、E、F 根据 GPU 返回预测安排换出和预恢复，按预计下次使用时间安排压缩快照的冷热位置。C、F 将工具进度和恢复预测发送给 GPU，辅助 KV 块替换、暂停排序和空闲预留借用。A 与 F 比较总体效果，同列比较沙箱策略，B 与 C、E 与 F 分别比较 CPU 反馈。
 
-主组在保存 Tool 后，按最新的模型返回时间预测再次判断是否保存 Runtime。剩余时间须大于 Runtime 保存时间、两台 VM 的预恢复提前量和 1 秒释放时间之和。预测缺失或过期时保留 Runtime。提前量包括恢复准入、恢复服务、重连和安全余量。后续预测仍会变化，实际释放可能不足 1 秒。用 `runtime_checkpoint_decision` 核对决定，并按角色报告实际释放时间和恢复是否及时。
+六组使用相同的物理预算、水位和静态启动留量。换出组还在创建新 VM 时估算已有任务在模型返回后的内存增长。每个可换出的 VM 按 256 MiB 计算，近期返回取全额，较远的预测按时间折减。每个计算节点最多额外留出 64 GiB，实际预恢复仍共用原有的 64 GiB 预算。查看 `memory_sample` 中 `admission_queue_snapshot.per_domain` 下的 `last_create_return_headroom_bytes`。这个估计只影响新建准入，已有任务可以继续申请内存。比较时同时报告启动数、在途数和完成数，避免把准入节奏变化全部归因于换出速度。
 
-在已经部署的 kunpeng 上从仓库根目录执行。先核对 [环境与资源](guide.md#full1280-paper-comparison-on-kunpeng)。下面生成 900 秒筛选输入。正式组将 `seconds` 改为 3600，重新生成两份输入，使用新目录和运行 ID。每次生成均在 `ablation.json` 保存输入和输出摘要。
+换出组在保存 Tool 后，按最新的模型返回时间预测再次判断是否保存 Runtime。剩余时间须大于 Runtime 保存时间、两台 VM 的预恢复提前量和 1 秒释放时间之和。预测缺失或过期时保留 Runtime。提前量包括恢复准入、恢复服务、重连和安全余量。后续预测仍会变化，实际释放可能不足 1 秒。用 `runtime_checkpoint_decision` 核对决定，并按角色报告实际释放时间和恢复是否及时。
+
+在已经部署的 kunpeng 上从仓库根目录执行。先核对 [环境与资源](guide.md#full1280-paper-comparison-on-kunpeng)。下面生成 900 秒筛选输入。正式组将 `seconds` 改为 3600，重新生成各组输入，使用新目录和运行 ID。每次生成均在 `ablation.json` 保存输入和输出摘要。
 
 ```bash
 set -eu
 profile=configs/experiments/full1280/paper12
 seconds=900
 trial=$(mktemp -d /data/clawbox-paper12-XXXXXXXX)
-for arm in full naive
+for arm in A B C D E F
 do
   python -m scripts.prepare_full1280_ablation \
     --baseline "$profile/baseline.yaml" --workload "$profile/workload.yaml" \
@@ -26,10 +28,10 @@ do
 done
 ```
 
-每次只选择一组。上一组完成并查验清理回执后，换成 `arm=naive` 执行同一段命令。两组分别做 128 路真实 VM 资格，不复用另一组的回执。已安装同版原生库、模板、运行时和路由器时，只切换组别无需重建镜像、应用主机设置或训练。
+每次只选择一组。上一组完成并查验清理回执后，依次换成其余组别（如 `arm=A`） 执行同一段命令。各组分别做 128 路真实 VM 资格，不复用另一组的回执。已安装同版原生库、模板、运行时和路由器时，只切换组别无需重建镜像、应用主机设置或训练。
 
 ```bash
-arm=full
+arm=F
 id="$(basename "$trial")-$arm"
 input="$trial/$arm"
 export CLAWBOX_NOFILE_LIMIT=65536 CLAWBOX_POLICY_PORT=18110 CLAWBOX_MODEL_GATEWAY_PORT=18111
@@ -44,9 +46,20 @@ cli=(bash scripts/clawbox --sudo --output-root "$input/results" experiment)
   --qualification "$input/qualification.json" --run-id "$id"
 ```
 
-固定窗口截止时仍有未完成会话，命令可能返回非零。先核实原因、全部派发、主机与实验 OOM、清理状态，再报告完成、失败、截止未完成和回放缺证。两组的总差异反映联合策略的效果。单独归因于换出、压缩或预取，需要额外核对同提交、其余设置一致的研究对照。核查实际编码量、等待时间、冷热迁移、预取读量和故障回退。没有相关样本时，不推断机制收益。
+固定窗口截止时仍有未完成会话，命令可能返回非零。先核实原因、全部派发、主机与实验 OOM、清理状态，再报告完成、失败、截止未完成和回放缺证。A 和 F 的总差异反映联合策略的效果。单独归因于换出、压缩或预取，需要额外核对同提交、其余设置一致的研究对照。核查实际编码量、等待时间、冷热迁移、预取读量和故障回退。没有相关样本时，不推断机制收益。
 
-用 `python -m clawbox.experiments.full1280_audit` 分析每个 arm 的事件日志。比较完成量、明确失败和负载缺证情况，再看共同完成任务的额外开销、恢复排队、响应至可用延迟以及提前驻留。等待与 VM 操作重叠只能说明时间关系。CPU-KV 的收益需结合关闭反馈后的实际吞吐、延迟、KV 行为及原生调度器接受次数判断。计时和历史对照详见[启动开销与换出核查](dec25-overhead-convergence.zh-CN.md)。
+用 `python -m clawbox.experiments.full1280_audit` 分析每组的完整事件日志。D、E、F 验收时追加 `--require-swap-p50`。检查 `swap.latency_gate` 下全体完整操作和同代配对操作的换出、恢复单次 p50，四项均须严格小于 1 秒。样本为空、计时缺失或未达到标准时，命令先写报告再返回非零。A、B、C 不启用此选项。全部执行都保留，另查 p95、缺失、失败、未配对及跨窗操作。
+
+```bash
+mapfile -t logs < <(find "$input/results/$id/attempts" -path '*/events/*.jsonl' -type f)
+test "${#logs[@]}" -eq 1
+gate=()
+case "$arm" in D|E|F) gate=(--require-swap-p50) ;; esac
+python -m clawbox.experiments.full1280_audit "${logs[0]}" --seconds "$seconds" \
+  --out "$input/report.json" "${gate[@]}"
+```
+
+比较完成量、明确失败和负载缺证情况，再看共同完成任务的额外开销、恢复排队、响应至可用延迟以及提前驻留。等待与 VM 操作重叠只能说明时间关系。CPU-KV 的收益需结合关闭反馈后的实际吞吐、延迟、KV 行为及原生调度器接受次数判断。计时和历史对照详见[启动开销与换出核查](dec25-overhead-convergence.zh-CN.md)。
 
 指定 `--gpu-root` 后，在 `gpu.clusters[]` 中分三步核查协同。使用新运行 ID，无需重建镜像或训练。
 

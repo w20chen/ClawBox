@@ -391,6 +391,18 @@ LOCAL use, nominal claims, new reservation, and headroom fit below LOW. It skips
 pressure routing but retains admission accounting unless the small-call bypass
 also applies.
 
+Paper12 uses `python -m scripts.prepare_full1280_ablation` with required
+`--baseline`, `--workload`, `--variant` (A/B/C resident or D/E/F predictive
+swap, ordered by native, ThunderAgent, then ThunderAgent with CPU feedback)
+and a fresh `--output` directory. `--seconds` accepts 900 (default) or 3600.
+Each arm needs its own run ID and qualification. Switching arms needs no
+host apply, image rebuild or retraining. The optional audit flag
+`python -m clawbox.experiments.full1280_audit EVENTS --out NEW.json --require-swap-p50`
+writes the report and exits nonzero if `swap.latency_gate.passed` is false.
+Use it on D/E/F. Both all complete and same-generation paired checkpoint
+and restore service p50s must each be below 1 second. Queueing is reported
+separately. A/B/C use the default report-only mode.
+
 `mechanisms.admission.restore_growth_margin_mib` defaults to `null`, which
 reserves configured VM memory for restore. A positive integer in MiB requires
 managed lazy snapshot restore, idle reclaim and verified VM leaves under

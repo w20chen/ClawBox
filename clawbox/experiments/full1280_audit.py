@@ -10,6 +10,7 @@ from pathlib import Path
 DIVERGENCES = {'harmful_replay_tool_divergence', 'replay_workload_unverified'}
 LIFECYCLE = {'sandbox_created': 'create', 'sandbox_paused': 'checkpoint',
              'sandbox_restored': 'restore', 'sandbox_destroyed': 'destroy'}
+SWAP_KINDS = ('checkpoint', 'restore')
 PHASES = ('llm', 'tool', 'queue', 'vm')
 
 
@@ -211,27 +212,81 @@ def early_residency(ready, response, terminal, origin, cutoff):
     return inflight(starts, {k: t for k, t in ends.items() if t <= cutoff}, origin, cutoff)
 
 
+def _finite_time(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def swap_latency_gate(operations, anomalies, bounds):
+    """Check individual lifecycle durations on all operations and the same-generation subset."""
+    limit = 1.0
+
+    def measure(values):
+        stats = distribution(values)
+        return dict(stats, passed=stats.get('p50', math.inf) < limit)
+
+    # Successful saves near cutoff need not have a restore yet. Keep their cost
+    # in the all-operation check, even when all matched generations are fast.
+    complete, indexed, concurrency = {}, {}, {}
+    for kind in SWAP_KINDS:
+        items = [item for item in operations[kind] if item['timed']]
+        complete[kind] = measure(item['service'] for item in items)
+        indexed[kind] = {}
+        changes = []
+        for item in items:
+            changes.extend(((item['start'], 1), (item['end'], -1)))
+            key = item['session'], item['role'], item['generation']
+            if None in key or not item['session'] or not item['role']:
+                anomalies['missing_identity.'+kind] += 1
+            elif key in indexed[kind]:
+                anomalies['duplicate_identity.'+kind] += 1
+                indexed[kind][key] = None
+            else:
+                indexed[kind][key] = item['service']
+        active = peak = 0
+        for _, delta in sorted(changes):  # end precedes start at a shared boundary
+            active += delta
+            peak = max(peak, active)
+        duration = sum(item['end']-item['start'] for item in items)
+        concurrency[kind] = dict(mean=duration/bounds['seconds'], peak=peak)
+
+    shared = [key for key, value in indexed['checkpoint'].items()
+              if value is not None and indexed['restore'].get(key) is not None]
+    paired = {k: measure(indexed[k][key] for key in shared) for k in SWAP_KINDS}
+    missing = {key: n for key, n in anomalies.items() if key.endswith(SWAP_KINDS)
+               and key.startswith(('missing_timing.', 'missing_identity.', 'duplicate_identity.'))}
+    window_complete = (bounds['seconds'] >= bounds.get('requested', bounds['seconds'])
+                       and bounds.get('close_reason') != 'missing_close')
+    passed = window_complete and not missing and all(
+        group[k]['passed'] for group in (complete, paired) for k in SWAP_KINDS)
+    return dict(limit_seconds=limit, passed=passed, window_complete=window_complete,
+                all=complete, paired=paired, concurrency=concurrency, evidence_errors=missing,
+                unmatched={k: complete[k]['n']-len(shared) for k in SWAP_KINDS})
+
+
 def swap_summary(operations, model):
     overlap, stages, tiers = {}, defaultdict(list), defaultdict(list)
-    for kind in ('checkpoint', 'restore'):
+    for kind in SWAP_KINDS:
         total = hidden = 0.
         for item in operations[kind]:
             begin, end = item['start'], item['end']
             total += end-begin
             hidden += covered(model[item['session']], begin, end)
-            tiers[kind+'.'+item['role']+'.'+item['tier']].append(item['service'])
+            tiers[kind+'.'+(item['role'] or 'unknown')+'.'+item['tier']].append(item['service'])
             for key, value in item['stages'].items():
                 if isinstance(value, (float, int)):
                     stages[kind+'.'+key].append(value)
         overlap[kind] = dict(operation_s=total, overlapped_s=hidden,
                              share=hidden/total if total else None)
     keys = ('session', 'role', 'generation')
-    restores = {tuple(v[k] for k in keys): v for v in operations['restore']}
-    if len(restores) != len(operations['restore']):
-        raise ValueError('duplicate restore generation')
+    restores = {}
+    for item in operations['restore']:
+        key = tuple(item[k] for k in keys)
+        if key in restores and None not in key:
+            raise ValueError('duplicate restore generation')
+        restores[key] = item if key not in restores else None
     released, matched, pairs = [], [], []
     for ck in operations['checkpoint']:
-        r = restores.get(tuple(ck[k] for k in keys))
+        r = restores.pop(tuple(ck[k] for k in keys), None)
         victim = ck['victim']
         drop = victim.get('local_anon_drop_bytes')
         populated = victim.get('after', {}).get('populated')
@@ -627,7 +682,23 @@ def analyze(events, bounds):
         if name in LIFECYCLE:
             lt = e.get('lifecycle_timing') or {}
             kind = LIFECYCLE[name]
-            start, end = lt.get('started_unix_s', t-e['service_seconds']), lt.get('completed_unix_s', t)
+            service = e.get('service_seconds', lt.get('service_seconds'))
+            start, end = lt.get('started_unix_s'), lt.get('completed_unix_s')
+            timed = start is not None and end is not None
+            # Event emission can be delayed until both VMs finish. Keep the
+            # existing fallback for diagnostics only, never for acceptance.
+            if (not _finite_time(service) or any(not _finite_time(v) for v in (start, end) if v is not None)
+                    or service < 0 or (timed and start > end)):
+                if any(_finite_time(v) and origin <= v <= cutoff for v in (t, start, end)):
+                    reason = 'failed.' if lt.get('status', 'ok') != 'ok' else 'missing_timing.'
+                    anomalies[reason+kind] += 1
+                continue
+            start = start if start is not None else t-service
+            end = end if end is not None else t
+            if kind in SWAP_KINDS and not timed and origin <= t <= cutoff:
+                anomalies['missing_timing.'+kind] += 1
+            if start > end:
+                continue
             if kind == 'checkpoint' and origin <= start <= cutoff:
                 # Include service that ends after the window. The completion
                 # event itself can be logged well after the first intervention.
@@ -635,14 +706,21 @@ def analyze(events, bounds):
                     first_checkpoint = start
             if start < cutoff < end:
                 anomalies['spans_cutoff.'+kind] += 1
+            if start < origin < end:
+                anomalies['spans_origin.'+kind] += 1
             if not origin <= start <= end <= cutoff:
                 continue
             if lt.get('status', 'ok') != 'ok':
                 anomalies['failed.'+kind] += 1
                 continue
+            if kind in SWAP_KINDS and timed and (
+                    start == end or service == 0 or lt.get('service_seconds', service) != service
+                    or lt.get('operation', kind) != kind):
+                timed = False
+                anomalies['missing_timing.'+kind] += 1
             operations[kind].append(dict(
                 session=sid, role=e.get('role'), tier=e.get('snapshot_tier') or lt.get('tier_from') or 'unknown',
-                generation=lt.get('snapshot_generation'), service=e['service_seconds'],
+                generation=lt.get('snapshot_generation'), service=service, timed=timed,
                 start=start, end=end, stages=lt.get('stage_seconds') or {}, victim=lt.get('victim_memory') or {}))
             if kind == 'checkpoint':
                 # Response publication removes the live wait while a checkpoint
@@ -655,7 +733,7 @@ def analyze(events, bounds):
                     if e.get('role') == 'runtime':
                         runtime_affected.add((sid, request))
             if kind == 'restore':
-                timings['restore_wait_total'].append(e['materialization_reservation_wait_seconds'])
+                timings['restore_wait_total'].append(e.get('materialization_reservation_wait_seconds'))
                 a = e.get('restore_admission') or {}
                 if a.get('speculative') is False and 'granted_monotonic_s' in a:
                     demand = a.get('promoted_monotonic_s') or a['started_monotonic_s']
@@ -758,6 +836,7 @@ def analyze(events, bounds):
     timings['runtime_eta_absolute_error'] = [abs(v) for v in errors]
     uncertain = [p for p, row in rows.items() if row['session'] in incomplete_queue]
     swap = swap_summary(operations, model)
+    swap['latency_gate'] = swap_latency_gate(operations, anomalies, bounds)
     swap['memory_balance'] = memory_balance(swap['pairs'], warm_samples, store_samples, origin, cutoff)
     startup = {}
     for sid, dispatched in dispatch.items():
@@ -840,6 +919,9 @@ def main():
     parser.add_argument('--native-phases', type=Path, help='matching isolated native JSONL through cleanup')
     parser.add_argument('--tool-artifacts', type=Path, help='matching finalized tool-artifacts directory')
     parser.add_argument('--reference', type=Path, help='prior report on the same workload and window')
+    parser.add_argument('--require-swap-p50', action='store_true',
+                        help='After writing the report, require checkpoint and restore p50 each <1 s '
+                             'on both complete and paired operations. Omit for resident arms.')
     parser.add_argument('--out', required=True, type=Path)
     args = parser.parse_args()
     bounds = window(args.events, args.seconds)
@@ -861,6 +943,8 @@ def main():
         json.dump(report, stream, indent=2, allow_nan=False)
         stream.write('\n')
     print(json.dumps({k: report[k] for k in ('window', 'completed', 'unflagged', 'anomalies')}))
+    if args.require_swap_p50 and not report['swap']['latency_gate']['passed']:
+        parser.exit(1, f'Swap p50 requirement unmet. Inspect swap.latency_gate and anomalies in {args.out}.\n')
 
 
 if __name__ == '__main__':
