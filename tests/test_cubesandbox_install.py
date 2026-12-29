@@ -73,6 +73,10 @@ def test_semantic_source_prepare_is_pinned_and_non_destructive() -> None:
     assert "remote_port_mapping" in hairpin
     assert "mvmip_to_ifindex" in hairpin
     assert "TIER_API_PATCH_FILE" in helper
+    assert "bounded-async-private-reclaim.patch" in helper
+    assert 'PATCH_FILES=("${PRE_PRIVATE_ASYNC_PATCH_FILES[@]}" "$ASYNC_PRIVATE_PATCH_FILE")' in helper
+    assert 'apply --check "$ASYNC_PRIVATE_PATCH_FILE"' in helper
+    assert "previous_slim_patchset ||" in helper
     assert "CONTROL_TIMEOUT_PATCH_FILE" in helper
     assert "timeout=cfg.request_timeout" in control_timeouts
     assert "CREATE_TIMEOUT_PATCH_FILE" in helper

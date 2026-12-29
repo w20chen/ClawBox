@@ -1,0 +1,1126 @@
+diff --git a/Cubelet/plugins/cube/internals/cgroup/handle/v2/manager.go b/Cubelet/plugins/cube/internals/cgroup/handle/v2/manager.go
+index 195e6d9..94f59e2 100644
+--- a/Cubelet/plugins/cube/internals/cgroup/handle/v2/manager.go
++++ b/Cubelet/plugins/cube/internals/cgroup/handle/v2/manager.go
+@@ -441,6 +441,7 @@ func (h *handler) CleanForReuse(ctx context.Context, group string) error {
+ 	if err != nil {
+ 		return err
+ 	}
++	observeMemoryRelease(ctx, path.Join(h.root, group))
+ 	// The VM is gone, but shared file pages can remain charged here.
+ 	// memory.reclaim is optional and can block even for a small request.
+ 	// Let ordinary pressure reclaim these pages; parent physical accounting
+diff --git a/Cubelet/plugins/cube/internals/cgroup/handle/v2/memory_release.go b/Cubelet/plugins/cube/internals/cgroup/handle/v2/memory_release.go
+new file mode 100644
+index 0000000..305fc81
+--- /dev/null
++++ b/Cubelet/plugins/cube/internals/cgroup/handle/v2/memory_release.go
+@@ -0,0 +1,97 @@
++package v2
++
++import (
++	"context"
++	"fmt"
++	"os"
++	"path"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/cgroup/handle"
++	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
++)
++
++func readCharge(directory string) (workflow.MemoryCharge, error) {
++	var charge workflow.MemoryCharge
++	raw, err := os.ReadFile(path.Join(directory, "memory.current"))
++	if err != nil {
++		return charge, err
++	}
++	charge.Current, err = strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
++	if err != nil {
++		return charge, err
++	}
++	raw, err = os.ReadFile(path.Join(directory, "memory.stat"))
++	if err != nil {
++		return charge, err
++	}
++	needed := map[string]*uint64{"anon": &charge.Anon, "file": &charge.File}
++	for _, line := range strings.Split(string(raw), "\n") {
++		fields := strings.Fields(line)
++		if len(fields) != 2 || needed[fields[0]] == nil {
++			continue
++		}
++		*needed[fields[0]], err = strconv.ParseUint(fields[1], 10, 64)
++		if err != nil {
++			return charge, err
++		}
++		delete(needed, fields[0])
++		if len(needed) == 0 {
++			return charge, nil
++		}
++	}
++	return charge, fmt.Errorf("incomplete memory.stat in %s", directory)
++}
++
++func RecordBeforeDelete(ctx context.Context, group string) {
++	if record := workflow.DestroyMemoryRecorder(ctx); record != nil && path.IsAbs(group) && group != "/" && path.Clean(group) == group {
++		done := workflow.BeginDestroyStage(ctx, "cgroup.memory_before")
++		charge, err := readCharge(path.Join(handle.RootMountPoint, group))
++		done(err)
++		if err == nil {
++			record("before_delete", charge)
++		}
++	}
++}
++
++func observeMemoryRelease(ctx context.Context, directory string) {
++	record := workflow.DestroyMemoryRecorder(ctx)
++	if record == nil {
++		return
++	}
++	workflow.BeginDestroyStage(ctx, "cgroup_populated_0")(nil)
++	done := workflow.BeginDestroyStage(ctx, "memory_current_settled")
++	ctx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
++	defer cancel()
++	done(waitForCharges(ctx, record, func() (workflow.MemoryCharge, error) { return readCharge(directory) }))
++}
++
++func waitForCharges(ctx context.Context, record workflow.MemoryRecorder, read func() (workflow.MemoryCharge, error)) error {
++	const tolerance = 1 << 20
++	var previous workflow.MemoryCharge
++	for sample := 0; ; sample++ {
++		if err := ctx.Err(); err != nil {
++			return err
++		}
++		current, err := read()
++		if err != nil {
++			return err
++		}
++		if sample == 0 {
++			record("populated_0", current)
++		}
++		record("after", current)
++		delta := max(current.Current, previous.Current) - min(current.Current, previous.Current)
++		if sample > 0 && current.Anon <= tolerance && previous.Anon <= tolerance && delta <= tolerance {
++			return nil
++		}
++		previous = current
++		select {
++		case <-ctx.Done():
++			return ctx.Err()
++		case <-time.After(time.Millisecond):
++		}
++	}
++}
+diff --git a/Cubelet/plugins/cube/internals/cgroup/handle/v2/memory_release_test.go b/Cubelet/plugins/cube/internals/cgroup/handle/v2/memory_release_test.go
+new file mode 100644
+index 0000000..85b5489
+--- /dev/null
++++ b/Cubelet/plugins/cube/internals/cgroup/handle/v2/memory_release_test.go
+@@ -0,0 +1,61 @@
++package v2
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
++)
++
++func TestChargeDrainKeepsResidualFileCache(test *testing.T) {
++	samples := []workflow.MemoryCharge{
++		{Current: 2 << 30, Anon: 1 << 30, File: 1 << 30},
++		{Current: 1 << 30, File: 1 << 30},
++		{Current: 1 << 30, File: 1 << 30},
++	}
++	observed := map[string]workflow.MemoryCharge{}
++	record := func(name string, charge workflow.MemoryCharge) { observed[name] = charge }
++	index := 0
++	err := waitForCharges(context.Background(), record, func() (workflow.MemoryCharge, error) {
++		sample := samples[index]
++		index++
++		return sample, nil
++	})
++	require.NoError(test, err)
++	require.Equal(test, 3, index)
++	require.Equal(test, samples[0], observed["populated_0"])
++	require.Equal(test, samples[2], observed["after"])
++}
++
++func TestChargeTimeoutDoesNotBlockReuse(test *testing.T) {
++	handler := handler{root: test.TempDir()}
++	dir := filepath.Join(handler.root, "retired")
++	require.NoError(test, os.Mkdir(dir, 0700))
++	for file, data := range map[string]string{"cgroup.procs": "", "cgroup.events": "populated 0\n", "memory.current": "2147483648\n", "memory.stat": "file 1073741824\nanon 1073741824\n", "memory.max": "123"} {
++		require.NoError(test, os.WriteFile(filepath.Join(dir, file), []byte(data), 0600))
++	}
++	stages := []string{}
++	var settled error
++	var after workflow.MemoryCharge
++	ctx := workflow.WithDestroyStageRecorder(context.Background(), func(stage string, start time.Time, err error) {
++		stages = append(stages, stage)
++		if stage == "memory_current_settled" {
++			settled = err
++		}
++	})
++	ctx = workflow.WithMemoryRecorder(ctx, func(name string, charge workflow.MemoryCharge) {
++		if name == "after" {
++			after = charge
++		}
++	})
++	start := time.Now()
++	require.NoError(test, handler.CleanForReuse(ctx, "/retired"))
++	require.Less(test, time.Since(start), 500*time.Millisecond)
++	require.ErrorIs(test, settled, context.DeadlineExceeded)
++	require.Equal(test, []string{"cgroup.clean_proc", "cgroup.wait_empty", "cgroup_populated_0", "memory_current_settled", "cgroup.reset_limits"}, stages)
++	require.Equal(test, workflow.MemoryCharge{Current: 2 << 30, Anon: 1 << 30, File: 1 << 30}, after)
++}
+diff --git a/Cubelet/plugins/workflow/destroy_trace.go b/Cubelet/plugins/workflow/destroy_trace.go
+index 0960e20..ef8daa6 100644
+--- a/Cubelet/plugins/workflow/destroy_trace.go
++++ b/Cubelet/plugins/workflow/destroy_trace.go
+@@ -6,6 +6,25 @@ import (
+ )
+ 
+ type destroyStageRecorderKey struct{}
++type destroyMemoryRecorderKey struct{}
++
++type MemoryCharge struct {
++	Current uint64 `json:"memory.current"`
++	Anon    uint64 `json:"anon"`
++	File    uint64 `json:"file"`
++}
++
++type MemoryRecorder func(string, MemoryCharge)
++
++func WithMemoryRecorder(ctx context.Context, recorder MemoryRecorder) context.Context {
++	return context.WithValue(ctx, destroyMemoryRecorderKey{}, recorder)
++}
++
++func DestroyMemoryRecorder(ctx context.Context) MemoryRecorder {
++	recorder, _ := ctx.Value(destroyMemoryRecorderKey{}).(MemoryRecorder)
++	return recorder
++}
++
+ type DestroyStageRecorder func(stage string, start time.Time, err error)
+ 
+ // WithDestroyStageRecorder enables in-memory phase accounting for one pause.
+diff --git a/Cubelet/services/cubebox/checkpoint_destroy_trace.go b/Cubelet/services/cubebox/checkpoint_destroy_trace.go
+index 87f6094..cfe156c 100644
+--- a/Cubelet/services/cubebox/checkpoint_destroy_trace.go
++++ b/Cubelet/services/cubebox/checkpoint_destroy_trace.go
+@@ -2,6 +2,7 @@ package cubebox
+ 
+ import (
+ 	"context"
++	"maps"
+ 	"sync"
+ 	"time"
+ 
+@@ -9,8 +10,9 @@ import (
+ )
+ 
+ type checkpointDestroyStages struct {
+-	mu     sync.Mutex
+-	stages map[string]checkpointDestroyStage
++	mu      sync.Mutex
++	stages  map[string]checkpointDestroyStage
++	charges map[string]workflow.MemoryCharge
+ }
+ 
+ type checkpointDestroyStage struct {
+@@ -21,7 +23,12 @@ type checkpointDestroyStage struct {
+ }
+ 
+ func checkpointDestroyContext(ctx context.Context) (context.Context, *checkpointDestroyStages) {
+-	stages := &checkpointDestroyStages{stages: make(map[string]checkpointDestroyStage)}
++	stages := &checkpointDestroyStages{stages: make(map[string]checkpointDestroyStage), charges: make(map[string]workflow.MemoryCharge)}
++	ctx = workflow.WithMemoryRecorder(ctx, func(name string, charge workflow.MemoryCharge) {
++		stages.mu.Lock()
++		stages.charges[name] = charge
++		stages.mu.Unlock()
++	})
+ 	return workflow.WithDestroyStageRecorder(ctx, stages.record), stages
+ }
+ 
+@@ -42,8 +49,9 @@ func checkpointDestroyDetails(stages *checkpointDestroyStages, err error) map[st
+ 	for name, row := range stages.stages {
+ 		snapshot[name] = row
+ 	}
++	charges := maps.Clone(stages.charges)
+ 	stages.mu.Unlock()
+-	fields := map[string]interface{}{"stages": snapshot}
++	fields := map[string]interface{}{"stages": snapshot, "memory_release": charges}
+ 	if err != nil {
+ 		fields["error"] = err.Error()
+ 	}
+diff --git a/Cubelet/services/cubebox/checkpoint_destroy_trace_test.go b/Cubelet/services/cubebox/checkpoint_destroy_trace_test.go
+index 7c9c7b9..ffd696e 100644
+--- a/Cubelet/services/cubebox/checkpoint_destroy_trace_test.go
++++ b/Cubelet/services/cubebox/checkpoint_destroy_trace_test.go
+@@ -44,3 +44,17 @@ func TestCheckpointDestroyConcurrentStages(t *testing.T) {
+ 		t.Fatal("success has an error")
+ 	}
+ }
++
++func TestCheckpointDestroyChargeSnapshot(test *testing.T) {
++	ctx, stages := checkpointDestroyContext(context.Background())
++	record := workflow.DestroyMemoryRecorder(ctx)
++	record("before_delete", workflow.MemoryCharge{Current: 4096, Anon: 4096})
++	workflow.BeginDestroyStage(ctx, "delete_done")(nil)
++	record("after", workflow.MemoryCharge{Current: 512, File: 512})
++	fields := checkpointDestroyDetails(stages, nil)
++	record("after", workflow.MemoryCharge{})
++	charges := fields["memory_release"].(map[string]workflow.MemoryCharge)
++	if charges["before_delete"].Anon != 4096 || charges["after"].Current != 512 || charges["after"].File != 512 {
++		test.Fatal(charges)
++	}
++}
+diff --git a/Cubelet/services/cubebox/destroy.go b/Cubelet/services/cubebox/destroy.go
+index ff27e5e..6f05152 100644
+--- a/Cubelet/services/cubebox/destroy.go
++++ b/Cubelet/services/cubebox/destroy.go
+@@ -34,6 +34,7 @@ import (
+ 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
+ 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/taskio"
+ 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
++	cgroupv2 "github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/cgroup/handle/v2"
+ 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/cubes"
+ 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
+ 	"github.com/tencentcloud/CubeSandbox/cubelog"
+@@ -138,12 +139,16 @@ func (l *local) Destroy(ctx context.Context, opts *workflow.DestroyContext) (err
+ 	}
+ 	if sb.GetStatus().IsPaused() {
+ 
++		cgroupv2.RecordBeforeDelete(ctx, sb.CGroupPath)
+ 		ctx = constants.WithSkipRuntimeAPI(ctx)
+ 		finishStage = workflow.BeginDestroyStage(ctx, "cubebox.task_delete")
+ 		_, deleteErr := l.localTask.Delete(ctx, &tasks.DeleteTaskRequest{
+ 			ContainerID: sb.ID,
+ 		})
+ 		finishStage(deleteErr)
++		if deleteErr == nil || pauseDestroyDeleteIgnorable(deleteErr) {
++			workflow.BeginDestroyStage(ctx, "delete_done")(nil)
++		}
+ 		if err := deleteErr; err != nil {
+ 			// After PauseToSnapshot, Delete reaps the shim (shim may exit during
+ 			// / right after Delete). ttrpc closed / not found is then expected
+diff --git a/Cubelet/services/cubebox/incremental_memory.go b/Cubelet/services/cubebox/incremental_memory.go
+index f0044d4..d58efaf 100644
+--- a/Cubelet/services/cubebox/incremental_memory.go
++++ b/Cubelet/services/cubebox/incremental_memory.go
+@@ -76,6 +76,8 @@ func serveWarmAllocation(path string, size uint64) (func(), error) {
+ // Each committed generation owns hardlink names for its entire dependency
+ // closure. Removing these names cannot remove another generation's layers.
+ func cleanupDirectMemorySnapshot(path string) {
++	unlock := privateHeads.Lock(path)
++	defer unlock()
+ 	_ = os.Remove(path)
+ 	_ = os.Remove(path + ".metrics.json")
+ 	_ = os.Remove(path + ".lineage.json")
+diff --git a/Cubelet/services/cubebox/incremental_memory_reclaim.go b/Cubelet/services/cubebox/incremental_memory_reclaim.go
+index f081c84..40aa81e 100644
+--- a/Cubelet/services/cubebox/incremental_memory_reclaim.go
++++ b/Cubelet/services/cubebox/incremental_memory_reclaim.go
+@@ -50,6 +50,9 @@ type memoryReclaimStats struct {
+ 	ReclaimedBytes                      uint64
+ 	SkippedBytes                        uint64
+ 	PunchedRanges                       int
++	DeferredRanges                      int
++	Queued                              bool
++	AsyncOnly                           bool
+ 	Layers, Ranges                      int
+ 	DecodeNS, PunchNS, SyncNS, CommitNS int64
+ }
+@@ -112,6 +115,10 @@ func reclaimSupersededMemory(memoryPath string) (memoryReclaimStats, error) {
+ }
+ 
+ func reclaimSupersededMemoryWithIO(memoryPath string, seek func(int, int64, int) (int64, error), syncLayer func(*os.File) error) (memoryReclaimStats, error) {
++	return reclaimPass(memoryPath, seek, syncLayer, nil)
++}
++
++func reclaimPass(memoryPath string, seek func(int, int64, int) (int64, error), syncLayer func(*os.File) error, job *privateJob) (memoryReclaimStats, error) {
+ 	var stats memoryReclaimStats
+ 	started := time.Now()
+ 	sidecar := memoryPath + ".lineage.json"
+@@ -130,6 +137,13 @@ func reclaimSupersededMemoryWithIO(memoryPath string, seek func(int, int64, int)
+ 
+ 	stats.DecodeNS = time.Since(started).Nanoseconds()
+ 	stats.Layers = len(lineage.Layers)
++	if job != nil {
++		for _, layer := range lineage.Layers {
++			if _, planned := job.layers[layer.Name]; planned && !layer.Managed && layer.ExternalPath == nil {
++				job.remaining += len(layer.PendingReclaim)
++			}
++		}
++	}
+ 	var current unix.Stat_t
+ 	if err := unix.Stat(memoryPath, &current); err != nil {
+ 		return stats, fmt.Errorf("stat current RAM snapshot: %w", err)
+@@ -144,7 +158,7 @@ func reclaimSupersededMemoryWithIO(memoryPath string, seek func(int, int64, int)
+ 			return stats, fmt.Errorf("invalid RAM layer name %q", layer.Name)
+ 		}
+ 		stats.Ranges += len(layer.Ranges)
+-		if layer.ExternalPath != nil {
++		if layer.ExternalPath != nil || layer.Managed {
+ 			continue
+ 		}
+ 		for _, retained := range layer.Ranges {
+@@ -168,7 +182,7 @@ func reclaimSupersededMemoryWithIO(memoryPath string, seek func(int, int64, int)
+ 				continue
+ 			}
+ 		}
+-		file, err := os.OpenFile(layerPath, os.O_RDWR, 0)
++		file, err := os.OpenFile(layerPath, os.O_RDWR|unix.O_NOFOLLOW, 0)
+ 		if err != nil {
+ 			return stats, fmt.Errorf("open RAM layer %s: %w", layer.Name, err)
+ 		}
+@@ -187,51 +201,34 @@ func reclaimSupersededMemoryWithIO(memoryPath string, seek func(int, int64, int)
+ 			}
+ 		}
+ 		isCurrentWriteFile := before.Dev == current.Dev && before.Ino == current.Ino
+-		if !isCurrentWriteFile && before.Nlink == 1 {
+-			t := time.Now()
+-			// The inherited file is sparse. Older generations and the
+-			// shared sweep may already have reclaimed most of these gaps.
+-			// SEEK_DATA can also skip many gaps in a fully encoded layer.
+-			sparseSeek := true
+-			data := int64(-1)
+-			for _, hole := range holes {
+-				if hole.Offset > uint64(^uint64(0)>>1) || hole.Length > uint64(^uint64(0)>>1) {
+-					file.Close()
+-					return stats, fmt.Errorf("RAM reclaim range exceeds int64")
+-				}
+-				if sparseSeek && data < int64(hole.Offset) {
+-					data, err = seek(int(file.Fd()), int64(hole.Offset), unix.SEEK_DATA)
+-					if err == unix.ENXIO {
+-						break
+-					}
+-					if err == unix.EINVAL || err == unix.EOPNOTSUPP || err == unix.ENOSYS {
+-						// Unsupported SEEK_DATA. Punch all remaining gaps as before.
+-						sparseSeek = false
+-					} else if err != nil {
+-						file.Close()
+-						return stats, fmt.Errorf("seek RAM data in %s: %w", layer.Name, err)
+-					}
+-				}
+-				if sparseSeek && uint64(data) >= hole.Offset+hole.Length {
+-					continue
+-				}
+-				if err := unix.Fallocate(int(file.Fd()), unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE,
+-					int64(hole.Offset), int64(hole.Length)); err != nil {
+-					file.Close()
+-					return stats, fmt.Errorf("punch RAM layer %s offset=%d length=%d: %w",
+-						layer.Name, hole.Offset, hole.Length, err)
+-				}
+-				stats.PunchedRanges++
++		eligible := !isCurrentWriteFile && before.Nlink == 1
++		if job != nil {
++			expected, planned := job.layers[layer.Name]
++			if planned && (!eligible || expected != stampOf(&before)) {
++				file.Close()
++				return stats, unix.ESTALE
++			}
++			eligible = planned
++			if planned && !lineage.ReclaimTracked {
++				job.remaining += len(holes)
++			}
++		}
++		if eligible {
++			punchStarted := time.Now()
++			if err := job.punch(file, stampOf(&before), holes, seek, &stats); err != nil {
++				file.Close()
++				return stats, fmt.Errorf("reclaim %s: %w", layer.Name, err)
+ 			}
+-			stats.PunchNS += time.Since(t).Nanoseconds()
++			stats.PunchNS += time.Since(punchStarted).Nanoseconds()
++			job.handoff(&stats, nil)
+ 			// A previous attempt may have punched a hole but failed to sync.
+ 			// A sparse extent alone is not proof of a durable write.
+-			t = time.Now()
++			syncStarted := time.Now()
+ 			if err := syncLayer(file); err != nil {
+ 				file.Close()
+ 				return stats, fmt.Errorf("sync reclaimed RAM layer %s: %w", layer.Name, err)
+ 			}
+-			stats.SyncNS += time.Since(t).Nanoseconds()
++			stats.SyncNS += time.Since(syncStarted).Nanoseconds()
+ 			if lineage.ReclaimTracked {
+ 				lineage.Layers[index].PendingReclaim = nil
+ 				lineage.Layers[index].NeedsSync = false
+@@ -259,6 +256,7 @@ func reclaimSupersededMemoryWithIO(memoryPath string, seek func(int, int64, int)
+ 	}
+ 	lineage.ReclaimedBytes += stats.ReclaimedBytes
+ 	stats.SkippedBytes = lineage.ReclaimSkippedBytes
++	job.handoff(&stats, nil)
+ 
+ 	if !cleared && stats.ReclaimedBytes == 0 && oldAllocated == lineage.AllocatedBytes &&
+ 		oldEffective == lineage.EffectivePrivateBytes && oldSkipped == lineage.ReclaimSkippedBytes {
+@@ -287,7 +285,16 @@ func reclaimSupersededMemoryWithIO(memoryPath string, seek func(int, int64, int)
+ 		err = closeErr
+ 	}
+ 	if err == nil {
+-		err = os.Rename(temporaryName, sidecar)
++		if job != nil {
++			unlock, lockErr := job.guard()
++			if lockErr != nil {
++				return stats, lockErr
++			}
++			err = os.Rename(temporaryName, sidecar)
++			unlock()
++		} else {
++			err = os.Rename(temporaryName, sidecar)
++		}
+ 	}
+ 	if err != nil {
+ 		return stats, fmt.Errorf("commit reclaimed RAM accounting: %w", err)
+diff --git a/Cubelet/services/cubebox/managed_memory_layers.go b/Cubelet/services/cubebox/managed_memory_layers.go
+index 24438c6..9f370dd 100644
+--- a/Cubelet/services/cubebox/managed_memory_layers.go
++++ b/Cubelet/services/cubebox/managed_memory_layers.go
+@@ -294,6 +294,10 @@ func managedMemoryLayerGrace() time.Duration {
+ }
+ 
+ func lockManagedMemoryLayerRoot(root string) (*os.File, error) {
++	return lockLayerRoot(root, unix.LOCK_EX)
++}
++
++func lockLayerRoot(root string, operation int) (*os.File, error) {
+ 	if err := os.MkdirAll(root, 0755); err != nil {
+ 		return nil, err
+ 	}
+@@ -301,7 +305,7 @@ func lockManagedMemoryLayerRoot(root string) (*os.File, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
++	if err := unix.Flock(int(lock.Fd()), operation); err != nil {
+ 		lock.Close()
+ 		return nil, err
+ 	}
+diff --git a/Cubelet/services/cubebox/managed_page_reclaim.go b/Cubelet/services/cubebox/managed_page_reclaim.go
+index bc81501..4c5a2d4 100644
+--- a/Cubelet/services/cubebox/managed_page_reclaim.go
++++ b/Cubelet/services/cubebox/managed_page_reclaim.go
+@@ -21,6 +21,10 @@ type memoryPageUse struct {
+ }
+ 
+ func lockMemoryPublication() (func(), error) {
++	return lockPublication(unix.LOCK_EX)
++}
++
++func lockPublication(operation int) (func(), error) {
+ 	roots := managedMemoryLayerRoots()
+ 	sort.Strings(roots)
+ 	var locks []*os.File
+@@ -31,7 +35,7 @@ func lockMemoryPublication() (func(), error) {
+ 		}
+ 	}
+ 	for _, root := range roots {
+-		lock, err := lockManagedMemoryLayerRoot(filepath.Join(root, "layers"))
++		lock, err := lockLayerRoot(filepath.Join(root, "layers"), operation)
+ 		if err != nil {
+ 			release()
+ 			return nil, err
+diff --git a/Cubelet/services/cubebox/pause_cow.go b/Cubelet/services/cubebox/pause_cow.go
+index 3717854..67f3fe4 100644
+--- a/Cubelet/services/cubebox/pause_cow.go
++++ b/Cubelet/services/cubebox/pause_cow.go
+@@ -736,7 +736,8 @@ func (s *service) updateWithPauseCow(
+ 			if timing.Cleaned &&
+ 				snapshotMechanism == "incremental-cow" && directMemory {
+ 				started := time.Now()
+-				stats, reclaimErr := reclaimSupersededMemory(directMemoryPath)
++				privateGC.once.Do(func() { go privateGC.run() })
++				stats, reclaimErr := privateGC.pause(s.sandboxLifecycleLocks, directMemoryPath, req.SandboxID, req.RequestID, snapID)
+ 				timing.PrivateNS = time.Since(started).Nanoseconds()
+ 				timing.Private = stats
+ 				cleanupDetails["reclaim_ok"] = reclaimErr == nil
+diff --git a/Cubelet/services/cubebox/private_reclaim.go b/Cubelet/services/cubebox/private_reclaim.go
+new file mode 100644
+index 0000000..32f6c19
+--- /dev/null
++++ b/Cubelet/services/cubebox/private_reclaim.go
+@@ -0,0 +1,328 @@
++package cubebox
++
++import (
++	"errors"
++	"io"
++	"os"
++	"path/filepath"
++	"strconv"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
++	"golang.org/x/sys/unix"
++)
++
++var privateHeads = utils.NewResourceLocks()
++var privateGC = privateReclaimQueue{pending: make(chan *privateJob, 32)}
++
++const maxPrivateLayerNames = 4096
++const privateHandoffMargin = 3 * time.Millisecond
++
++type privateReclaimQueue struct {
++	once    sync.Once
++	pending chan *privateJob
++	active  sync.Map
++	busy    atomic.Bool
++}
++
++type privateStamp struct {
++	inode   memoryInode
++	changed unix.Timespec
++}
++
++func stampOf(info *unix.Stat_t) privateStamp {
++	return privateStamp{memoryInode{uint64(info.Dev), info.Ino}, info.Ctim}
++}
++
++func privateIdentity(path string) (privateStamp, error) {
++	var info unix.Stat_t
++	if err := unix.Lstat(path, &info); err != nil {
++		return privateStamp{}, err
++	}
++	if info.Mode&unix.S_IFMT != unix.S_IFREG {
++		return privateStamp{}, unix.ESTALE
++	}
++	return stampOf(&info), nil
++}
++
++type privateCursor struct {
++	stamp privateStamp
++	next  int
++}
++
++type privateResult struct {
++	stats memoryReclaimStats
++	err   error
++}
++
++type privateJob struct {
++	queue                            *privateReclaimQueue
++	lifecycle                        *utils.ResourceLocks
++	path, sandbox, request, snapshot string
++	head, sidecar                    privateStamp
++	layers                           map[string]privateStamp
++	reply                            chan privateResult
++	deadline                         time.Time
++	limit                            int
++	inlineCount                      int
++	remaining                        int
++	detached                         atomic.Bool
++	handedOff                        time.Time
++}
++
++func privateBudget(key string, fallback int) int {
++	value, err := strconv.ParseUint(os.Getenv(key), 10, 31)
++	if err != nil {
++		return fallback
++	}
++	return int(value)
++}
++
++func (queue *privateReclaimQueue) revoke(sandbox string) {
++	if entry, ok := queue.active.LoadAndDelete(sandbox); ok {
++		unlock := privateHeads.Lock(entry.(*privateJob).path)
++		unlock()
++	}
++}
++
++func (queue *privateReclaimQueue) pause(locks *utils.ResourceLocks, path, sandbox, request, snapshot string) (memoryReclaimStats, error) {
++	budget := privateBudget("CLAWBOX_PRIVATE_RECLAIM_BUDGET_MS", int(memoryPageReclaimBudget/time.Millisecond))
++	job := &privateJob{
++		queue: queue, lifecycle: locks, path: path, sandbox: sandbox, request: request, snapshot: snapshot,
++		layers: make(map[string]privateStamp), reply: make(chan privateResult, 1),
++		limit:    privateBudget("CLAWBOX_PRIVATE_RECLAIM_MAX_PUNCHES", memoryPageReclaimMaxPunches),
++		deadline: time.Now().Add(time.Duration(budget) * time.Millisecond),
++	}
++	var stats memoryReclaimStats
++	var err error
++	if !safeManagedMemoryReclaimPath(path) {
++		return stats, unix.EPERM
++	}
++	if job.head, err = privateIdentity(path); err != nil {
++		return stats, err
++	}
++	if job.sidecar, err = privateIdentity(path + ".lineage.json"); err != nil {
++		return stats, err
++	}
++	directory, err := os.OpenFile(path+".layers", os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
++	if err != nil {
++		return stats, err
++	}
++	names, err := directory.Readdirnames(maxPrivateLayerNames + 1)
++	directory.Close()
++	if err != nil && err != io.EOF {
++		return stats, err
++	}
++	if len(names) > maxPrivateLayerNames {
++		return stats, unix.EOVERFLOW
++	}
++	for _, name := range names {
++		var info unix.Stat_t
++		if err := unix.Lstat(filepath.Join(directory.Name(), name), &info); err != nil {
++			return stats, err
++		}
++		if info.Mode&unix.S_IFMT == unix.S_IFREG && info.Nlink == 1 && stampOf(&info).inode != job.head.inode {
++			job.layers[name] = stampOf(&info)
++		}
++	}
++	if len(job.layers) == 0 {
++		return stats, nil
++	}
++	wait := time.Until(job.deadline) - privateHandoffMargin
++	waitInline := wait > 0 && !queue.busy.Load() && len(queue.pending) == 0
++	job.detached.Store(!waitInline)
++	queue.active.Store(sandbox, job)
++	select {
++	case queue.pending <- job:
++		stats.Queued = true
++		if waitInline {
++			timer := time.NewTimer(wait)
++			defer timer.Stop()
++			select {
++			case result := <-job.reply:
++				return result.stats, result.err
++			case <-timer.C:
++			}
++		}
++		job.detached.Store(true)
++		stats.AsyncOnly = true
++	default:
++		queue.active.CompareAndDelete(sandbox, job)
++	}
++	return stats, nil
++}
++
++func (queue *privateReclaimQueue) run() {
++	for job := range queue.pending {
++		queue.busy.Store(true)
++		started := time.Now()
++		stats, err := job.finish()
++		queue.busy.Store(false)
++		fields := map[string]interface{}{
++			"inline_punches": job.inlineCount, "deferred_ranges": stats.DeferredRanges,
++			"background_punches": stats.PunchedRanges - job.inlineCount,
++			"background_ns":      time.Since(job.handedOff).Nanoseconds(), "reclaimed_bytes": stats.ReclaimedBytes,
++		}
++		if err != nil {
++			fields["error"] = err.Error()
++		}
++		writeCheckpointPhase(started, "cubelet.private_reclaim", job.sandbox, job.request, job.snapshot, err == nil, fields)
++	}
++}
++
++func (job *privateJob) finish() (memoryReclaimStats, error) {
++	defer job.queue.active.CompareAndDelete(job.sandbox, job)
++	stats, err := reclaimPass(job.path, unix.Seek, (*os.File).Sync, job)
++	job.handoff(&stats, err)
++	return stats, err
++}
++
++func (job *privateJob) handoff(stats *memoryReclaimStats, err error) {
++	if !job.inline() {
++		return
++	}
++	job.inlineCount = stats.PunchedRanges
++	job.handedOff = time.Now()
++	stats.Queued = true
++	stats.DeferredRanges = job.remaining
++	job.deadline = time.Time{}
++	job.reply <- privateResult{*stats, err}
++}
++
++func (job *privateJob) inline() bool { return job != nil && !job.deadline.IsZero() }
++
++func (job *privateJob) expired(count int) bool {
++	return job.inline() && (job.detached.Load() || count >= job.limit || !time.Now().Before(job.deadline))
++}
++
++func (job *privateJob) guard() (func(), error) {
++	operation := unix.LOCK_EX
++	release := func() {}
++	if job.inline() {
++		operation |= unix.LOCK_NB
++	} else {
++		release = job.lifecycle.Lock(job.sandbox)
++	}
++	publish, err := lockPublication(operation)
++	if err != nil {
++		release()
++		return nil, err
++	}
++	remove := privateHeads.Lock(job.path)
++	unlock := func() { remove(); publish(); release() }
++	if current, _ := job.queue.active.Load(job.sandbox); current != job {
++		unlock()
++		return nil, unix.ESTALE
++	}
++	head, headErr := privateIdentity(job.path)
++	sidecar, sidecarErr := privateIdentity(job.path + ".lineage.json")
++	if headErr != nil || sidecarErr != nil || head != job.head || sidecar != job.sidecar || crashRollbackEnabled() {
++		unlock()
++		return nil, unix.ESTALE
++	}
++	for _, suffix := range []string{".lineage.json.pending", ".crash-rollback.json", ".crash-rollback.json.tmp", ".lease"} {
++		if _, err := os.Lstat(job.path + suffix); !errors.Is(err, os.ErrNotExist) {
++			unlock()
++			return nil, unix.EBUSY
++		}
++	}
++	return unlock, nil
++}
++
++func (job *privateJob) batch(file *os.File, expected privateStamp) (func(), error) {
++	unlock, err := job.guard()
++	if err != nil {
++		return nil, err
++	}
++	var info unix.Stat_t
++	actual, err := privateIdentity(file.Name())
++	fd := int(file.Fd())
++	if err != nil || actual != expected || actual.inode == job.head.inode ||
++		unix.Fstat(fd, &info) != nil || stampOf(&info) != expected || info.Nlink != 1 ||
++		unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB) != nil {
++		unlock()
++		return nil, unix.ESTALE
++	}
++	return func() { unix.Flock(fd, unix.LOCK_UN); unlock() }, nil
++}
++
++func (job *privateJob) punch(file *os.File, expected privateStamp, holes []reclaimMemoryRange, seek func(int, int64, int) (int64, error), stats *memoryReclaimStats) error {
++	cursor := privateCursor{stamp: expected}
++	for cursor.next < len(holes) {
++		if job.expired(stats.PunchedRanges) {
++			job.handoff(stats, nil)
++		}
++		start := cursor.next
++		end := min(cursor.next+memoryPageReclaimMaxPunches, len(holes))
++		unlock := func() {}
++		if job != nil {
++			var err error
++			unlock, err = job.batch(file, cursor.stamp)
++			if job.inline() && errors.Is(err, unix.EWOULDBLOCK) {
++				job.handoff(stats, nil)
++				continue
++			}
++			if err != nil {
++				return err
++			}
++		}
++		err := job.punchBatch(int(file.Fd()), &cursor, holes[:end], seek, stats)
++		unlock()
++		if job.inline() {
++			job.remaining -= cursor.next - start
++		}
++		if err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++func (job *privateJob) punchBatch(fd int, cursor *privateCursor, holes []reclaimMemoryRange, seek func(int, int64, int) (int64, error), stats *memoryReclaimStats) error {
++	data := int64(-1)
++	var info unix.Stat_t
++scan:
++	for ; cursor.next < len(holes); cursor.next++ {
++		if job.expired(stats.PunchedRanges) {
++			break
++		}
++		hole := holes[cursor.next]
++		if int64(hole.Offset+hole.Length) < 0 {
++			return unix.EOVERFLOW
++		}
++		if seek != nil && data < int64(hole.Offset) {
++			var err error
++			data, err = seek(fd, int64(hole.Offset), unix.SEEK_DATA)
++			switch err {
++			case unix.ENXIO:
++				cursor.next = len(holes)
++				break scan
++			case unix.EINVAL, unix.EOPNOTSUPP, unix.ENOSYS:
++				seek = nil
++			case nil:
++			default:
++				return err
++			}
++		}
++		if seek != nil && uint64(data) >= hole.Offset+hole.Length {
++			continue
++		}
++		if job != nil && (unix.Fstat(fd, &info) != nil || info.Nlink != 1) {
++			return unix.ESTALE
++		}
++		if job.expired(stats.PunchedRanges) {
++			break
++		}
++		if err := unix.Fallocate(fd, unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, int64(hole.Offset), int64(hole.Length)); err != nil {
++			return err
++		}
++		stats.PunchedRanges++
++	}
++	if err := unix.Fstat(fd, &info); err != nil {
++		return err
++	}
++	cursor.stamp = stampOf(&info)
++	return nil
++}
+diff --git a/Cubelet/services/cubebox/private_reclaim_test.go b/Cubelet/services/cubebox/private_reclaim_test.go
+new file mode 100644
+index 0000000..5189c8d
+--- /dev/null
++++ b/Cubelet/services/cubebox/private_reclaim_test.go
+@@ -0,0 +1,199 @@
++package cubebox
++
++import (
++	"bytes"
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
++	"golang.org/x/sys/unix"
++)
++
++func fragmentedRAM(test testing.TB) (string, string) {
++	test.Helper()
++	root := test.TempDir()
++	test.Setenv("CLAWBOX_COLD_SNAPSHOT_ROOT", root)
++	test.Setenv("CLAWBOX_WARM_SNAPSHOT_ROOT", "")
++	test.Setenv("CLAWBOX_CRASH_ROLLBACK", "")
++	head := filepath.Join(root, "sandbox", "ram")
++	require.NoError(test, os.MkdirAll(head+".layers", 0700))
++	page := uint64(os.Getpagesize())
++	old := reclaimMemoryLayer{Name: "000000.mem", NeedsSync: true}
++	current := reclaimMemoryLayer{Name: "000001.mem", NeedsSync: true}
++	for offset := uint64(0); offset < 1024*page; offset += 2 * page {
++		old.Ranges = append(old.Ranges, reclaimMemoryRange{GPA: offset, Offset: offset, Length: page})
++		old.PendingReclaim = append(old.PendingReclaim, reclaimMemoryRange{GPA: offset + page, Offset: offset + page, Length: page})
++	}
++	current.Ranges = old.PendingReclaim
++	lineage := reclaimMemoryLineage{SchemaVersion: 2, ReclaimTracked: true, LogicalBytes: 1024 * page, Layers: []reclaimMemoryLayer{old, current}}
++	layer := filepath.Join(head+".layers", old.Name)
++	require.NoError(test, os.WriteFile(layer, bytes.Repeat([]byte{0x52}, int(lineage.LogicalBytes)), 0600))
++	require.NoError(test, os.WriteFile(head, nil, 0600))
++	require.NoError(test, os.Truncate(head, int64(lineage.LogicalBytes)))
++	require.NoError(test, os.Link(head, filepath.Join(head+".layers", current.Name)))
++	raw, err := json.Marshal(lineage)
++	require.NoError(test, err)
++	require.NoError(test, os.WriteFile(head+".lineage.json", raw, 0600))
++	return head, layer
++}
++
++func TestPrivateReclaimBoundedPause(test *testing.T) {
++	head, layer := fragmentedRAM(test)
++	test.Setenv("CLAWBOX_PRIVATE_RECLAIM_MAX_PUNCHES", "")
++	test.Setenv("CLAWBOX_PRIVATE_RECLAIM_BUDGET_MS", "")
++	trace := head + ".log"
++	test.Setenv("CLAWBOX_CHECKPOINT_LOG", trace)
++	queue := privateReclaimQueue{pending: make(chan *privateJob, 1)}
++	locks := utils.NewResourceLocks()
++	release := locks.Lock("sandbox")
++	done := make(chan struct{})
++	go func() { queue.run(); close(done) }()
++	start := time.Now()
++	stats, err := queue.pause(locks, head, "sandbox", "req", "snap")
++	elapsed := time.Since(start)
++	close(queue.pending)
++	release()
++	select {
++	case <-done:
++	case <-time.After(3 * time.Second):
++		test.Fatal("worker stalled")
++	}
++	require.NoError(test, err)
++	require.True(test, stats.Queued)
++	require.LessOrEqual(test, stats.PunchedRanges, 64)
++	require.LessOrEqual(test, elapsed, 25*time.Millisecond)
++	require.Zero(test, stats.SyncNS+stats.CommitNS)
++	raw, err := os.ReadFile(trace)
++	require.NoError(test, err)
++	var result struct {
++		Inline   int    `json:"inline_punches"`
++		Deferred int    `json:"deferred_ranges"`
++		Count    int    `json:"background_punches"`
++		Elapsed  int64  `json:"background_ns"`
++		Status   string `json:"status"`
++	}
++	require.NoError(test, json.Unmarshal(raw, &result))
++	require.Equal(test, "ok", result.Status)
++	require.Equal(test, result.Deferred, result.Count)
++	require.LessOrEqual(test, result.Inline, 64)
++	require.Equal(test, 512, result.Inline+result.Count)
++	require.Positive(test, result.Elapsed)
++	require.Empty(test, readReclaimManifest(test, head).Layers[0].PendingReclaim)
++	var info unix.Stat_t
++	require.NoError(test, unix.Stat(layer, &info))
++	require.Equal(test, int64(512*os.Getpagesize()), info.Blocks*512)
++	data, err := os.ReadFile(layer)
++	require.NoError(test, err)
++	page := os.Getpagesize()
++	pair := append(bytes.Repeat([]byte{0x52}, page), make([]byte, page)...)
++	require.True(test, bytes.Equal(data, bytes.Repeat(pair, 512)))
++}
++
++func TestPrivateReclaimRejectsStaleWork(test *testing.T) {
++	for _, mode := range []string{"hardlink", "relinked", "inode", "lease", "restore", "destroy", "rollback", "pending", "sidecar"} {
++		test.Run(mode, func(test *testing.T) {
++			head, layer := fragmentedRAM(test)
++			test.Setenv("CLAWBOX_PRIVATE_RECLAIM_BUDGET_MS", "0")
++			queue := privateReclaimQueue{pending: make(chan *privateJob, 1)}
++			locks := utils.NewResourceLocks()
++			stats, err := queue.pause(locks, head, "sandbox", "req", "snap")
++			require.NoError(test, err)
++			require.Zero(test, stats.PunchedRanges)
++			require.True(test, stats.Queued)
++			job := <-queue.pending
++			file, err := os.Open(layer)
++			require.NoError(test, err)
++			defer file.Close()
++			release := locks.Lock("sandbox")
++			done := make(chan error, 1)
++			go func() { _, err := job.finish(); done <- err }()
++			switch mode {
++			case "hardlink", "relinked":
++				require.NoError(test, os.Link(layer, head+".reader"))
++				if mode == "relinked" {
++					require.NoError(test, os.Remove(head+".reader"))
++				}
++			case "inode":
++				require.NoError(test, os.Remove(layer))
++				require.NoError(test, os.WriteFile(layer, bytes.Repeat([]byte{0x66}, 1024*os.Getpagesize()), 0600))
++			case "lease":
++				require.NoError(test, unix.Flock(int(file.Fd()), unix.LOCK_SH))
++			case "restore":
++				queue.revoke("sandbox")
++			case "destroy":
++				cleanupDirectMemorySnapshot(head)
++			case "rollback":
++				require.NoError(test, os.WriteFile(head+".crash-rollback.json", nil, 0600))
++			case "pending":
++				require.NoError(test, os.WriteFile(head+".lineage.json.pending", nil, 0600))
++			case "sidecar":
++				raw, err := os.ReadFile(head + ".lineage.json")
++				require.NoError(test, err)
++				require.NoError(test, os.WriteFile(head+".next", raw, 0600))
++				require.NoError(test, os.Rename(head+".next", head+".lineage.json"))
++			}
++			release()
++			require.Error(test, <-done)
++			var info unix.Stat_t
++			require.NoError(test, unix.Fstat(int(file.Fd()), &info))
++			require.Equal(test, int64(1024*os.Getpagesize()), info.Blocks*512)
++			if mode == "inode" {
++				require.NoError(test, unix.Stat(layer, &info))
++				require.Equal(test, int64(1024*os.Getpagesize()), info.Blocks*512)
++			}
++			if mode == "destroy" {
++				require.NoFileExists(test, head+".lineage.json")
++			}
++		})
++	}
++}
++
++func TestPrivateReclaimOverflowReplay(test *testing.T) {
++	head, _ := fragmentedRAM(test)
++	test.Setenv("CLAWBOX_CHECKPOINT_LOG", head+".log")
++	test.Setenv("CLAWBOX_PRIVATE_RECLAIM_MAX_PUNCHES", "3")
++	locks := utils.NewResourceLocks()
++	queue := privateReclaimQueue{pending: make(chan *privateJob, 1)}
++	queue.pending <- nil
++	stats, err := queue.pause(locks, head, "sandbox", "req", "snap")
++	require.NoError(test, err)
++	require.False(test, stats.Queued)
++	require.Zero(test, stats.PunchedRanges)
++	require.Len(test, readReclaimManifest(test, head).Layers[0].PendingReclaim, 512)
++	replay := privateReclaimQueue{pending: make(chan *privateJob, 1)}
++	test.Setenv("CLAWBOX_PRIVATE_RECLAIM_BUDGET_MS", "1000")
++	done := make(chan struct{})
++	go func() { replay.run(); close(done) }()
++	stats, err = replay.pause(locks, head, "sandbox", "req", "snap")
++	close(replay.pending)
++	<-done
++	require.NoError(test, err)
++	require.True(test, stats.Queued)
++	require.Equal(test, 3, stats.PunchedRanges)
++	require.Empty(test, readReclaimManifest(test, head).Layers[0].PendingReclaim)
++}
++
++func TestPrivateReclaimRechecksOwnershipAfterHandoff(test *testing.T) {
++	head, layer := fragmentedRAM(test)
++	test.Setenv("CLAWBOX_PRIVATE_RECLAIM_MAX_PUNCHES", "3")
++	test.Setenv("CLAWBOX_PRIVATE_RECLAIM_BUDGET_MS", "1000")
++	queue := privateReclaimQueue{pending: make(chan *privateJob, 1)}
++	locks := utils.NewResourceLocks()
++	release := locks.Lock("sandbox")
++	done := make(chan privateResult, 1)
++	go func() { stats, err := (<-queue.pending).finish(); done <- privateResult{stats, err} }()
++	inline, err := queue.pause(locks, head, "sandbox", "req", "snap")
++	require.NoError(test, err)
++	require.Equal(test, 3, inline.PunchedRanges)
++	require.Equal(test, 509, inline.DeferredRanges)
++	require.NoError(test, os.Link(layer, head+".reader"))
++	release()
++	result := <-done
++	require.ErrorIs(test, result.err, unix.ESTALE)
++	require.Equal(test, 3, result.stats.PunchedRanges)
++	require.Len(test, readReclaimManifest(test, head).Layers[0].PendingReclaim, 512)
++}
+diff --git a/Cubelet/services/cubebox/relocate_snapshot.go b/Cubelet/services/cubebox/relocate_snapshot.go
+index fbb5920..d918bf9 100644
+--- a/Cubelet/services/cubebox/relocate_snapshot.go
++++ b/Cubelet/services/cubebox/relocate_snapshot.go
+@@ -29,6 +29,7 @@ func (s *service) relocatePauseSnapshot(
+ 	req *cubebox.UpdateCubeSandboxRequest,
+ 	rsp *cubebox.UpdateCubeSandboxResponse,
+ ) (*cubebox.UpdateCubeSandboxResponse, error) {
++	privateGC.revoke(req.SandboxID)
+ 	destination, direct, err := directPauseMemoryPath(req)
+ 	destinationTier := strings.TrimSpace(req.GetAnnotations()["clawbox.snapshot.tier"])
+ 	if err != nil || !direct ||
+diff --git a/Cubelet/services/cubebox/rollback.go b/Cubelet/services/cubebox/rollback.go
+index 692c0ff..ffb4183 100644
+--- a/Cubelet/services/cubebox/rollback.go
++++ b/Cubelet/services/cubebox/rollback.go
+@@ -77,6 +77,7 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
+ 
+ 	unlock := s.sandboxLifecycleLocks.Lock(req.GetSandboxID())
+ 	defer unlock()
++	privateGC.revoke(req.GetSandboxID())
+ 
+ 	stepLog := log.G(ctx).WithFields(CubeLog.Fields{
+ 		"step":       "rollbackSandbox",
+diff --git a/Cubelet/services/cubebox/service.go b/Cubelet/services/cubebox/service.go
+index 361294a..7b92770 100644
+--- a/Cubelet/services/cubebox/service.go
++++ b/Cubelet/services/cubebox/service.go
+@@ -271,6 +271,7 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
+ 			return rsp, nil
+ 		}
+ 		defer unlock()
++		privateGC.revoke(sid)
+ 	}
+ 	if err := checkParam(ctx, req); err != nil {
+ 		rerr, _ := ret.FromError(err)
+@@ -684,6 +685,7 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
+ 			return rsp, nil
+ 		}
+ 		defer unlock()
++		privateGC.revoke(req.SandboxID)
+ 
+ 		sb, ctx, getErr = s.loadDestroySandboxRuntime(destroyCtx, req.SandboxID)
+ 		ctx = log.WithLogger(ctx, stepLog)
