@@ -76,7 +76,15 @@ def test_semantic_source_prepare_is_pinned_and_non_destructive() -> None:
     assert "bounded-async-private-reclaim.patch" in helper
     assert 'PRE_DEVICE_PROXY_PATCH_FILES=("${PRE_PRIVATE_ASYNC_PATCH_FILES[@]}" "$ASYNC_PRIVATE_PATCH_FILE")' in helper
     assert 'PRE_COMPACTION_PATCH_FILES=("${PRE_DEVICE_PROXY_PATCH_FILES[@]}" "$DEVICE_PROXY_PATCH_FILE")' in helper
-    assert 'PATCH_FILES=("${PRE_COMPACTION_PATCH_FILES[@]}" "$LOCAL_COMPACTION_PATCH_FILE")' in helper
+    assert 'PRE_GUEST_ZERO_PATCH_FILES=("${PRE_COMPACTION_PATCH_FILES[@]}" "$LOCAL_COMPACTION_PATCH_FILE")' in helper
+    assert 'PATCH_FILES=("${PRE_GUEST_ZERO_PATCH_FILES[@]}" "$GUEST_ZERO_PATCH_FILE")' in helper
+    assert 'previous_compaction_patchset ||' in helper
+    assert 'apply --cached --reverse "$GUEST_ZERO_PATCH_FILE"' in helper
+    assert 'apply --check "$GUEST_ZERO_PATCH_FILE"' in helper
+    guest_zero = (ROOT / 'deploy/cubesandbox/guest-free-page-zero-override.patch').read_text()
+    assert 'libc::malloc_trim(0)' in guest_zero
+    assert 'drop_caches' not in guest_zero
+    assert not any('PUNCH_HOLE' in line for line in guest_zero.splitlines() if line.startswith('+'))
     assert 'lineage-local-compaction.patch' in helper
     assert 'previous_device_proxy_patchset ||' in helper
     assert 'apply --cached --reverse "$LOCAL_COMPACTION_PATCH_FILE"' in helper

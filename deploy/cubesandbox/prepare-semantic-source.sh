@@ -33,6 +33,7 @@ KVM_COW_WRITE_PATCH_FILE=$SCRIPT_DIR/kvm-cow-write-slim.patch
 ASYNC_PRIVATE_PATCH_FILE=$SCRIPT_DIR/bounded-async-private-reclaim.patch
 DEVICE_PROXY_PATCH_FILE=$SCRIPT_DIR/device-restore-and-proxy-hardening.patch
 LOCAL_COMPACTION_PATCH_FILE=$SCRIPT_DIR/lineage-local-compaction.patch
+GUEST_ZERO_PATCH_FILE=$SCRIPT_DIR/guest-free-page-zero-override.patch
 STREAM_SYNC_PATCH_FILE=$SCRIPT_DIR/snapshot-stream-sync.patch
 CGROUP_TIMING_PATCH_FILE=$SCRIPT_DIR/cgroup-destroy-timing.patch
 CGROUP_DRAIN_PATCH_FILE=$SCRIPT_DIR/cgroup-drain-before-reuse.patch
@@ -178,7 +179,8 @@ PRE_SLIM_PATCH_FILES=("${PRE_ASYNC_PATCH_FILES[@]}" "$ASYNC_PREFETCH_PATCH_FILE"
 PRE_PRIVATE_ASYNC_PATCH_FILES=("${PRE_SLIM_PATCH_FILES[@]}" "$KVM_COW_WRITE_PATCH_FILE")
 PRE_DEVICE_PROXY_PATCH_FILES=("${PRE_PRIVATE_ASYNC_PATCH_FILES[@]}" "$ASYNC_PRIVATE_PATCH_FILE")
 PRE_COMPACTION_PATCH_FILES=("${PRE_DEVICE_PROXY_PATCH_FILES[@]}" "$DEVICE_PROXY_PATCH_FILE")
-PATCH_FILES=("${PRE_COMPACTION_PATCH_FILES[@]}" "$LOCAL_COMPACTION_PATCH_FILE")
+PRE_GUEST_ZERO_PATCH_FILES=("${PRE_COMPACTION_PATCH_FILES[@]}" "$LOCAL_COMPACTION_PATCH_FILE")
+PATCH_FILES=("${PRE_GUEST_ZERO_PATCH_FILES[@]}" "$GUEST_ZERO_PATCH_FILE")
 for patch_file in "${PATCH_FILES[@]}"; do
   [[ -f "$patch_file" ]] || { echo "missing CubeSandbox patch: $patch_file" >&2; exit 1; }
 done
@@ -188,6 +190,15 @@ PATCHSET_DIGEST=$(
   done | sha256sum | awk '{print $1}'
 )
 PATCHSET_ID="$CUBE_SOURCE_TAG $PATCHSET_DIGEST"
+
+previous_compaction_patchset() {
+  local digest
+  digest=$(sha256sum "${PRE_GUEST_ZERO_PATCH_FILES[@]}" | awk '{print $1}' | sha256sum | awk '{print $1}')
+  [[ "$(cat "$PATCHSET_STAMP")" == "$CUBE_SOURCE_TAG $digest" ]] && {
+    git -C "$SOURCE_DIR" apply --reverse --check "$LOCAL_COMPACTION_PATCH_FILE" >/dev/null 2>&1 ||
+    git -C "$SOURCE_DIR" apply --reverse --check "$GUEST_ZERO_PATCH_FILE" >/dev/null 2>&1
+  }
+}
 
 previous_device_proxy_patchset() {
   local digest
@@ -313,9 +324,19 @@ check_restore_stack() (
     git -C "$SOURCE_DIR" add -- hypervisor/vmm/src/cold_snapshot_write.rs
   fi
   git -C "$SOURCE_DIR" add -- hypervisor/vmm/src/{snapshot_lineage,vm,unified_snapshot}.rs
-  if git -C "$SOURCE_DIR" apply --reverse --check "$LOCAL_COMPACTION_PATCH_FILE" >/dev/null 2>&1; then
-    git -C "$SOURCE_DIR" add -- hypervisor/vmm/src/snapshot_lineage
+  if git -C "$SOURCE_DIR" apply --reverse --check "$GUEST_ZERO_PATCH_FILE" >/dev/null 2>&1; then
+    git -C "$SOURCE_DIR" add -- agent/src/rpc.rs hypervisor/virtio-devices/src/{balloon,seccomp_filters}.rs \
+      hypervisor/vmm/src/{device_manager.rs,snapshot_lineage}
+    git -C "$SOURCE_DIR" apply --cached --reverse "$GUEST_ZERO_PATCH_FILE"
+    git -C "$SOURCE_DIR" apply --cached --reverse --check --include=hypervisor/vmm/src/memory_manager.rs "$PRIVATE_PAGES_PATCH_FILE"
+    git -C "$SOURCE_DIR" apply --reverse --check --exclude=hypervisor/vmm/src/memory_manager.rs "$PRIVATE_PAGES_PATCH_FILE"
     git -C "$SOURCE_DIR" apply --cached --reverse "$LOCAL_COMPACTION_PATCH_FILE"
+  else
+    git -C "$SOURCE_DIR" apply --reverse --check "$PRIVATE_PAGES_PATCH_FILE"
+    if git -C "$SOURCE_DIR" apply --reverse --check "$LOCAL_COMPACTION_PATCH_FILE" >/dev/null 2>&1; then
+      git -C "$SOURCE_DIR" add -- hypervisor/vmm/src/snapshot_lineage
+      git -C "$SOURCE_DIR" apply --cached --reverse "$LOCAL_COMPACTION_PATCH_FILE"
+    fi
   fi
   if git -C "$SOURCE_DIR" apply --cached --reverse --check "$KVM_COW_WRITE_PATCH_FILE" >/dev/null 2>&1; then
     git -C "$SOURCE_DIR" apply --cached --reverse "$KVM_COW_WRITE_PATCH_FILE"
@@ -331,7 +352,7 @@ check_restore_stack() (
   git -C "$SOURCE_DIR" apply --cached --reverse --check "$WARM_BLOCKS_PATCH_FILE"
 )
 
-finish_write_patch() {
+apply_write_stack() {
   if ! git -C "$SOURCE_DIR" apply --reverse --check "$LOCAL_COMPACTION_PATCH_FILE" >/dev/null 2>&1 &&
      ! git -C "$SOURCE_DIR" apply --reverse --check "$KVM_COW_WRITE_PATCH_FILE" >/dev/null 2>&1; then
     git -C "$SOURCE_DIR" apply --check "$KVM_COW_WRITE_PATCH_FILE"
@@ -349,6 +370,14 @@ finish_write_patch() {
     git -C "$SOURCE_DIR" apply --check "$LOCAL_COMPACTION_PATCH_FILE"
     git -C "$SOURCE_DIR" apply "$LOCAL_COMPACTION_PATCH_FILE"
   fi
+  git -C "$SOURCE_DIR" apply --check "$GUEST_ZERO_PATCH_FILE"
+  git -C "$SOURCE_DIR" apply "$GUEST_ZERO_PATCH_FILE"
+}
+
+finish_write_patch() {
+  if ! git -C "$SOURCE_DIR" apply --reverse --check "$GUEST_ZERO_PATCH_FILE" >/dev/null 2>&1; then
+    apply_write_stack
+  fi
   git -C "$SOURCE_DIR" diff --check
   printf '%s\n' "$PATCHSET_ID" > "$PATCHSET_STAMP"
   rm -f "$PATCHSET_PENDING"
@@ -356,7 +385,8 @@ finish_write_patch() {
 
 finish_patchset() {
   local patch_file
-  if git -C "$SOURCE_DIR" apply --reverse --check "$LOCAL_COMPACTION_PATCH_FILE" >/dev/null 2>&1 ||
+  if git -C "$SOURCE_DIR" apply --reverse --check "$GUEST_ZERO_PATCH_FILE" >/dev/null 2>&1 ||
+     git -C "$SOURCE_DIR" apply --reverse --check "$LOCAL_COMPACTION_PATCH_FILE" >/dev/null 2>&1 ||
      git -C "$SOURCE_DIR" apply --reverse --check "$ASYNC_PREFETCH_PATCH_FILE" >/dev/null 2>&1; then
     finish_write_patch
     return
@@ -455,7 +485,7 @@ require_current_patchset() {
 if [[ -d "$SOURCE_DIR/.git" ]]; then
   if [[ -f "$PATCHSET_STAMP" ]] && {
     [[ "$(cat "$PATCHSET_STAMP")" == "$PATCHSET_ID" ]] ||
-    previous_device_proxy_patchset || previous_private_async_patchset || previous_slim_patchset || previous_async_patchset || previous_sync_patchset ||
+    previous_compaction_patchset || previous_device_proxy_patchset || previous_private_async_patchset || previous_slim_patchset || previous_async_patchset || previous_sync_patchset ||
     previous_destroy_patchset destroy || previous_destroy_patchset reuse || previous_destroy_patchset forced ||
     previous_uncoalesced_patchset || previous_buffered_checkpoint_patchset || previous_unbounded_patchset || previous_snapshot_patchset linear || previous_snapshot_patchset drain ||
     previous_snapshot_patchset lineage || previous_snapshot_patchset timing ||
@@ -466,7 +496,6 @@ if [[ -d "$SOURCE_DIR/.git" ]]; then
     git -C "$SOURCE_DIR" apply --reverse --check "$COMPRESSED_RELOCATION_PATCH_FILE"
     check_restore_stack
     git -C "$SOURCE_DIR" apply --reverse --check "$RESTORE_RPC_PATCH_FILE"
-    git -C "$SOURCE_DIR" apply --reverse --check "$PRIVATE_PAGES_PATCH_FILE"
     git -C "$SOURCE_DIR" apply --reverse --check "$LIFECYCLE_IDENTITY_PATCH_FILE"
     git -C "$SOURCE_DIR" apply --reverse --check "$PAUSED_DISPATCH_PATCH_FILE"
     git -C "$SOURCE_DIR" diff --check

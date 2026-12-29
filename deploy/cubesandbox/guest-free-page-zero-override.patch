@@ -1,0 +1,592 @@
+diff --git a/agent/src/rpc.rs b/agent/src/rpc.rs
+index 254c48d..a5d3ef1 100644
+--- a/agent/src/rpc.rs
++++ b/agent/src/rpc.rs
+@@ -142,6 +142,19 @@ macro_rules! is_allowed {
+     };
+ }
+ 
++fn trim_agent_heap(setting: Option<&str>) -> bool {
++    if setting != Some("1") {
++        return false;
++    }
++    #[cfg(all(target_os = "linux", target_env = "gnu"))]
++    unsafe {
++        libc::malloc_trim(0);
++        true
++    }
++    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
++    false
++}
++
+ #[derive(Clone, Debug)]
+ pub struct AgentService {
+     sandbox: Arc<Mutex<Sandbox>>,
+@@ -943,6 +956,9 @@ impl protocols::agent_ttrpc::AgentService for AgentService {
+ 
+         ctr.pause()
+             .map_err(|e| ttrpc_error!(ttrpc::Code::INTERNAL, e))?;
++        drop(sandbox);
++        drop(req);
++        trim_agent_heap(std::env::var("CUBE_AGENT_TRIM_ON_PAUSE").ok().as_deref());
+ 
+         Ok(Empty::new())
+     }
+@@ -2411,6 +2427,15 @@ pub fn mount_custom_file(
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn trim_is_process_local_and_opt_in() {
++        assert!(!trim_agent_heap(None));
++        assert!(!trim_agent_heap(Some("true")));
++        let live = vec![0x5au8; 16384];
++        assert_eq!(trim_agent_heap(Some("1")), cfg!(all(target_os = "linux", target_env = "gnu")));
++        assert!(live.iter().all(|byte| *byte == 0x5a));
++    }
++
+     use nix::mount;
+     use nix::sched::{unshare, CloneFlags};
+     use oci::{Hook, Hooks, Linux, LinuxNamespace};
+diff --git a/hypervisor/virtio-devices/src/balloon.rs b/hypervisor/virtio-devices/src/balloon.rs
+index a52b3c6..00cab6b 100644
+--- a/hypervisor/virtio-devices/src/balloon.rs
++++ b/hypervisor/virtio-devices/src/balloon.rs
+@@ -21,11 +21,13 @@ use crate::{
+ use anyhow::anyhow;
+ use seccompiler::SeccompAction;
+ use serde::{Deserialize, Serialize};
++use std::collections::BTreeMap;
+ use std::io::{self, Write};
+ use std::mem::size_of;
+ use std::os::unix::io::AsRawFd;
+ use std::result;
+-use std::sync::{atomic::AtomicBool, Arc, Barrier};
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Barrier, Mutex};
+ use thiserror::Error;
+ use virtio_queue::{Queue, QueueT};
+ use vm_memory::{
+@@ -63,8 +65,6 @@ pub enum Error {
+     UnexpectedWriteOnlyDescriptor,
+     #[error("Guest sent us invalid request")]
+     InvalidRequest,
+-    #[error("Fallocate fail.: {0}")]
+-    FallocateFail(std::io::Error),
+     #[error("Madvise fail.: {0}")]
+     MadviseFail(std::io::Error),
+     #[error("Failed to EventFd write.: {0}")]
+@@ -97,7 +97,111 @@ const CONFIG_ACTUAL_SIZE: usize = 4;
+ // SAFETY: it only has data and has no implicit padding.
+ unsafe impl ByteValued for VirtioBalloonConfig {}
+ 
++const MAX_FREE_RANGES: usize = 4096;
++
++pub struct ReportedFreeRanges {
++    ranges: Mutex<BTreeMap<u64, u64>>,
++    discard_anonymous: AtomicBool,
++    page: u64,
++}
++
++impl ReportedFreeRanges {
++    pub fn new(discard_anonymous: bool) -> Self {
++        Self {
++            ranges: Mutex::default(),
++            discard_anonymous: AtomicBool::new(discard_anonymous),
++            page: unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64,
++        }
++    }
++
++    pub fn disable_discard_before_remap(&self) {
++        self.discard_anonymous.store(false, Ordering::Release);
++    }
++
++    fn insert(ranges: &mut BTreeMap<u64, u64>, mut start: u64, mut end: u64) -> bool {
++        if let Some((&left, &right)) = ranges.range(..=start).next_back() {
++            if right >= start {
++                start = left;
++            }
++        }
++        while let Some((&left, &right)) = ranges.range(start..).next() {
++            if left > end {
++                break;
++            }
++            end = end.max(right);
++            ranges.remove(&left);
++        }
++        if ranges.len() == MAX_FREE_RANGES {
++            return false;
++        }
++        ranges.insert(start, end);
++        true
++    }
++
++    pub fn report(
++        &self,
++        memory: &GuestMemoryMmap,
++        base: GuestAddress,
++        len: usize,
++    ) -> Result<(), Error> {
++        let region = memory.find_region(base).ok_or(Error::InvalidRequest)?;
++        let offset = base.0 - region.start_addr().0;
++        let end = base
++            .0
++            .checked_add(len as u64)
++            .ok_or(Error::InvalidRequest)?;
++        let page = self.page;
++        if len == 0 || len as u64 > region.len() - offset {
++            return Err(Error::InvalidRequest);
++        }
++        if base.0 % page != 0 || end % page != 0 || offset % page != 0 {
++            return Ok(());
++        }
++        let mut ranges = self.ranges.lock().unwrap();
++        if !Self::insert(&mut ranges, base.0, end) {
++            region.bitmap().set_addr_range(offset as usize, len);
++            return Ok(());
++        }
++        let private_anon = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
++        if self.discard_anonymous.load(Ordering::Acquire)
++            && region.file_offset().is_none()
++            && region.flags() & private_anon == private_anon
++        {
++            BalloonEpollHandler::advise_memory_range(memory, base, len, libc::MADV_DONTNEED)?;
++        }
++        Ok(())
++    }
++
++    pub fn publish<SendError>(
++        &self,
++        memory: &GuestMemoryMmap,
++        send: impl FnOnce() -> Result<(), SendError>,
++    ) -> Result<(), SendError> {
++        let mut ranges = self.ranges.lock().unwrap();
++        if !ranges.is_empty() {
++            for region in memory.iter() {
++                let base = region.start_addr().0;
++                let limit = region.last_addr().0;
++                for (&start, &end) in ranges.range(..=limit).rev() {
++                    if end <= base {
++                        break;
++                    }
++                    let offset = start.saturating_sub(base);
++                    let length = (end - base).min(region.len()) - offset;
++                    region
++                        .bitmap()
++                        .set_addr_range(offset as usize, length as usize);
++                }
++            }
++        }
++        send()?;
++        ranges.clear();
++        Ok(())
++    }
++}
++
+ struct BalloonEpollHandler {
++    reported_free_ranges: Arc<ReportedFreeRanges>,
+     mem: GuestMemoryAtomic<GuestMemoryMmap>,
+     queues: Vec<Queue>,
+     interrupt_cb: Arc<dyn VirtioInterrupt>,
+@@ -134,33 +238,6 @@ impl BalloonEpollHandler {
+         Ok(())
+     }
+ 
+-    fn release_memory_range(
+-        memory: &GuestMemoryMmap,
+-        range_base: GuestAddress,
+-        range_len: usize,
+-    ) -> result::Result<(), Error> {
+-        let region = memory.find_region(range_base).ok_or(Error::GuestMemory(
+-            GuestMemoryError::InvalidGuestAddress(range_base),
+-        ))?;
+-        if let Some(f_off) = region.file_offset() {
+-            let offset = range_base.0 - region.start_addr().0;
+-            let res = unsafe {
+-                libc::fallocate64(
+-                    f_off.file().as_raw_fd(),
+-                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+-                    (offset + f_off.start()) as libc::off64_t,
+-                    range_len as libc::off64_t,
+-                )
+-            };
+-
+-            if res != 0 {
+-                return Err(Error::FallocateFail(io::Error::last_os_error()));
+-            }
+-        }
+-
+-        Self::advise_memory_range(memory, range_base, range_len, libc::MADV_DONTNEED)
+-    }
+-
+     fn process_queue(&mut self, queue_index: usize) -> result::Result<(), Error> {
+         let mut used_descs = false;
+         while let Some(mut desc_chain) =
+@@ -194,7 +271,11 @@ impl BalloonEpollHandler {
+ 
+                 match queue_index {
+                     0 => {
+-                        Self::release_memory_range(desc_chain.memory(), range_base, range_len)?;
++                        self.reported_free_ranges.report(
++                            desc_chain.memory(),
++                            range_base,
++                            range_len,
++                        )?;
+                     }
+                     1 => {
+                         Self::advise_memory_range(
+@@ -226,10 +307,16 @@ impl BalloonEpollHandler {
+         while let Some(mut desc_chain) =
+             self.queues[queue_index].pop_descriptor_chain(self.mem.memory())
+         {
+-            let mut descs_len = 0;
++            let mut descs_len = 0u32;
+             while let Some(desc) = desc_chain.next() {
+-                descs_len += desc.len();
+-                Self::release_memory_range(desc_chain.memory(), desc.addr(), desc.len() as usize)?;
++                descs_len = descs_len
++                    .checked_add(desc.len())
++                    .ok_or(Error::InvalidRequest)?;
++                self.reported_free_ranges.report(
++                    desc_chain.memory(),
++                    desc.addr(),
++                    desc.len() as usize,
++                )?;
+             }
+ 
+             self.queues[queue_index]
+@@ -338,6 +425,7 @@ pub struct BalloonState {
+ 
+ // Virtio device for exposing entropy to the guest OS through virtio.
+ pub struct Balloon {
++    reported_free_ranges: Arc<ReportedFreeRanges>,
+     common: VirtioCommon,
+     id: String,
+     config: VirtioBalloonConfig,
+@@ -384,6 +472,7 @@ impl Balloon {
+         }
+ 
+         Ok(Balloon {
++            reported_free_ranges: Arc::new(ReportedFreeRanges::new(true)),
+             common: VirtioCommon {
+                 device_type: VirtioDeviceType::Balloon as u32,
+                 avail_features,
+@@ -401,6 +490,10 @@ impl Balloon {
+         })
+     }
+ 
++    pub fn set_reported_free_ranges(&mut self, ranges: Arc<ReportedFreeRanges>) {
++        self.reported_free_ranges = ranges;
++    }
++
+     pub fn resize(&mut self, size: u64) -> Result<(), Error> {
+         self.config.num_pages = (size >> VIRTIO_BALLOON_PFN_SHIFT) as u32;
+ 
+@@ -522,6 +615,7 @@ impl VirtioDevice for Balloon {
+         self.interrupt_cb = Some(interrupt_cb.clone());
+ 
+         let mut handler = BalloonEpollHandler {
++            reported_free_ranges: self.reported_free_ranges.clone(),
+             mem,
+             queues: virtqueues,
+             interrupt_cb,
+@@ -578,3 +672,88 @@ impl Snapshottable for Balloon {
+ }
+ impl Transportable for Balloon {}
+ impl Migratable for Balloon {}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::fs::OpenOptions;
++    use std::os::unix::fs::{FileExt, MetadataExt};
++    use vm_memory::{FileOffset, GuestRegionMmap, MmapRegion};
++
++    #[test]
++    fn reports_merge_at_capacity_without_discarding_untracked_pages() {
++        let mut ranges = BTreeMap::new();
++        for start in (0..MAX_FREE_RANGES as u64 * 2).step_by(2) {
++            assert!(ReportedFreeRanges::insert(&mut ranges, start, start + 1));
++        }
++        assert!(!ReportedFreeRanges::insert(&mut ranges, 10000, 10001));
++        assert!(ReportedFreeRanges::insert(&mut ranges, 1, 4));
++        assert!(ReportedFreeRanges::insert(&mut ranges, 2, 3));
++        assert_eq!(ranges[&0], 5);
++        assert_eq!(ranges.len(), MAX_FREE_RANGES - 2);
++    }
++
++    #[test]
++    fn shared_and_private_file_backings_are_never_punched() {
++        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
++        let path = std::env::temp_dir().join(format!("balloon-{}", std::process::id()));
++        let file = OpenOptions::new()
++            .read(true)
++            .write(true)
++            .create_new(true)
++            .open(&path)
++            .unwrap();
++        let readonly = std::fs::File::open(&path).unwrap();
++        std::fs::remove_file(path).unwrap();
++        let data = vec![0xa5; page];
++        file.write_all_at(&data, 0).unwrap();
++        file.sync_all().unwrap();
++        let blocks = file.metadata().unwrap().blocks();
++        for (flags, backing) in [
++            (libc::MAP_SHARED, file.try_clone().unwrap()),
++            (libc::MAP_PRIVATE, readonly),
++        ] {
++            let mapping = MmapRegion::build(
++                Some(FileOffset::new(backing, 0)),
++                page,
++                libc::PROT_READ | libc::PROT_WRITE,
++                flags,
++            )
++            .unwrap();
++            let base = GuestAddress(0);
++            let memory =
++                GuestMemoryMmap::from_regions(vec![GuestRegionMmap::new(mapping, base).unwrap()])
++                    .unwrap();
++            let reports = ReportedFreeRanges::new(true);
++            assert!(reports.report(&memory, base, page * 2).is_err());
++            reports.report(&memory, base, page).unwrap();
++            assert_eq!(file.metadata().unwrap().blocks(), blocks);
++            let mut actual = vec![0; page];
++            file.read_exact_at(&mut actual, 0).unwrap();
++            assert_eq!(actual, data);
++        }
++    }
++
++    #[test]
++    fn failed_publish_replays_reports_but_success_starts_empty() {
++        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
++        let base = GuestAddress(0);
++        let memory = GuestMemoryMmap::from_ranges(&[(base, page)]).unwrap();
++        let reports = ReportedFreeRanges::new(true);
++        reports.disable_discard_before_remap();
++        memory.write_obj(123u32, base).unwrap();
++        let bitmap = memory.find_region(base).unwrap().bitmap();
++        bitmap.reset();
++        reports.report(&memory, base, page).unwrap();
++        assert_eq!(memory.read_obj::<u32>(base).unwrap(), 123);
++        for success in [false, true] {
++            let result = reports.publish(&memory, || {
++                assert_eq!(bitmap.get_and_reset(), [1]);
++                success.then_some(()).ok_or(())
++            });
++            assert_eq!(result.is_ok(), success);
++        }
++        reports.publish(&memory, || Ok::<_, ()>(())).unwrap();
++        assert_eq!(bitmap.get_and_reset(), [0]);
++    }
++}
+diff --git a/hypervisor/virtio-devices/src/seccomp_filters.rs b/hypervisor/virtio-devices/src/seccomp_filters.rs
+index efaf6ec..a86fcbb 100644
+--- a/hypervisor/virtio-devices/src/seccomp_filters.rs
++++ b/hypervisor/virtio-devices/src/seccomp_filters.rs
+@@ -77,10 +77,6 @@ fn create_virtio_mem_ioctl_seccomp_rule() -> Vec<SeccompRule> {
+     ]
+ }
+ 
+-fn virtio_balloon_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
+-    vec![(libc::SYS_fallocate, vec![])]
+-}
+-
+ fn virtio_block_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
+     vec![
+         (libc::SYS_fallocate, vec![]),
+@@ -424,7 +420,7 @@ pub fn virtio_device_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
+ 
+ fn get_seccomp_rules(thread_type: Thread) -> Vec<(i64, Vec<SeccompRule>)> {
+     let mut rules = match thread_type {
+-        Thread::VirtioBalloon => virtio_balloon_thread_rules(),
++        Thread::VirtioBalloon => Vec::new(),
+         Thread::VirtioBlock => virtio_block_thread_rules(),
+         Thread::VirtioConsole => virtio_console_thread_rules(),
+         Thread::VirtioIommu => virtio_iommu_thread_rules(),
+diff --git a/hypervisor/vmm/src/device_manager.rs b/hypervisor/vmm/src/device_manager.rs
+index ccfcd51..4cab28e 100644
+--- a/hypervisor/vmm/src/device_manager.rs
++++ b/hypervisor/vmm/src/device_manager.rs
+@@ -3084,6 +3084,8 @@ impl DeviceManager {
+                 .map_err(DeviceManagerError::CreateVirtioBalloon)?,
+             ));
+ 
++            let reports = self.memory_manager.lock().unwrap().reported_free_ranges.clone();
++            virtio_balloon_device.lock().unwrap().set_reported_free_ranges(reports);
+             self.balloon = Some(virtio_balloon_device.clone());
+ 
+             devices.push(MetaVirtioDevice {
+diff --git a/hypervisor/vmm/src/memory_manager.rs b/hypervisor/vmm/src/memory_manager.rs
+index 1c49220..b23094b 100644
+--- a/hypervisor/vmm/src/memory_manager.rs
++++ b/hypervisor/vmm/src/memory_manager.rs
+@@ -432,6 +432,7 @@ pub struct MemoryManager {
+     dirty_log: bool,
+     snapshot_parent: Option<(PathBuf, crate::snapshot_lineage::Lineage)>,
+     snapshot_parent_valid: AtomicBool,
++    pub(crate) reported_free_ranges: Arc<virtio_devices::balloon::ReportedFreeRanges>,
+     lineage_map_budget: u64,
+ 
+     // Keep track of calls to create_userspace_mapping() for guest RAM.
+@@ -1435,6 +1436,7 @@ impl MemoryManager {
+             snapshot_parent: None,
+             unified_snapshot: None,
+             snapshot_parent_valid: AtomicBool::new(true),
++            reported_free_ranges: Arc::new(virtio_devices::balloon::ReportedFreeRanges::new(true)),
+             lineage_map_budget: u64::MAX,
+             #[cfg(target_arch = "aarch64")]
+             uefi_flash: None,
+@@ -1595,6 +1597,9 @@ impl MemoryManager {
+             let lineage_map_started = Instant::now();
+             if let Some(lineage) = lineage {
+                 let mut manager = mm.lock().unwrap();
++                if !proactive_copy {
++                    manager.reported_free_ranges.disable_discard_before_remap();
++                }
+                 let mut fallback = proactive_copy;
+                 let mut fallback_ranges = 0_u64;
+                 let mut fallback_bytes = 0_u64;
+@@ -2287,6 +2292,9 @@ impl MemoryManager {
+         let regions: Vec<_> = memory.iter()
+             .map(|r| (r.as_ptr() as u64, r.len())).collect();
+         let plan = crate::page_rebase::plan(&regions, config).map_err(failure)?;
++        if !plan.ranges.is_empty() {
++            self.reported_free_ranges.disable_discard_before_remap();
++        }
+         for range in &plan.ranges {
+             // A rebased private page becomes a clean file page. Preserve it in
+             // the VMM dirty bitmap BEFORE any remap, so the next kvm-cow
+@@ -3732,6 +3740,12 @@ impl Transportable for MemoryManager {
+             return Ok(());
+         }
+ 
++        self.reported_free_ranges.publish(&self.guest_memory.memory(), || self.send_frozen(config))
++    }
++}
++
++impl MemoryManager {
++    fn send_frozen(&self, config: &SnapshotConfig) -> result::Result<(), MigratableError> {
+         let destination_url = &config.destination_url;
+         let memory_file_target = MemorySnapshotFile::from_snapshot_url(
+             destination_url,
+diff --git a/hypervisor/vmm/src/snapshot_lineage.rs b/hypervisor/vmm/src/snapshot_lineage.rs
+index 95c335e..7bbf9b6 100644
+--- a/hypervisor/vmm/src/snapshot_lineage.rs
++++ b/hypervisor/vmm/src/snapshot_lineage.rs
+@@ -599,6 +599,7 @@ impl Lineage {
+ mod tests {
+     use super::*;
+     mod compaction;
++    mod reported_free;
+     use std::os::unix::fs::FileExt;
+     use std::sync::mpsc;
+     use std::sync::atomic::{AtomicU64, Ordering};
+diff --git a/hypervisor/vmm/src/snapshot_lineage/tests/reported_free.rs b/hypervisor/vmm/src/snapshot_lineage/tests/reported_free.rs
+new file mode 100644
+index 0000000..c6a752c
+--- /dev/null
++++ b/hypervisor/vmm/src/snapshot_lineage/tests/reported_free.rs
+@@ -0,0 +1,103 @@
++use super::*;
++use crate::cold_snapshot_write as writer;
++use virtio_devices::balloon::ReportedFreeRanges;
++use vm_memory::{Bytes, GuestAddress, GuestMemory, GuestMemoryRegion};
++use vm_migration::protocol::MemoryRangeTable;
++
++#[test]
++fn report_masks_parent_even_without_a_dirty_bit() {
++    checkpoint(false);
++}
++
++#[test]
++fn reused_report_writes_current_bytes_even_without_a_dirty_bit() {
++    checkpoint(true);
++}
++
++fn checkpoint(reuse: bool) {
++    let directory = Directory::new();
++    let base = directory.0.join("base.mem");
++    let delta = directory.0.join("delta.mem");
++    let page = crate::pagemap_anon::host_page_size();
++    let size = 4 * page;
++    let gpa = 0x40000000;
++    let layout = [Range {
++        gpa,
++        offset: 0,
++        length: size,
++    }];
++    let original = vec![0x5a; size as usize];
++    fs::write(&base, &original).unwrap();
++    let parent = Lineage::external_base(base.clone(), layout.to_vec());
++    let memory =
++        crate::GuestMemoryMmap::from_ranges(&[(GuestAddress(gpa), size as usize)]).unwrap();
++    memory.write_slice(&original, GuestAddress(gpa)).unwrap();
++    let reports = ReportedFreeRanges::new(true);
++    reports
++        .report(&memory, GuestAddress(gpa + page), (2 * page) as usize)
++        .unwrap();
++    let mut expected = original.clone();
++    expected[page as usize..(3 * page) as usize].fill(0);
++    if reuse {
++        let fresh = &mut expected[(2 * page) as usize..(3 * page) as usize];
++        fresh[page as usize - 1] = 0x73;
++        memory
++            .write_slice(fresh, GuestAddress(gpa + 2 * page))
++            .unwrap();
++    }
++    let bitmap = memory.find_region(GuestAddress(gpa)).unwrap().bitmap();
++    bitmap.reset();
++    bitmap.set_addr_range(page as usize, page as usize);
++    let file = File::create(&delta).unwrap();
++    writer::prepare(&file, size).unwrap();
++    writer::enable(&file).unwrap();
++    reports
++        .publish(&memory, || {
++            let table = MemoryRangeTable::from_bitmap(bitmap.get_and_reset(), gpa, page);
++            let ranges: Vec<_> = table
++                .regions()
++                .iter()
++                .map(|range| Range {
++                    gpa: range.gpa,
++                    offset: range.gpa - gpa,
++                    length: range.length,
++                })
++                .collect();
++            assert_eq!(
++                ranges,
++                [Range {
++                    gpa: gpa + page,
++                    offset: page,
++                    length: 2 * page
++                }]
++            );
++            let payload = writer::payload(&memory, &ranges, size, page)?;
++            assert_eq!(
++                payload.iter().map(|range| range.length).sum::<u64>(),
++                if reuse { page } else { 0 }
++            );
++            let lineage = Lineage::inherit(&delta, Some((&base, &parent)), size, &ranges)?;
++            writer::write(&file, &memory, &payload, page)?;
++            lineage.publish(&delta, ranges, true)
++        })
++        .unwrap();
++    if !reuse {
++        assert_eq!(file.metadata().unwrap().blocks(), 0);
++    }
++    let child = Lineage::load(&delta, &layout, page).unwrap().unwrap();
++    let mut restored = vec![0xff; size as usize];
++    for layer in &child.layers {
++        let source = File::open(layer.file_path(&delta)).unwrap();
++        for range in &layer.ranges {
++            let start = (range.gpa - gpa) as usize;
++            source
++                .read_exact_at(
++                    &mut restored[start..start + range.length as usize],
++                    range.offset,
++                )
++                .unwrap();
++        }
++    }
++    assert_eq!(restored, expected);
++    assert_eq!(fs::read(base).unwrap(), original);
++}
