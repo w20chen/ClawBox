@@ -1254,6 +1254,14 @@ and check `snapshot_response_timing` for readiness before the response.
 Keep `runtime_respect_prewarm` off for pressure-driven Runtime checkpointing
 when a forecast expires during Tool checkpoint.
 
+For Paper12, group `sandbox_paused` by session and
+`victim_selection.claimed_monotonic_s`. If `primary_role` is `runtime`, the
+first Runtime save leaves Tool resident. Check `retained_tool_local_bytes`
+against `estimated_bytes` and the actual local anonymous bytes released.
+The next Tool admission must verify SSH identity again. If `primary_role`
+is `tool`, the controller may save both VMs under the same claim. Count
+each saved VM once and match restores by session, role and snapshot generation.
+
 For `prewarm: eta` with `mechanisms.restore.timing`, the defaults are
 `prewarm_forecast: pressure` and `admission_mode: queued`. Paper12 and its optional
 LLC policies select both explicitly. Remove any fixed

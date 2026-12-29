@@ -118,6 +118,13 @@ class ReclaimVictim:
     runtime_local_bytes: float = 0.
     runtime_save_s: float = 0.
     rank_by_worker_time: bool = False
+    # Set only when the primary save is Runtime and Tool stays resident.
+    selected_runtime: Pausable | None = None
+    retained_tool_local_bytes: int = 0
+
+    def overlaps(self, other: ReclaimVictim) -> bool:
+        return max(self.checkpoint_s, other.checkpoint_s) < min(
+            self.checkpoint_s + self.release_s, other.checkpoint_s + other.release_s)
 
 
 @dataclass(frozen=True, slots=True)
@@ -626,7 +633,8 @@ class PolicyCoordinator:
             return False
         victim = self._sessions.get(self._paused_for_creation)
         return (victim is None or victim.response_ready or not victim.model_waits
-                or victim.lifecycle.resident
+                or (victim.lifecycle.resident and (victim.runtime_lifecycle is None
+                                                  or victim.runtime_lifecycle.resident))
                 or any(w.session_id == victim.session_id and w.wait_class == 'restore'
                        and (not self._target_creation or not w.speculative)
                        for w in self._waiter_requests.values()))
@@ -2840,7 +2848,7 @@ class PolicyCoordinator:
             return self._pending_reclaim_locked(scope) >= max(1, gap)
 
     def _record_runtime_release(self, vm, repeated, released, service):
-        """Learn incremental local relief per Tool decision, including skips."""
+        """Learn local Runtime relief per creation decision, including skips."""
         if released is None:
             return
         key = (getattr(vm, 'configured_memory_bytes', None), repeated)
@@ -2851,6 +2859,38 @@ class PolicyCoordinator:
         samples.append((max(0, released), service))
         self._runtime_release_mean[key] = (sum(b for b, _ in samples) / len(samples),
                                            sum(s for _, s in samples) / len(samples))
+
+    def _creation_role(self, item: ReclaimVictim, remaining: int) -> ReclaimVictim:
+        """Measure one shortlisted Runtime outside the admission condition."""
+        state = item.state
+        runtime = state.runtime_lifecycle
+        reader = getattr(item.reader, 'runtime', None)
+        tool = item.estimates['local']
+        if (reader is None or runtime is None or state.shared_runtime or state.runtime_saves
+                or self.policy.runtime_checkpoint != 'amortized'
+                or not self.policy.snapshot_timing.runtime_respect_prewarm
+                or item.runtime_local_bytes <= tool or not runtime.resident):
+            return item
+        borrower = getattr(runtime, 'numa_borrower', None)
+        try:
+            measured = reader.reclaim_bytes('local', getattr(borrower, 'shared_node', None))
+        except (FileNotFoundError, KeyError):
+            return item
+        if measured is None or measured['local'] <= tool:
+            return item
+        with self._condition:
+            if self._sessions.get(state.session_id) is not state or state.runtime_lifecycle is not runtime:
+                return item
+            key = self.snapshot_cost_key(state.session_id, 'runtime')
+            save, resume, _ = self.snapshot_costs.reclaim_costs(key)
+        # Both the time to free space and the whole round trip must buy
+        # more useful bytes per second. Never credit forecast bytes.
+        useful = min(remaining, measured['local'])
+        if (useful * item.checkpoint_s <= tool * save
+                or useful * item.roundtrip_s <= tool * (save + resume)):
+            return item
+        return replace(item, selected_runtime=runtime, retained_tool_local_bytes=tool,
+                       estimates={**measured, 'warm': 0}, checkpoint_s=save, roundtrip_s=save + resume)
 
     def victim_plan(self, exclude: str, *, scope: str = 'local', gap: int = 0,
                     limit: int = 1, reservations=None,
@@ -2921,7 +2961,7 @@ class PolicyCoordinator:
         if not measured and scope != 'warm' and not creation:
             return None
 
-        # Tool pauses first. Runtime may stay live after its recheck.
+        # Price the primary save only. A second save can still be cancelled.
         plan = []
         remaining = gap - pending
         while candidates and len(plan) < limit:
@@ -2943,17 +2983,19 @@ class PolicyCoordinator:
                 shared = item.estimates['shared_anon'] if scope == 'warm' else 0
                 return useful / max(item.checkpoint_s, 1e-6), shared, item.slack_s
             best = max(candidates, key=score)
-            plan.append(replace(best, rank_by_worker_time=True) if large_gap else best)
-            remaining -= best.estimates[scope]
+            chosen = (self._creation_role(replace(best, rank_by_worker_time=True), remaining)
+                      if large_gap else best)
+            if chosen.selected_runtime is not None and not all(chosen.overlaps(v) for v in plan):
+                # Only the original Tool interval was checked by the filter.
+                chosen = replace(best, rank_by_worker_time=True)
+            plan.append(chosen)
+            remaining -= chosen.estimates[scope]
             if remaining <= 0:
                 break
             candidates.remove(best)
             if creation:
                 # Never add two footprints that cannot coexist before prewarm.
-                candidates = [other for other in candidates
-                              if max(best.checkpoint_s, other.checkpoint_s)
-                              < min(best.checkpoint_s + best.release_s,
-                                    other.checkpoint_s + other.release_s)]
+                candidates = [other for other in candidates if chosen.overlaps(other)]
         return plan
 
     def _claim_measured_victim_locked(self, item: ReclaimVictim, exclude: str,
@@ -2972,6 +3014,11 @@ class PolicyCoordinator:
         if creation and (not self._waiters or self._waiters[0] is not ticket
                          or self._progress_waiters):
             return None
+        if item.selected_runtime is not None and (
+                state.runtime_lifecycle is not item.selected_runtime
+                or not item.selected_runtime.resident or state.shared_runtime or state.runtime_saves
+                or gap - pending <= item.retained_tool_local_bytes):
+            return None
         eligible = self._idle_candidates_locked(exclude, states=(state,))
         fresh = next(self._gpu_candidates_locked(eligible, creation=creation), None)
         if fresh is None:
@@ -2988,6 +3035,8 @@ class PolicyCoordinator:
             gap_bytes=gap, checkpoint_seconds=item.checkpoint_s, slack_seconds=item.slack_s,
             expected_runtime_local_bytes=item.runtime_local_bytes,
             expected_runtime_save_seconds=item.runtime_save_s,
+            primary_role='runtime' if item.selected_runtime is not None else 'tool',
+            retained_tool_local_bytes=item.retained_tool_local_bytes,
             requester=exclude, claimed_monotonic_s=time.monotonic(),
             request_ids=list(item.request_ids))
         return state
@@ -3027,18 +3076,19 @@ class PolicyCoordinator:
                        and victim.runtime_lifecycle.resident else None)
         capacity_skipped = False
         reservations_ready = False
+        runtime_only = candidate is not None and candidate.selected_runtime is not None
         paused = 0
         checkpoint_started = time.monotonic()
         victim.runtime_checkpoint_decision = None
         try:
-            with checkpoint_reservations((victim.lifecycle, runtime), tier) as tier:
+            with checkpoint_reservations((None if runtime_only else victim.lifecycle, runtime), tier) as tier:
                 reservations_ready = True
                 # Validate and fence Runtime before checkpointing either half
                 # of the pair.  If the waiting Agent has already exited, leave
                 # Tool resident too and let the owning session clean itself up.
                 if runtime is not None and victim.pair_before_pause is not None:
                     victim.pair_before_pause()
-                tool_elapsed = victim.checkpoint(victim.lifecycle, tier)
+                tool_elapsed = None if runtime_only else victim.checkpoint(victim.lifecycle, tier)
                 tool_checkpoint_cost = time.monotonic() - checkpoint_started
                 if tool_elapsed is not None and runtime is not None:
                     # The Tool VM is already gone. Keep the pair fence until
@@ -3048,7 +3098,7 @@ class PolicyCoordinator:
                     self.memory_released()
                 runtime_elapsed = None
                 runtime_candidate = runtime
-                runtime_checkpoint_started = time.monotonic()
+                runtime_checkpoint_started = checkpoint_started if runtime_only else time.monotonic()
                 if (runtime is not None
                         and self.policy.runtime_checkpoint != 'always'):
                     with self._condition:
@@ -3071,7 +3121,7 @@ class PolicyCoordinator:
             paused = sum(v is not None for v in (tool_elapsed, runtime_elapsed))
             # Read the lifecycle under its own lock, outside the admission
             # condition. Retaining an eligible Runtime is an observed zero.
-            sample_runtime = (runtime_candidate is not None and tool_elapsed is not None
+            sample_runtime = (runtime_candidate is not None and paused > 0
                               and candidate is not None and candidate.release_s > 0
                               and candidate.scope == 'local')
             if sample_runtime:
@@ -3110,7 +3160,7 @@ class PolicyCoordinator:
                     victim.eviction_eligible = not victim.tool_active and not victim.response_ready
 
     def _runtime_checkpoint_decision_locked(self, state: SessionState) -> dict:
-        """Recheck the second VM after Tool checkpoint, without undoing Tool reclaim.
+        """Recheck Runtime after the pair fence and any Tool checkpoint.
 
         Admission and the pair fence stay unchanged. Unknown/expired forecasts
         permit ordinary reclamation; congestion is not included in the cost gate.
@@ -3118,6 +3168,8 @@ class PolicyCoordinator:
         decision = dict(policy=self.policy.runtime_checkpoint, checkpoint=True,
                         reason='response_pending', remaining_seconds=None,
                         threshold_seconds=None)
+        if state.shared_runtime:
+            return {**decision, 'checkpoint': False, 'reason': 'shared_runtime'}
         if state.response_ready or not state.model_waits:
             return {**decision, 'checkpoint': False, 'reason': 'response_already_ready'}
         if self.policy.runtime_checkpoint == 'amortized':
@@ -3132,8 +3184,7 @@ class PolicyCoordinator:
             config = self.policy.snapshot_timing
             threshold = cost + config.safety_margin_seconds + config.minimum_released_seconds
             if config.runtime_respect_prewarm:
-                # Tool is already paused. Price only the additional checkpoint,
-                # but use the same pair preparation lead as the ETA dispatcher.
+                # Keep the full pair preparation margin even if Tool stays live.
                 lead = self._snapshot_budget(state, reclaim=True)['lead_seconds']
                 checkpoint = self.snapshot_costs.estimate(key, 'checkpoint')[0]
                 threshold = checkpoint + lead + config.minimum_released_seconds

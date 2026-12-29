@@ -481,8 +481,16 @@ fraction of the cycle available for reuse (`local_bytes_per_worker_second`).
 It learns the incremental Runtime release and service time by capacity and
 first versus subsequent saves over `sample_window` local creation decisions.
 Keeping an eligible Runtime contributes zero. Missing measurements are omitted.
-Only Tool bytes count against outstanding work. Under joint scheduling, if
-all Tools in a new batch are actively checkpointing and still insufficient,
+For home restore with `amortized` and `runtime_respect_prewarm`, the worker
+can save Runtime alone on its first save. If the historical estimate exceeds
+the selected Tool's local bytes, the worker samples the idle, unshared
+Runtime's current home-node anonymous bytes. Capped at the remaining gap,
+these must exceed Tool bytes both in total and per second of estimated
+checkpoint and round trip (checkpoint, restore and readiness). Otherwise
+Tool goes first. The full pair timing check still applies. Only the measured
+primary role counts against outstanding work. Actual admission always
+remeasures usage. Under joint scheduling, if
+all primary saves in a new batch are active and still insufficient,
 the controller may migrate one other idle VM into unused shared capacity.
 This requires the same creation ticket, LOCAL budget pressure only, no waiting
 progress requests and a successful pool reservation. Look for the reason
@@ -1521,8 +1529,8 @@ remaining-time forecast is no greater than its measured checkpoint + restore/rea
 + safety margin + minimum released seconds. With the default timing options,
 unknown or expired forecasts allow ordinary reclamation. Paper12 enables
 `runtime_respect_prewarm` and retains Runtime when no fresh forecast exists.
-The latter mode requires `restore.timing` and GPU forecasts;
-both modes require `scope: agent_and_tool`. With peer storage, retaining
+The latter mode requires `restore.timing` and GPU forecasts.
+Both modes require `scope: agent_and_tool`. With peer storage, retaining
 Runtime also retains the pair's CPU lease and placement. A later Runtime
 resume can choose a new destination only when both roles are paused.
 Tool reclamation and all memory admission limits remain in force. Response delivery
@@ -1551,7 +1559,7 @@ one already in progress.
 | `initial_queue_seconds` | 0 seconds in the schema, 4 in Paper12 | Estimated restore admission wait per VM until the first observation for its NUMA domain, role and size. |
 | Demand ordering under `demand_restore_headroom` | enabled with the allowance | With HARD above HIGH, the oldest runnable demand restore may pass a creation or speculative queue head up to twice per head. A demand restore blocked by the local budget can be overtaken twice by smaller demand restores within the existing wake batch. Each checks local and global memory again. Speculative work cannot use this path until promoted. In joint mode a confirmed LOCAL-only deficit wakes the controller to reclaim idle VMs before borrowing. See `restore_admission.bypassed_class` and the `demand_restore` decision context. |
 | `prewarm_forecast` | `pressure` | With ETA prewarm, select P25 under local pressure and P50 otherwise. Explicit `median` and `p25` select fixed forecasts for comparisons. Requalify with a new run ID. |
-| `runtime_respect_prewarm` | `false` in the schema, `true` in Paper12 | Requires `amortized` and ETA prewarm. After Tool pause, retain Runtime unless the earliest fresh median return estimate exceeds Runtime checkpoint time plus the pair's restore lead (queue, restore, readiness, margin) plus minimum released seconds. Requalify and use a new run ID. No host apply, image rebuild or retraining. |
+| `runtime_respect_prewarm` | `false` in the schema, `true` in Paper12 | Requires `amortized` and ETA prewarm. Before Runtime pause, require a fresh return estimate exceeding Runtime checkpoint time plus the pair's restore lead (queue, restore, readiness, margin) and minimum release. This also applies when saving only Runtime for a large LOCAL creation gap. Requalify and use a new run ID. No host apply, image rebuild or retraining. |
 | `demand_restore_headroom` | `true` | With restore timing, demand restores may use LOCAL node capacity (MiB) above the normal budget, including when pending reservations fill the budget before observed usage reaches it. Creation and speculative restores retain the ordinary budget. A prewarm blocked at that budget yields to actual progress. Once a response is ready for the pair, the same restore ticket can use demand admission after a fresh budget check. The event then reports `promoted_on_response: true` and `speculative: false`. Set `false` to keep demand restores at the ordinary limit. Both modes keep the selected restore reservation, global limits and the emergency floor. The restore event reports speculative status and byte counts for observed usage, checked request and charge (possibly including earlier requests), operation headroom, ordinary and effective budgets. When `pending_upper_bound` is true the check used nominal pending reservations, which can exceed actual growth. Requalify with a new run ID. No host apply, rebuild or retraining. |
 | `interleave_restores` | `false` | For timed snapshots, insert a restore after earlier restores and the next pending Tool request when available. Applies to demand and speculative restores alike. Uses existing admission checks. This can delay Tools. Requalify with a new run ID. No host apply, rebuild or retraining. |
 | `admission_mode` | `queued` | `idle_only` defers preparation while the compute domain has admission waiters. `queued` allows due forecasts to enter the ordinary restore queue before model demand; memory is charged only at admission, while prewarm concurrency and speculative memory budgets cover the queued preparation. Admission order follows the configured demand headroom and interleaving rules. Pressure relief and memory checks still apply. Earlier speculation can delay later demand; this is an experimental scheduling choice, not a demonstrated throughput benefit. A response reuses committed work; session/arm shutdown cancels a pending memory admission. Requires a new run ID and qualification; no host apply, image rebuild or retraining. |

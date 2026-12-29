@@ -13,7 +13,7 @@ A、B、C 保留两个 VM、工具预测、监测和正常准入。D、E、F 根
 
 D、E、F 的新建队头受内存阻塞时，先计算本节点实际缺口，包括紧急空闲底线以及触发高水位后回到低水位的距离。本地已满足时再看全局缺口。优先选择能长时间释放更多有用内存且保存和恢复成本低的 Tool。仅合并预测释放区间重叠的候选。每节点最多并行处理两个独立会话，共用原有的 8 个快照传输槽。已开始的换出只减少后续回收计划量。任一虚机释放后即可重新测量，实际满足准入条件才放行。按需恢复优先，队头失效或模型即将返回时取消尚未开始的操作。
 
-在 `sandbox_paused.victim_selection` 中检查 `order`。通常按单位成本可释放的内存与时间的乘积排序，记录为 `released_byte_seconds_per_cost`。本地缺口超过所有单台候选 Tool 时，若已有实测数据，则按工作线程每秒能释放的本地内存及可复用时间占比排序，记录为 `local_bytes_per_worker_second`。按容量和首次或重复保存分别估算连带换出 Runtime 的释放量和耗时。保留 Runtime 记零，缺测不计。核对 `gap_bytes`、`estimated_bytes`、`expected_runtime_local_bytes` 和 `in_flight_bytes`。估计的 Runtime 释放量只参与排序。同批 Tool 都在换出且仍不足时，若仅有本节点预算阻塞且没有进度请求排队，可用共享池空余额度迁移另一台空闲 VM 一次。查看 `creation_gap_during_checkpoint`。
+在 `sandbox_paused.victim_selection` 中检查 `order`。通常按单位成本可释放的内存与时间的乘积排序，记录为 `released_byte_seconds_per_cost`。本地缺口超过所有单台候选 Tool 时，若已有实测数据，则按工作线程每秒能释放的本地内存及可复用时间占比排序，记录为 `local_bytes_per_worker_second`。按容量和首次或重复保存分别估算连带换出 Runtime 的释放量和耗时。保留 Runtime 记零，缺测不计。核对 `gap_bytes`、`estimated_bytes`、`expected_runtime_local_bytes` 和 `in_flight_bytes`。历史估计仅用于排序和筛选。若预计首次保存 Runtime 比选中的 Tool 释放更多本地内存，则再实测该 Runtime 的本地匿名页。只有本地恢复、非共享、按剩余缺口截断后释放量更大，且单位保存时间与单位往返时间的预计收益都更高时，才单独保存 Runtime 并保留 Tool。用 `primary_role` 和 `retained_tool_local_bytes` 核对。下次工具准入重新验证 SSH 身份。仅把主保存对象的实测值计入换出中的字节数。同批主保存对象都在换出且仍不足时，若仅有本节点预算阻塞且没有进度请求排队，可用共享池空余额度迁移另一台空闲 VM 一次。查看 `creation_gap_during_checkpoint`。
 
 六组都在共享内存迁回本地前检查是否仍能容纳一个正在等待的新建请求，含额定容量、各项余量和已承诺的增长。请求跨节点重新选点的间隙也会保留这项检查。空间不足就暂缓迁回。用 `shared_memory_returned.reservation_released` 区分迁回和真正释放共享预约。新建和恢复的线程状态由同一个只读辅助进程批量读取，仍逐次核验 vCPU 亲和性与内存归属。用 `verify_cgroup_s` 和 `runtime_memory_placement` 核对。
 
@@ -29,7 +29,7 @@ C、F 在当前轮解码期间就优先保留提示末端的 Mamba 状态块。�
 
 六组都按同一套 NUMA 选点和内存准入检查启动任务。CPU 利用率参与选点，不因 GPU 的首个 token 延迟而延后创建。在途任务从 `agent_runnable` 计到 `session_complete`，包括换出的任务。报告时间加权均值、峰值和最后五分钟均值，同时列出启动和完成数。
 
-换出组在保存 Tool 后，按最新预测再次判断是否保存 Runtime。首次要求剩余时间大于 Runtime 保存时间、两台 VM 的预恢复提前量和 1 秒释放时间之和。重复保存时优先按较早的 P25 返回预测判断，所需释放时间取 1 秒和 Runtime 预计往返时间中的较大值。预测缺失或过期时保留 Runtime。提前量包括恢复准入、恢复服务、重连和安全余量。仅 P25 预测让两台 VM 需要开始准备而 Tool 单独恢复还来得及时，先恢复 Runtime，再按新预测决定 Tool 的启动时机。用 `runtime_checkpoint_decision` 核对决定，按角色报告实际释放时间和恢复是否及时。Tool 的就绪估计用桥接和 SSH 身份验证均成功的 `tool_route_ready`，单次 VM 恢复时延仍按原事件计算。
+换出组在保存 Runtime 前，按最新预测再次判断是否值得保存。首次要求剩余时间大于 Runtime 保存时间、两台 VM 的预恢复提前量和 1 秒释放时间之和。重复保存时优先按较早的 P25 返回预测判断，所需释放时间取 1 秒和 Runtime 预计往返时间中的较大值。预测缺失或过期时保留 Runtime。提前量包括恢复准入、恢复服务、重连和安全余量。仅 P25 预测让两台 VM 需要开始准备而 Tool 单独恢复还来得及时，先恢复 Runtime，再按新预测决定 Tool 的启动时机。用 `runtime_checkpoint_decision` 核对决定，按角色报告实际释放时间和恢复是否及时。Tool 的就绪估计用桥接和 SSH 身份验证均成功的 `tool_route_ready`，单次 VM 恢复时延仍按原事件计算。
 
 在已经部署的 kunpeng 上从仓库根目录执行。先核对 [环境与资源](guide.md#full1280-paper-comparison-on-kunpeng)。下面生成 900 秒筛选输入。正式组将 `seconds` 改为 3600，重新生成各组输入，使用新目录和运行 ID。每次生成均在 `ablation.json` 保存输入和输出摘要。
 

@@ -25,14 +25,17 @@ class MemoryChargeSample:
     The resolver can follow restore/migration bindings. Its closure and mutable
     policy state never cross the process boundary.
     """
-    def __init__(self, resolve):
+    def __init__(self, resolve, *, runtime=None):
         self.resolve = resolve
+        # Optional sibling for a selected local victim. Ordinary admission
+        # and batched charge reads still resolve only their original leaves.
+        self.runtime = runtime
 
     def __call__(self):
         return read_charge_plan(self.resolve())
 
     def reclaim_bytes(self, scope: str, shared_node: int | None) -> dict[str, int] | None:
-        """Read only the counters needed to rank the current Tool."""
+        """Read only the counters needed to rank a single VM."""
         from .numa_borrow import read_numa_anon_bytes
         (path, node), = self.resolve()
         if node is None:

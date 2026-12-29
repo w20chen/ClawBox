@@ -139,6 +139,146 @@ def test_unknown_runtime_observations_do_not_count_as_zero(tmp_path):
     assert not c._runtime_release_mean
 
 
+def first_runtime(tmp_path):
+    from clawbox.experiments.memory_charge import MemoryChargeSample
+    c, ticket, wm = blocked(tmp_path, need=100)
+    c.policy = c.policy.model_copy(update=dict(runtime_checkpoint='amortized',
+        snapshot_timing=c.policy.snapshot_timing.model_copy(update={'runtime_respect_prewarm': True})))
+    state = c._sessions['first']
+    c._sessions['second'].eviction_eligible = False
+    vm = state.runtime_lifecycle
+    vm.resident = True
+    vm.configured_memory_bytes = 1024*MIB
+    vm.checkpoint_local_anon_drop_bytes = 74*MIB
+    c._record_runtime_release(vm, False, 60*MIB, .8)
+    reader = c._memory_samples['first']['tool_admission']
+    leaf = tmp_path / 'runtime'
+    leaf.mkdir()
+    (leaf / 'memory.numa_stat').write_text(f'inactive_anon N0={75*MIB} N2={300*MIB}\n')
+
+    def resolve():
+        assert not c._condition._is_owned()
+        return ((leaf, 0),)
+
+    reader.runtime = MemoryChargeSample(resolve)
+    return c, ticket, state, reader
+
+
+def test_first_runtime_only_reserves_measured_role_and_reprices_prewarm(tmp_path):
+    c, ticket, state, _ = first_runtime(tmp_path)
+    vm = state.runtime_lifecycle
+    calls = []
+    state.lifecycle.reserve_checkpoint = lambda **kw: pytest.fail('Tool reservation')
+    state.lifecycle.checkpoint_and_evict = lambda: pytest.fail('Tool pause')
+    state.pair_before_pause = lambda: calls.append('pid')
+    state.runtime_before_pause = lambda: calls.append('delivery')
+
+    def save():
+        assert state.eviction_in_progress and state.lifecycle.resident
+        assert c._pending_reclaim_locked('local') == 75*MIB
+        assert c._pending_reclaim_locked('global') == 375*MIB
+        assert c.blocked_creation({}) == 'incoming'
+        calls.append('checkpoint')
+        vm.resident = False
+        return .71
+
+    vm.checkpoint_and_evict = save
+    c.on_pressure_pause = lambda s, t, r, why: calls.append((t, r))
+    item = c.victim_plan('incoming', gap=100*MIB, creation=True)[0]
+    assert item.selected_runtime is vm and item.retained_tool_local_bytes == 6*MIB
+    assert c.evict_one_for_watermark(exclude='incoming', candidate=item, gap=100*MIB, ticket=ticket)
+    assert calls == ['pid', 'delivery', 'checkpoint', (None, .71)]
+    assert state.snapshot_victim_selection['primary_role'] == 'runtime'
+    assert state.snapshot_victim_selection['estimated_bytes'] == 75*MIB
+    assert not state.eviction_in_progress and not state.eviction_eligible and not c.demand.reclaiming
+    assert state.runtime_saves == c.pause_count == 1 and state.lifecycle.resident
+    assert c._runtime_release_mean[1024*MIB, False][0] == 67*MIB
+    plan = c.prewarm_plan('first', 'request')
+    assert [v['role'] for v in plan['estimates']] == ['runtime']
+    assert plan['reservation_mib'] == 1024
+    vm.resident = True
+    assert c.prewarm_plan('first', 'request') is None
+
+
+@pytest.mark.parametrize('change', ['shared', 'busy', 'reply', 'eta', 'smaller_gap',
+                                    'saves', 'reader', 'runtime', 'progress'])
+def test_runtime_only_rechecks_before_claim(tmp_path, change):
+    c, ticket, state, _ = first_runtime(tmp_path)
+    item = c.victim_plan('incoming', gap=100*MIB, creation=True)[0]
+    assert item.selected_runtime is not None
+    if change == 'shared':
+        c.protect_shared_runtime('first')
+    elif change == 'busy':
+        c.set_tool_active('first', True)
+    elif change == 'reply':
+        c.complete_model_wait('first', 'request')
+    elif change == 'eta':
+        signal(c, sid='first', remaining_s=.1)
+    elif change == 'saves':
+        state.runtime_saves += 1
+    elif change == 'reader':
+        c._memory_samples['first'].pop('tool_admission')
+    elif change == 'runtime':
+        state.runtime_lifecycle.resident = False
+    elif change == 'progress':
+        c._progress_waiters.add(object())
+    gap = 6*MIB if change == 'smaller_gap' else 100*MIB
+    assert not c.evict_one_for_watermark(candidate=item, gap=gap, ticket=ticket)
+    assert not state.eviction_in_progress and not c.demand.reclaiming and not c.pause_count
+
+
+@pytest.mark.parametrize('change', ['reply', 'shared', 'imminent'])
+def test_runtime_only_rechecks_after_pid_probe(tmp_path, change):
+    c, ticket, state, _ = first_runtime(tmp_path)
+    item = c.victim_plan('incoming', gap=100*MIB, creation=True)[0]
+    assert item.selected_runtime is not None
+
+    def probe():
+        if change == 'reply':
+            state.peer_restore_waiter = Event()
+            response = pool.submit(c.complete_model_wait, 'first', 'request')
+            assert state.peer_restore_waiter.wait(2) and not response.done()
+        elif change == 'shared':
+            state.shared_runtime = True
+        else:
+            signal(c, sid='first', remaining_s=.1)
+
+    state.pair_before_pause = probe
+    state.runtime_before_pause = lambda: pytest.fail('too late to pause')
+    with ThreadPoolExecutor(1) as pool:
+        assert not c.evict_one_for_watermark(candidate=item, gap=100*MIB, ticket=ticket)
+    assert not state.eviction_in_progress and not c.demand.reclaiming and not c.pause_count
+    assert state.lifecycle.resident and state.runtime_lifecycle.resident
+
+
+@pytest.mark.parametrize('case', ['peer', 'repeat', 'shared', 'scope', 'small', 'progress',
+                                  'no_local', 'slow_save', 'slow_resume', 'miss', 'no_history'])
+def test_unprofitable_or_unavailable_runtime_keeps_tool_path(tmp_path, case):
+    c, _, state, reader = first_runtime(tmp_path)
+    if case == 'peer':
+        reader.runtime = None
+    elif case == 'repeat':
+        state.runtime_saves = 1
+        c._record_runtime_release(state.runtime_lifecycle, True, 80*MIB, .8)
+    elif case == 'shared':
+        state.shared_runtime = True
+    elif case == 'no_local':
+        (tmp_path/'runtime'/'memory.numa_stat').write_text(f'inactive_anon N0={2*MIB} N2={300*MIB}\n')
+    elif case == 'miss':
+        (tmp_path/'runtime'/'memory.numa_stat').unlink()
+        (tmp_path/'runtime').rmdir()
+    elif case == 'no_history':
+        c._runtime_release_mean.clear()
+    elif case in ('slow_save', 'slow_resume'):
+        c.snapshot_costs.observe(c.snapshot_cost_key('first', 'runtime'),
+                                 'checkpoint' if case == 'slow_save' else 'restore', 25.)
+    if case in ('repeat', 'shared', 'small', 'scope', 'progress', 'no_history'):
+        reader.runtime.resolve = lambda: pytest.fail('unnecessary Runtime read')
+    plan = c.victim_plan('incoming', scope='global' if case == 'scope' else 'local',
+                         gap=MIB if case == 'small' else 100*MIB, creation=case != 'progress')
+    assert plan[0].selected_runtime is None and plan[0].estimates['local'] == 6*MIB
+
+
 @pytest.mark.parametrize('change', ['replace', 'fits', 'return', 'progress', 'stop'])
 def test_queued_creation_rechecks_before_fencing_any_vm(tmp_path, change):
     c, ticket, wm = blocked(tmp_path)

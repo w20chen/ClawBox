@@ -2353,7 +2353,10 @@ class ExperimentWorker:
                 return str(leaf), current_local_node()
             pair_charge = MemoryChargeSample(lambda: (
                 role_charge_plan('tool'), role_charge_plan('runtime')))
-            return {'tool_admission': MemoryChargeSample(lambda: (role_charge_plan('tool'),)),
+            runtime_charge = (MemoryChargeSample(lambda: (role_charge_plan('runtime'),))
+                              if session_binding is None and arm.policy.runtime_snapshot else None)
+            return {'tool_admission': MemoryChargeSample(lambda: (role_charge_plan('tool'),),
+                                                        runtime=runtime_charge),
                     'create': pair_charge, 'restore': pair_charge}
 
         reservations = ToolReservations()
@@ -2409,6 +2412,10 @@ class ExperimentWorker:
 
             def before_runtime_idle_pause() -> None:
                 gateway_session.invalidate_pending_delivery()
+                if lifecycle.resident:
+                    # Runtime may leave without Tool. Revalidate the route
+                    # and SSH identity from the restored Agent on next use.
+                    route_cache.invalidate()
 
             trace_path = (
                 Path(arm.case.replay_trace_reference)

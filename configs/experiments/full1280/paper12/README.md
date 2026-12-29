@@ -54,7 +54,11 @@ sent to the GPU use separate preparation and demand histories. A promoted
 request contributes only the time from promotion to readiness to the demand
 history. The estimate uses the median or P75 under contention.
 
-After saving Tool, Paper12 checks the earliest fresh median forecast again.
+When no sampled Tool covers the LOCAL creation gap, Paper12 can save an
+idle, unshared Runtime alone on its first save. It requires more measured
+useful bytes per estimated second of both checkpoint and round trip.
+Otherwise Tool goes first. Inspect `sandbox_paused.victim_selection.primary_role`.
+Before saving Runtime, Paper12 checks the earliest fresh forecast again.
 It saves Runtime only if the remaining time covers its checkpoint, the
 pair's preparation lead and more than one second of released memory.
 The lead includes admission, restore, readiness and a safety margin.

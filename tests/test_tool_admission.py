@@ -119,6 +119,17 @@ def test_restore_rechecks_endpoint_once_even_if_sandbox_id_did_not_change(admiss
     admission.resources.coordinator.observe_restore_ready.assert_called_once()
 
 
+def test_resident_tool_revalidates_once_after_runtime_invalidation(admission):
+    admission.cache.invalidate()
+    assert admission.vm.resident
+    assert admission.run('first')['port'] == 2224
+    assert admission.run('second')['epoch'] == 2
+    admission.resolve.assert_called_once_with('admit')
+    admission.executor.execute.assert_called_once()
+    assert 'StrictHostKeyChecking=yes' in admission.executor.execute.call_args.args[0]
+    admission.resources.coordinator.observe_restore_ready.assert_not_called()
+
+
 def test_failed_restore_probe_clears_activity_without_reserving_growth(admission, monkeypatch):
     admission.vm.resident = False
     monkeypatch.setattr(tool_admission, 'check_tool_identity', Mock(side_effect=RuntimeError('identity')))

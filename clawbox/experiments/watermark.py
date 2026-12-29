@@ -406,7 +406,7 @@ class WatermarkController:
         return True
 
     def _borrow_during_creation(self, exclude: str) -> bool:
-        """Overlap one rebind with actual, insufficient Tool checkpoint claims."""
+        """Overlap one rebind with actual, insufficient primary checkpoint claims."""
         batch = self._creation_borrow
         if batch is None or self.memory_scheduling != 'joint' or self._stop.is_set():
             return False
@@ -417,7 +417,7 @@ class WatermarkController:
 
         def active():
             # Called under the admission condition. A queued future, a
-            # completed Tool or an unrelated victim cannot authorize migration.
+            # completed save or an unrelated victim cannot authorize migration.
             return (not self._stop.is_set() and not c._progress_waiters
                     and c._waiters and c._waiters[0] is ticket
                     and all(c.demand.reclaiming.get((c.demand_scope, v.state.session_id))
