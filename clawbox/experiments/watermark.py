@@ -49,6 +49,7 @@ class WatermarkController:
         self._reclaim_jobs = set()
         self._creation_scan = Lock()
         self._creation_jobs = set()
+        self._creation_borrow = None
         self._stop = Event()
         self._wake = Event()
         self._thread: Thread | None = None
@@ -365,6 +366,12 @@ class WatermarkController:
                     return 'wait'
                 if not plan:
                     return 'wait' if self._creation_jobs else 'unavailable'
+                # At most one advisory scan for a fresh, undersized batch.
+                # Never carry permission into an overlapping replacement batch.
+                self._creation_borrow = None
+                if (not self._creation_jobs and scope == 'local' and self.borrower is not None
+                        and sum(v.estimates['local'] for v in plan) < deficit['gap_bytes']):
+                    self._creation_borrow = (requester, deficit['ticket'], plan)
                 for candidate in plan:
                     job = executor.submit(pause, candidate)
                     self._creation_jobs.add(job)
@@ -378,6 +385,8 @@ class WatermarkController:
         with self._lock:
             self._reclaim_jobs.discard(job)
             self._creation_jobs.discard(job)
+            if not self._creation_jobs:
+                self._creation_borrow = None
             if not job.cancelled():
                 try:
                     job.result()
@@ -395,7 +404,68 @@ class WatermarkController:
         slot.release()
         return True
 
-    def _next_borrow_candidate(self, *, exclude: str = '') -> CubeSandboxLifecycle | None:
+    def _borrow_during_creation(self, exclude: str) -> bool:
+        """Overlap one rebind with actual, insufficient Tool checkpoint claims."""
+        batch = self._creation_borrow
+        if batch is None or self.memory_scheduling != 'joint' or self._stop.is_set():
+            return False
+        requester, ticket, plan = batch
+        if exclude and exclude != requester:
+            return False
+        c = self.coordinator
+
+        def active():
+            # Called under the admission condition. A queued future, a
+            # completed Tool or an unrelated victim cannot authorize migration.
+            return (not self._stop.is_set() and not c._progress_waiters
+                    and c._waiters and c._waiters[0] is ticket
+                    and all(c.demand.reclaiming.get((c.demand_scope, v.state.session_id))
+                            is v.estimates for v in plan))
+
+        with c._condition:
+            if not active():
+                return False
+        with self._lock:
+            if self._creation_borrow is not batch:
+                return False
+            self._creation_borrow = None
+        if time.monotonic()-self._last_borrow < self.borrow_cooldown:
+            return False
+        target = self._next_borrow_candidate(exclude=requester, creation=True)
+        if target is None:
+            return False
+        sid, vm = target
+        if vm.configured_memory_bytes > self.shared_pool.borrow_headroom_bytes:
+            return False
+        # Reprice the very same request after unlocked NUMA reads. Estimates
+        # suppress redundant work only. Admission still requires real relief.
+        sampled = c._admission_snapshot(0, 0, existing_progress=False)
+        with c._condition:
+            req = c._waiter_requests.get(ticket)
+            if (not active() or req is None or req.wait_class != 'create'
+                    or req.session_id != requester):
+                return False
+            info = {}
+            reasons = c._queued_pressure_locked(req, *sampled, info=info)
+            if (reasons != ('configured_memory_budget',) or not active()
+                    or c._waiter_requests.get(ticket) is not req
+                    or info['checked_charge_bytes'] - info['effective_budget_bytes']
+                    <= c._pending_reclaim_locked('local')):
+                return False
+            state = c._sessions.get(sid)
+            if (state is None or (state.lifecycle is not vm and
+                                  (state.runtime_lifecycle is not vm or state.shared_runtime))
+                    or not vm.resident or state.restoring_role or state.checkpoint_failure
+                    or not c._idle_candidates_locked(requester, states=(state,))
+                    or not c.claim_memory_return(sid)):
+                return False
+        try:
+            return self._record_borrow(vm, reason='creation_gap_during_checkpoint')
+        finally:
+            c.release_memory_return(sid)
+
+    def _next_borrow_candidate(self, *, exclude: str = '', creation: bool = False
+                               ) -> CubeSandboxLifecycle | tuple[str, CubeSandboxLifecycle] | None:
         if self.borrower is None or not self._migration_available():
             return None
         # Ranking reads every candidate's NUMA cgroup. Under pressure this can
@@ -403,7 +473,7 @@ class WatermarkController:
         # Include potentially reclaimable snapshot storage in this bound;
         # reservation reclaims it and rechecks capacity under the pool lock.
         headroom = self.shared_pool.borrow_headroom_bytes
-        if self.shared_pool.managed_store_reclaim is not None:
+        if not creation and self.shared_pool.managed_store_reclaim is not None:
             headroom = self.shared_pool.borrow_reclaim_headroom_bytes
         if headroom == 0:
             self._borrow_result.rejection = 'shared_capacity_unavailable'
@@ -411,7 +481,7 @@ class WatermarkController:
         borrowed = set(self.borrower.borrowed())
         with self._lock:
             candidates = [
-                lifecycle
+                (session_id, lifecycle) if creation else lifecycle
                 for session_id, session in self._lifecycles.items() if session_id != exclude
                 for lifecycle in session
                 if lifecycle.resident
@@ -425,8 +495,19 @@ class WatermarkController:
                 self._borrow_cursor = start + width
         if not candidates:
             self._borrow_result.rejection = 'no_capacity_eligible_borrow_candidate'
+        if creation:
+            # Filter only the bounded rotating sample. Do not let a large,
+            # active or already checkpointing VM mask another idle borrower.
+            c = self.coordinator
+            with c._condition:
+                candidates = [(sid, vm) for sid, vm in candidates
+                              if (state := c._sessions.get(sid)) is not None
+                              and not state.restoring_role and not state.checkpoint_failure
+                              and (vm is state.lifecycle or not state.shared_runtime)
+                              and c._idle_candidates_locked(exclude, states=(state,))]
         ranked = []
-        for candidate in candidates:
+        for item in candidates:
+            candidate = item[1] if creation else item
             if self._stop.is_set():
                 return None
             if (candidate.sandbox_id in borrowed
@@ -436,7 +517,9 @@ class WatermarkController:
             # can outlast the entire scan or even wait on bulk teardown.
             observation = candidate.observe_borrow_candidate(wait=self.memory_scheduling != 'joint')
             if observation is not None:  # checkpoint/cleanup may have won the lifecycle lock
-                ranked.append((-observation.local_bytes, candidate.sandbox_id or "", candidate))
+                if creation and not observation.local_bytes:
+                    continue
+                ranked.append((-observation.local_bytes, candidate.sandbox_id or "", item))
         return min(ranked, key=lambda item: item[:2])[2] if ranked else None
 
     @operation('prepare.joint_reclaim')
@@ -495,6 +578,13 @@ class WatermarkController:
                     creation = (self._reclaim_creation_gap(reason, exclude)
                                 if context in ('idle_reclaim', 'global_reclaim') else None)
                     if creation == 'wait':
+                        if (context == 'idle_reclaim' and borrow_available
+                                and self._creation_borrow is not None
+                                and self._borrow_during_creation(exclude)):
+                            self._decision('borrow', 'creation_gap_during_checkpoint',
+                                           context=context, attempted_actions=('reclaim', 'borrow'),
+                                           effect=getattr(self._borrow_result, 'effect', None))
+                            return 'borrow'
                         self._decision('wait', 'creation_recheck', context=context,
                                        attempted_actions=tuple(attempted))
                         return 'wait'

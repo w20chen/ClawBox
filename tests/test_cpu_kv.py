@@ -5,7 +5,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from clawbox.integrations.cpu_kv import CpuKVSpec
-from serving_sim.policies.cpu_kv import CpuKVState, IdlePrefix
+from serving_sim.policies.cpu_kv import CpuKV, CpuKVState, IdlePrefix, SAMPLING_KEY
 from serving_sim.policies.collaboration import CollaborationPolicy, configure_collaboration
 
 
@@ -189,3 +189,119 @@ def test_free_queue_fallback_keeps_all_capacity_and_native_order_without_hints()
     assert q.num_free_blocks == 5 and all(b.ref_cnt == 0 for b in q.blocks)
     s.before_allocate(5)
     assert q.num_free_blocks == 5 and {b.block_id for b in q.blocks} == set(range(5))
+
+    # An observed continuation supersedes the forecasts, but a diverging
+    # suffix, even on the same VM, must not inherit their preference.
+    q.blocks = blocks.copy()
+    q.relink()
+    for b in blocks:
+        b.block_hash += (2).to_bytes(4, 'big')
+    s.programs['p'].blocks = {b.block_id: b.block_hash for b in blocks[:2]}
+    s.owners = {b.block_id: {'p': b.block_hash} for b in blocks[:2]}
+    req = NS(request_id='next', arrival_time=now[0], block_hashes=[b'\x00', b'diverged'])
+    s.arrived(req, dict(job_id='p', step_index=2))
+    s.before_allocate(2)
+    assert [b.block_id for b in q.blocks] == [1, 2, 0, 3, 4]
+    assert q.num_free_blocks == 5 and all(b.ref_cnt == 0 for b in q.blocks)
+    assert s.counts['queued_blocks_bypassed'] == 1
+    s.before_allocate(5)
+    assert q.num_free_blocks == 5 and {b.block_id for b in q.blocks} == set(range(5))
+    assert s.counts['queued_blocks_bypassed'] == 1
+    # The allocator requests four blocks, but only three lack protection.
+    # Native capacity wins and only one matching block is bypassed.
+    q.blocks = blocks.copy()
+    q.relink()
+    s.programs['p'].queued.matching = {b'\x00', b'\x01'}
+    s.before_allocate(4)
+    assert [b.block_id for b in q.blocks] == [2, 3, 4, 0, 1]
+    assert s.counts['queued_blocks_bypassed'] == 2
+    assert q.num_free_blocks == 5 and all(b.ref_cnt == 0 for b in q.blocks)
+
+
+def queued_scheduler(*, enabled=True):
+    class Scheduler:
+        def __init__(self):
+            self.waiting = []
+            self.recorded = []
+            pool = NS(get_new_blocks=lambda n: n)
+            self.kv_cache_manager = NS(
+                block_pool=pool, get_blocks=lambda rid: NS(blocks=[[block]]),
+                record_prefix_cache_stats=lambda req, n: self.recorded.append((req.request_id, n)),
+            )
+
+        def add_request(self, request):
+            self.waiting.append(request)
+            return request.request_id
+
+        def _free_blocks(self, request):
+            return request.request_id
+
+    def request(turn, rid):
+        info = dict(job_id='p', step_index=turn, this_func_calls=['exec'], is_last_step=False)
+        return NS(request_id=rid, status=NS(name='FINISHED_LENGTH_CAPPED'),
+                  sampling_params=NS(extra_args={SAMPLING_KEY: info}), arrival_time=10.,
+                  block_hashes=[b'prefix'], num_computed_tokens=128, num_prompt_tokens=128)
+
+    block = NS(block_id=1, block_hash=b'prefix' + (1).to_bytes(4, 'big'), is_null=False,
+               ref_cnt=0, pool=None)
+    sim = NS(t=10.)
+    CpuKV(sim, dict(cpu_kv=CpuKVSpec(reorder_kv=enabled).model_dump())).install(Scheduler)
+    scheduler = Scheduler()
+    assert scheduler._free_blocks(request(1, 'first')) == 'first'
+    req = request(2, 'returning')
+    req.status.name = 'WAITING'
+    return sim, scheduler, req, block
+
+
+def test_queued_return_uses_arrival_deadline_and_never_renews_from_cpu():
+    sim, scheduler, req, block = queued_scheduler()
+    state = scheduler._cpu_kv
+    sim.t = 11.5  # the first 1.5 seconds elapsed before inbox processing
+    assert scheduler.add_request(req) == 'returning'
+    assert scheduler.waiting == [req]
+    assert state.protect(block, sim.t, {})
+    assert not signal(state, 'old', 'tool.finished')
+    assert not state.protect(NS(block_id=1, block_hash=b'other' + b'\0'*4), sim.t, {})
+    sim.t = 12.
+    assert not state.protect(block, sim.t, {})
+    assert not signal(state, 'late', remaining_s=0., valid_for_s=10.)
+    assert not state.protect(block, sim.t, {})
+
+
+@pytest.mark.parametrize('exit_kind', ['scheduled', 'aborted', 'released'])
+def test_queued_prefix_cleared_only_for_current_request(exit_kind):
+    sim, scheduler, req, block = queued_scheduler()
+    state = scheduler._cpu_kv
+    manager = scheduler.kv_cache_manager
+    scheduler.add_request(req)
+    assert state.programs['p'].queued.matching is None
+    stale = NS(request_id='unrelated', sampling_params=req.sampling_params)
+    manager.record_prefix_cache_stats(stale, 0)
+    assert state.protect(block, sim.t, {})
+    if exit_kind == 'scheduled':
+        manager.record_prefix_cache_stats(req, 64)
+        assert scheduler.recorded == [('unrelated', 0), ('returning', 64)]
+    elif exit_kind == 'aborted':
+        req.status.name = 'FINISHED_ABORTED'
+        assert scheduler._free_blocks(req) == 'returning'
+    else:
+        CpuKV(sim, dict(cpu_kv=state.config)).release(scheduler, 'p', False, 2)
+    assert not state.programs and not state.owners
+    assert not state.protect(block, sim.t, {})
+    assert state.counts['queued_returns'] == 1
+
+
+@pytest.mark.parametrize('reason', ['disabled', 'skipped_turn', 'expired', 'no_hashes'])
+def test_no_queued_protection_when_return_is_ineligible(reason):
+    sim, scheduler, req, block = queued_scheduler(enabled=reason != 'disabled')
+    if reason == 'expired':
+        sim.t = 12.
+    elif reason == 'skipped_turn':
+        req.sampling_params.extra_args[SAMPLING_KEY]['step_index'] = 4
+    elif reason == 'no_hashes':
+        req.block_hashes.clear()
+    scheduler.add_request(req)
+    assert not scheduler._cpu_kv.programs
+    assert not scheduler._cpu_kv.owners
+    assert not scheduler._cpu_kv.protect(block, sim.t, {})
+    assert scheduler.waiting == [req]

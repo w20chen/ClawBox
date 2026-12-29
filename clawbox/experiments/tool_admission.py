@@ -101,10 +101,10 @@ def check_tool_identity(runtime_executor, route, session_id, execution_id, timeo
     command = native_ssh_identity_command(route, session_id)
     started = time.monotonic()
     last_error = None
-    # A previous CubeProxy mapping can remain reachable after restore.
-    # A speculative miss leaves the route invalid. Demand resolves it afresh
-    # with the full retry policy instead of tying up a preparation worker.
-    limit = 1 if request_id is not None else max(30, min(120, int(timeout * 2)))
+    # A restored endpoint can miss the first SSH connection under load.
+    # Retry transport once during preparation. A successful command with a
+    # different identity must leave the speculative route invalid immediately.
+    limit = 2 if request_id is not None else max(30, min(120, int(timeout * 2)))
     for attempt in range(1, limit + 1):
         try:
             candidate = runtime_executor.execute(command, 30)
@@ -121,11 +121,13 @@ def check_tool_identity(runtime_executor, route, session_id, execution_id, timeo
                     "service_seconds": time.monotonic() - started,
                 })
                 return
+            if request_id is not None and candidate.exit_code == 0:
+                break
         if attempt < limit:
             time.sleep(0.5)
     raise RuntimeError(
         "native SSH endpoint did not present the intended Tool "
-        f"identity for {session_id} after {limit} attempts"
+        f"identity for {session_id} after {attempt} attempts"
     ) from last_error
 
 

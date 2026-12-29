@@ -197,6 +197,19 @@ def test_restore_times_verified_route_once_and_reuses_it(admission, prewarm, ord
     admission.resolve.assert_called_once_with('prewarm' if prewarm else 'restore')
 
 
+def test_prewarm_retries_transient_ssh_failure_before_publishing_identity(admission, monkeypatch):
+    monkeypatch.setattr(tool_admission.time, 'sleep', lambda _: None)
+    admission.executor.execute.side_effect = [
+        SimpleNamespace(exit_code=255, stdout=''), SimpleNamespace(exit_code=0, stdout='s')]
+    admission.cache.prepare_restored(
+        bridge=lambda: None, resolve=admission.resolve, pool=None,
+        coordinator=admission.resources.coordinator, runtime_executor=admission.executor,
+        session_id='s', request_id='llm', execution_id=None, timeout=30, events=admission.events)
+    assert admission.events.write.call_args_list[0].args[0]['attempts'] == 2
+    assert admission.executor.execute.call_count == 2
+    admission.resources.coordinator.observe_restore_ready.assert_called_once()
+
+
 @pytest.mark.parametrize('failure', ['identity', 'bridge'])
 @pytest.mark.parametrize('parallel', [True, False])
 def test_failed_prewarm_never_publishes_endpoint_and_admission_rechecks(admission, failure, parallel):

@@ -78,6 +78,65 @@ def test_unrelated_release_intervals_cannot_form_one_batch(tmp_path):
     assert len(c.victim_plan('', gap=10*MIB, creation=True, limit=2)) == 1
 
 
+def test_large_local_gap_learns_runtime_relief_without_crediting_it(tmp_path):
+    from types import SimpleNamespace
+    c, ticket, _ = blocked(tmp_path, need=100)
+    a, b = c._sessions['first'], c._sessions['second']
+    for state in (a, b):
+        state.runtime_lifecycle.resident = True
+        state.runtime_lifecycle.configured_memory_bytes = 1024*MIB
+    a.runtime_saves = 1
+    # A previous decision kept Runtime. Count the zero alongside the save.
+    vm = b.runtime_lifecycle
+    c._record_runtime_release(vm, False, None, .01)
+    vm.timings = [SimpleNamespace(victim_memory={'local_anon_drop_bytes': 600*MIB})]
+    c._record_runtime_release(vm, False, .7, .8)
+    vm.timings = [SimpleNamespace(victim_memory={'local_anon_drop_bytes': 50*MIB})]
+    c._record_runtime_release(vm, True, 1.7, 1.8)
+    plan = c.victim_plan('', gap=100*MIB, creation=True, limit=2)
+    assert [v.state for v in plan] == [b, a]
+    assert plan[0].runtime_local_bytes == 300*MIB
+    assert plan[0].runtime_save_s == pytest.approx(.4)
+    assert c.victim_plan('', gap=MIB, creation=True)[0].state is a
+    assert c.victim_plan('', scope='global', gap=100*MIB, creation=True)[0].state is a
+    with c._condition:
+        assert c._claim_measured_victim_locked(plan[0], 'incoming', 100*MIB, ticket) is b
+        assert b.snapshot_victim_selection['order'] == 'local_bytes_per_worker_second'
+        assert c._pending_reclaim_locked('local') == 6*MIB
+        assert c.blocked_creation({}) == 'incoming'
+        c.release_victim(b)
+
+
+def test_creation_save_feeds_observed_runtime_drop_back_to_next_batch(tmp_path):
+    from types import SimpleNamespace
+    c, ticket, _ = blocked(tmp_path, need=100)
+    for state in c._sessions.values():
+        runtime = state.runtime_lifecycle
+        runtime.resident = True
+        runtime.configured_memory_bytes = 1024*MIB
+    first = c.victim_plan('', gap=100*MIB, creation=True)[0]
+    vm = first.state.runtime_lifecycle
+    def save():
+        vm.timings = [SimpleNamespace(victim_memory={'local_anon_drop_bytes': 250*MIB})]
+        vm.resident = False
+        return .25
+    vm.checkpoint_and_evict = save
+    assert not first.rank_by_worker_time
+    assert c.evict_one_for_watermark(exclude='incoming', candidate=first, gap=100*MIB,
+                                     ticket=ticket)
+    assert first.state.runtime_saves == 1
+    other = c.victim_plan(first.state.session_id, gap=100*MIB, creation=True)[0]
+    assert other.rank_by_worker_time and other.runtime_local_bytes == 250*MIB
+    assert not c.demand.reclaiming
+
+
+def test_unknown_runtime_observations_do_not_count_as_zero(tmp_path):
+    from types import SimpleNamespace
+    c, _, _ = blocked(tmp_path)
+    c._record_runtime_release(SimpleNamespace(timings=[]), False, .7, 1.)
+    assert not c._runtime_release_mean
+
+
 @pytest.mark.parametrize('change', ['replace', 'fits', 'return', 'progress', 'stop'])
 def test_queued_creation_rechecks_before_fencing_any_vm(tmp_path, change):
     c, ticket, wm = blocked(tmp_path)

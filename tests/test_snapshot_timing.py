@@ -47,9 +47,16 @@ def test_only_swapped_roles_are_priced_on_new_starts(monkeypatch):
     far.lifecycle.checkpoint_charge_bytes = 700*MIB
     far.runtime_lifecycle.checkpoint_charge_bytes = 300*MIB
     c.release_victim(far)
-    # A 3 s Tool and a 6 s pair horizon. The near Runtime stayed resident.
-    assert c._request_charges(create) == ((64+128+600)*MIB, (128+128+600)*MIB)
-    assert c.queue_snapshot()['last_create_return_headroom_bytes'] == 600*MIB
+    # A 3 s Tool and a 6 s pair horizon. At 12 s the pair can wait two cycles.
+    assert c._request_charges(create) == ((64+128+100)*MIB, (128+128+100)*MIB)
+    assert c.queue_snapshot()['last_create_return_headroom_bytes'] == 100*MIB
+    now[0] += .2
+    signal(c, sid='far', remaining_s=9.)
+    assert c.creation_headroom('new') == (128*MIB, 600*MIB)
+    # A measured 3 s Tool queue extends the pair cycle to 9 s.
+    c.snapshot_costs.observe(c.snapshot_cost_key('far', 'tool'), 'queue', 3.)
+    now[0] += .2
+    assert c.creation_headroom('new') == (128*MIB, 1100*MIB)
     for kind in ('restore', 'tool_admission'):
         request = AdmissionRequest('near', 64*MIB, kind, False)
         assert c._request_charges(request) == (64*MIB, 64*MIB)

@@ -11,6 +11,22 @@ from dataclasses import dataclass, field
 from serving_sim.policies.continuum_overlay import SAMPLING_KEY, metadata
 
 
+@dataclass(slots=True)
+class QueuedReturn:
+    request_id: str
+    expires: float
+    block_hashes: list
+    matching: set | None = None
+
+    def matches(self, key):
+        # Build at most once, and only when this prefix is an eviction candidate.
+        if self.matching is None:
+            self.matching = set(self.block_hashes)
+        # vLLM 0.31 appends a four-byte group ID to the prompt's chain hash.
+        # The original group and slot were both checked by protect().
+        return key[:-4] in self.matching
+
+
 @dataclass
 class IdlePrefix:
     turn: int
@@ -20,6 +36,7 @@ class IdlePrefix:
     handoff: tuple | None = None
     runtime_observed: float | None = None
     runtime_ready: bool = False
+    queued: QueuedReturn | None = None
 
 
 class CpuKVState:
@@ -39,6 +56,29 @@ class CpuKVState:
                     owners.pop(program, None)
                     if not owners:
                         self.owners.pop(bid, None)
+
+    def arrived(self, request, meta):
+        program = meta['job_id']
+        entry = self.programs.get(program)
+        if entry is None:
+            return
+        # Until first allocation, the previous turn's cached blocks are still
+        # evictable. Bound this preference from actual engine arrival, including
+        # any inbox delay. Never extend it on a retry or an old CPU forecast.
+        expires = request.arrival_time + self.config['horizon_s']
+        if (not self.config['reorder_kv'] or entry.queued is not None
+                or meta['step_index'] != entry.turn + 1 or not entry.blocks
+                or not request.block_hashes or self.clock() >= expires):
+            self.discard(program)
+            return
+        entry.queued = QueuedReturn(request.request_id, expires, request.block_hashes)
+        self.counts['queued_returns'] += 1
+
+    def leave_queue(self, request):
+        program = request.sampling_params.extra_args[SAMPLING_KEY]['job_id']
+        entry = self.programs.get(program)
+        if entry and entry.queued and entry.queued.request_id == request.request_id:
+            self.discard(program)
 
     def finished(self, request):
         meta = metadata(request.sampling_params.extra_args[SAMPLING_KEY])
@@ -62,7 +102,7 @@ class CpuKVState:
 
     def observe(self, event):
         entry = self.programs.get(event['program_id'])
-        if entry is None or entry.turn != event['turn_id']:
+        if entry is None or entry.queued is not None or entry.turn != event['turn_id']:
             self.counts['no_current_prefix'] += 1
             return False
         kind, observed = event['event'], event['observed_at']
@@ -141,10 +181,12 @@ class CpuKVState:
         return (due, expires) if expires > now and due >= now - grace else None
 
     def imminent(self, entry, now):
+        if entry.queued is not None:
+            return now < entry.queued.expires
         value = self.forecast(entry, now)
         return value is not None and value[0] <= now + self.config['horizon_s']
 
-    def protect(self, block, now, ready):
+    def protect(self, block, now, ready, queued_candidates=None):
         if block.block_hash is None:
             return False
         for program, key in self.owners.get(block.block_id, {}).items():
@@ -153,6 +195,12 @@ class CpuKVState:
             if program not in ready:
                 ready[program] = self.imminent(self.programs[program], now)
             if ready[program]:
+                queued = self.programs[program].queued
+                if queued is not None:
+                    if not queued.matches(key):
+                        continue
+                    if queued_candidates is not None:
+                        queued_candidates.append(block.block_id)
                 return True
         return False
 
@@ -162,33 +210,39 @@ class CpuKVState:
         q = self.pool.free_block_queue
         if not n or not self.owners or n > q.num_free_blocks:
             return
+        self.counts['allocation_checks'] += 1
+        if n == q.num_free_blocks:
+            return  # all blocks are needed, so there is no alternative victim
         now, ready = self.clock(), {}
         block = q.fake_free_list_head.next_free_block
-        prefix, selected = [], []
+        prefix, selected, queued = [], [], []
         budget = min(q.num_free_blocks, n + self.config['scan_blocks'])
         for i in range(budget):
             if i < n:
                 prefix.append(block)
-            if not self.protect(block, now, ready):
+            if not self.protect(block, now, ready, queued):
                 selected.append(block)
             block = block.next_free_block
-            if i + 1 >= n and len(selected) >= n:
+            if len(selected) == n:
+                if i + 1 == n:
+                    return  # native first n are all eligible, no set construction
                 break
-        self.counts['allocation_checks'] += 1
         if len(selected) < n:
             used = {b.block_id for b in selected}
             selected.extend(b for b in prefix if b.block_id not in used)
         selected = selected[:n]
-        old = {b.block_id for b in prefix}
-        displaced = sum(b.block_id not in old for b in selected)
-        if not displaced:
+        spared = {b.block_id for b in prefix}
+        spared.difference_update(b.block_id for b in selected)
+        if not spared:
             return
         for b in selected:
             assert b.ref_cnt == 0 and not b.is_null
             q.remove(b)
         q.prepend_n(selected)
         self.counts['changed_allocations'] += 1
-        self.counts['protected_blocks_bypassed'] += displaced
+        self.counts['protected_blocks_bypassed'] += len(spared)
+        if queued:
+            self.counts['queued_blocks_bypassed'] += sum(bid in spared for bid in queued)
 
 
 class CpuKV:
@@ -212,15 +266,30 @@ class CpuKV:
                 return allocate(n)
 
             state.pool.get_new_blocks = get_new_blocks
+            # Native vLLM calls this once the waiting request's allocation
+            # succeeds, including async KV loads. A failed attempt leaves the
+            # request in the queue. Do not wrap the per-decode allocator.
+            if config['reorder_kv']:
+                manager = scheduler.kv_cache_manager
+                record = manager.record_prefix_cache_stats
+
+                def record_prefix_cache_stats(request, *args, **kwargs):
+                    state.leave_queue(request)
+                    return record(request, *args, **kwargs)
+
+                manager.record_prefix_cache_stats = record_prefix_cache_stats
 
         def add(scheduler, request):
             meta = metadata(request.sampling_params.extra_args[SAMPLING_KEY])
-            scheduler._cpu_kv.discard(meta['job_id'])
-            return original_add(scheduler, request)
+            result = original_add(scheduler, request)
+            scheduler._cpu_kv.arrived(request, meta)
+            return result
 
         def free(scheduler, request):
             if request.status.name == 'FINISHED_LENGTH_CAPPED':
                 scheduler._cpu_kv.finished(request)
+            else:
+                scheduler._cpu_kv.leave_queue(request)
             return original_free(scheduler, request)
 
         cls.__init__, cls.add_request, cls._free_blocks = init, add, free

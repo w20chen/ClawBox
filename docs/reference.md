@@ -418,9 +418,11 @@ allow for unfunded returns. A resident VM waiting for the model contributes
 nothing unless it has just restored. For a swapped VM, use its saved charge
 bounded by its capacity and the ready-charge quantile for the same role and
 capacity plus the margin. Without ready samples use the saved charge. With
-neither source use the margin. Count each VM once. A fresh ETA beyond the
-initial checkpoint, restore and queue cycle per missing VM discounts this
-amount by cycle / ETA. Missing forecasts get full weight. Restore reservations
+neither source use the margin. Count each VM once. Sum the measured checkpoint,
+restore, readiness and admission queue quantiles across missing VMs, using
+initial estimates until samples arrive. Reserve the full amount for returns
+within this cycle or without a fresh forecast. For later returns the weight
+drops linearly to zero at two cycles. Restore reservations
 already cover their role. After restore, subtract the measured charge, decay
 the residual over initial restore time plus the safety margin, and deduct
 outstanding Tool commitments. The per-domain ceiling is
@@ -472,6 +474,19 @@ useful bytes and expected release seconds per second of Tool checkpoint,
 restore and readiness. The forecast must cover both configured roles,
 including restore queues, readiness, the safety margin and minimum release.
 Only overlapping release intervals contribute to the same batch.
+
+If no single sampled Tool covers the remaining LOCAL shortfall, the controller
+can rank by useful LOCAL bytes per checkpoint worker second weighted by the
+fraction of the cycle available for reuse (`local_bytes_per_worker_second`).
+It learns the incremental Runtime release and service time by capacity and
+first versus subsequent saves over `sample_window` local creation decisions.
+Keeping an eligible Runtime contributes zero. Missing measurements are omitted.
+Only Tool bytes count against outstanding work. Under joint scheduling, if
+all Tools in a new batch are actively checkpointing and still insufficient,
+the controller may migrate one other idle VM into unused shared capacity.
+This requires the same creation ticket, LOCAL budget pressure only, no waiting
+progress requests and a successful pool reservation. Look for the reason
+`creation_gap_during_checkpoint`. No additional worker or budget is required.
 
 In the two-domain Paper12 profile, at most two such jobs per domain share the
 existing eight snapshot transfer slots. Each job saves Tool before deciding
@@ -1498,24 +1513,6 @@ Tool reclamation and all memory admission limits remain in force. Response deliv
 waits for the existing checkpoint fence, including when Runtime is retained.
 Explicit qualification/page-profile checkpoints retain their prescribed pair scope.
 
-With GPU-aware reclamation, ETA and `prewarm_forecast: pressure`, new
-session placement also responds to return pressure. Each node keeps up to
-`sample_window` observations from initial enqueue to first token on the
-same A engine. Samples expire after `gpu_signal_max_age_seconds`. Without
-fresh observations the placement delay is zero. Otherwise the next start on
-that node aims to follow the previous successful admission by the larger of
-two intervals, bounded between zero and one initial checkpoint plus restore
-cycle. One interval is the measured first-token quantile minus initial
-checkpoint time. The other is the cycle multiplied by the deficit in idle
-CPU capacity for two VM pairs, measured in pair units. Each pair costs its
-vCPU count capped at half the node CPUs. Missing CPU telemetry contributes
-zero. In-flight admissions can overlap. A waiting placement can choose another
-eligible node and rechecks load within 200 ms. The delay precedes the memory
-request, affects only new starts and cannot trigger eviction. The timing
-report records this wait as `placement.return_pressure_wait`. Include it in
-end-to-end latency. Compare the separate `creation_spacing_seconds`,
-`gpu_first_token_quantile_seconds` and `return_pressure_wait_seconds` fields.
-
 For repeated Runtime saves with pressure and `runtime_respect_prewarm`,
 use the earliest available P25 or median return and require a released
 interval at least as long as one estimated Runtime round trip. For queued
@@ -1624,6 +1621,8 @@ run strict host-key and session checks concurrently with bridge readiness.
 `tool_restore_ready` measures the bridge alone. `native_ssh_identity_ready`
 records the endpoint epoch, attempts and seconds, with `request_id` for
 prewarm or `execution_id` for command admission. These times can overlap.
+Preparation retries a failed SSH connection once after 0.5 seconds. A successful
+command reporting the wrong identity fails immediately during preparation.
 A failed speculative probe leaves the route invalid for ordinary admission
 to resolve and verify again. Peer handoff retains verification at admission.
 
@@ -1863,7 +1862,7 @@ The table lists generic defaults.
 
 | Field | Default | Meaning |
 |---|---:|---|
-| `horizon_s` | 2 | Protect a prefix preferentially if all required tools are predicted to return within this many seconds. |
+| `horizon_s` | 2 | With KV reordering, prefer prefixes due within this many seconds. For the next turn of the same job, prefer matching evictable blocks for up to this time from engine arrival, ending at first successful allocation or cancellation. No blocks are reserved. |
 | `ready_grace_s` | 1 | Seconds of preference after predicted/observed readiness. Fresh forecasts still obey their validity. |
 | `scan_blocks` | 256 | Maximum additional free blocks inspected per allocation. All free capacity remains reclaimable. |
 | `reorder_kv` | true | Enable the soft free-block replacement preference. Set false to test native classifier changes alone. |

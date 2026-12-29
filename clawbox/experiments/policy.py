@@ -40,7 +40,6 @@ class Pausable(Protocol):
 @dataclass(slots=True)
 class ModelWait:
     started_monotonic_s: float
-    first_enqueued: tuple[str, float] | None = None
     gpu_native_phase: tuple | None = None
     gpu_forecast_phase: tuple | None = None
     gpu_response_estimate_s: float | None = None
@@ -113,6 +112,10 @@ class ReclaimVictim:
     # Positive only for a batch intended to make room for a new session.
     release_s: float = 0.
     roundtrip_s: float = 0.
+    # Ranking hint only. Runtime may stay resident after Tool leaves.
+    runtime_local_bytes: float = 0.
+    runtime_save_s: float = 0.
+    rank_by_worker_time: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -340,6 +343,8 @@ class PolicyCoordinator:
         self._return_refresh_at = 0.
         self._ready_charges: dict[tuple, deque[int]] = {}
         self._ready_charge_quantile: dict[tuple, int] = {}
+        self._runtime_release_samples: dict[tuple, deque] = {}
+        self._runtime_release_mean: dict[tuple, tuple[float, float]] = {}
         self.reclaim_cache = reclaim_cache
         self._last_cache_reclaim = float("-inf")
         self._cache_reclaim_running = False
@@ -391,11 +396,6 @@ class PolicyCoordinator:
         self._target_creation = (policy.reuse_paused_capacity and not policy.runtime_snapshot
                                  and policy.eviction is EvictionPolicy.GPU_AWARE_PRESSURE)
         self._gpu_updates_lock = Lock()
-        self._first_tokens = (
-            deque(maxlen=timing.sample_window)
-            if timing and timing.prewarm_forecast == 'pressure'
-            and policy.gpu_prewarm == 'eta' and policy.eviction is EvictionPolicy.GPU_AWARE_PRESSURE
-            else None)
         self._gpu_updates: list[tuple[Future, Callable]] = []
         self._gpu_last_queued_log_monotonic_s = float("-inf")
         self._gpu_queued_logs_suppressed = 0
@@ -726,20 +726,6 @@ class PolicyCoordinator:
                 signature = (role, engine, str(phase), event.get('layer'))
                 phase_changed = wait.gpu_native_phase != signature
                 wait.gpu_native_phase = signature
-            if self._first_tokens is not None and role == 'A' and phase in ('queued', 'first_token'):
-                # Use two native timestamps on the same engine. Neither a
-                # refreshed queue rank nor a recompute resets the start.
-                stamp = event.get('t')
-                if type(stamp) in (float, int) and math.isfinite(stamp):
-                    if phase == 'queued' and wait.first_enqueued is None:
-                        wait.first_enqueued = engine, stamp
-                    elif phase == 'first_token' and wait.first_enqueued is not None:
-                        source, start = wait.first_enqueued
-                        age = event.get('signal_age_seconds', 0.)
-                        if (source == engine and stamp >= start and type(age) in (float, int)
-                                and 0 <= age < self.policy.gpu_signal_max_age_seconds):
-                            self._first_tokens.append((received - age, stamp - start))
-                        wait.first_enqueued = None
             if phase == "response_forecast":
                 estimate, validity = event.get("remaining_s"), event.get("valid_for_s")
                 age = event.get("signal_age_seconds", 0.)
@@ -864,30 +850,6 @@ class PolicyCoordinator:
         if publication is not None:
             self._publish_snapshot_next_use(*publication)
         return response
-
-    def creation_spacing(self, now, utilization, cores, vcpus):
-        """Price another cold start while current GPU turns are returning.
-
-        Read under the domain's admission condition. Only placement uses
-        this soft delay. It cannot request eviction or stop existing work.
-        """
-        samples = self._first_tokens
-        if not samples:
-            return 0., None
-        timing = self.policy.snapshot_timing
-        values = sorted(v for t, v in samples if now - t < self.policy.gpu_signal_max_age_seconds)
-        if not values:
-            return 0., None
-        ttft = values[math.ceil(timing.quantile * len(values)) - 1]
-        # Leave space for one returning pair alongside a starting pair.
-        # Bound the interval by one save/restore cycle even at saturation.
-        cycle = timing.initial_checkpoint_seconds + timing.initial_restore_seconds
-        cpu_gap = 0.
-        if utilization is not None and vcpus:
-            idle = cores * (1. - utilization)
-            cpu_gap = cycle * max(0., 2. - idle / min(vcpus, cores / 2))
-        gpu_gap = ttft - timing.initial_checkpoint_seconds
-        return min(cycle, max(cpu_gap, gpu_gap)), ttft
 
     def gpu_signal_metrics(self) -> dict[str, Any]:
         """Return aggregate acceptance/logging counts, including the final tail."""
@@ -1543,8 +1505,6 @@ class PolicyCoordinator:
             return self._return_headroom_bytes
         timing = self.policy.snapshot_timing
         limit = timing.prewarm_memory_budget_mib * MIB
-        cycle = (timing.initial_checkpoint_seconds + timing.initial_restore_seconds
-                 + timing.initial_queue_seconds)
         growth = 0.
         settle = timing.initial_restore_seconds + timing.safety_margin_seconds
         for state in self._sessions.values():
@@ -1553,7 +1513,7 @@ class PolicyCoordinator:
             if tool.resident and (runtime is None or runtime.resident) and not state.recent_restores:
                 continue
             swapped = 0
-            roles = 0
+            horizon = 0.
             for role, vm in (('tool', tool), ('runtime', runtime)):
                 if vm is None or role == state.restoring_role:
                     continue  # The restore claim already covers this role.
@@ -1576,7 +1536,8 @@ class PolicyCoordinator:
                 elif getattr(vm, '_state', 'swapped') == 'swapped':
                     # NEW, CREATING and CHECKPOINTING are not freed working sets.
                     swapped += self._return_working_set(role, vm)
-                    roles += 1
+                    horizon += sum(self.snapshot_costs.reclaim_costs(
+                        self.snapshot_cost_key(state.session_id, role)))
             if not swapped:
                 continue
             # Concurrent calls share the same VM. A missing forecast or a
@@ -1587,8 +1548,14 @@ class PolicyCoordinator:
                 if remaining is not None:
                     eta = min(eta, self._early_remaining(wait, now)
                               if wait.gpu_response_early_s is not None else remaining)
-            horizon = cycle * roles
-            growth += swapped if eta == math.inf else swapped * (horizon / max(horizon, eta))
+            # Fund all returns due within one measured replacement cycle.
+            # A second cycle gives time to reclaim again. Do not hold a
+            # fraction of every distant return throughout a long model queue.
+            horizon = max(horizon, timing.poll_interval_seconds)
+            if eta == math.inf or eta <= horizon:
+                growth += swapped
+            elif eta < 2 * horizon:
+                growth += swapped * (2 - eta / horizon)
             if growth >= limit:
                 break
         self._return_headroom_bytes = min(limit, math.ceil(growth))
@@ -2870,6 +2837,25 @@ class PolicyCoordinator:
         with self._condition:
             return self._pending_reclaim_locked(scope) >= max(1, gap)
 
+    def _record_runtime_release(self, vm, repeated, elapsed, service):
+        """Learn incremental local relief per Tool decision, including skips."""
+        if elapsed is None:
+            released = service = 0.
+        else:
+            timings = getattr(vm, 'timings', ())
+            memory = getattr(timings[-1], 'victim_memory', None) if timings else None
+            released = (memory or {}).get('local_anon_drop_bytes')
+            if released is None:
+                return
+        key = (getattr(vm, 'configured_memory_bytes', None), repeated)
+        samples = self._runtime_release_samples.get(key)
+        if samples is None:
+            samples = self._runtime_release_samples[key] = deque(
+                maxlen=self.policy.snapshot_timing.sample_window)
+        samples.append((max(0, released), service))
+        self._runtime_release_mean[key] = (sum(b for b, _ in samples) / len(samples),
+                                           sum(s for _, s in samples) / len(samples))
+
     def victim_plan(self, exclude: str, *, scope: str = 'local', gap: int = 0,
                     limit: int = 1, reservations=None,
                     creation: bool = False) -> list[ReclaimVictim] | None:
@@ -2907,15 +2893,21 @@ class PolicyCoordinator:
                     release = slack + self.policy.snapshot_timing.minimum_released_seconds
                     if release <= 0:
                         continue
+                extra = (0., 0.)
+                runtime = state.runtime_lifecycle
+                if (creation and scope == 'local' and self.policy.runtime_snapshot
+                        and not state.shared_runtime and runtime is not None and runtime.resident):
+                    extra = self._runtime_release_mean.get(
+                        (getattr(runtime, 'configured_memory_bytes', None), state.runtime_saves > 0), extra)
                 readers.append((state, reader, tuple(state.model_waits), cost, slack,
-                                release, cost + restore))
+                                release, cost + restore, extra))
                 if len(readers) == width:
                     self._reclaim_cursor[scope] = eligible.index(state) + 1
                     break
 
         candidates = []
         measured = False
-        for state, reader, requests, cost, slack, release, roundtrip in readers:
+        for state, reader, requests, cost, slack, release, roundtrip, extra in readers:
             vm = state.lifecycle
             borrower = getattr(vm, 'numa_borrower', None)
             try:
@@ -2929,7 +2921,7 @@ class PolicyCoordinator:
             estimates['warm'] = reservations.get(getattr(vm, 'sandbox_id', None), 0)
             if estimates[scope] >= MIB:
                 candidates.append(ReclaimVictim(state, reader, requests, scope, estimates,
-                                                cost, slack, release, roundtrip))
+                                                cost, slack, release, roundtrip, *extra))
         if not measured and scope != 'warm' and not creation:
             return None
 
@@ -2937,15 +2929,25 @@ class PolicyCoordinator:
         plan = []
         remaining = gap - pending
         while candidates and len(plan) < limit:
+            # When even the largest Tool cannot free the required space, the
+            # speed of successive saves matters more than a distant deadline.
+            large_gap = (creation and scope == 'local'
+                         and all(v.estimates[scope] < remaining for v in candidates)
+                         and any(v.runtime_local_bytes for v in candidates))
             def score(item):
                 value = item.estimates[scope]
                 useful = min(remaining, value) if gap else value
+                if large_gap:
+                    useful = min(remaining, value + item.runtime_local_bytes)
+                    seconds = item.checkpoint_s + item.runtime_save_s
+                    duty = item.release_s / (item.release_s + item.roundtrip_s + item.runtime_save_s)
+                    return useful * duty / max(seconds, 1e-6), value, item.slack_s
                 if creation:
                     return useful * item.release_s / max(item.roundtrip_s, 1e-6), value, item.slack_s
                 shared = item.estimates['shared_anon'] if scope == 'warm' else 0
                 return useful / max(item.checkpoint_s, 1e-6), shared, item.slack_s
             best = max(candidates, key=score)
-            plan.append(best)
+            plan.append(replace(best, rank_by_worker_time=True) if large_gap else best)
             remaining -= best.estimates[scope]
             if remaining <= 0:
                 break
@@ -2981,12 +2983,15 @@ class PolicyCoordinator:
         state.eviction_in_progress = True
         self.demand.reclaiming[self.demand_scope, sid] = item.estimates
         state.snapshot_victim_selection = dict(
-            order='released_byte_seconds_per_cost' if creation else 'bytes_per_second',
+            order=('local_bytes_per_worker_second' if item.rank_by_worker_time else
+                   'released_byte_seconds_per_cost' if creation else 'bytes_per_second'),
             expected_release_seconds=(fresh[0] + self.policy.snapshot_timing.minimum_released_seconds
                                       if creation else None), pressure_scope=item.scope,
             local_bytes=item.estimates['local'], estimated_bytes=item.estimates[item.scope],
             shared_anon_bytes=item.estimates['shared_anon'], in_flight_bytes=pending,
             gap_bytes=gap, checkpoint_seconds=item.checkpoint_s, slack_seconds=item.slack_s,
+            expected_runtime_local_bytes=item.runtime_local_bytes,
+            expected_runtime_save_seconds=item.runtime_save_s,
             requester=exclude, claimed_monotonic_s=time.monotonic(),
             request_ids=list(item.request_ids))
         return state
@@ -3046,6 +3051,7 @@ class PolicyCoordinator:
                         self.demand.reclaiming.pop((self.demand_scope, victim.session_id), None)
                     self.memory_released()
                 runtime_elapsed = None
+                runtime_candidate = runtime
                 runtime_checkpoint_started = time.monotonic()
                 if (runtime is not None
                         and self.policy.runtime_checkpoint != 'always'):
@@ -3058,17 +3064,22 @@ class PolicyCoordinator:
                     if victim.runtime_before_pause is not None:
                         victim.runtime_before_pause()
                     runtime_elapsed = victim.checkpoint(runtime, tier)
-                    if runtime_elapsed is not None:
-                        victim.runtime_saves += 1
+                runtime_cost = time.monotonic() - runtime_checkpoint_started
                 if self.snapshot_costs is not None:
                     for role, elapsed, cost in (
                             ('tool', tool_elapsed, tool_checkpoint_cost),
-                            ('runtime', runtime_elapsed, time.monotonic() - runtime_checkpoint_started)):
+                            ('runtime', runtime_elapsed, runtime_cost)):
                         if elapsed is not None:
                             key = self.snapshot_cost_key(victim.session_id, role)
                             self.snapshot_costs.observe(key, 'checkpoint', elapsed, total_seconds=cost)
             paused = sum(v is not None for v in (tool_elapsed, runtime_elapsed))
             with self._condition:
+                if (runtime_candidate is not None and tool_elapsed is not None
+                        and candidate is not None and candidate.release_s > 0 and scope == 'local'):
+                    self._record_runtime_release(runtime_candidate, victim.runtime_saves > 0,
+                                                 runtime_elapsed, runtime_cost)
+                if runtime_elapsed is not None:
+                    victim.runtime_saves += 1
                 self.pause_count += paused
                 if (paused and self.policy.reuse_paused_capacity
                         and (self._new_session_admission_blocked
