@@ -368,8 +368,7 @@ def test_fault_window_skips_gaps_and_prefetched_pages(library, root, packed):
         lib.cb_store_close(obj)
     assert list(memoryview(trace.read_bytes()).cast('Q')[:3]) == [1, 65537, 0]
     demand, ns, read, prefetch, pre_ns, pre_read, *decode = memoryview(trace.read_bytes()).cast('Q')[1024:]
-    size = 4096 if packed else 65536
-    assert (demand, read, prefetch, pre_read) == (1, size, 1, size)
+    assert (demand, read, prefetch, pre_read) == (1, 4096, 1, 4096)
     if packed:
         assert len(decode) == 2 and 0 < decode[0] <= ns and 0 < decode[1] <= pre_ns
     assert ns > 0 and pre_ns > 0
@@ -432,14 +431,82 @@ def test_split_prefetch_reads_each_layer_block_once(library, root):
             assert lib.cb_pager_prefetch(pager, addr+gpa, length) == 0
         assert lib.cb_pager_start(pager) == 0
         assert view[8192:24576] == b'A'*4096 + b'B'*4096 + b'A'*8192
-        for trace in traces:
+        for trace, expected in zip(traces, (16384, 4096), strict=True):
             counts = memoryview(trace.read_bytes()).cast('Q')[1024:]
-            assert counts[0] == 0 and counts[5] == 65536
+            assert counts[0] == 0 and counts[5] == expected
     finally:
         lib.cb_pager_close(pager)
         view.close()
         for obj in objects:
             lib.cb_store_close(obj)
+
+
+def test_interleaved_zstd_faults_reuse_blocks_across_layers_and_tails(library, root):
+    lib = library
+    page, block = 4096, 65536
+    objects, traces = [], []
+    view = mmap.mmap(-1, 8*page, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    address = C.addressof(C.c_char.from_buffer(view))
+    pager = lib.cb_pager_create()
+    assert pager, lib.cb_store_error()
+    try:
+        for name, data in [('left', b'A'*block + b'B'*page + b'C'*page),
+                           ('right', b'D'*block + b'E'*page + b'F'*page)]:
+            path = pack(lib, root, data, name=name)
+            trace = Path(str(path) + '.fault-window')
+            trace.write_bytes(bytes(lib.cb_packed_fault_window_bytes()))
+            traces.append(trace)
+            obj = lib.cb_store_open(os.fsencode(path))
+            assert obj, lib.cb_store_error()
+            objects.append(obj)
+        for index in range(8):
+            offset = (index//2 % 2)*block + (index//4)*page
+            assert lib.cb_pager_map(pager, objects[index % 2], address+index*page, offset, page) == 0
+        assert lib.cb_pager_start(pager) == 0
+        for index, value in enumerate(b'ADBEADCF'):
+            assert view[index*page:(index+1)*page] == bytes([value])*page
+    finally:
+        lib.cb_pager_close(pager)
+        view.close()
+        for obj in objects:
+            lib.cb_store_close(obj)
+    for trace in traces:
+        demand, _, payload = memoryview(trace.read_bytes()).cast('Q')[1024:1027]
+        assert (demand, payload) == (4, 2*page)
+
+
+def test_concurrent_pagers_share_bounded_fault_samples(library, root):
+    lib = library
+    page, count = 4096, 272
+    path = pack(lib, root, b'P'*65536)
+    trace = Path(str(path) + '.fault-window')
+    trace.write_bytes(bytes(lib.cb_packed_fault_window_bytes()))
+    obj = lib.cb_store_open(os.fsencode(path))
+    assert obj, lib.cb_store_error()
+    ready = threading.Barrier(4, timeout=10)
+
+    def restore(index):
+        with mmap.mmap(-1, count*page, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS) as view:
+            address = C.addressof(C.c_char.from_buffer(view))
+            pager = lib.cb_pager_create()
+            assert pager, lib.cb_store_error()
+            try:
+                for slot in range(count):
+                    assert lib.cb_pager_map(pager, obj, address+slot*page, index*page, page) == 0
+                assert lib.cb_pager_start(pager) == 0
+                ready.wait()
+                assert view[::page] == b'P'*count
+            finally:
+                lib.cb_pager_close(pager)
+
+    try:
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(restore, range(4)))
+    finally:
+        lib.cb_store_close(obj)
+    words = memoryview(trace.read_bytes()).cast('Q')
+    assert set(words[1:1024]) == {1, page+1, 2*page+1, 3*page+1}
+    assert words[1024] == 4*count and words[1026] == 4*page
 
 
 def test_adjacent_generations_prefetch_fault_and_recheckpoint(library, root):
