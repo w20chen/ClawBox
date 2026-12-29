@@ -220,8 +220,9 @@ class CubeSandboxLifecycle:
 
 
     def _prepare_prefetch(self, path):
-        if hasattr(self.managed_snapshot_store, 'prepare_prefetch'):
-            self.managed_snapshot_store.prepare_prefetch(self, path, self.snapshot_hot_prefetch_bytes)
+        store = getattr(self, 'managed_snapshot_store', None)
+        if hasattr(store, 'prepare_prefetch'):
+            store.prepare_prefetch(self, path, getattr(self, 'snapshot_hot_prefetch_bytes', 0))
 
     def _commit_managed_snapshot(self, manifest, path):
         store = self.managed_snapshot_store
