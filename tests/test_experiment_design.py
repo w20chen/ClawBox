@@ -248,17 +248,18 @@ def test_full_single_capability_ablation_retains_context_coordination(switch, va
 
 
 
-def test_runtime_placement_design_roundtrip_and_default_identity():
+@pytest.mark.parametrize('option', ['async_uffd_prefetch', 'tiered_encoding'])
+def test_runtime_placement_design_roundtrip_and_default_identity(option):
     raw = base()
     raw['mechanisms']['idle_reclaim'].update(policy='wait', scope='agent_and_tool')
     baseline = ExperimentSpec.model_validate(raw)
     assert expand_matrix(baseline)[0].arm_id == '392d8ed969c6911962feb1c1'
     for enabled in (False, True):
-        raw['environment']['resources']['managed_snapshot'] = dict(async_uffd_prefetch=enabled)
+        raw['environment']['resources']['managed_snapshot'] = {option: enabled}
         spec = ExperimentSpec.model_validate(raw)
         document = yaml.safe_dump(spec.model_dump(mode='json'))
         assert ExperimentSpec.model_validate(yaml.safe_load(document)) == spec
-        assert ('async_uffd_prefetch' in document) == enabled
+        assert (option in document) == enabled
         assert (expand_matrix(spec)[0].arm_id != '392d8ed969c6911962feb1c1') == enabled
     raw['environment']['resources']['managed_snapshot'] = dict(
         runtime_warm_admission=True, runtime_warm_promotion=True)

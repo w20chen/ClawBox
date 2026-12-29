@@ -27,6 +27,7 @@ from .snapshot_lineage import (PreparedPages, fault_layers, fault_lookup, layer_
                                planning_document)
 
 BLOCK = 65536
+TIER_LEVEL = {'shared_raw': 0, 'shared_compressed': 1, 'local_compressed': 1, 'ssd': 6}
 ALIGN = 4096
 CODEC_CONCURRENCY = 4
 # Native checkpoint writes are foreground work.  One background lineage
@@ -249,10 +250,18 @@ class NativeStore:
         if result:
             raise RuntimeError(self.lib.cb_store_error().decode())
 
-    def pack(self, source, destination, compress, node=-1, limit=0, stop=None):
+    def enable_tiered_encoding(self):
+        try:
+            self.lib.cb_store_pack_level_v1.argtypes = self.lib.cb_store_pack_interruptible.argtypes
+            self.lib.cb_store_repack_level_v1.argtypes = [C.c_char_p, C.c_char_p, C.c_int, C.c_uint64]
+        except AttributeError as exc:
+            raise RuntimeError('tiered_encoding requires snapshot store level_v1 support') from exc
+
+    def pack(self, source, destination, compress, node=-1, limit=0, stop=None, *, level=None):
         with bind_memory(node):
-            result = self.lib.cb_store_pack_interruptible(
-                os.fsencode(source), os.fsencode(destination), compress, limit, stop)
+            pack = self.lib.cb_store_pack_interruptible if level is None else self.lib.cb_store_pack_level_v1
+            result = pack(os.fsencode(source), os.fsencode(destination),
+                          compress if level is None else level, limit, stop)
             if result == 2:
                 raise _PackCancelled
             if result == 1:
@@ -264,9 +273,17 @@ class NativeStore:
         with bind_memory(node):
             self.check(self.lib.cb_store_copy(os.fsencode(source), os.fsencode(destination)))
 
-    def repack(self, source, destination, compress, node=-1):
+    def repack(self, source, destination, compress, node=-1, *, level=None, limit=0):
         with bind_memory(node):
-            self.check(self.lib.cb_store_repack(os.fsencode(source), os.fsencode(destination), compress))
+            if level is None:
+                self.check(self.lib.cb_store_repack(os.fsencode(source), os.fsencode(destination), compress))
+            else:
+                result = self.lib.cb_store_repack_level_v1(
+                    os.fsencode(source), os.fsencode(destination), level, limit)
+                if result == 1:
+                    return False
+                self.check(result)
+            return True
 
     @contextmanager
     def foreground_checkpoint(self):
@@ -352,7 +369,8 @@ class SnapshotStore:
             reclaim_rate=settings.reclaim_mib_per_second*1024**2,
             restore_rate=settings.ssd_restore_mib_per_second*1024**2,
             metrics_interval=settings.metrics_interval_seconds,
-            placement_interval=settings.placement_interval_seconds)
+            placement_interval=settings.placement_interval_seconds,
+            tiered_encoding=settings.tiered_encoding)
         result.private_storage = settings.private_storage
         result.encoded_placement = settings.encoded_placement
         result.tool_warm_seconds = settings.tool_warm_seconds
@@ -371,8 +389,11 @@ class SnapshotStore:
                  capacity_bytes, pool=None, emit=lambda _: None, local_roots=None,
                  local_capacity_bytes=0, high=.9, low=.75,
                  reclaim_rate=1024*1024**2, restore_rate=512*1024**2, metrics_interval=5.,
-                 placement_interval=1., peer_nodes=None, peer_cold_roots=None):
+                 placement_interval=1., peer_nodes=None, peer_cold_roots=None, tiered_encoding=False):
         self.native = NativeStore(library)
+        self.tiered_encoding = tiered_encoding
+        if tiered_encoding:
+            self.native.enable_tiered_encoding()
         self.private_storage = 'predictive'
         self.encoded_placement = 'next-use'
         self.restore_fault_history = False
@@ -763,7 +784,8 @@ class SnapshotStore:
                         with self._allocation(tier, limit, home_node):
                             with self._codec():
                                 packed = self.native.pack(
-                                    path, target, tier != 'shared_raw', node, limit=limit, stop=_stop)
+                                    path, target, tier != 'shared_raw', node, limit=limit, stop=_stop,
+                                    level=TIER_LEVEL[tier] if self.tiered_encoding else None)
                             if not packed:
                                 target.unlink(missing_ok=True)
                                 continue
@@ -859,6 +881,13 @@ class SnapshotStore:
                     started, cpu = time.monotonic(), time.thread_time()
                     estimate = (record.data_bytes+index_bytes(record.logical_bytes)
                                 if tier == 'shared_raw' else allocated(record.container))
+                    recode = self.tiered_encoding and TIER_LEVEL[record.tier] != TIER_LEVEL[tier]
+                    if recode and tier in ('shared_compressed', 'local_compressed'):
+                        available = (self.headroom() if tier == 'shared_compressed'
+                                     else self._local_headroom(record.home_node))
+                        estimate = min(record.data_bytes+index_bytes(record.logical_bytes), available)
+                        if estimate < index_bytes(record.logical_bytes):
+                            return False
                     if not self._fits(tier, estimate, record.home_node):
                         return False
                     target, node = self._destination(record.object_id, tier, record.home_node)
@@ -877,7 +906,12 @@ class SnapshotStore:
                                             return False
                                         cancel = self._promoting[target] = Event()
                                 try:
-                                    if record.encoding == 'zstd' and tier != 'shared_raw':
+                                    if recode:
+                                        if not self.native.repack(record.container, target, tier != 'shared_raw',
+                                                                  node, level=TIER_LEVEL[tier],
+                                                                  limit=0 if tier == 'ssd' else estimate):
+                                            return False
+                                    elif record.encoding == 'zstd' and tier != 'shared_raw':
                                         self.native.copy(record.container, target, node)
                                     else:
                                         self.native.repack(record.container, target,

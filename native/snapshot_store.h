@@ -20,6 +20,8 @@ int cb_store_pack_limit(const char *, const char *, int, uint64_t);
 int cb_store_pack_interruptible(const char *, const char *, int, uint64_t, unsigned *);
 int cb_store_cancel_pack(unsigned *);
 int cb_store_repack(const char *, const char *, int);
+int cb_store_pack_level_v1(const char *, const char *, int level, uint64_t limit, unsigned *stop);
+int cb_store_repack_level_v1(const char *, const char *, int level, uint64_t limit);
 int cb_store_copy(const char *, const char *);
 /* Concurrent checkpoints and restores shrink background read batches. Packing
    remains cancellable at 64 KiB boundaries. Calls may be nested and concurrent. */

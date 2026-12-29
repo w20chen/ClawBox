@@ -1,0 +1,649 @@
+diff --git a/hypervisor/vmm/src/memory_manager.rs b/hypervisor/vmm/src/memory_manager.rs
+index 1ea2fc4..1c49220 100644
+--- a/hypervisor/vmm/src/memory_manager.rs
++++ b/hypervisor/vmm/src/memory_manager.rs
+@@ -70,7 +70,7 @@ const SNAPSHOT_FILENAME: &str = "memory-ranges";
+ 
+ /// Decide whether a lineage restore must copy into the existing anonymous
+ /// guest mapping instead of creating one VMA per effective range.
+-fn lineage_restore_plan(maps_before: usize, ranges: usize, limit: u64,
++pub(crate) fn lineage_restore_plan(maps_before: usize, ranges: usize, limit: u64,
+                         reserve: u64, force_copy: bool) -> (u64, bool, &'static str) {
+     let estimated = (maps_before as u64)
+         .saturating_add(ranges as u64)
+@@ -432,6 +432,7 @@ pub struct MemoryManager {
+     dirty_log: bool,
+     snapshot_parent: Option<(PathBuf, crate::snapshot_lineage::Lineage)>,
+     snapshot_parent_valid: AtomicBool,
++    lineage_map_budget: u64,
+ 
+     // Keep track of calls to create_userspace_mapping() for guest RAM.
+     // This is useful for getting the dirty pages as we need to know the
+@@ -1434,6 +1435,7 @@ impl MemoryManager {
+             snapshot_parent: None,
+             unified_snapshot: None,
+             snapshot_parent_valid: AtomicBool::new(true),
++            lineage_map_budget: u64::MAX,
+             #[cfg(target_arch = "aarch64")]
+             uefi_flash: None,
+             thp: config.thp,
+@@ -1552,14 +1554,17 @@ impl MemoryManager {
+             let (estimated_maps, proactive_copy, copy_reason) = lineage_restore_plan(
+                 maps_before, lineage_ranges, map_limit, map_reserve, force_copy,
+             );
+-            let proactive_copy = lineage_layers > 0 && proactive_copy;
++            let coalesced = proactive_copy && !force_copy && unified.is_some()
++                && lineage.as_ref().is_some_and(|parent| parent.private_partition());
++            let proactive_copy = lineage_layers > 0 && proactive_copy && !coalesced;
++            let mode = if coalesced { "anonymous_uffd" } else if proactive_copy { "copy" } else { "mmap" };
+             if lineage_layers > 0 {
+                 info!(
+                     "lineage restore: layers={} effective_ranges={} maps_before={} \
+                      limit={} reserve={} estimated={} mode={} reason={}",
+                     lineage_layers, lineage_ranges, maps_before, map_limit,
+                     map_reserve, estimated_maps,
+-                    if proactive_copy { "copy" } else { "mmap" }, copy_reason
++                    mode, copy_reason
+                 );
+                 crate::checkpoint_metrics::record_details(
+                     "memory.restore_lineage_budget_decision", &target, 0.0, None,
+@@ -1570,7 +1575,7 @@ impl MemoryManager {
+                         "effective_ranges": lineage_ranges,
+                         "reserve": map_reserve,
+                         "estimated_maps": estimated_maps,
+-                        "mode": if proactive_copy { "copy" } else { "mmap" },
++                        "mode": mode,
+                         "reason": copy_reason,
+                     }),
+                 );
+@@ -1598,14 +1603,20 @@ impl MemoryManager {
+                     if let Some(store) = unified.as_mut() {
+                       let private_increment = layer.external_path.is_none() || layer.managed;
+                       if let Some(index) = store.open(&layer.file_path(&memory_file_target.path), private_increment).map_err(Error::SnapshotOpen)? {
+-                        if fallback { return Err(Error::SnapshotOpen(io::Error::new(io::ErrorKind::Other,
+-                            "managed snapshot cannot use a whole-RAM copy fallback; increase vm.max_map_count"))); }
+                         for range in &layer.ranges {
+                             let memory = manager.guest_memory.memory();
+                             let region = memory.find_region(GuestAddress(range.gpa)).ok_or_else(||
+                                 Error::SnapshotOpen(io::Error::new(io::ErrorKind::InvalidData,"managed GPA outside RAM")))?;
+                             let address = unsafe {region.as_ptr().add((range.gpa-region.start_addr().raw_value()) as usize)};
+-                            store.map(index,address as _,range.offset,range.length).map_err(Error::SnapshotOpen)?;
++                            if fallback {
++                                store.read_into(index, address as _, range.offset, range.length)
++                                    .map_err(Error::SnapshotOpen)?;
++                                fallback_ranges += 1;
++                                fallback_bytes += range.length;
++                            } else {
++                                store.map(index, address as _, range.offset, range.length, coalesced)
++                                    .map_err(Error::SnapshotOpen)?;
++                            }
+                         }
+                         continue;
+                       }
+@@ -1751,6 +1762,8 @@ impl MemoryManager {
+                 }
+                 if let Some(store) = unified.as_mut() {store.start().map_err(Error::SnapshotOpen)?;}
+                 manager.unified_snapshot = unified.take();
++                manager.lineage_map_budget = map_limit.saturating_sub(map_reserve)
++                    .saturating_sub(maps_before as u64);
+                 manager.snapshot_parent = Some((memory_file_target.path.clone(), lineage));
+             }
+             crate::checkpoint_metrics::record(
+@@ -3602,7 +3615,16 @@ impl MemoryManager {
+             );
+             None
+         });
+-        let ranges = if parent.is_some() { self.snapshot_dirty_ranges()? } else { layout };
++        let mut ranges = if parent.is_some() { self.snapshot_dirty_ranges()? } else { layout.clone() };
++        let dirty_bytes = ranges.iter().map(|range| range.length).sum::<u64>();
++        if let Some((_, lineage)) = parent {
++            let extra = snapshot_lineage::Policy::configured()
++                .expand(lineage, &layout, self.lineage_map_budget, &mut ranges).map_err(io_error)?;
++            if extra > 0 {
++                crate::checkpoint_metrics::record("memory.lineage_compact_bytes", &target_path,
++                    0.0, None, Some(extra));
++            }
++        }
+         let memory = self.guest_memory.memory();
+         let page = host_page_size();
+         let payload = crate::cold_snapshot_write::payload(&memory, &ranges, logical_bytes, page)
+@@ -3612,12 +3634,13 @@ impl MemoryManager {
+             // the tmpfs NUMA1 policy before the LOCAL VMM writes them.
+             snapshot_lineage::allocate_warm(&target.path, &payload).map_err(io_error)?;
+         }
+-        let lineage = crate::checkpoint_metrics::measure(
++        let mut lineage = crate::checkpoint_metrics::measure(
+             "memory.lineage_inherit", &target_path, None, || {
+                 Lineage::inherit(&target.path,
+                     parent.map(|(path, lineage)| (path.as_path(), lineage)), logical_bytes,
+                     &ranges)
+             }).map_err(io_error)?;
++        if parent.is_some() { lineage.dirty_bytes = Some(dirty_bytes); }
+         crate::cold_snapshot_write::write(&file, &memory, &payload, page).map_err(io_error)?;
+         crate::checkpoint_metrics::measure(
+             "memory.lineage_publish", &target_path, None,
+diff --git a/hypervisor/vmm/src/snapshot_lineage.rs b/hypervisor/vmm/src/snapshot_lineage.rs
+index 7135ee4..95c335e 100644
+--- a/hypervisor/vmm/src/snapshot_lineage.rs
++++ b/hypervisor/vmm/src/snapshot_lineage.rs
+@@ -12,6 +12,9 @@ use std::os::unix::io::AsRawFd;
+ use std::path::{Path, PathBuf};
+ use std::sync::atomic::{AtomicU64, Ordering};
+ 
++mod compaction;
++pub(crate) use compaction::Policy;
++
+ const LINEAGE_SCHEMA_VERSION: u32 = 2;
+ const LEGACY_LINEAGE_SCHEMA_VERSION: u32 = 1;
+ pub(crate) const CROSS_TIER_FLAG: &str = "CLAWBOX_CROSS_TIER_LINEAGE";
+@@ -365,6 +368,12 @@ pub fn allocate_warm(path: &Path, ranges: &[Range]) -> io::Result<()> {
+ }
+ 
+ impl Lineage {
++    pub fn private_partition(&self) -> bool {
++        self.layers.iter().all(|layer| layer.external_path.is_none() || layer.managed)
++            && self.layers.iter().flat_map(|layer| &layer.ranges)
++                .try_fold(0u64, |total, range| total.checked_add(range.length)) == Some(self.logical_bytes)
++    }
++
+     pub fn load(path: &Path, layout: &[Range], page_size: u64) -> io::Result<Option<Self>> {
+         let file = match File::open(sidecar(path)) {
+             Ok(file) => file,
+@@ -533,9 +542,11 @@ impl Lineage {
+     pub fn publish(mut self, path: &Path, ranges: Vec<Range>, durable: bool)
+         -> io::Result<()>
+     {
+-        let dirty_bytes = ranges.iter().map(|r| r.length).sum::<u64>();
+-        self.transferred_bytes += dirty_bytes;
+-        self.dirty_bytes = if self.full_base { None } else { Some(dirty_bytes) };
++        let written = ranges.iter().map(|range| range.length).sum::<u64>();
++        self.transferred_bytes += written;
++        if !self.full_base {
++            self.dirty_bytes.get_or_insert(written);
++        }
+         if !ranges.is_empty() {
+             let name = format!("{:06}.mem", self.layers.len());
+             fs::hard_link(path, layer_dir(path).join(&name))?;
+@@ -587,6 +598,7 @@ impl Lineage {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    mod compaction;
+     use std::os::unix::fs::FileExt;
+     use std::sync::mpsc;
+     use std::sync::atomic::{AtomicU64, Ordering};
+diff --git a/hypervisor/vmm/src/snapshot_lineage/compaction.rs b/hypervisor/vmm/src/snapshot_lineage/compaction.rs
+new file mode 100644
+index 0000000..2cd8a1d
+--- /dev/null
++++ b/hypervisor/vmm/src/snapshot_lineage/compaction.rs
+@@ -0,0 +1,120 @@
++use super::{normalize_ranges, range_end, Lineage, Range};
++use std::collections::HashSet;
++use std::io;
++
++const WINDOW: u64 = 2 << 20;
++const BLOCK: u64 = 64 << 10;
++const MIN_RUNS: usize = 32;
++
++pub(crate) struct Policy {
++    pub ranges: u64,
++    pub vma_pct: u64,
++    pub switch_pct: u64,
++    pub reread_pct: u64,
++}
++
++impl Policy {
++    pub fn configured() -> Self {
++        let threshold = |name, default| {
++            std::env::var(name)
++                .ok()
++                .and_then(|value| value.parse::<u64>().ok())
++                .unwrap_or(default)
++        };
++        Self {
++            ranges: threshold("CUBE_LINEAGE_COMPACT_RANGES", 1024),
++            vma_pct: threshold("CUBE_LINEAGE_COMPACT_VMA_PCT", 80).min(100),
++            switch_pct: threshold("CUBE_LINEAGE_COMPACT_SWITCH_PCT", 75).min(100),
++            reread_pct: threshold("CUBE_LINEAGE_COMPACT_REREAD_PCT", 25).min(100),
++        }
++    }
++
++    pub fn expand(
++        &self,
++        parent: &Lineage,
++        layout: &[Range],
++        budget: u64,
++        dirty: &mut Vec<Range>,
++    ) -> io::Result<u64> {
++        let count = parent
++            .layers
++            .iter()
++            .map(|layer| layer.ranges.len())
++            .sum::<usize>();
++        if count < MIN_RUNS {
++            return Ok(0);
++        }
++        let pressure = count as u64 > self.ranges
++            || count as u128 * 100 > budget as u128 * self.vma_pct as u128;
++        let mut spans = Vec::with_capacity(count);
++        for (index, layer) in parent.layers.iter().enumerate() {
++            spans.extend(layer.ranges.iter().map(|range| (range, index)));
++        }
++        spans.sort_unstable_by_key(|(range, _)| range.offset);
++        if spans
++            .windows(2)
++            .any(|pair| pair[0].0.offset + pair[0].0.length > pair[1].0.offset)
++        {
++            return Ok(0);
++        }
++
++        let mut best = None;
++        let mut score = 0;
++        let mut blocks = HashSet::new();
++        let mut remaining = spans.as_slice();
++        for region in layout {
++            let end = range_end(region)?;
++            while let Some(&(first, _)) = remaining.first().filter(|(range, _)| range.offset < end)
++            {
++                let stop = end.min(first.offset.saturating_add(WINDOW));
++                let length =
++                    remaining.partition_point(|(range, _)| range.offset + range.length <= stop);
++                let runs = &remaining[..length];
++                remaining = &remaining[length.max(1)..];
++                if length < MIN_RUNS {
++                    continue;
++                }
++                blocks.clear();
++                let mut repeats = 0;
++                for &(range, layer) in runs {
++                    if !blocks.insert((layer, range.offset / BLOCK)) {
++                        repeats += 1;
++                    }
++                    blocks.insert((layer, (range_end(range)? - 1) / BLOCK));
++                }
++                let switches = runs
++                    .windows(2)
++                    .filter(|pair| pair[0].1 != pair[1].1)
++                    .count();
++                let benefit = length + switches + repeats;
++                if benefit > score
++                    && (pressure
++                        || switches as u64 * 100 > (length - 1) as u64 * self.switch_pct
++                        || repeats as u64 * 100 > length as u64 * self.reread_pct)
++                {
++                    score = benefit;
++                    best = Some((
++                        region,
++                        Range {
++                            gpa: first.gpa,
++                            offset: first.offset,
++                            length: range_end(runs[length - 1].0)? - first.offset,
++                        },
++                    ));
++                }
++            }
++        }
++        let Some((region, window)) = best else {
++            return Ok(0);
++        };
++        let start = dirty.partition_point(|range| range.offset < region.offset);
++        let end = dirty.partition_point(|range| range.offset < region.offset + region.length);
++        let mut inside = dirty[start..end].to_vec();
++        let before: u64 = inside.iter().map(|range| range.length).sum();
++        inside.push(window);
++        let merged = normalize_ranges(inside)?;
++        let extra = merged.iter().map(|range| range.length).sum::<u64>() - before;
++        dirty.splice(start..end, merged);
++        Ok(extra)
++    }
++}
+diff --git a/hypervisor/vmm/src/snapshot_lineage/tests/compaction.rs b/hypervisor/vmm/src/snapshot_lineage/tests/compaction.rs
+new file mode 100644
+index 0000000..1279eb1
+--- /dev/null
++++ b/hypervisor/vmm/src/snapshot_lineage/tests/compaction.rs
+@@ -0,0 +1,214 @@
++use super::{Directory, *};
++use crate::{cold_snapshot_write, GuestMemoryMmap};
++use std::time::Instant;
++use vm_memory::{Bytes, GuestAddress};
++
++const PAGE: u64 = 4096;
++const SIZE: u64 = 4 << 20;
++
++fn span(offset: u64, length: u64) -> Range {
++    Range {
++        offset,
++        length,
++        gpa: offset,
++    }
++}
++
++fn policy() -> Policy {
++    Policy {
++        ranges: 1024,
++        vma_pct: 80,
++        switch_pct: 75,
++        reread_pct: 25,
++    }
++}
++
++fn checkpoint(
++    path: &Path,
++    parent: Option<(&Path, &Lineage)>,
++    memory: &GuestMemoryMmap,
++    ranges: Vec<Range>,
++    dirty_bytes: u64,
++) -> Lineage {
++    let file = File::create(path).unwrap();
++    cold_snapshot_write::prepare(&file, SIZE).unwrap();
++    let mut child = Lineage::inherit(path, parent, SIZE, &ranges).unwrap();
++    if parent.is_some() {
++        child.dirty_bytes = Some(dirty_bytes);
++    }
++    let payload = cold_snapshot_write::payload(memory, &ranges, SIZE, PAGE).unwrap();
++    cold_snapshot_write::write(&file, memory, &payload, PAGE).unwrap();
++    assert!(!sidecar(path).exists());
++    child.publish(path, ranges, false).unwrap();
++    Lineage::load(path, &[span(0, SIZE)], PAGE)
++        .unwrap()
++        .unwrap()
++}
++
++fn map_and_check(path: &Path, lineage: &Lineage, expected: &[u8]) -> (usize, usize, u128) {
++    let layers: Vec<_> = lineage
++        .layers
++        .iter()
++        .map(|layer| (File::open(layer.file_path(path)).unwrap(), &layer.ranges))
++        .collect();
++    let count = layers.iter().map(|(_, ranges)| ranges.len()).sum();
++    let mut durations = Vec::new();
++    let mut vmas = 0;
++    for iteration in 0..11 {
++        let start = unsafe {
++            libc::mmap(
++                std::ptr::null_mut(),
++                SIZE as usize,
++                libc::PROT_NONE,
++                libc::MAP_ANONYMOUS | libc::MAP_PRIVATE,
++                -1,
++                0,
++            )
++        };
++        assert_ne!(start, libc::MAP_FAILED);
++        let timer = Instant::now();
++        for (file, runs) in &layers {
++            for run in *runs {
++                let addr = unsafe { start.add(run.offset as usize) };
++                assert_eq!(
++                    unsafe {
++                        libc::mmap(
++                            addr,
++                            run.length as usize,
++                            libc::PROT_READ | libc::PROT_WRITE,
++                            libc::MAP_FIXED | libc::MAP_PRIVATE,
++                            file.as_raw_fd(),
++                            run.offset as _,
++                        )
++                    },
++                    addr
++                );
++            }
++        }
++        durations.push(timer.elapsed().as_nanos());
++        if iteration == 0 {
++            let addresses = start as usize..start as usize + SIZE as usize;
++            vmas = fs::read_to_string("/proc/self/maps")
++                .unwrap()
++                .lines()
++                .filter(|line| {
++                    let address =
++                        usize::from_str_radix(line.split('-').next().unwrap(), 16).unwrap();
++                    addresses.contains(&address)
++                })
++                .count();
++            assert!(
++                unsafe { std::slice::from_raw_parts(start.cast::<u8>(), SIZE as usize) }
++                    == expected
++            );
++        }
++        assert_eq!(unsafe { libc::munmap(start, SIZE as usize) }, 0);
++    }
++    durations.sort_unstable();
++    (count, vmas, durations[5])
++}
++
++#[test]
++fn deep_local_compaction_keeps_zero_holes_and_parent_readers() {
++    let root = Directory::new();
++    let layout = [span(0, SIZE)];
++    let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), SIZE as usize)]).unwrap();
++    let mut expected = vec![0x55; SIZE as usize];
++    memory.write_slice(&expected, GuestAddress(0)).unwrap();
++    let mut parent = root.0.join("base");
++    let mut state = checkpoint(&parent, None, &memory, layout.to_vec(), SIZE);
++    for generation in 1..=64 {
++        let mut changes = Vec::new();
++        for index in (generation - 1..512).step_by(64) {
++            let offset = index * PAGE;
++            let bytes = &mut expected[offset as usize..(offset + PAGE) as usize];
++            bytes.fill(if index == 0 { 0 } else { generation as u8 });
++            memory.write_slice(bytes, GuestAddress(offset)).unwrap();
++            changes.push(span(offset, PAGE));
++        }
++        let child = root.0.join(format!("g{generation}"));
++        state = checkpoint(&child, Some((&parent, &state)), &memory, changes, 8 * PAGE);
++        parent = child;
++        if !matches!(generation, 32 | 48 | 64) {
++            continue;
++        }
++        let original = fs::read(sidecar(&parent)).unwrap();
++        let mut runs = vec![span(PAGE, PAGE)];
++        let extra = policy()
++            .expand(&state, &layout, u64::MAX, &mut runs)
++            .unwrap();
++        assert!(extra > 0 && extra < SIZE / 2);
++        let compact = root.0.join(format!("compact{generation}"));
++        let result = checkpoint(&compact, Some((&parent, &state)), &memory, runs, PAGE);
++        assert_eq!(result.dirty_bytes, Some(PAGE));
++        assert_eq!(result.transferred_bytes, extra + PAGE);
++        assert_eq!(fs::read(sidecar(&parent)).unwrap(), original);
++        assert!(fs::metadata(&compact).unwrap().blocks() * 512 < result.transferred_bytes);
++        let before = map_and_check(&parent, &state, &expected);
++        let after = map_and_check(&compact, &result, &expected);
++        assert!(after.0 < before.0 && after.1 < before.1);
++        eprintln!("gen {generation} (ranges, VMAs, median ns): {before:?} -> {after:?}");
++    }
++}
++
++#[test]
++fn flat_generations_do_not_expand_dirty_set() {
++    let root = Directory::new();
++    let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), SIZE as usize)]).unwrap();
++    let mut path = root.0.join("base");
++    let mut parent = checkpoint(&path, None, &memory, vec![span(0, SIZE)], SIZE);
++    for generation in 1..=14 {
++        let mut dirty = vec![span(generation * PAGE, PAGE)];
++        memory
++            .write_slice(&[generation as u8], GuestAddress(generation * PAGE))
++            .unwrap();
++        assert_eq!(
++            policy()
++                .expand(&parent, &[span(0, SIZE)], 1, &mut dirty)
++                .unwrap(),
++            0
++        );
++        assert_eq!(dirty, [span(generation * PAGE, PAGE)]);
++        let child = root.0.join(format!("flat{generation}"));
++        parent = checkpoint(&child, Some((&path, &parent)), &memory, dirty, PAGE);
++        assert_eq!(parent.transferred_bytes, PAGE);
++        assert!(parent.private_partition());
++        path = child;
++    }
++}
++
++#[test]
++fn thresholds_are_strict_and_layout_boundaries_win() {
++    let mut parent = Lineage::external_base("/unused".into(), vec![]);
++    let mut second = parent.layers[0].clone();
++    for index in 0..64 {
++        let run = span(index * PAGE, PAGE);
++        if index % 2 == 0 {
++            parent.layers[0].ranges.push(run);
++        } else {
++            second.ranges.push(run);
++        }
++    }
++    parent.layers.push(second);
++    assert!(!parent.private_partition());
++    let layout = [span(0, 32 * PAGE), span(32 * PAGE, 32 * PAGE)];
++    let mut limits = Policy {
++        ranges: 64,
++        switch_pct: 100,
++        reread_pct: 100,
++        ..policy()
++    };
++    let extra = |limits: &Policy, budget| {
++        limits
++            .expand(&parent, &layout, budget, &mut vec![])
++            .unwrap()
++    };
++    assert_eq!(extra(&limits, 80), 0);
++    assert_eq!(extra(&limits, 79), 32 * PAGE);
++    limits.ranges = 63;
++    assert_eq!(extra(&limits, 80), 32 * PAGE);
++    limits.ranges = 64;
++    limits.reread_pct = 25;
++    assert_eq!(extra(&limits, 80), 32 * PAGE);
++    assert_eq!(extra(&policy(), u64::MAX), 32 * PAGE);
++}
+diff --git a/hypervisor/vmm/src/unified_snapshot.rs b/hypervisor/vmm/src/unified_snapshot.rs
+index 4d6a7d6..7d39665 100644
+--- a/hypervisor/vmm/src/unified_snapshot.rs
++++ b/hypervisor/vmm/src/unified_snapshot.rs
+@@ -25,6 +25,7 @@ type Open=unsafe extern "C" fn(*const libc::c_char)->Handle;
+ type Close=unsafe extern "C" fn(Handle);
+ type Size=unsafe extern "C" fn(Handle)->u64;
+ type Map=unsafe extern "C" fn(Handle,Handle,Handle,u64,u64)->i32;
++type Read=unsafe extern "C" fn(Handle,u64,u64,Handle)->i32;
+ type Prefetch=unsafe extern "C" fn(Handle,Handle,u64)->i32;
+ type Start=unsafe extern "C" fn(Handle)->i32;
+ type Error=unsafe extern "C" fn()->*const libc::c_char;
+@@ -64,7 +65,7 @@ pub struct Restore {
+     library: Handle, pager: Handle, registry: PathBuf,
+     objects: Vec<(Handle,Option<File>,PathBuf)>, mappings: Vec<Mapping>,
+     open: Open, open_raw: Open, close: Close, size: Size, map: Map, prefetch: Prefetch,
+-    start: Start, pager_close: Close, error: Error,
++    start: Start, pager_close: Close, error: Error, read: Read,
+ }
+ unsafe impl Send for Restore {}
+ unsafe impl Sync for Restore {}
+@@ -88,6 +89,9 @@ impl Restore {
+             Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),
+             Err(e)=>return Err(e),
+         };
++        Self::from_config(config).map(Some)
++    }
++    fn from_config(config: Config) -> io::Result<Self> {
+         unsafe {
+             let library=libc::dlopen(cpath(&config.library)?.as_ptr(),libc::RTLD_NOW|libc::RTLD_LOCAL);
+             if library.is_null(){return Err(invalid(CStr::from_ptr(libc::dlerror()).to_string_lossy()));}
+@@ -96,12 +100,13 @@ impl Restore {
+                     background:AsyncApi::load(library),queued:false,
+                     objects:Vec::new(),mappings:Vec::new(),open:symbol(library,b"cb_store_open\0")?,
+                     open_raw:symbol(library,b"cb_store_open_raw\0")?,
++                    read:symbol(library,b"cb_store_read\0")?,
+                     close:symbol(library,b"cb_store_close\0")?,size:symbol(library,b"cb_store_size\0")?,
+                     map:symbol(library,b"cb_pager_map\0")?,prefetch:symbol(library,b"cb_pager_prefetch\0")?,
+                     start:symbol(library,b"cb_pager_start\0")?,pager_close:symbol(library,b"cb_pager_close\0")?,
+                     error:symbol(library,b"cb_store_error\0")?})
+             })();
+-            match loaded {Ok(value)=>Ok(Some(value)),Err(e)=>{libc::dlclose(library);Err(e)}}
++            match loaded {Ok(value)=>Ok(value),Err(e)=>{libc::dlclose(library);Err(e)}}
+         }
+     }
+     fn last_error(&self)->io::Error {unsafe{invalid(CStr::from_ptr((self.error)()).to_string_lossy())}}
+@@ -138,15 +143,24 @@ impl Restore {
+         let index=self.objects.len();self.objects.push((object,Some(lease),source.to_path_buf()));
+         Ok(Some(index))
+     }
+-    pub fn map(&mut self,index:usize,address:Handle,offset:u64,length:u64)->io::Result<()> {
++    pub fn read_into(&self, index: usize, address: Handle, offset: u64, length: u64) -> io::Result<()> {
++        if unsafe { (self.read)(self.objects[index].0, offset, length, address) } != 0 {
++            return Err(self.last_error());
++        }
++        Ok(())
++    }
++    pub fn map(&mut self, index: usize, address: Handle, offset: u64,
++               length: u64, reuse_anonymous: bool) -> io::Result<()> {
+         unsafe {
+             if self.pager.is_null() {
+                 let create:unsafe extern "C" fn()->Handle=symbol(self.library,b"cb_pager_create\0")?;
+                 self.pager=create();if self.pager.is_null(){return Err(self.last_error());}
+             }
+-            let mapped=libc::mmap(address,length as usize,libc::PROT_READ|libc::PROT_WRITE,
+-                libc::MAP_PRIVATE|libc::MAP_ANONYMOUS|libc::MAP_FIXED,-1,0);
+-            if mapped==libc::MAP_FAILED{return Err(io::Error::last_os_error());}
++            if !reuse_anonymous {
++                let mapped=libc::mmap(address,length as usize,libc::PROT_READ|libc::PROT_WRITE,
++                    libc::MAP_PRIVATE|libc::MAP_ANONYMOUS|libc::MAP_FIXED,-1,0);
++                if mapped==libc::MAP_FAILED{return Err(io::Error::last_os_error());}
++            }
+             if (self.map)(self.pager,self.objects[index].0,address,offset,length)!=0{return Err(self.last_error());}
+         }
+         self.mappings.push(Mapping{source:self.objects[index].2.clone(),hva:address as u64,offset,length});
+@@ -206,6 +220,53 @@ impl Drop for Restore {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    #[ignore = "requires CLAWBOX_STORE_LIB and userfaultfd"]
++    fn over_budget_managed_restore_coalesces_or_reads_packed_blocks() {
++        let root = std::env::temp_dir().join(format!("budget-{}", std::process::id()));
++        fs::create_dir(&root).unwrap();
++        let raw = root.join("source");
++        let packed = root.join("packed");
++        let bytes = 512 * 4096;
++        let original: Vec<_> = (0..bytes).map(|index| (index / 4096) as u8).collect();
++        fs::write(&raw, &original).unwrap();
++        let config = Config {
++            library: std::env::var_os("CLAWBOX_STORE_LIB").unwrap().into(), registry: root.clone(),
++        };
++        let mut store = Restore::from_config(config).unwrap();
++        let key = "0123456789abcdef0123456789abcdef";
++        unsafe {
++            type Pack = unsafe extern "C" fn(*const libc::c_char, *const libc::c_char, i32) -> i32;
++            let pack: Pack = symbol(store.library, b"cb_store_pack\0").unwrap();
++            assert_eq!(pack(cpath(&raw).unwrap().as_ptr(), cpath(&packed).unwrap().as_ptr(), 1), 0);
++            assert_eq!(libc::setxattr(cpath(&raw).unwrap().as_ptr(), b"user.clawbox.object\0".as_ptr().cast(),
++                key.as_ptr().cast(), key.len(), 0), 0);
++        }
++        File::create(&raw).unwrap().set_len(bytes as u64).unwrap();
++        File::create(root.join(format!("{key}.lease"))).unwrap();
++        fs::write(root.join(format!("{key}.json")), serde_json::json!({
++            "logical_bytes": bytes, "container": packed,
++        }).to_string()).unwrap();
++        let index = store.open(&raw, true).unwrap().unwrap();
++        let (_, over, reason) = crate::memory_manager::lineage_restore_plan(128, 512, 512, 64, false);
++        assert!(over && reason == "budget");
++        let mut copy = vec![0u8; bytes];
++        let address = unsafe { libc::mmap(std::ptr::null_mut(), bytes, libc::PROT_READ | libc::PROT_WRITE,
++            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
++        assert_ne!(address, libc::MAP_FAILED);
++        for offset in (0..bytes).step_by(4096).rev() {
++            store.read_into(index, copy[offset..].as_mut_ptr().cast(), offset as u64, 4096).unwrap();
++            store.map(index, unsafe { address.add(offset) }, offset as u64, 4096, over).unwrap();
++        }
++        assert!(copy == original);
++        assert!(store.read_into(index, copy.as_mut_ptr().cast(), bytes as u64, 4096).is_err());
++        store.start().unwrap();
++        assert!(unsafe { std::slice::from_raw_parts(address.cast::<u8>(), bytes) } == original);
++        drop(store);
++        assert_eq!(unsafe { libc::munmap(address, bytes) }, 0);
++        fs::remove_dir_all(root).unwrap();
++    }
++
+     #[test]
+     fn mixed_hot_ranges_require_explicit_opt_in() {
+         let ranges: Vec<HotRange> = serde_json::from_str(

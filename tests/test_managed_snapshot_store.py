@@ -13,7 +13,7 @@ pytestmark=pytest.mark.skipif(os.name!='posix' or not os.environ.get('CLAWBOX_ST
                              reason='requires isolated Linux native library')
 RAM_ROOT = os.environ.get('CLAWBOX_STORE_TEST_RAM', '/dev/shm')
 @pytest.fixture
-def store():
+def store(request):
     from clawbox.cube.managed_snapshot import SnapshotStore
     from clawbox.experiments.snapshot_pool import WarmSnapshotPool
     with tempfile.TemporaryDirectory(dir=os.environ['CLAWBOX_STORE_TEST_SSD']) as disk, tempfile.TemporaryDirectory(dir=RAM_ROOT) as ram:
@@ -21,13 +21,82 @@ def store():
         pool=WarmSnapshotPool(8*1024**2,borrow_capacity_bytes=8*1024**2)
         store=SnapshotStore(library=os.environ['CLAWBOX_STORE_LIB'],root=disk/'service',
             shared_root=ram/'shared',cold_root=disk/'cold',shared_node=-1,
-            capacity_bytes=8*1024**2,pool=pool,local_roots={-1:ram/'local'},local_capacity_bytes=1024**2)
+            capacity_bytes=8*1024**2,pool=pool,local_roots={-1:ram/'local'},local_capacity_bytes=1024**2,
+            tiered_encoding=getattr(request, 'param', False))
         yield store,disk,ram
         if store.shared.exists():store.close()
 
 def register(store,disk,name='input',data=b'A'*65536,**kwargs):
     path=disk/name;path.write_bytes(data)
     return store.register(path,**kwargs)
+
+
+@pytest.mark.parametrize('store', [True], indirect=True)
+def test_tier_levels_follow_heat_and_recode_both_directions(store, monkeypatch):
+    import struct
+    service, disk, _ = store
+    calls = []
+    for method in ('pack', 'repack'):
+        native = getattr(service.native, method)
+        def observed(*args, native=native, **kwargs):
+            calls.append(kwargs['level'])
+            return native(*args, **kwargs)
+        monkeypatch.setattr(service.native, method, observed)
+
+    data = b'A'*65536 + os.urandom(65536) + bytes(65536)
+    record = register(service, disk, data=data, home_node=-1, next_use=time.monotonic())
+    assert record.tier == 'shared_raw' and calls == [0]
+    for tier in ('shared_compressed', 'ssd', 'local_compressed', 'shared_raw'):
+        assert service.transition(record, tier)
+        blob = Path(record.container).read_bytes()
+        encodings = [struct.unpack_from('=QQII', blob, 4096 + index*24)[3] for index in range(3)]
+        assert encodings == [1 if tier == 'shared_raw' else 2, 1, 0]
+        library = service.native.lib
+        library.cb_store_read.argtypes = [C.c_void_p, C.c_uint64, C.c_uint64, C.c_void_p]
+        handle = library.cb_store_open(os.fsencode(record.container))
+        try:
+            output = C.create_string_buffer(len(data))
+            assert library.cb_store_read(handle, 0, len(data), output) == 0
+            assert output.raw == data
+        finally:
+            library.cb_store_close(handle)
+    assert calls == [0, 1, 6, 1, 0]
+    assert register(service, disk, name='cold-source').tier == 'ssd' and calls[-1] == 6
+
+
+def test_compacted_generation_switch_keeps_leased_predecessors(store):
+    from clawbox.cube.managed_snapshot import atomic_json
+    service, disk, _ = store
+    def publish(name, count):
+        directory = disk/(name+'.layers')
+        directory.mkdir()
+        layers = []
+        for layer in range(count):
+            source = directory/f'{layer:06}.mem'
+            ranges = []
+            with source.open('wb') as stream:
+                stream.truncate(64*4096)
+                for page in range(layer, 64, count):
+                    stream.seek(page*4096)
+                    stream.write(bytes([page])*4096)
+                    ranges.append(dict(gpa=page*4096, offset=page*4096, length=4096))
+            if count == 1:
+                ranges = [dict(gpa=0, offset=0, length=64*4096)]
+            layers.append(dict(name=source.name, ranges=ranges))
+        atomic_json(disk/(name+'.lineage.json'), dict(schema_version=2, logical_bytes=64*4096, layers=layers))
+        return service.register_lineage(disk/name, owner='vm')
+
+    previous, other = publish('fragmented', 2)
+    before = (disk/'fragmented.lineage.json').read_bytes()
+    with (service.registry/(previous.object_id+'.lease')).open('rb') as lease:
+        fcntl.flock(lease, fcntl.LOCK_SH)
+        current, = publish('compact', 1)
+        assert service.owners['vm'] == {current.object_id}
+        assert (disk/'fragmented.lineage.json').read_bytes() == before
+        assert Path(previous.container).exists() and not Path(other.container).exists()
+        service.native.verify(previous.container, previous.logical_bytes)
+    service.collect()
+    assert not Path(previous.container).exists() and Path(current.container).exists()
 
 
 @pytest.fixture

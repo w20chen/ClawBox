@@ -349,7 +349,8 @@ static int check_destination(int fd) {
     return info.st_nlink?0:fail("snapshot move cancelled");
 }
 static int pack_file(const char *source,const char *destination,int compress,int repack,uint64_t limit,
-                     unsigned *stop) {
+                     unsigned *stop,int level,int tiered) {
+    if(tiered && (level < -3 || level > 9))return fail("invalid snapshot compression level");
     int in=-1,out=-1,rc=-1; void *raw=NULL,*encoded=NULL,*metadata=NULL;
     const int batch=compress && !repack;
     const int interruptible_move=repack && (getenv("CB_STORE_QOS_SHM_PATH") || getenv("CB_STORE_QOS"));
@@ -466,9 +467,11 @@ static int pack_file(const char *source,const char *destination,int compress,int
         size_t size=length;void *payload=raw;index[i].encoding=BLOCK_RAW;
         if(compress) {
             size=ZSTD_compressCCtx(codec,encoded,aligned(ZSTD_compressBound(CB_STORE_BLOCK)),
-                                   raw,length,CB_STORE_ZSTD_LEVEL);
+                                   raw,length,level);
             if(ZSTD_isError(size)) {fail("Zstd compression failed");goto done;}
-            if(aligned(size)<length) {payload=encoded;index[i].encoding=BLOCK_ZSTD;memset((char *)encoded+size,0,aligned(size)-size);}
+            if(aligned(size)<length && (!tiered || aligned(size)<=length-length/8)) {
+                payload=encoded;index[i].encoding=BLOCK_ZSTD;memset((char *)encoded+size,0,aligned(size)-size);
+            }
             else size=length;
         }
         index[i].offset=compress?cursor:h.data_offset+start;index[i].bytes=size;
@@ -498,17 +501,23 @@ done:
     free(input);free(output);free(encoded);free(metadata);free(old_index);free(old_payload);return rc;
 }
 int cb_store_pack(const char *source,const char *destination,int compress) {
-    return pack_file(source,destination,compress,0,0,NULL);
+    return pack_file(source,destination,compress,0,0,NULL,CB_STORE_ZSTD_LEVEL,0);
 }
 int cb_store_pack_limit(const char *source,const char *destination,int compress,uint64_t limit) {
-    return pack_file(source,destination,compress,0,limit,NULL);
+    return pack_file(source,destination,compress,0,limit,NULL,CB_STORE_ZSTD_LEVEL,0);
 }
 int cb_store_pack_interruptible(const char *source,const char *destination,int compress,
                                 uint64_t limit,unsigned *stop) {
-    return pack_file(source,destination,compress,0,limit,stop);
+    return pack_file(source,destination,compress,0,limit,stop,CB_STORE_ZSTD_LEVEL,0);
 }
 int cb_store_repack(const char *source,const char *destination,int compress) {
-    return pack_file(source,destination,compress,1,0,NULL);
+    return pack_file(source,destination,compress,1,0,NULL,CB_STORE_ZSTD_LEVEL,0);
+}
+int cb_store_pack_level_v1(const char *source,const char *destination,int level,uint64_t limit,unsigned *stop) {
+    return pack_file(source,destination,level!=0,0,limit,stop,level,1);
+}
+int cb_store_repack_level_v1(const char *source,const char *destination,int level,uint64_t limit) {
+    return pack_file(source,destination,level!=0,1,limit,NULL,level,1);
 }
 
 int cb_store_copy(const char *source,const char *destination) {

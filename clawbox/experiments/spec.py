@@ -797,6 +797,7 @@ class ManagedSnapshotSpec(StrictFrozenModel):
     placement_interval_seconds: float = Field(default=1., gt=0, allow_inf_nan=False)
     hot_prefetch_mib: int = Field(default=64, ge=0)
     async_uffd_prefetch: bool = Field(default=False, exclude_if=lambda value: not value)
+    tiered_encoding: bool = Field(default=False, exclude_if=lambda value: not value)
     runtime_hot_prefetch_mib: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
     runtime_warm_admission: bool = Field(default=False, exclude_if=lambda value: not value)
     runtime_warm_promotion: bool = Field(default=False, exclude_if=lambda value: not value)
