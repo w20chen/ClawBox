@@ -412,17 +412,20 @@ residency. For both demand and ETA restores, reserve the smaller of configured
 memory and that charge rounded up to MiB plus this margin. A zero sample
 retains the configured reservation. Read failures propagate. This estimate
 covers the restore operation only. It does not cap later working-set growth.
-With ETA prewarm, `prewarm_forecast: pressure` and positive
-`startup_headroom_mib`, the same growth margin also protects returning work
-when deciding whether a new VM can start. Each compute domain estimates one
-margin per eligible VM of a waiting session, once per pair even if several
-calls overlap. Shared Runtime and active Tools are excluded. The earliest
-fresh P25 time to response (median if absent) gets full weight within one
-cycle, and weight cycle / time remaining beyond it. A cycle uses the sum of
-initial checkpoint, restore and queue seconds times the number of VM roles.
-This extra allowance is capped per domain at `prewarm_memory_budget_mib`
-and refreshed on creation checks at `poll_interval_seconds` intervals.
-It affects only the creation check when another runnable pair exists. The
+With ETA prewarm, `prewarm_forecast: pressure`, a positive restore growth
+margin and startup headroom, new-session ranking and final admission both
+allow for unfunded returns. A resident VM waiting for the model contributes
+nothing unless it has just restored. For a swapped VM, use its saved charge
+bounded by its capacity and the ready-charge quantile for the same role and
+capacity plus the margin. Without ready samples use the saved charge. With
+neither source use the margin. Count each VM once. A fresh ETA beyond the
+initial checkpoint, restore and queue cycle per missing VM discounts this
+amount by cycle / ETA. Missing forecasts get full weight. Restore reservations
+already cover their role. After restore, subtract the measured charge, decay
+the residual over initial restore time plus the safety margin, and deduct
+outstanding Tool commitments. The per-domain ceiling is
+`prewarm_memory_budget_mib`. Creation reuses the estimate for at most
+`poll_interval_seconds` between relevant state changes. The
 actual preparation budget remains shared across domains. Tool requests,
 restores and emergency floors keep their normal checks.
 

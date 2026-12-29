@@ -78,6 +78,9 @@ class SessionState:
     runtime_checkpoint_decision: dict | None = None
     snapshot_victim_selection: dict | None = None
     checkpoint_failure: str | None = None
+    restoring_role: str | None = None
+    # Per-role (observation time, resident bytes) during lazy fault-in only.
+    recent_restores: dict[str, tuple[float, int]] = field(default_factory=dict)
 
     def check_checkpoint(self) -> None:
         if self.checkpoint_failure:
@@ -330,6 +333,8 @@ class PolicyCoordinator:
             and timing and timing.prewarm_forecast == 'pressure' else 0)
         self._return_headroom_bytes = 0
         self._return_refresh_at = 0.
+        self._ready_charges: dict[tuple, deque[int]] = {}
+        self._ready_charge_quantile: dict[tuple, int] = {}
         self.reclaim_cache = reclaim_cache
         self._last_cache_reclaim = float("-inf")
         self._cache_reclaim_running = False
@@ -400,12 +405,37 @@ class PolicyCoordinator:
                 getattr(vm, 'snapshot_compression', 'none'), getattr(tier, 'value', tier) or 'cold')
 
     def observe_restore_cost(self, session_id, role, key, service_seconds, queue_seconds,
-                             *, promoted_at=None):
+                             *, promoted_at=None, restored_charge_bytes=None):
         if self.snapshot_costs is not None:
             self.snapshot_costs.observe(key, 'restore', service_seconds)
             self.snapshot_costs.observe(key, 'queue', queue_seconds)
             with self._condition:
                 self._restore_cost_keys[session_id, role] = key, promoted_at
+                if self._return_growth_bytes and session_id in self._sessions:
+                    self._sessions[session_id].recent_restores[role] = (
+                        time.monotonic(), restored_charge_bytes or 0)
+                    self._return_refresh_at = 0.
+
+    def _observe_ready_charge(self, session_id: str, role: str) -> None:
+        """One read per ready VM, never on the admission or GPU signal path."""
+        state = self._sessions.get(session_id)
+        if state is None:
+            return
+        vm = state.lifecycle if role == 'tool' else state.runtime_lifecycle
+        sample = getattr(vm, 'charge_sample', None)
+        if sample is None or not vm.resident:
+            return
+        charge = sample()
+        timing = self.policy.snapshot_timing
+        bucket = (role, vm.configured_memory_bytes)
+        with self._condition:
+            if self._sessions.get(session_id) is not state or not vm.resident:
+                return
+            window = self._ready_charges.setdefault(bucket, deque(maxlen=timing.sample_window))
+            window.append(charge)
+            self._ready_charge_quantile[bucket] = sorted(window)[math.ceil(len(window)*timing.quantile)-1]
+            state.recent_restores[role] = (time.monotonic(), charge)
+            self._return_refresh_at = 0.
 
     def observe_restore_ready(self, session_id, role, seconds, *, total_seconds=None,
                               speculative=False, ready_at=None):
@@ -415,6 +445,8 @@ class PolicyCoordinator:
             if pending is not None:
                 key, promoted_at = pending
                 self.snapshot_costs.observe(key, 'ready', seconds)
+                if self._return_growth_bytes:
+                    self._observe_ready_charge(session_id, role)
                 if role == 'runtime' and total_seconds is not None:
                     # Speculative admission may wait at HIGH until the model
                     # returns. Only the interval after ticket promotion is a
@@ -983,6 +1015,7 @@ class PolicyCoordinator:
     def unregister(self, session_id: str) -> None:
         with self._condition:
             self._sessions.pop(session_id, None)
+            self._return_refresh_at = 0.
             self._memory_samples.pop(session_id, None)
             for key in list(self._restore_cost_keys):
                 if key[0] == session_id:
@@ -1065,6 +1098,7 @@ class PolicyCoordinator:
             self._memory_samples.pop(session_id, None)
             target._memory_samples[session_id] = samples
             target._sessions[session_id] = self._sessions.pop(session_id)
+            self._return_refresh_at = target._return_refresh_at = 0.
             self._signal_admission_waiters_locked()
             target._signal_admission_waiters_locked()
             self._condition.notify_all()
@@ -1435,14 +1469,17 @@ class PolicyCoordinator:
         return (wait_class == 'restore' and not speculative
                 and timing is not None and timing.demand_restore_headroom)
 
-    def _return_headroom_locked(self) -> int:
-        """Estimate near-term growth after GPU responses for new starts only.
+    def _return_working_set(self, role, vm) -> int:
+        """Use the last saved footprint, bounded by recent ready VMs plus margin."""
+        configured = getattr(vm, 'configured_memory_bytes', None)
+        saved = getattr(vm, 'checkpoint_charge_bytes', None)
+        recent = self._ready_charge_quantile.get((role, configured))
+        bound = self._return_growth_bytes + (recent or 0)
+        target = min(saved, bound) if saved and recent is not None else saved or bound
+        return min(target, configured) if configured else target
 
-        A lazy restore releases its reservation before the guest has faulted
-        its working set back in. Keep a growth allowance for the next burst
-        of returns. Sample at the preparation cadence, without cgroup reads
-        or updating the admission ledger on each token.
-        """
+    def _return_headroom_locked(self) -> int:
+        """Estimate only still-unfunded returns. Never read cgroups here."""
         now = time.monotonic()
         if now < self._return_refresh_at:
             return self._return_headroom_bytes
@@ -1451,35 +1488,64 @@ class PolicyCoordinator:
         cycle = (timing.initial_checkpoint_seconds + timing.initial_restore_seconds
                  + timing.initial_queue_seconds)
         growth = 0.
+        settle = timing.initial_restore_seconds + timing.safety_margin_seconds
         for state in self._sessions.values():
-            if not state.model_waits or state.tool_active or state.response_ready:
+            tool = state.lifecycle
+            runtime = state.runtime_lifecycle if self.policy.runtime_snapshot and not state.shared_runtime else None
+            if tool.resident and (runtime is None or runtime.resident) and not state.recent_restores:
                 continue
-            # Concurrent calls share a Tool. Price the earliest fresh return
-            # once and exclude Runtime when it cannot be swapped independently.
+            swapped = 0
+            roles = 0
+            for role, vm in (('tool', tool), ('runtime', runtime)):
+                if vm is None or role == state.restoring_role:
+                    continue  # The restore claim already covers this role.
+                if vm.resident:
+                    sample = state.recent_restores.get(role)
+                    if sample is None:
+                        continue
+                    observed, charge = sample
+                    weight = 1. - (now - observed) / settle
+                    if weight <= 0:
+                        state.recent_restores.pop(role)
+                    else:
+                        residual = weight * (self._return_working_set(role, vm) - charge)
+                        if role == 'tool':
+                            # A small Tool claim only covers part of fault-in.
+                            claim = self.demand.claims.get((state.session_id, 'tool_admission'))
+                            if claim is not None:
+                                residual -= min(claim.local_amount, claim.amount)
+                        growth += max(0, residual)
+                elif getattr(vm, '_state', 'swapped') == 'swapped':
+                    # NEW, CREATING and CHECKPOINTING are not freed working sets.
+                    swapped += self._return_working_set(role, vm)
+                    roles += 1
+            if not swapped:
+                continue
+            # Concurrent calls share the same VM. A missing forecast or a
+            # response already delivered implies an immediately possible return.
             eta = math.inf
-            for wait in state.model_waits.values():
+            for wait in state.model_waits.values() if not state.response_ready else ():
                 remaining = self._gpu_response_remaining(wait, now)
                 if remaining is not None:
                     eta = min(eta, self._early_remaining(wait, now)
                               if wait.gpu_response_early_s is not None else remaining)
-            if eta == math.inf:
-                continue
-            roles = 1 + int(self.policy.runtime_snapshot and not state.shared_runtime
-                            and state.runtime_lifecycle is not None)
             horizon = cycle * roles
-            growth += self._return_growth_bytes * roles * (horizon / max(horizon, eta))
+            growth += swapped if eta == math.inf else swapped * (horizon / max(horizon, eta))
             if growth >= limit:
                 break
         self._return_headroom_bytes = min(limit, math.ceil(growth))
         self._return_refresh_at = now + timing.poll_interval_seconds
         return self._return_headroom_bytes
 
+    def creation_headroom(self, session_id: str) -> tuple[int, int]:
+        """Fixed and dynamic margins shared by NUMA ranking and final admission."""
+        fixed = self.startup_headroom_bytes
+        if fixed and not self._startup_headroom_needed(session_id):
+            fixed = 0
+        return fixed, self._return_headroom_locked() if self._return_growth_bytes else 0
+
     def _request_charges(self, request: AdmissionRequest) -> tuple[int, int]:
-        extra = 0
-        if request.wait_class == 'create' and self._startup_headroom_needed(request.session_id):
-            extra = self.startup_headroom_bytes
-            if self._return_growth_bytes:
-                extra += self._return_headroom_locked()
+        extra = sum(self.creation_headroom(request.session_id)) if request.wait_class == 'create' else 0
         total = request.amount_bytes if request.total_bytes is None else request.total_bytes
         return request.amount_bytes + extra, total + extra
 
@@ -2307,6 +2373,15 @@ class PolicyCoordinator:
                             amount=total, local_amount=amount,
                             sample=(self._memory_samples.get(session_id, {}).get(wait_class)
                                     if wait_class != 'tool_admission' else None))
+                    if wait_class == 'tool_admission' and self._return_growth_bytes:
+                        state = self._sessions.get(session_id)
+                        if state is not None and 'tool' in state.recent_restores:
+                            self._return_refresh_at = 0.
+                    if wait_class == 'restore' and self._return_growth_bytes:
+                        state = self._sessions.get(session_id)
+                        if state is not None:
+                            state.restoring_role = (admission_info or {}).get('role', 'tool')
+                        self._return_refresh_at = 0.
                     if self.resident_capacity_accounting and wait_class == "create":
                         self._resident_capacity_claims[session_id] = amount
                     ledger = self._capacity_claims if capacity_claim else self._reservations
@@ -2480,8 +2555,20 @@ class PolicyCoordinator:
                     amount=total * MIB,
                     local_amount=amount_mib * MIB,
                 )
+                if self._return_growth_bytes:
+                    state = self._sessions.get(session_id)
+                    if state is not None and 'tool' in state.recent_restores:
+                        self._return_refresh_at = 0.
             else:
                 self.demand.release(key)
+                if wait_class == 'restore' and self._return_growth_bytes:
+                    state = self._sessions.get(session_id)
+                    if state is not None and state.restoring_role is not None:
+                        # Cover the handoff until the worker publishes its
+                        # post-restore charge. A failed restore remains swapped.
+                        state.recent_restores[state.restoring_role] = (time.monotonic(), 0)
+                        state.restoring_role = None
+                    self._return_refresh_at = 0.
             self._signal_admission_waiters_locked()
 
     def release_resident_capacity(self, session_id: str) -> None:
@@ -2559,10 +2646,13 @@ class PolicyCoordinator:
     def memory_released(self) -> None:
         """Wake budget waiters to remeasure. Never credit estimated victim bytes."""
         with self.demand.progress_lock:
+            # Tool may now be swapped while its Runtime is still checkpointing.
+            self._return_refresh_at = 0.
             self._signal_admission_waiters_locked()
 
     def release_victim(self, victim: SessionState) -> None:
         with self._condition:
+            self._return_refresh_at = 0.
             self.demand.reclaiming.pop((self.demand_scope, victim.session_id), None)
             victim.eviction_in_progress = False
             victim.eviction_eligible = False

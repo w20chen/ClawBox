@@ -231,10 +231,38 @@ def test_ranking_uses_one_unlocked_sample_when_base_usage_already_blocks(used, c
     c.physical_sample = read
     with ledger.condition:
         ledger.add(('old', 'create'), scope='n0', amount=MIB, local_amount=MIB)
-        _, resident, pending, blockers = s._placement_memory('n0', 2)
+        _, resident, pending, blockers, _, _ = s._placement_memory('n0', 2)
     assert (resident, pending, blockers) == (used[0]*MIB, MIB, (reason,))
     assert readings == [False]
     assert ledger.pending_exact_count == 0
+
+
+def test_return_growth_is_priced_in_ranking_and_rechecked_at_admission():
+    from test_gpu_policy import waiting
+    from test_snapshot_timing import return_coordinator
+
+    placement, ledger, events = scheduler(used=(4, 5))
+    for key, domain in placement.domains.items():
+        c = domain.coordinator = PolicyCoordinator(
+            return_coordinator().policy, budget_mib=10, emergency_free_mib=0,
+            startup_headroom_mib=1, restore_growth_margin_mib=4,
+            operation_headroom_mib=1, demand_scope=key, demand_ledger=ledger,
+            physical_sample=domain.coordinator.physical_sample)
+        waiting(c, 'resident-' + key)
+    first = placement.domains['n0'].coordinator
+    waiting(first, 'swapped')
+    first._sessions['swapped'].lifecycle.resident = False
+    assert placement.acquire('new', vcpus=2, memory_mib=2, timeout=.2) == 'n1'
+    event = events[-1]
+    a, b = (event['candidates'][node] for node in ('n0', 'n1'))
+    assert a['return_headroom_bytes'] == 4*MIB
+    assert a['safety_reasons'] == ['configured_memory_budget']
+    assert b['return_headroom_bytes'] == 0 and b['safety_reasons'] == []
+    assert b['startup_headroom_bytes'] == MIB
+    assert event['creation_admission']['checked_request_bytes'] == 3*MIB
+    assert event['creation_admission']['checked_charge_bytes'] == 9*MIB
+    # Margins are headroom checks, not additional lifetime claims.
+    assert ledger.pending() == 2*MIB
 
 
 def test_ranking_rechecks_cpu_leases_after_global_memory_read():

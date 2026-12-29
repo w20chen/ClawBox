@@ -91,7 +91,7 @@ class SessionPlacement:
         self._load_placement_gate = Semaphore(max(1, len(domains)))
 
     @operation('placement.ranking_memory')
-    def _placement_memory(self, key, memory_mib):
+    def _placement_memory(self, key, memory_mib, session_id=''):
         # Ranking shares the CPU monitor's 200-ms observation cadence. Do not
         # resample every active claim for every waiting session under the same
         # lock. acquire() below still checks current memory before reserving.
@@ -104,11 +104,13 @@ class SessionPlacement:
             # blocker suffices to rank this node. Exact pending demand still
             # matters when base usage fits but the nominal upper bound does not.
             physical = c._physical_sample_locked()
+            startup, returning = c.creation_headroom(session_id)
             reasons = c._pressure_reasons(
-                memory_mib*MIB+c.startup_headroom_bytes,
+                memory_mib*MIB + startup + returning,
                 physical_observation=physical, first_budget_blocker_only=True,
             )
-            cached = now, physical[0], c.demand.pending_upper_bound(c.demand_scope), reasons
+            cached = (now, physical[0], c.demand.pending_upper_bound(c.demand_scope),
+                      reasons, startup, returning)
             self._memory_feedback[cache_key] = cached
         return cached
 
@@ -177,14 +179,19 @@ class SessionPlacement:
                     )
                     if offered+vcpus > self.capacity[key]:
                         continue
-                    sampled_at, used, pending, reasons = self._placement_memory(key, memory_mib)
-                    memory_pressure = (used+pending+memory_mib*MIB+c.operation_headroom_bytes)/c.budget_bytes
+                    sampled_at, used, pending, reasons, startup, returning = self._placement_memory(
+                        key, memory_mib, session_id)
+                    charge = memory_mib*MIB + startup + returning + c.operation_headroom_bytes
+                    memory_pressure = (used + pending + charge) / c.budget_bytes
                     measured = [v for v in cpu[key].values() if v is not None]
                     cpu_pressure = max([offered/self.capacity[key], *measured])
                     if c.creation_watermark_blocked():
                         reasons += ('local_high_hysteresis',)
                     evidence = dict(cpu[key], offered_vcpus=offered, cpu_capacity=self.capacity[key],
                                     resident_bytes=used, outstanding_bytes=pending,
+                                    creation_bytes=memory_mib*MIB, startup_headroom_bytes=startup,
+                                    return_headroom_bytes=returning,
+                                    operation_headroom_bytes=c.operation_headroom_bytes,
                                     memory_budget_bytes=c.budget_bytes, safety_reasons=list(reasons),
                                     feedback_sample_age_seconds=max(0,time.monotonic()-sampled_at))
                     evidence['outstanding_bytes_kind'] = 'nominal_upper_bound'
@@ -225,6 +232,7 @@ class SessionPlacement:
                     self._memory_feedback.clear()  # The new claim changes ranking immediately.
                 self.emit({'event':'session_placement', 'session_id':session_id, 'compute_domain':key,
                            'after_pause_session':admission_info.get('after_pause_session'),
+                           'creation_admission': admission_info,
                            'score':score, 'wait_seconds':time.monotonic()-started,
                            'candidates':{item[2]:item[3] for item in candidates}, **evidence})
             except BaseException:
@@ -356,10 +364,14 @@ class SessionPlacement:
                 c = domain.coordinator
                 offered = sum(row[1] for sid, row in self.sessions.items()
                               if row[0] == key and sid != session_id)
-                sampled_at, used, pending, reasons = self._placement_memory(key, memory_mib)
-                # Restore does not allocate the one-time creation headroom.
+                # Restore does not allocate creation headroom. Sample once
+                # directly instead of running the cached new-session check.
+                sampled_at = time.monotonic()
+                physical = c._physical_sample_locked()
+                used, pending = physical[0], c.demand.pending_upper_bound(c.demand_scope)
                 headroom = c.restore_headroom('restore', speculative)
-                reasons = c._pressure_reasons(memory_mib*MIB, restore_headroom=headroom)
+                reasons = c._pressure_reasons(memory_mib*MIB, restore_headroom=headroom,
+                                              physical_observation=physical)
                 limit = c._local_budget(existing_progress=False, restore_headroom=headroom)
                 queue = c.restore_queue_observation(session_id, memory_mib, speculative=speculative)
                 waits = c._lifecycle_wait_samples['restore']

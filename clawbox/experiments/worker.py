@@ -3613,7 +3613,7 @@ class ExperimentWorker:
         if binding is not None:
             events.write(binding.event('session_resume_requested', role=role))
         resume_handler = getattr(lifecycle, '_session_resume_handler', None)
-        admission_info = {'speculative': speculative}
+        admission_info = {'speculative': speculative, 'role': role}
         peer_result = (resume_handler(role, speculative=speculative, admission_info=admission_info)
                        if resume_handler is not None else None)
         configured_mib = arm.runtime.memory_mib if role == "runtime" else arm.sandbox.memory_mib
@@ -3638,7 +3638,8 @@ class ExperimentWorker:
         if cost_key is not None:
             coordinator.observe_restore_cost(session_id, role, cost_key,
                 max(elapsed, time.monotonic() - resume_started - reservation_wait), reservation_wait,
-                promoted_at=admission_info.get('promoted_monotonic_s'))
+                promoted_at=admission_info.get('promoted_monotonic_s'),
+                restored_charge_bytes=admission_info.get('restored_charge_bytes'))
         events.write({"event": "sandbox_restored", "session_id": session_id,
                       "role": role, "service_seconds": elapsed,
                       "materialization_reservation_mib": reservation_mib,

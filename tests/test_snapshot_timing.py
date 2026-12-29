@@ -28,47 +28,67 @@ def return_coordinator(*, margin=256, mode='pressure', startup=128):
                              restore_growth_margin_mib=margin)
 
 
-def test_only_new_starts_price_fresh_gpu_returns(monkeypatch):
+def test_only_swapped_roles_are_priced_on_new_starts(monkeypatch):
     now = [100.]
     monkeypatch.setattr('clawbox.experiments.policy.time.monotonic', lambda: now[0])
     c = return_coordinator()
     create = AdmissionRequest('new', 64*MIB, 'create', False, total_bytes=128*MIB)
     assert c._request_charges(create) == (64*MIB, 128*MIB)
+    waiting(c, 'resident')
+    signal(c, sid='resident')
     waiting(c, 'near')
     waiting(c, 'far')
     signal(c, sid='near', remaining_s=15., remaining_p25_s=3.)
     signal(c, sid='far', remaining_s=12.)
-    # One 6 s cycle for a pair. The early forecast is inside it. The other
-    # pair contributes half. Neither is charged against its own progress.
-    assert c._request_charges(create) == ((64+128+768)*MIB, (128+128+768)*MIB)
-    assert c.queue_snapshot()['last_create_return_headroom_bytes'] == 768*MIB
+    assert c._request_charges(create) == (192*MIB, 256*MIB)
+    near, far = c._sessions['near'], c._sessions['far']
+    near.lifecycle.resident = far.lifecycle.resident = far.runtime_lifecycle.resident = False
+    near.lifecycle.checkpoint_charge_bytes = 100*MIB
+    far.lifecycle.checkpoint_charge_bytes = 700*MIB
+    far.runtime_lifecycle.checkpoint_charge_bytes = 300*MIB
+    c.release_victim(far)
+    # A 3 s Tool and a 6 s pair horizon. The near Runtime stayed resident.
+    assert c._request_charges(create) == ((64+128+600)*MIB, (128+128+600)*MIB)
+    assert c.queue_snapshot()['last_create_return_headroom_bytes'] == 600*MIB
     for kind in ('restore', 'tool_admission'):
         request = AdmissionRequest('near', 64*MIB, kind, False)
         assert c._request_charges(request) == (64*MIB, 64*MIB)
     c.complete_model_wait('near', 'request')
     now[0] += 3.
+    # A delivered response and a stale forecast both need prompt restore.
+    assert c._request_charges(create) == (1292*MIB, 1356*MIB)
+    c.unregister('near')
+    c.unregister('far')
     assert c._request_charges(create) == (192*MIB, 256*MIB)
     assert not c.demand.claims
 
 
-def test_return_allowance_counts_shared_tool_once_and_releases_on_response(monkeypatch):
+def test_return_allowance_counts_shared_tool_once_until_restore(monkeypatch):
     now = [100.]
     monkeypatch.setattr('clawbox.experiments.policy.time.monotonic', lambda: now[0])
     c = return_coordinator()
+    waiting(c, 'resident')
     waiting(c)
     c.begin_model_wait('session', 'other')
     signal(c, remaining_s=60.)
     signal(c, rid='other', remaining_s=1.)
+    c._sessions['session'].lifecycle.resident = False
     create = AdmissionRequest('new', 64*MIB, 'create', False)
     assert c._request_charges(create)[0] == (64+128+256)*MIB
     c.complete_model_wait('session', 'other')
+    now[0] += .2
+    assert c._request_charges(create)[0] == (64+128+256)*MIB
+    c._sessions['session'].lifecycle.resident = True
     now[0] += .2
     assert c._request_charges(create)[0] == (64+128)*MIB
 
 
 def test_return_allowance_leaves_capacity_for_real_progress():
     c = return_coordinator()
+    waiting(c, 'resident')
     waiting(c)
+    c._sessions['session'].lifecycle.resident = False
+    c._sessions['session'].runtime_lifecycle.resident = False
     signal(c)
     with pytest.raises(AdmissionTimeout):
         c.materialize('new', 7800, lambda: pytest.fail('return space consumed'), 0)
@@ -86,11 +106,75 @@ def test_return_allowance_leaves_capacity_for_real_progress():
 ])
 def test_return_allowance_cap_and_disabled_paths(opts, expected):
     c = return_coordinator(**opts)
+    waiting(c, 'resident')
     for i in ('a', 'b'):
         waiting(c, i)
+        c._sessions[i].lifecycle.resident = False
         signal(c, sid=i)
     create = AdmissionRequest('new', 64*MIB, 'create', False)
     assert c._request_charges(create)[0] == (64+expected)*MIB
+
+
+def test_restore_claim_and_fault_in_are_charged_once_per_role(monkeypatch):
+    now = [10.]
+    monkeypatch.setattr('clawbox.experiments.policy.time.monotonic', lambda: now[0])
+    c = return_coordinator()
+    waiting(c, 'resident')
+    waiting(c)
+    state = c._sessions['session']
+    tool, runtime = state.lifecycle, state.runtime_lifecycle
+    tool.resident = runtime.resident = False
+    tool.configured_memory_bytes = 1024*MIB
+    tool.checkpoint_charge_bytes = 800*MIB
+    runtime.checkpoint_charge_bytes = 250*MIB
+    reads = []
+    def sample():
+        assert not c._condition._is_owned()
+        reads.append(1)
+        return 400*MIB
+    tool.charge_sample = sample
+    assert c.creation_headroom('new') == (128*MIB, 1050*MIB)
+    c.acquire('session', 1024, 0, wait_class='restore', admission_info={'role': 'tool'})
+    assert c.creation_headroom('new') == (128*MIB, 250*MIB)
+    assert c.demand.pending() == 1024*MIB
+    tool.resident = True
+    c.release('session', 1024, wait_class='restore')
+    c.observe_restore_cost('session', 'tool', c.snapshot_cost_key('session', 'tool'),
+                           1., .1, restored_charge_bytes=300*MIB)
+    assert c.creation_headroom('new') == (128*MIB, 750*MIB)
+    c.observe_restore_ready('session', 'tool', .2)
+    # Ready footprint + 256 MiB margin bounds the saved 800 MiB. The already
+    # resident 400 MiB must not be counted a second time.
+    assert c.creation_headroom('new') == (128*MIB, (256+250)*MIB)
+    c.acquire('session', 32, 0)
+    assert c.creation_headroom('new') == (128*MIB, (256+250-32)*MIB)
+    c.release('session', 32)
+    assert c.creation_headroom('new') == (128*MIB, (256+250)*MIB)
+    now[0] += 1.25
+    assert c.creation_headroom('new') == (128*MIB, (128+250)*MIB)
+    now[0] += 1.25
+    assert c.creation_headroom('new') == (128*MIB, 250*MIB)
+    assert reads == [1]
+    assert not state.recent_restores
+    tool.resident = False
+    c.release_victim(state)
+    assert c.creation_headroom('new') == (128*MIB, (656+250)*MIB)
+    c.acquire('session', 250, 0, wait_class='restore', admission_info={'role':'runtime'})
+    assert c.creation_headroom('new') == (128*MIB, 656*MIB)
+    # A failed Runtime restore remains swapped and must not lose its allowance.
+    c.release('session', 250, wait_class='restore')
+    assert c.creation_headroom('new') == (128*MIB, (656+250)*MIB)
+
+
+def test_transient_nonresident_states_are_not_swapped():
+    c = return_coordinator()
+    waiting(c)
+    tool = c._sessions['session'].lifecycle
+    tool.resident = False
+    for marker in ('new', 'creating', 'checkpointing', 'restoring', 'closed'):
+        tool._state = marker
+        c._return_refresh_at = 0
+        assert c.creation_headroom('new') == (0, 0)
 
 
 def test_observed_quantiles_replace_priors_and_do_not_cross_tiers():
