@@ -134,6 +134,20 @@ python -m clawbox.experiments.full1280_audit "${logs[0]}" --seconds "$seconds" \
 
 旧版每次控制回调只保留最后 8192 条计时明细。长时间等待放置可能挤掉较早的排队证据，导致 Queue 被低估、额外时间被高估。旧实验保留原始计量，另列 `queue_evidence.affected_completed_positions` 和排除这类会话后的 `without_reported_truncation`。不要把整个放置耗时充作排队。新版继续限制明细长度，另行保留资源等待区间、锁区间和控制阶段累计值。即使有明细溢出，只要资源等待区间记录完整，仍标记 `resource_queue_accounting_complete`。锁重获时间从资源等待中扣除。
 
+### 按任务原始耗时计算服务达标
+
+从仓库根目录运行。使用生成这组输入的可信工作负载目录。命令按 `gpu-provenance.json` 校验每份原始轨迹的摘要和案例，仅读取报告与已有事件。多个同负载报告可放在同一条命令里。复算时换一个输出文件名。
+
+```bash
+bundle=/data/clawbox-swap-optimization-20261225/continuation-20261226/pytest-env-v1/gpu-bundle
+python -m scripts.report_full1280_trace_slo "$trial/report.json" \
+  --bundle "$bundle" --out "$trial/trace-slo.json"
+```
+
+以计划到达为起点，主机收到最终回复为终点，计入启动排队。每次投递的时限为该案例原始轨迹 `summary.elapsed_s` 的 3 倍。相同案例多次到达分别计数。用 `final_response_observed.observed_unix_s`，即使事件写入较晚也按主机实际收到的时刻判定。原始耗时仅用于离线评价。
+
+`on_time` 包括提前完成且截止时间仍在窗口外的回复。除以观测分钟数得到 `goodput_per_min`。仅在截止时间已到的同一批任务中计算 `due_met / due`，得到 `due_fraction`。未启动或未答复的到期任务仍在分母内。超时答复、到期无回复、未到期无回复分别记为 `late`、`overdue`、`pending`。执行标记不改变计数。会话完成量另按 `session_complete` 核对。
+
 ### 长窗口的负载变化
 
 先用同一版本的 `full1280_audit` 为基准组生成报告，分析另一组时传入 `--reference` 指向该报告。`before_first_checkpoint` 取两组中更早的首次换出开始时刻，以各自窗口起点为零，统计此前已派发和已进入可运行状态的会话数，包含未完成者。两组都没有记录换出时该项为 `null`。若首次换出前进度已明显分化，要先检查节点起始水位、负载和派发，不能把后续差值全部归给换出。

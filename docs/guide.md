@@ -26,6 +26,13 @@ and incremental checkpoints on shared SSD. Both NUMA domains use
 and hot snapshots. A VM resumes on its home node. Cross-node resume has a
 [separate setup](#cross-node-resume-study).
 
+After the experiment, score the final reply against three times the
+original elapsed time of each task using the
+[trace SLO command](full1280-controls.zh-CN.md#按任务原始耗时计算服务达标).
+Keep all planned arrivals. Compare `goodput_per_min` within equal windows
+and `due_fraction` for the same positions whose deadlines have elapsed.
+Trace durations are offline references. Never send them to the scheduler.
+
 Paper12 enables [CPU-KV](#use-tool-forecasts-in-thunderagent), native pause
 ranking, reservation lending and soft KV replacement. The pause horizon
 is 5 seconds. If the installed router lacks native pause ranking, rebuild

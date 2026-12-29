@@ -403,6 +403,16 @@ Use it on D/E/F. Both all complete and same-generation paired checkpoint
 and restore service p50s must each be below 1 second. Queueing is reported
 separately. A/B/C use the default report-only mode.
 
+`python -m scripts.report_full1280_trace_slo REPORT [REPORT ...] --bundle DIR --out NEW.json`
+reads completed `full1280_audit` reports and their event paths. All arguments
+are required. Use the trusted workload directory with `gpu-provenance.json`
+and access to the original traces. Each planned arrival has three times
+its original `summary.elapsed_s` in seconds to receive a final answer.
+`goodput_per_min` counts all answers in time, including those with later
+deadlines. `due_fraction` covers only deadlines within the window and is
+null if none are due. This offline report requires no new experiment,
+host apply, image build, training or change to the workload.
+
 `mechanisms.admission.restore_growth_margin_mib` defaults to `null`, which
 reserves configured VM memory for restore. A positive integer in MiB requires
 managed lazy snapshot restore, idle reclaim and verified VM leaves under
@@ -513,8 +523,9 @@ across VMs or generations. These changes require requalification and a new
 run ID with no host apply or template rebuild.
 
 In the two-domain Paper12 profile, at most two such jobs per domain share the
-existing eight snapshot transfer slots. Each job saves Tool before deciding
-whether to save Runtime. A domain issues at most one job at a time if its last
+existing eight snapshot transfer slots. Unless the large-gap rule selects
+Runtime alone, each job saves Tool before deciding whether to save Runtime.
+A domain issues at most one job at a time if its last
 `sample_window` observations for either service have a median of at least
 0.95 s or the median restore admission wait reaches 1 s. Each series uses
 the available samples until full. In-flight operations finish normally.
