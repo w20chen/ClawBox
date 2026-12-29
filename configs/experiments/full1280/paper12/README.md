@@ -23,7 +23,8 @@ for the paper runs.
 | GPU | Qwen36-r2 on two 6A clusters. No Return Cache. |
 | Replay | Collector in the Tool image, five pinned system-Python cases and the prepared preflight bundle. |
 
-F combines CPU-KV scheduling with free-block reordering,
+F combines CPU-KV scheduling with decode-state retention, bounded priority
+for cached continuations and a load-dependent prefill watermark,
 a 5 s pause horizon, GPU-aware reclaim, pressure-aware ETA preparation,
 amortized Runtime checkpoints and home restore. It uses direct SSD reads,
 background block compression and placement by expected next use. A uses native GPU scheduling without cross-device signals

@@ -1,7 +1,7 @@
-"""CPU-informed replacement of native evictable KV; no ownership reservations.
+"""Use CPU returns to guide prefill and eviction on the native scheduler.
 
-Only the free-list victim order changes. Native allocation, reference counts,
-prefix matching, transfer accounting and request scheduling remain authoritative.
+The overlay never owns blocks. Native prefix matching, allocation, refcounts,
+transfer accounting, decode and preemption remain authoritative.
 """
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ class QueuedReturn:
     expires: float
     block_hashes: list
     matching: set | None = None
+    warm: bool = False
 
     def matches(self, key):
         # Build at most once, and only when this prefix is an eviction candidate.
@@ -37,6 +38,7 @@ class IdlePrefix:
     runtime_observed: float | None = None
     runtime_ready: bool = False
     queued: QueuedReturn | None = None
+    awaiting_tool_until: float = 0.
 
 
 class CpuKVState:
@@ -46,6 +48,93 @@ class CpuKVState:
         self.programs = {}
         self.owners = {}
         self.counts = Counter()
+        self.active = {}
+        self.boundaries = Counter()
+        self.state_groups = ()
+
+    def track_active(self, request):
+        # vLLM can retire a prompt checkpoint while the same turn is still
+        # decoding. A forecast after tool launch cannot recover an evicted state.
+        if (not self.state_groups or not request.block_hashes
+                or not self.scheduler.kv_cache_manager.prefix_cache_lookup_enabled(request)):
+            return
+        n = request.num_prompt_tokens
+        size = self.pool.hash_block_size
+        # Both the full hash boundary and the last internal checkpoint can
+        # exist. EAGLE moves the state boundary one hash unit earlier.
+        keys = tuple(request.block_hashes[i - 1] + suffix
+                     for suffix, drop in self.state_groups
+                     for i in {n // size - drop, (n - 1) // size - drop} if i > 0)
+        if keys:
+            self.active[request.request_id] = keys
+            self.boundaries.update(keys)
+
+    def retire(self, request):
+        for key in self.active.pop(request.request_id, ()):
+            self.boundaries[key] -= 1
+            if not self.boundaries[key]:
+                del self.boundaries[key]
+
+    def prioritize_return(self, request, queued):
+        # Work only inside the ordinary FCFS queue. Never move a KV holder
+        # or preempt a running request. Validate reuse against the native index.
+        if not self.state_groups:
+            return
+        queue = self.scheduler.waiting
+        if not queue or queue[-1] is not request or request.status.name != 'WAITING':
+            return
+        manager = self.scheduler.kv_cache_manager
+        if request.num_prompt_tokens < 2 or not manager.prefix_cache_lookup_enabled(request):
+            return
+        _, hit, _ = manager.coordinator.find_longest_cache_hit(
+            request.block_hashes, request.num_prompt_tokens - 1)
+        self.counts['prefix_at_arrival_tokens'] += hit
+        if 2 * hit < request.num_prompt_tokens:
+            return
+        queued.warm = True
+        if len(queue) < 2:
+            return
+        oldest = self.clock() - 2 * self.config['pause_horizon_s']
+        # Insert behind all older hot returns and any preempted or aged work.
+        for i in range(len(queue) - 2, -1, -1):
+            other = queue[i]
+            if other.arrival_time <= oldest or other.status.name != 'WAITING':
+                break
+            job = other.sampling_params.extra_args[SAMPLING_KEY]['job_id']
+            prior = self.programs.get(job)
+            if prior and prior.queued and prior.queued.warm:
+                break
+        else:
+            i = -1
+        if i + 1 < len(queue) - 1:
+            queue.pop()
+            queue.insert(i + 1, request)
+            self.counts['return_promotions'] += 1
+
+    def return_space(self):
+        # Charge one evictable checkpoint per sparse group of each decode
+        # plus the distinct free blocks of imminent CPU returns. The estimate
+        # only influences the native prefill watermark, never the allocation.
+        s = self.scheduler
+        if not s.waiting or not s.running or s.kv_holding_waiting:
+            return 0
+        limit = self.config['scan_blocks']
+        if self.pool.get_num_free_blocks() > limit * 2:
+            return 0
+        head = s.waiting.peek_request()
+        now = self.clock()
+        if (head.status.name != 'WAITING'
+                or now - head.arrival_time >= 4 * self.config['pause_horizon_s']):
+            return 0
+        ids = set()
+        blocks = self.pool.blocks
+        for e in self.programs.values():
+            if not e.queued and self.imminent(e, now):
+                for bid, key in e.blocks.items():
+                    b = blocks[bid]
+                    if not b.ref_cnt and b.block_hash == key:
+                        ids.add(bid)
+        return min(limit, len(ids) + len(self.state_groups) * len(s.running))
 
     def discard(self, program):
         entry = self.programs.pop(program, None)
@@ -58,13 +147,14 @@ class CpuKVState:
                         self.owners.pop(bid, None)
 
     def arrived(self, request, meta):
+        self.track_active(request)
         program = meta['job_id']
         entry = self.programs.get(program)
         if entry is None:
             return
         # Until first allocation, the previous turn's cached blocks are still
-        # evictable. Bound this preference from actual engine arrival, including
-        # any inbox delay. Never extend it on a retry or an old CPU forecast.
+        # evictable. Bound the initial hint from actual engine arrival, including
+        # any inbox delay. Only a verified local hit can outlast this hint.
         expires = request.arrival_time + self.config['horizon_s']
         if (not self.config['reorder_kv'] or entry.queued is not None
                 or meta['step_index'] != entry.turn + 1 or not entry.blocks
@@ -73,6 +163,7 @@ class CpuKVState:
             return
         entry.queued = QueuedReturn(request.request_id, expires, request.block_hashes)
         self.counts['queued_returns'] += 1
+        self.prioritize_return(request, entry.queued)
 
     def leave_queue(self, request):
         program = request.sampling_params.extra_args[SAMPLING_KEY]['job_id']
@@ -88,6 +179,8 @@ class CpuKVState:
                 or request.num_computed_tokens < request.num_prompt_tokens):
             return
         entry = IdlePrefix(meta['step_index'], Counter(meta['this_func_calls']))
+        if self.state_groups:
+            entry.awaiting_tool_until = self.clock() + self.config['horizon_s']
         manager = self.scheduler.kv_cache_manager
         groups = manager.get_blocks(request.request_id).blocks
         live_groups = len(groups)
@@ -201,13 +294,18 @@ class CpuKVState:
 
     def imminent(self, entry, now):
         if entry.queued is not None:
-            return now < entry.queued.expires
+            return entry.queued.warm or now < entry.queued.expires
+        if (now < entry.awaiting_tool_until and not entry.tools and not entry.handoff
+                and entry.runtime_observed is None):
+            return True
         value = self.forecast(entry, now)
         return value is not None and value[0] <= now + self.config['horizon_s']
 
     def protect(self, block, now, ready, queued_candidates=None):
         if block.block_hash is None:
             return False
+        if self.boundaries and block.block_hash in self.boundaries:
+            return True
         for program, key in self.owners.get(block.block_id, {}).items():
             if key != block.block_hash:
                 continue
@@ -227,7 +325,7 @@ class CpuKVState:
         if not self.config['reorder_kv']:
             return
         q = self.pool.free_block_queue
-        if not n or not self.owners or n > q.num_free_blocks:
+        if not n or not (self.owners or self.boundaries) or n > q.num_free_blocks:
             return
         self.counts['allocation_checks'] += 1
         if n == q.num_free_blocks:
@@ -260,6 +358,9 @@ class CpuKVState:
         q.prepend_n(selected)
         self.counts['changed_allocations'] += 1
         self.counts['protected_blocks_bypassed'] += len(spared)
+        if self.boundaries:
+            self.counts['decode_boundaries_bypassed'] += sum(
+                b.block_id in spared and b.block_hash in self.boundaries for b in prefix)
         if queued:
             self.counts['queued_blocks_bypassed'] += sum(bid in spared for bid in queued)
 
@@ -270,6 +371,7 @@ class CpuKV:
     def __init__(self, sim, ecfg):
         self.sim = sim
         self.config = ecfg['cpu_kv']
+        self.hybrid = ecfg.get('cache_layout') == 'hybrid' and self.config['reorder_kv']
 
     def install(self, cls):
         original_init, original_add, original_free = cls.__init__, cls.add_request, cls._free_blocks
@@ -290,6 +392,12 @@ class CpuKV:
             # request in the queue. Do not wrap the per-decode allocator.
             if config['reorder_kv']:
                 manager = scheduler.kv_cache_manager
+                if self.hybrid:
+                    state.state_groups = tuple(
+                        (group.kv_cache_group_id.to_bytes(4, 'big'), group.drop_eagle_checkpoint_block)
+                        for group in manager.coordinator.single_type_managers
+                        if getattr(group, 'mamba_cache_mode', None) == 'align'
+                        and group.block_pool is state.pool)
                 record = manager.record_prefix_cache_stats
 
                 def record_prefix_cache_stats(request, *args, **kwargs):
@@ -305,6 +413,7 @@ class CpuKV:
             return result
 
         def free(scheduler, request):
+            scheduler._cpu_kv.retire(request)
             if request.status.name == 'FINISHED_LENGTH_CAPPED':
                 scheduler._cpu_kv.finished(request)
             else:
@@ -312,6 +421,25 @@ class CpuKV:
             return original_free(scheduler, request)
 
         cls.__init__, cls.add_request, cls._free_blocks = init, add, free
+        if self.hybrid:
+            schedule = cls.schedule
+
+            def schedule_returns(scheduler, *args, **kwargs):
+                state = scheduler._cpu_kv
+                manager = scheduler.kv_cache_manager
+                reserve = state.return_space() if state.state_groups else 0
+                if reserve <= manager.watermark_blocks:
+                    return schedule(scheduler, *args, **kwargs)
+                previous = manager.watermark_blocks
+                manager.watermark_blocks = reserve
+                state.counts['return_watermark_steps'] += 1
+                state.counts['return_watermark_blocks'] += reserve
+                try:
+                    return schedule(scheduler, *args, **kwargs)
+                finally:
+                    manager.watermark_blocks = previous
+
+            cls.schedule = schedule_returns
 
     def extra_args(self, call):
         return {SAMPLING_KEY: metadata(call.continuum)}

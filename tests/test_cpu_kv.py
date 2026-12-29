@@ -336,3 +336,153 @@ def test_no_queued_protection_when_return_is_ineligible(reason):
     assert not scheduler._cpu_kv.owners
     assert not scheduler._cpu_kv.protect(block, sim.t, {})
     assert scheduler.waiting == [req]
+
+
+def hybrid_scheduler(*, enabled=True):
+    from collections import deque
+
+    class Waiting(deque):
+        def peek_request(self):
+            return self[0]
+
+    class Scheduler:
+        def __init__(self):
+            self.waiting = Waiting()
+            self.running = []
+            self.kv_holding_waiting = []
+            self.lookup = 192
+            self.fail = False
+            pool = NS(blocks={}, hash_block_size=64, get_new_blocks=lambda n: n,
+                      get_num_free_blocks=lambda: 10)
+            native = NS(single_type_managers=[
+                NS(block_pool=pool),
+                NS(mamba_cache_mode='align', block_pool=pool,
+                   kv_cache_group_id=2, drop_eagle_checkpoint_block=True),
+                NS(mamba_cache_mode='align', block_pool=pool,
+                   kv_cache_group_id=3, drop_eagle_checkpoint_block=True),
+                NS(mamba_cache_mode='align', block_pool=object()),
+            ], find_longest_cache_hit=lambda hashes, n: ([], self.lookup, 0))
+            self.kv_cache_manager = NS(
+                coordinator=native, block_pool=pool, watermark_blocks=1,
+                record_prefix_cache_stats=lambda req, n: n,
+                prefix_cache_lookup_enabled=lambda req: req.lookup,
+                get_blocks=lambda rid: NS(blocks=[list(pool.blocks.values()), []]))
+
+        def add_request(self, req):
+            self.waiting.append(req)
+
+        def _free_blocks(self, req):
+            return req.request_id
+
+        def schedule(self, throttle_prefills=False):
+            if self.fail:
+                raise RuntimeError('native failure')
+            return self.kv_cache_manager.watermark_blocks, throttle_prefills
+
+    sim = NS(t=10.)
+    cfg = dict(cpu_kv=CpuKVSpec(reorder_kv=enabled).model_dump(), cache_layout='hybrid')
+    CpuKV(sim, cfg).install(Scheduler)
+    return sim, Scheduler()
+
+
+def hybrid_request(job, turn=1, arrival=10., n=260):
+    data = dict(job_id=job, step_index=turn, this_func_calls=['exec'], is_last_step=False)
+    return NS(request_id=f'{job}.{turn}', arrival_time=arrival, lookup=True,
+              num_prompt_tokens=n, num_computed_tokens=n,
+              block_hashes=[b'a', b'b', b'c', b'd'][:n//64], status=NS(name='WAITING'),
+              sampling_params=NS(extra_args={SAMPLING_KEY: data}))
+
+
+@pytest.mark.parametrize('enabled', [True, False])
+def test_decode_boundary_tracks_exact_group_and_hash_across_shared_owners(enabled):
+    clock, scheduler = hybrid_scheduler(enabled=enabled)
+    state = scheduler._cpu_kv
+    b = NS(block_id=7, block_hash=b'c' + (2).to_bytes(4, 'big'), ref_cnt=0)
+    r = hybrid_request('x')
+    # A final zero-length partial hash uses the internal checkpoint one
+    # hash unit earlier. Only matching sparse groups can benefit.
+    other = hybrid_request('y', n=256)
+    for req in (r, other):
+        scheduler.add_request(req)
+        assert state.protect(b, clock.t, {}) == enabled
+    for hash_, gid in ((b'c', 0), (b'a', 2), (b'd', 3)):
+        b.block_hash = hash_ + gid.to_bytes(4, 'big')
+        assert not state.protect(b, clock.t, {})
+    b.block_hash = b'c' + (3).to_bytes(4, 'big')
+    for req in (r, other):
+        assert state.protect(b, clock.t, {}) == enabled
+        req.status.name = 'FINISHED_ABORTED'
+        scheduler._free_blocks(req)
+    assert not state.active and not state.boundaries and b.ref_cnt == 0
+
+
+def test_first_fresh_tool_prediction_supersedes_brief_post_decode_preference():
+    clock, scheduler = hybrid_scheduler()
+    state = scheduler._cpu_kv
+    block = NS(block_id=1, block_hash=b'c' + bytes(4), ref_cnt=0, is_null=False, pool=None)
+    state.pool.blocks[1] = block
+    r = hybrid_request('p')
+    scheduler.add_request(r)
+    scheduler.waiting.popleft()
+    r.status.name = 'FINISHED_LENGTH_CAPPED'
+    scheduler._free_blocks(r)
+    assert not state.active and not state.boundaries
+    assert state.protect(block, clock.t, {})
+    assert not state.protect(block, clock.t + 2, {})
+    assert signal(state, 1, remaining_s=8., valid_for_s=9.)
+    assert not state.protect(block, clock.t, {})
+
+
+@pytest.mark.parametrize('age,earlier,hit,promote', [
+    (0, 'WAITING', 192, True), (0, 'PREEMPTED', 192, False),
+    (10, 'WAITING', 192, False), (1, 'WAITING', 64, False),
+])
+def test_warm_continuation_only_bypasses_unaged_cold_prefills(age, earlier, hit, promote):
+    clock, scheduler = hybrid_scheduler()
+    state = scheduler._cpu_kv
+    old = hybrid_request('old', arrival=clock.t - age)
+    old.status.name = earlier
+    scheduler.add_request(old)
+    scheduler.lookup = hit
+    requests = []
+    for p in ('p', 'q'):
+        state.programs[p] = IdlePrefix(1, Counter(exec=1), blocks={7:b'a'})
+        r = hybrid_request(p, 2)
+        requests.append(r)
+        scheduler.add_request(r)
+    assert list(scheduler.waiting) == (requests + [old] if promote else [old] + requests)
+    assert sum(1 for req in scheduler.waiting if req is old) == 1
+    assert state.counts['return_promotions'] == (2 if promote else 0)
+    assert scheduler.kv_cache_manager.record_prefix_cache_stats(requests[0], hit) == hit
+    assert 'p' not in state.programs and 'q' in state.programs
+
+
+def test_watermark_counts_live_and_imminent_once_and_yields_to_progress():
+    sim, scheduler = hybrid_scheduler()
+    state = scheduler._cpu_kv
+    m = scheduler.kv_cache_manager
+    b = NS(ref_cnt=0, block_hash=b'shared')
+    m.block_pool.blocks[1] = b
+    for p in ('p', 'q'):
+        state.programs[p] = IdlePrefix(1, Counter(exec=1), blocks={1:b'shared'}, awaiting_tool_until=11.)
+    scheduler.add_request(hybrid_request('cold'))
+    assert scheduler.schedule() == (1, False)
+    scheduler.running = [NS(), NS()]
+    assert scheduler.schedule(throttle_prefills=True) == (5, True)
+    assert m.watermark_blocks == 1 and b.ref_cnt == 0
+    b.ref_cnt = 2
+    assert scheduler.schedule()[0] == 4
+    b.ref_cnt = 0
+    b.block_hash = b'replaced'
+    assert scheduler.schedule()[0] == 4
+    scheduler.kv_holding_waiting.append(NS())
+    assert scheduler.schedule()[0] == 1
+    scheduler.kv_holding_waiting.clear()
+    scheduler.fail = True
+    with pytest.raises(RuntimeError, match='native failure'):
+        scheduler.schedule()
+    assert m.watermark_blocks == 1
+    scheduler.fail = False
+    sim.t += 20.
+    assert scheduler.schedule()[0] == 1
+    assert len(scheduler.waiting) == 1

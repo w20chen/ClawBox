@@ -2677,6 +2677,14 @@ values (KV) for the next request. The `cpu-kv` policy uses tool forecasts to
 estimate when each conversation will need that cache again. It leaves the
 GPU's physical cache capacity unchanged.
 
+On the hybrid Qwen stack, a reply can still be decoding when vLLM releases
+the state needed to reuse its prompt. With `reorder_kv`, the engine prefers
+to keep these state blocks through decoding and the handoff to the tool.
+It checks the local prefix index when the next request arrives. A return
+with at least half of its prompt cached locally can pass younger cold work
+in the ordinary waiting queue. Older requests regain precedence. This
+changes GPU batching and leaves VM admission and task arrivals unchanged.
+
 For the two one-time exec updates, use the following settings under
 `inference.configuration.serving_sim_launch`. Omit `return_cache`, which
 belongs to `joint-kv`. Keep `execution.clawtune_signals.gpu_scheduler_bridge`
@@ -2697,9 +2705,12 @@ Use the same baseline and workload preparation and `clawbox experiment qualify`,
 launch configuration, enable `execution.clawtune_signals.gpu_scheduler_bridge`,
 and use a fresh run ID. Keep the CPU policy and resource budgets identical to
 the native ThunderAgent control (`collaboration_policy: off`). Inspect
-`cpu_kv.counts.changed_allocations`, actual prefix hits, transferred KV and model
-latency; received signal counts alone do not establish benefit. See the option
-reference for `cpu_kv` timing and search bounds. This does not require new templates.
+`cpu_kv.counts.changed_allocations`, `decode_boundaries_bypassed`,
+`return_promotions` and `return_watermark_steps`. Check actual local prefix hits,
+transfers, time to first token and completion rates separately. See the option
+reference for `cpu_kv` timing and search bounds. Updating this Python policy on
+an existing compatible installation needs a new run ID and qualification.
+It requires no change to the host plan, template, training data or native libraries.
 The bridge must use the Tool VM's live progress path for `cpu-kv` as well as
 `joint-kv`. Verify numerical `tool.progress` events actually arrive in
 `scheduler-signals.jsonl` before interpreting a progress ablation. Initial

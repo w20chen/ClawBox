@@ -1873,17 +1873,19 @@ available execution-progress updates. `runtime_session_signals` independently
 controls aggregate Runtime forecasts; it need not be enabled for Tool progress.
 Paper12 enables `reorder_kv`, `rank_native_pauses` and
 `lend_native_reservations` with a 5-second pause horizon. Reordering
-prefers near returns among free blocks. All capacity remains reclaimable.
+prefers near returns among free blocks. On a hybrid engine with aligned Mamba
+groups it also changes the order of waiting prefills and the native free-block
+watermark. The pool size and block reference counts stay unchanged.
 The table lists generic defaults.
 
 | Field | Default | Meaning |
 |---|---:|---|
-| `horizon_s` | 2 | With KV reordering, prefer prefixes due within this many seconds. For a hybrid prefix, include the reusable state blocks identified by the native cache index at turn completion. For the next turn of the same job, prefer matching evictable blocks for up to this time from engine arrival, ending at first successful allocation or cancellation. No blocks are reserved. |
+| `horizon_s` | 2 | Prefer prefixes due within this many seconds. On hybrid engines, keep a short preference after decoding until the first tool or restore information arrives or this interval elapses. A returning job gets the same interval from engine arrival for matching evictable blocks. When the native index confirms a local hit of at least half the prompt, that preference lasts until first successful allocation or cancellation. |
 | `ready_grace_s` | 1 | Seconds of preference after predicted/observed readiness. Fresh forecasts still obey their validity. |
-| `scan_blocks` | 256 | Maximum additional free blocks inspected per allocation. All free capacity remains reclaimable. |
-| `reorder_kv` | true | Enable the soft free-block replacement preference. Set false to test native classifier changes alone. |
+| `scan_blocks` | 256 | Maximum additional free blocks inspected per allocation. On hybrid engines this also bounds the optional prefill watermark in blocks. |
+| `reorder_kv` | true | Prefer matching free blocks during decode and CPU handoff, prioritize cached continuations and adjust prefill headroom on hybrid engines. Set false to test native classifier changes alone. |
 | `rank_native_pauses` | false | Use fresh CPU return forecasts to pause far-returning Acting programs before unknown and near-returning programs. Do not resume idle far-returning programs solely to reserve capacity. Actual GPU requests override forecasts; expired information restores native behavior. Requires rebuilding the bundled Dynamo shim with `bash serving_sim/routers/dynamo_shim_d66/build.sh`. |
-| `pause_horizon_s` | 5 | Seconds separating near and far return forecasts for native classifier decisions. |
+| `pause_horizon_s` | 5 | Seconds separating near and far CPU forecasts. With hybrid KV reordering, a new return cannot pass a request aged twice this interval. A queue head aged four intervals disables the optional watermark. These thresholds do not guarantee service by a deadline. |
 | `lend_native_reservations` | false | With `rank_native_pauses`, let an actual waiting GPU request reclaim native logical retention capacity from freshly predicted far-returning Acting programs. Pause only enough such programs for that request to fit the native resume threshold. Without waiting GPU demand, preserve their charges. Actual GPU requests override earlier CPU forecasts; physical KV allocation remains native. |
 
 Unknown/expired forecasts follow native order. Parallel tools must all be accounted
