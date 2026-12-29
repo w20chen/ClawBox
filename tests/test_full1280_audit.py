@@ -253,6 +253,8 @@ def test_response_during_checkpoint_uses_claim_once_and_separates_relay_and_pair
         event('native_ssh_identity_ready', 11., execution_id='startup-warmup', service_seconds=5.),
         event('native_ssh_identity_ready', 17., execution_id='cmd', service_seconds=2.),
         event('native_ssh_identity_ready', 19., request_id='next', service_seconds=1.),
+        event('native_ssh_identity_ready', 17.5, request_id='r', on_response=True, service_seconds=.6),
+        event('response_tool_restore_ready', 17.6, request_id='r', elapsed_seconds=2.5),
     ]
     report = analyze(events, dict(origin=10., seconds=10.))
     assert report['affected_responses'] == report['affected_runtime_responses'] == 2
@@ -262,6 +264,8 @@ def test_response_during_checkpoint_uses_claim_once_and_separates_relay_and_pair
     assert report['timings']['response_to_runtime_ready_affected']['mean'] == pytest.approx(2.05)
     assert report['timings']['ssh_identity_prewarm']['mean'] == 1.
     assert report['timings']['ssh_identity_admission']['mean'] == 2.
+    assert report['timings']['ssh_identity_response']['mean'] == .6
+    assert report['timings']['response_tool_restore_ready']['mean'] == 2.5
 
 
 def test_agent_time_includes_swap_and_ignores_future_cleanup():

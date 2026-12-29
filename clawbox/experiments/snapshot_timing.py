@@ -147,11 +147,8 @@ class PreparationQueue:
         self._items: dict[tuple, _Preparation] = {}
         self._active = 0
         self._reserved_mib = 0
-        # A preparation operation belongs to one session/request.  Its failure
-        # must not poison the arm-wide clock: ordinary response delivery or the
-        # next Tool admission can retry the restore on demand, and an
-        # unrecoverable VM is already isolated by the session worker.  Only a
-        # failure of the shared dispatch loop is fatal to the arm.
+        # Forecasts can fall back to on-demand restore. Failures of the shared
+        # dispatcher or an already confirmed Tool restore must surface to check().
         self._operation_failures = 0
         self._failures: list[BaseException] = []
         self._closed = False
@@ -182,6 +179,39 @@ class PreparationQueue:
                     self._reserved_mib -= item.reserved_mib
                     del self._items[key]
             self._condition.notify_all()
+
+    def try_response(self, key: tuple, mib: int, operation: Callable):
+        """Use a free preparation slot for a Tool named in an actual response.
+
+        Never queue behind ETA work. A busy gate, an unfinished claim for this
+        request or a full budget leaves restoration to normal Tool admission.
+        """
+        with self._condition:
+            if (self._closed or key in self._items or mib <= 0
+                    or self._active >= self.spec.max_concurrent_prewarms
+                    or self._reserved_mib + mib > self.spec.prewarm_memory_budget_mib):
+                return None
+            item = _Preparation(lambda: None, operation, time.monotonic(),
+                                reserved_mib=mib, active=True)
+            self._items[key] = item
+            self._active += 1
+            self._reserved_mib += mib
+
+            def withdraw():
+                with self._condition:
+                    self._active -= 1
+                    self._reserved_mib -= mib
+                    del self._items[key]
+                    self._condition.notify_all()
+
+            try:
+                job = self._pool.submit(self._execute, key, item, mib, response=True)
+            except BaseException:
+                withdraw()
+                raise
+            # An executor shutdown can cancel work before _execute runs.
+            job.add_done_callback(lambda f: withdraw() if f.cancelled() else None)
+            return job
 
     def cancel_session(self, session_id: str, *, wait=False):
         with self._condition:
@@ -252,7 +282,7 @@ class PreparationQueue:
                        'reservation_mib': additional})
             self._pool.submit(self._execute, key, item, additional, runtime_only)
 
-    def _execute(self, key, item, additional, runtime_only=False):
+    def _execute(self, key, item, additional, runtime_only=False, *, response=False):
         retained = None
         try:
             retained = item.operation(runtime_only=True) if runtime_only else item.operation()
@@ -264,17 +294,22 @@ class PreparationQueue:
                        'reason': 'session_or_arm_stopping'})
         except BaseException as exc:
             with self._condition:
-                self._operation_failures += 1
                 item.cancelled = True
+                if response:
+                    # The model already produced a Tool call. Do not silently
+                    # downgrade a failed demand restore to a missed prediction.
+                    self._failures.append(exc)
+                else:
+                    self._operation_failures += 1
             self._report_failure(
-                exc, phase='operation', key=key,
-                fatal_to_arm=False, fallback='on_demand_restore',
+                exc, phase='response' if response else 'operation', key=key,
+                fatal_to_arm=response, fallback=None if response else 'on_demand_restore',
             )
         finally:
             with self._condition:
                 self._active -= 1
                 item.active = False
-                if item.cancelled:
+                if item.cancelled or response:
                     self._reserved_mib -= item.reserved_mib
                     self._items.pop(key, None)
                 elif retained is not None:

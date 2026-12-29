@@ -210,6 +210,22 @@ def test_prewarm_retries_transient_ssh_failure_before_publishing_identity(admiss
     admission.resources.coordinator.observe_restore_ready.assert_called_once()
 
 
+def test_confirmed_response_uses_demand_retries_and_verifies_current_route(admission, monkeypatch):
+    monkeypatch.setattr(tool_admission.time, 'sleep', lambda _: None)
+    admission.executor.execute.side_effect = [
+        SimpleNamespace(exit_code=255, stdout=''), SimpleNamespace(exit_code=255, stdout=''),
+        SimpleNamespace(exit_code=0, stdout='s')]
+    admission.cache.prepare_restored(
+        bridge=lambda: None, resolve=admission.resolve, pool=None, on_response=True,
+        coordinator=admission.resources.coordinator, runtime_executor=admission.executor,
+        session_id='s', request_id='req', execution_id=None, timeout=30, events=admission.events)
+    verified = admission.events.write.call_args_list[0].args[0]
+    assert verified['attempts'] == 3 and verified['on_response']
+    assert verified['request_id'] == 'req' and verified['endpoint_epoch'] == 2
+    assert not admission.cache.needs_preflight
+    admission.resources.coordinator.observe_restore_ready.assert_called_once()
+
+
 @pytest.mark.parametrize('failure', ['identity', 'bridge'])
 @pytest.mark.parametrize('parallel', [True, False])
 def test_failed_prewarm_never_publishes_endpoint_and_admission_rechecks(admission, failure, parallel):

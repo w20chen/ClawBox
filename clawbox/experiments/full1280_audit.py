@@ -744,8 +744,11 @@ def analyze(events, bounds):
         if name == 'model_relay_reconnected':
             reconnected[key] = t
         if name == 'native_ssh_identity_ready' and e.get('execution_id') != 'startup-warmup':
-            source = 'prewarm' if e.get('request_id') is not None else 'admission'
+            source = ('response' if e.get('on_response') else
+                      'prewarm' if e.get('request_id') is not None else 'admission')
             timings['ssh_identity_' + source].append(e['service_seconds'])
+        if name == 'response_tool_restore_ready':
+            timings['response_tool_restore_ready'].append(e['elapsed_seconds'])
         if name in ('runtime_restore_forecast', 'model_relay_reconnected') or (
                 name == 'sandbox_restored' and e.get('role') == 'runtime'):
             runtime_streams[sid].append(e)

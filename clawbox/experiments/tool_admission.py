@@ -39,23 +39,23 @@ class ToolRoute:
         self.needs_preflight = True
 
     def prepare_restored(self, *, bridge, resolve, pool, runtime_executor, coordinator, session_id,
-                         request_id, execution_id, timeout, events) -> None:
+                         request_id, execution_id, timeout, events, on_response=False) -> None:
         """Caller holds the Tool gate or lifecycle lock through both probes."""
         started = time.monotonic()
         self.invalidate()
-        phase = 'prewarm' if request_id is not None else 'restore'
+        phase = 'prewarm' if request_id is not None and not on_response else 'restore'
         if pool is None:
             # Verify before the admission wait can release the lifecycle lock.
             # Memory queueing and a later command's arrival are not route costs.
             bridge()
             route = resolve(phase)
             check_tool_identity(runtime_executor, route, session_id, execution_id,
-                                timeout, events, request_id=request_id)
+                                timeout, events, request_id=request_id, on_response=on_response)
         else:
             route = resolve(phase)
             # Bridge setup runs in Tool, the independent SSH probe in Runtime.
             probe = pool.submit(check_tool_identity, runtime_executor, route, session_id,
-                                execution_id, timeout, events, request_id=request_id)
+                                execution_id, timeout, events, request_id=request_id, on_response=on_response)
             try:
                 bridge()
             finally:
@@ -95,7 +95,7 @@ def native_ssh_identity_command(route: NativeSSHRoute, session_id: str) -> str:
 
 
 def check_tool_identity(runtime_executor, route, session_id, execution_id, timeout, events,
-                        *, request_id=None):
+                        *, request_id=None, on_response=False):
     # Use the preserved SSH binary. Calling the Agent shim would recursively
     # request admission while holding this session's lifecycle lock.
     command = native_ssh_identity_command(route, session_id)
@@ -104,7 +104,8 @@ def check_tool_identity(runtime_executor, route, session_id, execution_id, timeo
     # A restored endpoint can miss the first SSH connection under load.
     # Retry transport once during preparation. A successful command with a
     # different identity must leave the speculative route invalid immediately.
-    limit = 2 if request_id is not None else max(30, min(120, int(timeout * 2)))
+    speculative = request_id is not None and not on_response
+    limit = 2 if speculative else max(30, min(120, int(timeout * 2)))
     for attempt in range(1, limit + 1):
         try:
             candidate = runtime_executor.execute(command, 30)
@@ -114,6 +115,7 @@ def check_tool_identity(runtime_executor, route, session_id, execution_id, timeo
             if candidate.exit_code == 0 and candidate.stdout.strip() == session_id:
                 events.write({
                     "event": "native_ssh_identity_ready", "session_id": session_id,
+                    **({'on_response': True} if on_response else {}),
                     **({"request_id": request_id} if request_id is not None
                        else {"execution_id": execution_id}),
                     "sandbox_id": route.sandbox_id,

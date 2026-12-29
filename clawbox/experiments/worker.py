@@ -2742,7 +2742,7 @@ class ExperimentWorker:
             system_python = arm.case.case_id in arm.execution.replay_system_python_cases
 
             def prepare_restored_tool(*, execution_id: str | None = None,
-                                      request_id: str | None = None) -> None:
+                                      request_id: str | None = None, on_response=False) -> None:
                 """Ready a restored Tool for either GPU prewarm or command admission."""
                 route_cache.prepare_restored(
                     bridge=lambda: ready_tool_bridge(execution_id, request_id),
@@ -2750,7 +2750,7 @@ class ExperimentWorker:
                     pool=(telemetry_warmup_pool if setup_route is not None
                           and session_binding is None else None),
                     runtime_executor=runtime_executor, coordinator=coordinator, session_id=session_id,
-                    execution_id=execution_id, request_id=request_id,
+                    execution_id=execution_id, request_id=request_id, on_response=on_response,
                     timeout=arm.execution.command_timeout_seconds, events=events,
                 )
 

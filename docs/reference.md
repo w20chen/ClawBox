@@ -1614,6 +1614,21 @@ prewarm budget, a dispatch can restore Runtime alone. It retains Runtime's
 configured MiB until response or cleanup. The remaining Tool can be submitted
 separately. Each dispatch reports `priority_seconds`, `runtime_only` and
 the additional `reservation_mib`. A partial restore does not mark the pair ready.
+
+With measured ETA timing, `admission_mode: queued` and no peer handoff, the
+gateway can also prepare a paused Tool after a generated response requests
+`exec`, `read`, `write`, `edit` or `apply_patch`. This takes one free preparation
+slot and charges the configured Tool MiB during the operation. Both limits
+are shared with forecast work. If either limit binds or an earlier preparation
+owns the endpoint, no job is added. Ordinary demand restore checks still apply.
+The Agent can receive its response after Runtime reconnects. Tool admission
+joins the restored route after bridge readiness and strict SSH verification.
+No tool executes before normal admission. The audit reports elapsed seconds
+under `timings.response_tool_restore_ready` and the included SSH check under
+`timings.ssh_identity_response`. Both are distinct from pre-response readiness.
+Changing this Python implementation requires a new run ID and qualification,
+with no host apply, template rebuild or retraining.
+
 With adaptive timing, forecasts for entirely resident pairs do not start empty
 preparation jobs or mark the request prepared. Residency is checked again before
 claiming; checkpoint-in-progress pairs wait for checkpoint completion. A later

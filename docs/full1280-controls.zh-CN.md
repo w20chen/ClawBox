@@ -104,6 +104,8 @@ python -m clawbox.experiments.full1280_audit "${logs[0]}" --seconds "$seconds" \
 
 ### Runtime 恢复时间预测
 
+在 D、E、F 组，若预测未能及时恢复 Tool，且模型已明确返回需要沙箱的工具调用，Runtime 恢复驻留后即可并行申请恢复 Tool。该操作共用原有 8 个准备槽位和 64 GiB 预算。资源不足时保留原有的按需恢复。工具执行仍须经过准入、桥接检查和严格的 SSH 身份校验。用同一请求的 `response_tool_restore_started` 和 `response_tool_restore_ready` 核对，单列 `timings.ssh_identity_response`。这段时间可以和中继重连、响应交付及 Agent 处理重叠，不能算作模型返回前已就绪。
+
 按会话和请求去重统计 `affected_responses`。换出过程中模型可能已返回，记录保存结果时等待列表会变空。报告优先采用换出决策时的请求列表，缺少该列表时采用保存事件的请求列表。`affected_from_claim_only` 统计只靠决策记录找回且有响应计时的请求，`affected_missing_response_timing` 另列缺少窗内响应计时的请求。跨版本比较需要用同一版分析器重算两组原始事件。
 
 用 `runtime_relay_in_time / runtime_relay_matched` 衡量 Runtime 在模型响应前完成重连和进程检查的比例。分母要求发生 Runtime 换出，有响应计时、响应接收和重连记录。将分母与 `affected_runtime_responses` 比较以核对覆盖范围。`affected_ready_in_time` 要求整对 VM 提前就绪，口径更严格。`timings.ssh_identity_prewarm` 和 `timings.ssh_identity_admission` 分别统计在预恢复和工具请求期间成功完成的 SSH 身份检查，单位为秒，排除初始启动。检查可与桥接服务准备重叠。

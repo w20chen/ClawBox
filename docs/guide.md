@@ -1264,7 +1264,13 @@ in the dispatch event.
 
 For a shared-SSD run, inspect `snapshot_preparation_dispatch.runtime_only` when
 several responses are due or the pair does not fit. Runtime can reconnect first.
-Tool then needs its own valid forecast and available budget, or a real command.
+If the generated response requests a sandbox tool while Tool is still paused,
+queued ETA preparation can start its restore as soon as Runtime is resident.
+This lets restore overlap relay reconnection and Agent processing. Check
+`response_tool_restore_started` and `response_tool_restore_ready` together.
+These events occur after generation and do not count as a forecast hit.
+When the preparation pool or memory budget is full, normal command admission
+restores the VM. Use a fresh run ID and qualification with the same templates.
 Count the final `gpu_pair_prewarm_ready` event once per request. Compare
 `slack_seconds` for eligibility and `priority_seconds` for dispatch order.
 Use a new run ID and qualification for

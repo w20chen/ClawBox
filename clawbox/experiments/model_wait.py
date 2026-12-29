@@ -67,11 +67,12 @@ class ModelWait:
 
     def restore_runtime_locked(
         self, event: dict[str, Any], *, phase: str, speculative: bool = False,
+        tool_requested: bool = False,
     ) -> None:
         """Restore Runtime while the caller holds ``self.wait_lock``."""
-        if not self.runtime_snapshot_enabled:
-            return
-        if self.runtime_lifecycle.resident:
+        if not self.runtime_snapshot_enabled or self.runtime_lifecycle.resident:
+            if tool_requested:
+                self._start_response_tool(str(event["request_id"]))
             return
         started = time.time()
         resume_started_monotonic = time.monotonic()
@@ -92,6 +93,8 @@ class ModelWait:
             role="runtime", speculative=speculative,
         )
         ready_started_monotonic = time.monotonic()
+        if tool_requested:
+            self._start_response_tool(str(event["request_id"]))
         relay_started = time.time()
         relay_result = self.reconnect_relay()
         if relay_result.exit_code:
@@ -143,6 +146,56 @@ class ModelWait:
             "runtime_agent_pid_after_restore": agent_pid_after,
             "runtime_agent_pid_before_pause": agent_pid_before,
         })
+
+    def _start_response_tool(self, request_id: str) -> None:
+        """Overlap a confirmed Tool restore with Runtime reconnect and dispatch."""
+        queue = self.policy_events.preparation
+        arm = self.session.arm
+        if (queue is None or self.session_binding is not None or self.lifecycle.resident
+                or arm.policy.gpu_prewarm != 'eta'
+                or arm.policy.snapshot_timing.admission_mode != 'queued'):
+            return
+
+        def stopping():
+            return (self.prewarm_stopping.is_set()
+                    or (self.arm_cancel is not None and self.arm_cancel.is_set()))
+
+        def restore_tool():
+            if stopping():
+                return
+            self.events.write({'event': 'response_tool_restore_started',
+                               'session_id': self.session_id, 'request_id': request_id})
+            started = time.monotonic()
+            with cancellable_admission(stopping):
+                self.restore(arm, self.session_id, self.lifecycle, self.session.coordinator,
+                             self.events, role='tool', speculative=False)
+            # Do not run the SSH check against a Runtime still reconnecting.
+            # Tool admission joins the gate before acquiring this lock.
+            with self.wait_lock:
+                if stopping():
+                    return
+            self.prepare_restored_tool(request_id=request_id, on_response=True)
+            self.events.write({'event': 'response_tool_restore_ready',
+                               'session_id': self.session_id, 'request_id': request_id,
+                               'elapsed_seconds': time.monotonic() - started})
+
+        # We hold wait_lock. Never wait for a concurrent ETA worker that needs
+        # it. A successful submission owns the plain Lock through both probes,
+        # even if the executor cancels the future before it can start.
+        gate = self.tool_prewarm_gate
+        if stopping() or not gate.acquire(blocking=False):
+            return
+        future = None
+        try:
+            if self.lifecycle.resident:
+                return
+            future = queue.try_response((self.session_id, request_id),
+                                        arm.sandbox.memory_mib, restore_tool)
+        finally:
+            if future is None:
+                gate.release()
+            else:
+                future.add_done_callback(lambda _: gate.release())
 
     def on_model_request_started(self, event: dict[str, Any]) -> None:
         """Register actual waiting synchronously; enqueue only blocking policy work."""
@@ -373,8 +426,8 @@ class ModelWait:
         })
         # A paused Runtime cannot receive the pending HTTP response.
         # Restore it synchronously in the gateway producer before the
-        # response becomes visible to OpenClaw. A Tool not already
-        # prewarmed by response ETA resumes on the next SSH invocation.
+        # response becomes visible to OpenClaw. Only a generated Tool call
+        # can start late preparation. An ordinary answer leaves Tool paused.
         with timed_lock(self.wait_lock, 'model_response.lifecycle'):
             for vm, prefix in ((self.lifecycle, ""), (self.runtime_lifecycle, "runtime_")):
                 timing = vm.checkpoint_since(float(event["request_started_at"]))
@@ -386,6 +439,10 @@ class ModelWait:
                     })
             self.restore_runtime_locked(
                 event, phase="response",
+                tool_requested=any(
+                    isinstance(call, dict) and isinstance(call.get('function'), dict)
+                    and call['function'].get('name') in ('exec', 'read', 'write', 'edit', 'apply_patch')
+                    for call in message.get('tool_calls') or ()),
             )
             if self.session.arm.policy.snapshot_timing is not None:
                 self.events.write({'event': 'snapshot_response_timing', 'session_id': self.session_id,
