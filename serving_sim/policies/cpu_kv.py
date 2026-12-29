@@ -88,15 +88,34 @@ class CpuKVState:
                 or request.num_computed_tokens < request.num_prompt_tokens):
             return
         entry = IdlePrefix(meta['step_index'], Counter(meta['this_func_calls']))
-        groups = self.scheduler.kv_cache_manager.get_blocks(request.request_id).blocks
-        for group in groups:
+        manager = self.scheduler.kv_cache_manager
+        groups = manager.get_blocks(request.request_id).blocks
+        live_groups = len(groups)
+        # Hybrid models can release their reusable state checkpoints before
+        # the attention blocks. Query the native prefix index without changing
+        # references, recording another hit, or reading the next turn.
+        if (self.config['reorder_kv'] and len(groups) > 1
+                and request.num_prompt_tokens > 1 and request.block_hashes
+                and manager.prefix_cache_lookup_enabled(request)):
+            cached, _, _ = manager.coordinator.find_longest_cache_hit(
+                request.block_hashes, request.num_prompt_tokens - 1)
+            groups = (*groups, *cached)
+        extra = 0
+        for index, group in enumerate(groups):
             for block in group:
                 if (block.is_null or block.block_hash is None
                         or block.pool is not None and block.pool is not self.pool):
                     continue
                 # Track identity as well as location: allocation can reuse a slot.
+                if index >= live_groups:
+                    if block.block_id in entry.blocks:
+                        continue
+                    extra += 1
                 entry.blocks[block.block_id] = block.block_hash
                 self.owners.setdefault(block.block_id, {})[program] = block.block_hash
+        if extra:
+            self.counts['hybrid_prefixes_extended'] += 1
+            self.counts['hybrid_blocks_added'] += extra
         self.programs[program] = entry
         self.counts['finished_prefixes'] += 1
 

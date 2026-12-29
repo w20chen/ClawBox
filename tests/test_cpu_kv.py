@@ -253,6 +253,37 @@ def queued_scheduler(*, enabled=True):
     return sim, scheduler, req, block
 
 
+@pytest.mark.parametrize('mode', ['hybrid', 'no_reorder', 'lookup_disabled', 'single'])
+def test_hybrid_prefix_includes_released_state_without_duplicating_attention(mode):
+    sim, scheduler, req, attention = queued_scheduler(enabled=mode != 'no_reorder')
+    s = scheduler._cpu_kv
+    manager = scheduler.kv_cache_manager
+    state_block = NS(block_id=8, block_hash=b'prefix' + bytes(4), is_null=False,
+                     ref_cnt=0, pool=None)
+    lookup = []
+    def find(hashes, maximum):
+        lookup.append((list(hashes), maximum))
+        return ([[NS(is_null=True), state_block], [attention]], 64, None)
+    manager.prefix_cache_lookup_enabled = lambda request: mode != 'lookup_disabled'
+    manager.coordinator = NS(find_longest_cache_hit=find)
+    if mode != 'single':
+        manager.get_blocks = lambda rid: NS(blocks=[[], [attention]])
+    req.status.name = 'FINISHED_LENGTH_CAPPED'
+    scheduler._free_blocks(req)
+    extended = mode == 'hybrid'
+    assert lookup == ([([b'prefix'], 127)] if extended else [])
+    assert set(s.owners) == ({1, 8} if extended else {1})
+    assert s.counts['hybrid_prefixes_extended'] == s.counts['hybrid_blocks_added'] == int(extended)
+    assert not scheduler.recorded and attention.ref_cnt == state_block.ref_cnt == 0
+    if extended:
+        s.arrived(req, dict(job_id='p', step_index=3))
+        assert s.protect(state_block, sim.t, {})
+        state_block.block_hash = b'different' + bytes(4)
+        assert not s.protect(state_block, sim.t, {})
+    s.discard('p')
+    assert not s.owners
+
+
 def test_queued_return_uses_arrival_deadline_and_never_renews_from_cpu():
     sim, scheduler, req, block = queued_scheduler()
     state = scheduler._cpu_kv

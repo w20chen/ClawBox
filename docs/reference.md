@@ -1862,7 +1862,7 @@ The table lists generic defaults.
 
 | Field | Default | Meaning |
 |---|---:|---|
-| `horizon_s` | 2 | With KV reordering, prefer prefixes due within this many seconds. For the next turn of the same job, prefer matching evictable blocks for up to this time from engine arrival, ending at first successful allocation or cancellation. No blocks are reserved. |
+| `horizon_s` | 2 | With KV reordering, prefer prefixes due within this many seconds. For a hybrid prefix, include the reusable state blocks identified by the native cache index at turn completion. For the next turn of the same job, prefer matching evictable blocks for up to this time from engine arrival, ending at first successful allocation or cancellation. No blocks are reserved. |
 | `ready_grace_s` | 1 | Seconds of preference after predicted/observed readiness. Fresh forecasts still obey their validity. |
 | `scan_blocks` | 256 | Maximum additional free blocks inspected per allocation. All free capacity remains reclaimable. |
 | `reorder_kv` | true | Enable the soft free-block replacement preference. Set false to test native classifier changes alone. |

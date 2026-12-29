@@ -43,6 +43,10 @@ and SSH identity verification. Preparation may retry one failed SSH connection.
 For C and F, compare `cpu_kv.counts.queued_returns` and
 `cpu_kv.counts.queued_blocks_bypassed` with measured prefix reuse.
 These counters record eligible turns and skipped eviction candidates.
+For hybrid models, inspect `hybrid_prefixes_extended` and `hybrid_blocks_added`
+in the engine lifetime counts in each cluster's `thunderagent.json`.
+They count extra state found in the cache when a turn finished. Use the
+native token hit statistics to measure subsequent reuse.
 Requalify with a new run ID. These changes require no new image or host apply.
 
 The controller packs eligible private increments in the background and moves
