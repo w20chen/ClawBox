@@ -359,6 +359,7 @@ class SnapshotStore:
         result.runtime_warm_admission = settings.runtime_warm_admission
         result.runtime_warm_promotion = settings.runtime_warm_promotion
         result.restore_fault_history = settings.restore_fault_history
+        result.async_uffd_prefetch = settings.async_uffd_prefetch
         result.runtime_history = runtime_history
         if snapshots_enabled and (settings.hot_prefetch_mib or runtime_history):
             result.attach_tracker(resources.cubelet_storage_root, settings.access_sample_every,
@@ -375,6 +376,7 @@ class SnapshotStore:
         self.private_storage = 'predictive'
         self.encoded_placement = 'next-use'
         self.restore_fault_history = False
+        self.async_uffd_prefetch = False
         self.runtime_history = False
         self.runtime_warm_admission = self.runtime_warm_promotion = False
         self._runtime_late = deque(maxlen=32)
@@ -1791,7 +1793,9 @@ class SnapshotStore:
                        spatial_prefetch_pages=len(pages.spatial),
                        planned_bytes=len(selected_pages)*ALIGN, planned_read_bytes=read_bytes,
                        budget_bytes=budget_bytes)
-        return _Plan(json.dumps(selected).encode(), pages, metrics)
+        hints = ([{'gpa': gpa, 'length': length, 'async': True} for gpa, length in selected]
+                 if self.async_uffd_prefetch else selected)
+        return _Plan(json.dumps(hints).encode(), pages, metrics)
 
     def clear_prefetch(self, vm):
         pending = self._fault_windows.pop(vm.sandbox_id, None)

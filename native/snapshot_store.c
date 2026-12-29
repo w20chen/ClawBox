@@ -16,6 +16,7 @@
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
@@ -75,7 +76,7 @@ struct object {
 #endif
 _Static_assert(CB_PAGER_CACHE_BLOCKS>=1 && CB_PAGER_CACHE_BLOCKS<=64,
                "CB_PAGER_CACHE_BLOCKS must be in 1..64");
-enum { RAW_SMALL=4*CB_STORE_ALIGN, FAULT_BATCH=16 };
+enum { RAW_SMALL=4*CB_STORE_ALIGN, FAULT_BATCH=16, PREFETCH_QUIET_NS=500000 };
 struct mapping {
     struct object *object;
     uintptr_t address;
@@ -87,6 +88,28 @@ struct cache_slot {
     uint64_t block;
     uint32_t valid_start, valid_len;
     unsigned referenced;
+};
+struct prefetch_job {
+    struct mapping *map;
+    uint64_t block;
+    unsigned pages;
+    atomic_int served;
+};
+struct prefetch_engine {
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    pthread_t worker;
+    int started, armed, busy, loading, promoted;
+    uint64_t quiet_until;
+    struct prefetch_job *jobs, **index;
+    size_t count, capacity;
+    struct object *source;
+    uint64_t block;
+    unsigned char *scratch;
+    ZSTD_DCtx *decoder;
+    uintptr_t *pending;
+    size_t pending_count, pending_capacity;
+    struct cb_prefetch_stats_v1 stats;
 };
 struct pager {
     int fd, stop, running;
@@ -100,6 +123,7 @@ struct pager {
     uint64_t hits, misses;
     unsigned char *decoded;
     ZSTD_DCtx *decoder;
+    struct prefetch_engine *engine;
 };
 static _Thread_local char error_text[512];
 static atomic_uint foreground_operations;
@@ -649,8 +673,19 @@ static int payload_read(struct object *object,void *data,size_t bytes,uint64_t o
     if(profile)atomic_fetch_add_explicit(&profile[CB_PROFILE_IO_NS],monotonic_ns()-start,memory_order_relaxed);
     return result;
 }
+static void yield_before_decode(struct prefetch_engine *engine,struct pressure_board *board) {
+    for(;;){
+        pthread_mutex_lock(&engine->lock);
+        int promoted=engine->promoted || engine->stats.state!=CB_PREFETCH_RUNNING;
+        int busy=engine->busy;
+        pthread_mutex_unlock(&engine->lock);
+        if(promoted || (!busy && !demand_pressure(board)))return;
+        nanosleep(&(struct timespec){.tv_nsec=100000},NULL);
+    }
+}
 static int unpack_block(struct object *object,uint64_t block,unsigned char *raw,size_t bytes,
-                        ZSTD_DCtx *decoder,_Atomic uint64_t *decode_ns,_Atomic uint64_t *profile,int demand) {
+                        ZSTD_DCtx *decoder,_Atomic uint64_t *decode_ns,_Atomic uint64_t *profile,int demand,
+                        struct prefetch_engine *engine) {
     const struct entry *entry=&object->index[block];
     if(entry->encoding==BLOCK_ZERO)memset(raw,0,bytes);
     else if(entry->encoding==BLOCK_RAW) {
@@ -658,6 +693,7 @@ static int unpack_block(struct object *object,uint64_t block,unsigned char *raw,
     } else {
         _Alignas(CB_STORE_ALIGN) unsigned char encoded[CB_STORE_BLOCK];
         if(payload_read(object,encoded,aligned(entry->bytes),entry->offset,profile,demand))return -1;
+        if(engine)yield_before_decode(engine,object->pressure);
         uint64_t start_ns=decode_ns?monotonic_ns():0;
         size_t result=decoder?ZSTD_decompressDCtx(decoder,raw,bytes,encoded,entry->bytes):
                               ZSTD_decompress(raw,bytes,encoded,entry->bytes);
@@ -678,7 +714,7 @@ int cb_store_read(void *handle,uint64_t offset,uint64_t length,void *destination
             /* Sparse holes read as zeroes. The source size, offset, buffer and
              * request length are aligned, so disk-backed reads stay O_DIRECT. */
             if(read_full(o->source,raw,bytes,start))return -1;
-        } else if(unpack_block(o,block,raw,bytes,NULL,NULL,NULL,0))return -1;
+        } else if(unpack_block(o,block,raw,bytes,NULL,NULL,NULL,0,NULL))return -1;
         size_t n=bytes-(offset-start);if(n>length)n=length;
         memcpy(destination,raw+(offset-start),n);
         destination=(char *)destination+n;offset+=n;length-=n;
@@ -802,9 +838,7 @@ static unsigned clock_victim(struct pager *pager) {
         pager->slots[index].referenced=0;
     }
 }
-static unsigned char *cached_block(struct pager *pager,const struct mapping *map,uint64_t block,
-                                   uint64_t first,uint64_t last,int exact) {
-    struct object *object=map->object;
+static _Atomic uint64_t *block_profile(struct object *object,uint64_t block,int exact) {
     uint64_t block_index=block/CB_STORE_BLOCK;
     _Atomic uint64_t *profile=object->profile;
     if(profile){
@@ -815,6 +849,29 @@ static unsigned char *cached_block(struct pager *pager,const struct mapping *map
            !(atomic_fetch_or_explicit(word,mask,memory_order_relaxed)&mask))
             atomic_fetch_add_explicit(&profile[CB_PROFILE_UNIQUE],1,memory_order_relaxed);
     }
+    return profile;
+}
+static int read_block(struct object *object,uint64_t block,unsigned char *data,size_t start,
+                      size_t bytes,ZSTD_DCtx *decoder,_Atomic uint64_t *profile,int exact,
+                      struct prefetch_engine *engine) {
+    _Atomic uint64_t *metrics=object->faults;
+    size_t payload=bytes;
+    if(object->raw_source){
+        if(payload_read(object,data+start,bytes,block+start,profile,!exact))return -1;
+    }else{
+        uint64_t index=block/CB_STORE_BLOCK;
+        _Atomic uint64_t *decode=metrics?&metrics[exact?PREFETCH_DECODE:DEMAND_DECODE]:NULL;
+        if(unpack_block(object,index,data,bytes,decoder,decode,profile,!exact,engine))return -1;
+        payload=aligned(object->index[index].bytes);
+    }
+    if(metrics)atomic_fetch_add_explicit(&metrics[exact?PREFETCH_READ:DEMAND_READ],payload,memory_order_relaxed);
+    return 0;
+}
+static unsigned char *cached_block(struct pager *pager,const struct mapping *map,uint64_t block,
+                                   uint64_t first,uint64_t last,int exact) {
+    struct object *object=map->object;
+    uint64_t block_index=block/CB_STORE_BLOCK;
+    _Atomic uint64_t *profile=block_profile(object,block,exact);
     unsigned index=pager->recent;
     do {
         struct cache_slot *slot=&pager->slots[index];
@@ -829,8 +886,15 @@ static unsigned char *cached_block(struct pager *pager,const struct mapping *map
         index=(index+1)%CB_PAGER_CACHE_BLOCKS;
     } while(index!=pager->recent);
 
-    pager->misses++;
-    if(profile)atomic_fetch_add_explicit(&profile[CB_PROFILE_MISSES],1,memory_order_relaxed);
+    struct prefetch_engine *engine=pager->engine;
+    int shared=0;
+    if(!exact && engine){
+        pthread_mutex_lock(&engine->lock);
+        shared=engine->source==object && engine->block==block && !engine->loading;
+        pthread_mutex_unlock(&engine->lock);
+    }
+    if(shared)pager->hits++;else pager->misses++;
+    if(profile)atomic_fetch_add_explicit(&profile[shared?CB_PROFILE_HITS:CB_PROFILE_MISSES],1,memory_order_relaxed);
     index=clock_victim(pager);
     struct cache_slot *slot=&pager->slots[index];
     slot->object=NULL;
@@ -841,19 +905,37 @@ static unsigned char *cached_block(struct pager *pager,const struct mapping *map
     if(first-block<start || last-block>start+bytes){
         fail("invalid snapshot cache extent");return NULL;
     }
-    _Atomic uint64_t *metrics=object->faults;
-    size_t payload=bytes;
-    if(object->raw_source){
-        if(payload_read(object,data+start,bytes,block+start,profile,!exact))return NULL;
-    }else{
-        _Atomic uint64_t *decode=metrics?&metrics[exact?PREFETCH_DECODE:DEMAND_DECODE]:NULL;
-        if(unpack_block(object,block_index,data,bytes,pager->decoder,decode,profile,!exact))return NULL;
-        payload=aligned(object->index[block_index].bytes);
-    }
-    if(metrics)atomic_fetch_add_explicit(&metrics[exact?PREFETCH_READ:DEMAND_READ],payload,memory_order_relaxed);
+    if(shared)memcpy(data+start,engine->scratch+start,bytes);
+    else if(read_block(object,block,data,start,bytes,pager->decoder,profile,exact,NULL))return NULL;
     *slot=(struct cache_slot){.object=object,.block=block_index,.valid_start=start,.valid_len=bytes,.referenced=1};
     pager->recent=index;
     return data;
+}
+static int copy_pages(struct pager *pager,uintptr_t destination,uintptr_t source,
+                      uint64_t length,uint64_t *copied) {
+    uint64_t cursor=0;
+    unsigned retries=0;
+    int split=0;
+    while(cursor<length){
+        struct uffdio_copy copy={.dst=destination+cursor,.src=source+cursor,
+                                 .len=split?CB_STORE_ALIGN:length-cursor};
+        int result=ioctl(pager->fd,UFFDIO_COPY,&copy);
+        if(!result || copy.copy>0){
+            uint64_t progress=copy.copy>0?(uint64_t)copy.copy:copy.len;
+            if(progress>copy.len || progress%CB_STORE_ALIGN)return fail("invalid partial userfault copy");
+            *copied+=progress;
+            cursor+=progress;
+            retries=0;
+            if(result)split=1;
+        }else if(errno==EEXIST){
+            if(copy.len==CB_STORE_ALIGN)cursor+=CB_STORE_ALIGN;
+            split=1;
+            retries=0;
+        }else if((errno==EINTR || errno==EAGAIN) && retries++<16){
+            split=1;
+        }else return fail("userfault copy failed: %s",strerror(errno));
+    }
+    return 0;
 }
 /* Fill only the effective lineage range. A 64 KiB decode must never overwrite
  * an adjacent range belonging to a newer delta, or an already modified page. */
@@ -876,32 +958,17 @@ static int populate(struct pager *p,struct mapping *m,uintptr_t address,uintptr_
     unsigned char *decoded=cached_block(p,m,block,first,last,exact);
     if(!decoded)return -1;
     uintptr_t destination=m->address+(first-m->offset);
-    uint64_t cursor=covered && covered->start==destination && covered->len==last-first?last:first;
+    int skip=covered && covered->start==destination && covered->len==last-first;
     _Atomic uint64_t *profile=m->object->profile;
-    uint64_t copied=0,copy_start=profile && cursor<last?monotonic_ns():0;
-    /* The common demand fault fills one complete private range, just like
-     * a prefetch. UFFDIO_COPY never replaces present pages. A previously
-     * prefetched or guest-written page can split the range: finish the
-     * missing suffix page by page, preserving every present page. */
-    if(last-cursor>4096) {
-        struct uffdio_copy range={.dst=destination,
-            .src=(uintptr_t)decoded+first-block,.len=last-first};
-        if(!ioctl(p->fd,UFFDIO_COPY,&range)){copied=range.len;cursor=last;}
-        else if(errno!=EEXIST && errno!=EAGAIN)
-            return fail("userfault range copy failed: %s",strerror(errno));
-        else if(range.copy>0){
-            if((uint64_t)range.copy>range.len || range.copy%CB_STORE_ALIGN)
-                return fail("invalid partial userfault copy");
-            cursor+=range.copy;
-            copied=range.copy;
-        }
-    }
-    for(;cursor<last;cursor+=4096) {
-        struct uffdio_copy copy={.dst=m->address+cursor-m->offset,
-            .src=(uintptr_t)decoded+cursor-block,.len=4096};
-        if(!ioctl(p->fd,UFFDIO_COPY,&copy))copied+=CB_STORE_ALIGN;
-        else if(errno!=EEXIST)
-            return fail("userfault copy failed: %s",strerror(errno));
+    uint64_t copied=0,copy_start=profile && !skip?monotonic_ns():0;
+    if(!skip){
+        uintptr_t source=(uintptr_t)decoded+first-block;
+        if(!exact && p->engine){
+            uint64_t prefix=offset-first,suffix=prefix+CB_STORE_ALIGN;
+            if(copy_pages(p,address,source+prefix,CB_STORE_ALIGN,&copied) ||
+               copy_pages(p,destination+suffix,source+suffix,last-first-suffix,&copied) ||
+               copy_pages(p,destination,source,prefix,&copied))return -1;
+        }else if(copy_pages(p,destination,source,last-first,&copied))return -1;
     }
     if(covered)*covered=(struct uffdio_range){.start=destination,.len=last-first};
     if(metrics) {
@@ -933,10 +1000,290 @@ int cb_pager_prefetch(void *handle,void *address,uint64_t length) {
     }
     return 0;
 }
+static int compare_jobs(const void *left,const void *right) {
+    const struct prefetch_job *lhs=*(struct prefetch_job *const *)left;
+    const struct prefetch_job *rhs=*(struct prefetch_job *const *)right;
+    if(lhs->map!=rhs->map)return lhs->map<rhs->map?-1:1;
+    return (lhs->block>rhs->block)-(lhs->block<rhs->block);
+}
+int cb_pager_enqueue_v1(void *handle,void *address,uint64_t length) {
+    struct pager *pager=handle;
+    uintptr_t start=(uintptr_t)address;
+    if(!pager || pager->running || !length || start%CB_STORE_ALIGN || length%CB_STORE_ALIGN ||
+       length>UINTPTR_MAX-start)return fail("invalid async prefetch range");
+    if(register_mappings(pager))return -1;
+    struct prefetch_engine *engine=pager->engine;
+    if(!engine){
+        engine=calloc(1,sizeof(*engine));
+        if(!engine)return fail("prefetch allocation failed");
+        if(pthread_mutex_init(&engine->lock,NULL)){
+            free(engine);return fail("prefetch mutex failed");
+        }
+        if(pthread_cond_init(&engine->changed,NULL)){
+            pthread_mutex_destroy(&engine->lock);free(engine);return fail("prefetch cond failed");
+        }
+        pager->engine=engine;
+    }
+    if(engine->stats.state!=CB_PREFETCH_RUNNING)return fail("prefetch already cancelled");
+    uintptr_t stop=start+length;
+    for(size_t index=first_mapping(pager,start);index<pager->count && pager->maps[index].address<stop;index++){
+        struct mapping *map=&pager->maps[index];
+        uint64_t first=map->offset+(start>map->address?start-map->address:0);
+        uint64_t last=map->offset+(stop-map->address<map->length?stop-map->address:map->length);
+        while(first<last){
+            if(engine->count==engine->capacity){
+                size_t capacity=engine->capacity?2*engine->capacity:32;
+                if(capacity>SIZE_MAX/sizeof(*engine->jobs))return fail("prefetch queue overflow");
+                void *jobs=realloc(engine->jobs,capacity*sizeof(*engine->jobs));
+                if(!jobs)return fail("prefetch queue allocation failed");
+                engine->jobs=jobs;engine->capacity=capacity;
+            }
+            uint64_t block=first/CB_STORE_BLOCK*CB_STORE_BLOCK;
+            unsigned shift=(first-block)/CB_STORE_ALIGN;
+            unsigned pages=((last-block<CB_STORE_BLOCK?last-block:CB_STORE_BLOCK)/CB_STORE_ALIGN)-shift;
+            engine->jobs[engine->count++]=(struct prefetch_job){
+                .map=map,.block=block,.pages=((1U<<pages)-1)<<shift};
+            first+=pages*CB_STORE_ALIGN;
+        }
+    }
+    return 0;
+}
+static void notify_pager(struct pager *pager) {
+    uint64_t one=1;
+    ssize_t written;
+    do {written=write(pager->stop,&one,sizeof(one));} while(written<0 && errno==EINTR);
+    if(written!=sizeof(one) && errno!=EAGAIN)abort();
+}
+static int prefetch_ready(struct prefetch_engine *engine,struct prefetch_job *job) {
+    struct pressure_board *board=job->map->object->pressure;
+    for(;;){
+        pthread_mutex_lock(&engine->lock);
+        if(engine->stats.state!=CB_PREFETCH_RUNNING || atomic_load(&job->served)){
+            pthread_mutex_unlock(&engine->lock);return 0;
+        }
+        if(engine->busy || engine->promoted){
+            engine->stats.yields++;
+            pthread_cond_wait(&engine->changed,&engine->lock);
+            pthread_mutex_unlock(&engine->lock);
+            continue;
+        }
+        uint64_t until=engine->quiet_until;
+        pthread_mutex_unlock(&engine->lock);
+        uint64_t now=monotonic_ns();
+        if(now>=until){
+            if(!demand_pressure(board))return 1;
+            if(board)atomic_fetch_add(&board->yields,1);
+            until=now+100000;
+        }
+        struct timespec deadline={.tv_sec=until/1000000000,.tv_nsec=until%1000000000};
+        pthread_mutex_lock(&engine->lock);
+        if(engine->stats.state==CB_PREFETCH_RUNNING){
+            engine->stats.yields++;
+            pthread_cond_clockwait(&engine->changed,&engine->lock,CLOCK_MONOTONIC,&deadline);
+        }
+        pthread_mutex_unlock(&engine->lock);
+    }
+}
+static int prefetch_load(struct pager *pager,struct prefetch_job *job) {
+    struct prefetch_engine *engine=pager->engine;
+    struct object *object=job->map->object;
+    for(;;){
+        if(!prefetch_ready(engine,job))return 1;
+        pthread_mutex_lock(&engine->lock);
+        if(!engine->busy && !engine->promoted && monotonic_ns()>=engine->quiet_until)break;
+        pthread_mutex_unlock(&engine->lock);
+    }
+    if(engine->stats.state!=CB_PREFETCH_RUNNING || atomic_load(&job->served)){
+        pthread_mutex_unlock(&engine->lock);return 1;
+    }
+    int hit=engine->source==object && engine->block==job->block;
+    engine->loading=!hit;
+    engine->source=object;
+    engine->block=job->block;
+    pthread_mutex_unlock(&engine->lock);
+    _Atomic uint64_t *profile=block_profile(object,job->block,1);
+    if(profile)atomic_fetch_add(&profile[hit?CB_PROFILE_HITS:CB_PROFILE_MISSES],1);
+    if(hit)return 0;
+    size_t bytes=object->size-job->block;
+    if(bytes>CB_STORE_BLOCK)bytes=CB_STORE_BLOCK;
+    int result=read_block(object,job->block,engine->scratch,0,bytes,engine->decoder,profile,1,engine);
+    pthread_mutex_lock(&engine->lock);
+    if(result)engine->source=NULL;
+    engine->loading=0;
+    int notify=engine->promoted;
+    pthread_mutex_unlock(&engine->lock);
+    if(notify)notify_pager(pager);
+    return result;
+}
+static int prefetch_copy(struct pager *pager,struct prefetch_job *job,uint64_t *copied) {
+    struct mapping *map=job->map;
+    struct prefetch_engine *engine=pager->engine;
+    for(unsigned page=0;job->pages>>page;page++){
+        if(!(job->pages&(1U<<page)))continue;
+        uint64_t offset=page*CB_STORE_ALIGN;
+        for(unsigned retry=0;;retry++){
+            if(!prefetch_ready(engine,job))return 1;
+            struct uffdio_copy copy={.dst=map->address+(job->block+offset-map->offset),
+                .src=(uintptr_t)engine->scratch+offset,.len=CB_STORE_ALIGN};
+            if(!ioctl(pager->fd,UFFDIO_COPY,&copy) || copy.copy==CB_STORE_ALIGN){
+                *copied+=CB_STORE_ALIGN;break;
+            }
+            if(copy.copy>0)return -1;
+            if(errno==EEXIST)break;
+            if((errno!=EAGAIN && errno!=EINTR) || retry>=16)return -1;
+        }
+    }
+    return 0;
+}
+static void *prefetch_main(void *handle) {
+    struct pager *pager=handle;
+    struct prefetch_engine *engine=pager->engine;
+    setpriority(PRIO_PROCESS,0,10);
+    pthread_mutex_lock(&engine->lock);
+    while(!engine->armed && engine->stats.state==CB_PREFETCH_RUNNING)
+        pthread_cond_wait(&engine->changed,&engine->lock);
+    pthread_mutex_unlock(&engine->lock);
+    for(size_t index=0;index<engine->count;index++){
+        struct prefetch_job *job=&engine->jobs[index];
+        struct object *object=job->map->object;
+        uint64_t start=monotonic_ns(),copied=0;
+        int result=prefetch_load(pager,job);
+        uint64_t copy_start=monotonic_ns();
+        if(!result)result=prefetch_copy(pager,job,&copied);
+        uint64_t finish=monotonic_ns();
+        if(object->faults && (result<=0 || copied)){
+            atomic_fetch_add(&object->faults[PREFETCH_COUNT],1);
+            atomic_fetch_add(&object->faults[PREFETCH_NS],finish-start);
+            if(object->profile){
+                atomic_fetch_add(&object->profile[CB_PROFILE_STRIDE+CB_PROFILE_COPY_BYTES],copied);
+                atomic_fetch_add(&object->profile[CB_PROFILE_STRIDE+CB_PROFILE_COPY_NS],finish-copy_start);
+            }
+        }
+        pthread_mutex_lock(&engine->lock);
+        engine->stats.copied_bytes+=copied;
+        engine->stats.errors+=result<0;
+        engine->stats.completed++;
+        int stop=engine->stats.state!=CB_PREFETCH_RUNNING;
+        pthread_mutex_unlock(&engine->lock);
+        if(stop)break;
+    }
+    return NULL;
+}
+static int prefetch_start(struct pager *pager) {
+    struct prefetch_engine *engine=pager->engine;
+    if(!engine || !engine->count || engine->stats.state!=CB_PREFETCH_RUNNING)return 0;
+    engine->index=malloc(engine->count*sizeof(*engine->index));
+    engine->scratch=buffer(CB_STORE_BLOCK);
+    engine->decoder=ZSTD_createDCtx();
+    if(!engine->index || !engine->scratch || !engine->decoder)return fail("prefetch allocation failed");
+    if(!pager->misses)memset(pager->decoded,0,CB_PAGER_CACHE_BLOCKS*CB_STORE_BLOCK);
+    for(size_t index=0;index<engine->count;index++)engine->index[index]=&engine->jobs[index];
+    qsort(engine->index,engine->count,sizeof(*engine->index),compare_jobs);
+    int code=pthread_create(&engine->worker,NULL,prefetch_main,pager);
+    if(code)return fail("prefetch thread: %s",strerror(code));
+    engine->started=1;
+    return 0;
+}
+int cb_pager_arm_v1(void *handle) {
+    struct pager *pager=handle;
+    if(!pager || !pager->running)return fail("arm requires running pager");
+    struct prefetch_engine *engine=pager->engine;
+    if(!engine)return 0;
+    pthread_mutex_lock(&engine->lock);
+    int cancelled=engine->stats.state!=CB_PREFETCH_RUNNING;
+    if(!cancelled && !engine->armed){
+        engine->armed=1;
+        engine->quiet_until=monotonic_ns()+PREFETCH_QUIET_NS;
+    }
+    pthread_cond_broadcast(&engine->changed);
+    pthread_mutex_unlock(&engine->lock);
+    return cancelled?fail("prefetch cancelled"):0;
+}
+int cb_pager_cancel_v1(void *handle) {
+    struct pager *pager=handle;
+    if(!pager || !pager->engine)return 0;
+    struct prefetch_engine *engine=pager->engine;
+    pthread_mutex_lock(&engine->lock);
+    if(engine->stats.state==CB_PREFETCH_RUNNING)engine->stats.state=CB_PREFETCH_QUIESCING;
+    pthread_cond_broadcast(&engine->changed);
+    pthread_mutex_unlock(&engine->lock);
+    return 0;
+}
+int cb_pager_drain_v1(void *handle) {
+    struct pager *pager=handle;
+    if(!pager || !pager->engine)return 0;
+    struct prefetch_engine *engine=pager->engine;
+    cb_pager_cancel_v1(pager);
+    pthread_mutex_lock(&engine->lock);
+    while(engine->stats.state==CB_PREFETCH_DRAINING)pthread_cond_wait(&engine->changed,&engine->lock);
+    if(engine->stats.state!=CB_PREFETCH_CLOSED){
+        engine->stats.state=CB_PREFETCH_DRAINING;
+        pthread_mutex_unlock(&engine->lock);
+        if(engine->started)pthread_join(engine->worker,NULL);
+        pthread_mutex_lock(&engine->lock);
+        engine->stats.state=CB_PREFETCH_CLOSED;
+        pthread_cond_broadcast(&engine->changed);
+    }
+    pthread_mutex_unlock(&engine->lock);
+    return 0;
+}
+int cb_pager_stats_v1(void *handle,struct cb_prefetch_stats_v1 *stats) {
+    struct pager *pager=handle;
+    if(!pager || !stats)return fail("invalid prefetch stats");
+    struct prefetch_engine *engine=pager->engine;
+    if(!engine){*stats=(struct cb_prefetch_stats_v1){.state=CB_PREFETCH_CLOSED};return 0;}
+    pthread_mutex_lock(&engine->lock);
+    *stats=engine->stats;
+    pthread_mutex_unlock(&engine->lock);
+    return 0;
+}
 static void record_fault(struct object *object,uint64_t offset) {
     if(!object->faults || atomic_load_explicit(&object->recorded,memory_order_relaxed)>=DEMAND_COUNT-1)return;
     size_t sample=atomic_fetch_add_explicit(&object->recorded,1,memory_order_relaxed)+1;
     if(sample<DEMAND_COUNT)atomic_store_explicit(&object->faults[sample],offset+1,memory_order_relaxed);
+}
+static int promote_fault(struct prefetch_engine *engine,struct mapping *map,uintptr_t address) {
+    uint64_t offset=map->offset+(address-map->address);
+    struct prefetch_job key={.map=map,.block=offset/CB_STORE_BLOCK*CB_STORE_BLOCK};
+    struct prefetch_job *target=&key;
+    struct prefetch_job **match=bsearch(&target,engine->index,engine->count,sizeof(target),compare_jobs);
+    int queued=0;
+    if(match){
+        while(match>engine->index && !compare_jobs(&target,match-1))match--;
+        while(match<engine->index+engine->count && !compare_jobs(&target,match)){
+            queued|=!atomic_exchange(&(*match)->served,1);
+            match++;
+        }
+    }
+    pthread_mutex_lock(&engine->lock);
+    int defer=engine->loading && engine->source==map->object && engine->block==key.block;
+    if(defer)engine->promoted=1;
+    if(defer || queued)engine->stats.promotions++;
+    pthread_mutex_unlock(&engine->lock);
+    if(!defer)return 0;
+    if(engine->pending_count==engine->pending_capacity){
+        size_t capacity=engine->pending_capacity?engine->pending_capacity*2:FAULT_BATCH;
+        void *pending=realloc(engine->pending,capacity*sizeof(*engine->pending));
+        if(!pending)return fail("pending fault allocation failed");
+        engine->pending=pending;engine->pending_capacity=capacity;
+    }
+    engine->pending[engine->pending_count++]=address;
+    return 1;
+}
+static int service_fault(struct pager *pager,uintptr_t address,struct uffdio_range *covered,int replay) {
+    size_t position=first_mapping(pager,address);
+    if(position>=pager->count || address<pager->maps[position].address)
+        return fail("userfault address outside snapshot mappings");
+    struct mapping *map=&pager->maps[position];
+    if(!replay && pager->engine && pager->engine->index){
+        int promoted=promote_fault(pager->engine,map,address);
+        if(promoted)return promoted<0?-1:0;
+    }
+    if(populate(pager,map,address,0,covered))return -1;
+    record_fault(map->object,map->offset+(address-map->address));
+    struct uffdio_range range={.start=address,.len=CB_STORE_ALIGN};
+    if(ioctl(pager->fd,UFFDIO_WAKE,&range))return fail("userfault wake failed: %s",strerror(errno));
+    return 0;
 }
 static int drain_faults(struct pager *pager) {
     struct uffd_msg messages[FAULT_BATCH];
@@ -948,24 +1295,44 @@ static int drain_faults(struct pager *pager) {
         if(atomic_load_explicit(&pager->stopping,memory_order_relaxed))break;
         if(messages[index].event!=UFFD_EVENT_PAGEFAULT)return fail("invalid userfault event");
         uintptr_t address=messages[index].arg.pagefault.address & ~(uintptr_t)4095;
-        size_t position=first_mapping(pager,address);
-        if(position>=pager->count || address<pager->maps[position].address)
-            return fail("userfault address outside snapshot mappings");
-        struct mapping *map=&pager->maps[position];
-        if(populate(pager,map,address,0,&covered))return -1;
-        record_fault(map->object,map->offset+(address-map->address));
-        struct uffdio_range range={.start=address,.len=4096};
-        if(ioctl(pager->fd,UFFDIO_WAKE,&range))return fail("userfault wake failed: %s",strerror(errno));
+        if(service_fault(pager,address,&covered,0))return -1;
     }
     return 0;
 }
 static void *pager_main(void *handle) {
     struct pager *p=handle;struct pollfd fds[2]={{.fd=p->fd,.events=POLLIN},{.fd=p->stop,.events=POLLIN}};
+    struct prefetch_engine *engine=p->engine;
     for(;;){
         int polled=poll(fds,2,-1);if(polled<0&&errno==EINTR)continue;
         if(polled<0)goto fatal;
-        if(fds[1].revents)return NULL;
-        if(drain_faults(p))goto fatal;
+        if(atomic_load(&p->stopping))return NULL;
+        if(engine){
+            pthread_mutex_lock(&engine->lock);
+            engine->busy=1;
+            pthread_mutex_unlock(&engine->lock);
+        }
+        if(fds[1].revents){
+            uint64_t value;
+            ssize_t bytes;
+            do {bytes=read(p->stop,&value,sizeof(value));} while(bytes<0 && errno==EINTR);
+            if(atomic_load(&p->stopping))return NULL;
+            if(bytes!=sizeof(value) || !engine){fail("invalid pager notification");goto fatal;}
+            struct uffdio_range covered={0};
+            for(size_t index=0;index<engine->pending_count;index++)
+                if(service_fault(p,engine->pending[index],&covered,1))goto fatal;
+            engine->pending_count=0;
+            pthread_mutex_lock(&engine->lock);
+            engine->promoted=0;
+            pthread_mutex_unlock(&engine->lock);
+        }
+        if(fds[0].revents && drain_faults(p))goto fatal;
+        if(engine){
+            pthread_mutex_lock(&engine->lock);
+            engine->busy=0;
+            engine->quiet_until=monotonic_ns()+PREFETCH_QUIET_NS;
+            pthread_cond_signal(&engine->changed);
+            pthread_mutex_unlock(&engine->lock);
+        }
     }
 fatal:
     /* Never turn missing/corrupt data into zero pages or leave KVM hanging. */
@@ -974,17 +1341,25 @@ fatal:
 int cb_pager_start(void *handle) {
     struct pager *p=handle;if(p->running)return fail("pager already running");
     if(register_mappings(p))return -1;
-    int code=pthread_create(&p->thread,NULL,pager_main,p);if(code)return fail("pager thread: %s",strerror(code));
+    if(prefetch_start(p)){cb_pager_drain_v1(p);return -1;}
+    int code=pthread_create(&p->thread,NULL,pager_main,p);
+    if(code){cb_pager_drain_v1(p);return fail("pager thread: %s",strerror(code));}
     p->running=1;return 0;
 }
 void cb_pager_close(void *handle) {
     struct pager *p=handle;if(!p)return;
+    cb_pager_drain_v1(p);
     if(p->running){
-        atomic_store_explicit(&p->stopping,1,memory_order_relaxed);
-        uint64_t one=1;ssize_t written;
-        do {written=write(p->stop,&one,sizeof(one));} while(written<0 && errno==EINTR);
-        if(written!=sizeof(one)) abort();
+        atomic_store(&p->stopping,1);
+        notify_pager(p);
         pthread_join(p->thread,NULL);
+    }
+    struct prefetch_engine *engine=p->engine;
+    if(engine){
+        pthread_cond_destroy(&engine->changed);
+        pthread_mutex_destroy(&engine->lock);
+        ZSTD_freeDCtx(engine->decoder);
+        free(engine->scratch);free(engine->jobs);free(engine->index);free(engine->pending);free(engine);
     }
     if(p->fd>=0)close(p->fd);
     if(p->stop>=0)close(p->stop);

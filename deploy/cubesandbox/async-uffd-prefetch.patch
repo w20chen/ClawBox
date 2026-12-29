@@ -1,0 +1,242 @@
+--- a/hypervisor/vmm/src/lib.rs
++++ b/hypervisor/vmm/src/lib.rs
+@@ -718,7 +718,9 @@
+ 
+     fn vm_resume(&mut self) -> result::Result<(), VmError> {
+         if let Some(ref mut vm) = self.vm {
+-            vm.resume().map_err(VmError::Resume)
++            vm.resume().map_err(VmError::Resume)?;
++            vm.arm_prefetch();
++            Ok(())
+         } else {
+             Err(VmError::VmNotRunning)
+         }
+@@ -823,6 +825,7 @@
+         // Now we can restore the rest of the VM.
+         vm.restore(snapshot).map_err(VmError::Restore)?;
+         vm.resume().map_err(VmError::Resume)?;
++        vm.arm_prefetch();
+ 
+         self.vm_config = Some(vm_config.clone());
+         self.vm = Some(vm);
+--- a/hypervisor/vmm/src/memory_manager.rs
++++ b/hypervisor/vmm/src/memory_manager.rs
+@@ -380,6 +380,7 @@
+ }
+ 
+ pub struct MemoryManager {
++    unified_snapshot: Option<crate::unified_snapshot::Restore>,
+     boot_guest_memory: GuestMemoryMmap,
+     guest_memory: GuestMemoryAtomic<GuestMemoryMmap>,
+     // device_memory is a superset of guest_memory: it contains all RAM regions
+@@ -423,7 +424,6 @@
+     dynamic: bool,
+     dirty_log: bool,
+     snapshot_parent: Option<(PathBuf, crate::snapshot_lineage::Lineage)>,
+-    unified_snapshot: Option<crate::unified_snapshot::Restore>,
+     snapshot_parent_valid: AtomicBool,
+ 
+     // Keep track of calls to create_userspace_mapping() for guest RAM.
+@@ -677,6 +677,14 @@
+ }
+ 
+ impl MemoryManager {
++    pub(crate) fn arm_prefetch(&mut self) {
++        if let Some(store) = &mut self.unified_snapshot { store.arm(); }
++    }
++
++    pub(crate) fn cancel_prefetch(&mut self) {
++        if let Some(store) = &mut self.unified_snapshot { store.cancel(); }
++    }
++
+     /// Creates all memory regions based on the available RAM ranges defined
+     /// by `ram_regions`, and based on the description of the memory zones.
+     /// In practice, this function can perform multiple memory mappings of the
+@@ -1719,9 +1727,10 @@
+                 if let Some(store) = unified.as_mut() {
+                     let hot_path = PathBuf::from(format!("{}.managed-hot.json", memory_file_target.path.display()));
+                     if hot_path.exists() {
+-                        let hot: Vec<(u64,u64)> = serde_json::from_reader(File::open(hot_path).map_err(Error::SnapshotOpen)?)
++                        let hot: Vec<crate::unified_snapshot::HotRange> = serde_json::from_reader(File::open(hot_path).map_err(Error::SnapshotOpen)?)
+                             .map_err(|e| Error::SnapshotOpen(io::Error::new(io::ErrorKind::InvalidData,e)))?;
+-                        for (gpa,length) in hot {
++                        for range in hot {
++                            let (gpa, length, background) = range.parts();
+                             let memory = manager.guest_memory.memory();
+                             let region = memory.find_region(GuestAddress(gpa)).ok_or_else(||
+                                 Error::SnapshotOpen(io::Error::new(io::ErrorKind::InvalidData,"hot GPA outside RAM")))?;
+@@ -1729,7 +1738,7 @@
+                                 return Err(Error::SnapshotOpen(io::Error::new(io::ErrorKind::InvalidData,"invalid hot page range")));
+                             }
+                             let address=unsafe {region.as_ptr().add((gpa-region.start_addr().raw_value()) as usize)};
+-                            store.prefetch(address as _,length).map_err(Error::SnapshotOpen)?;
++                            store.prefetch(address as _,length,background).map_err(Error::SnapshotOpen)?;
+                         }
+                     }
+                 }
+--- a/hypervisor/vmm/src/seccomp_filters.rs
++++ b/hypervisor/vmm/src/seccomp_filters.rs
+@@ -530,6 +530,11 @@
+         #[cfg(not(target_arch = "aarch64"))]
+         (libc::SYS_fadvise64, vec![]),
+             (libc::SYS_userfaultfd, vec![]),
++        (libc::SYS_setpriority, or![and![
++            Cond::new(0, ArgLen::Dword, Eq, libc::PRIO_PROCESS as u64)?,
++            Cond::new(1, ArgLen::Dword, Eq, 0)?,
++            Cond::new(2, ArgLen::Dword, Eq, 10)?
++        ]]),
+             (libc::SYS_getxattr, vec![]),
+             (libc::SYS_flock, vec![]),
+         (libc::SYS_fcntl, vec![]),
+--- a/hypervisor/vmm/src/unified_snapshot.rs
++++ b/hypervisor/vmm/src/unified_snapshot.rs
+@@ -28,7 +28,39 @@
+ type Prefetch=unsafe extern "C" fn(Handle,Handle,u64)->i32;
+ type Start=unsafe extern "C" fn(Handle)->i32;
+ type Error=unsafe extern "C" fn()->*const libc::c_char;
++#[derive(Deserialize)]
++#[serde(untagged, deny_unknown_fields)]
++pub enum HotRange {
++    Legacy(u64, u64),
++    Tagged { gpa: u64, length: u64, #[serde(rename = "async")] background: bool },
++}
++impl HotRange {
++    pub fn parts(self) -> (u64, u64, bool) {
++        match self {
++            Self::Legacy(gpa, length) => (gpa, length, false),
++            Self::Tagged { gpa, length, background } => (gpa, length, background),
++        }
++    }
++}
++
++struct AsyncApi {
++    enqueue: Prefetch,
++    arm: Start,
++    cancel: Start,
++    drain: Start,
++}
++impl AsyncApi {
++    unsafe fn load(library: Handle) -> Option<Self> {
++        Some(Self {
++            enqueue: symbol(library, b"cb_pager_enqueue_v1\0").ok()?,
++            arm: symbol(library, b"cb_pager_arm_v1\0").ok()?,
++            cancel: symbol(library, b"cb_pager_cancel_v1\0").ok()?,
++            drain: symbol(library, b"cb_pager_drain_v1\0").ok()?,
++        })
++    }
++}
+ pub struct Restore {
++    background: Option<AsyncApi>, queued: bool,
+     library: Handle, pager: Handle, registry: PathBuf,
+     objects: Vec<(Handle,Option<File>,PathBuf)>, mappings: Vec<Mapping>,
+     open: Open, open_raw: Open, close: Close, size: Size, map: Map, prefetch: Prefetch,
+@@ -61,6 +93,7 @@
+             if library.is_null(){return Err(invalid(CStr::from_ptr(libc::dlerror()).to_string_lossy()));}
+             let loaded=(||{
+                 Ok(Self {library,pager:std::ptr::null_mut(),registry:config.registry,
++                    background:AsyncApi::load(library),queued:false,
+                     objects:Vec::new(),mappings:Vec::new(),open:symbol(library,b"cb_store_open\0")?,
+                     open_raw:symbol(library,b"cb_store_open_raw\0")?,
+                     close:symbol(library,b"cb_store_close\0")?,size:symbol(library,b"cb_store_size\0")?,
+@@ -119,10 +152,35 @@
+         self.mappings.push(Mapping{source:self.objects[index].2.clone(),hva:address as u64,offset,length});
+         Ok(())
+     }
+-    pub fn prefetch(&mut self,address:Handle,length:u64)->io::Result<()> {
+-        if !self.pager.is_null()&&unsafe{(self.prefetch)(self.pager,address,length)}!=0{return Err(self.last_error());}
++    pub fn prefetch(&mut self, address: Handle, length: u64, background: bool) -> io::Result<()> {
++        if self.pager.is_null() { return Ok(()); }
++        let submit = match &self.background {
++            Some(api) if background => {
++                self.queued = true;
++                api.enqueue
++            }
++            _ => self.prefetch,
++        };
++        if unsafe { submit(self.pager, address, length) } != 0 { return Err(self.last_error()); }
+         Ok(())
+     }
++    pub fn arm(&mut self) {
++        if let Some(api) = self.background.as_ref().filter(|_| self.queued) {
++            if unsafe { (api.arm)(self.pager) } != 0 {
++                warn!("UFFD prefetch disabled: {}", self.last_error());
++                self.cancel();
++            }
++        }
++    }
++    pub fn cancel(&mut self) {
++        if let Some(api) = self.background.as_ref().filter(|_| self.queued) {
++            unsafe {
++                (api.cancel)(self.pager);
++                (api.drain)(self.pager);
++            }
++            self.queued = false;
++        }
++    }
+     pub fn start(&mut self)->io::Result<()> {
+         if self.pager.is_null(){return Ok(());}
+         // Access sampling uses explicit anonymous HVA/GPA translations, never
+@@ -136,6 +194,7 @@
+ }
+ impl Drop for Restore {
+     fn drop(&mut self){unsafe{
++        self.cancel();
+         if !self.pager.is_null(){(self.pager_close)(self.pager);}
+         let _=fs::remove_file(self.registry.join(format!("vm-{}.json",std::process::id())));
+         for (object,_,_) in &self.objects{(self.close)(*object);}
+@@ -148,6 +207,26 @@
+     use super::*;
+ 
+     #[test]
++    fn mixed_hot_ranges_require_explicit_opt_in() {
++        let ranges: Vec<HotRange> = serde_json::from_str(
++            r#"[[0,4096],{"gpa":4096,"length":8192,"async":true}]"#,
++        ).unwrap();
++        assert_eq!(ranges.into_iter().map(HotRange::parts).collect::<Vec<_>>(),
++                   vec![(0,4096,false), (4096,8192,true)]);
++        assert!(serde_json::from_str::<HotRange>("[0,4096,true]").is_err());
++    }
++
++    #[test]
++    fn absent_optional_symbols_select_legacy_api() {
++        unsafe {
++            let library = libc::dlopen(std::ptr::null(), libc::RTLD_NOW);
++            assert!(!library.is_null());
++            assert!(AsyncApi::load(library).is_none());
++            libc::dlclose(library);
++        }
++    }
++
++    #[test]
+     fn registry_retains_every_mapping_and_reports_final_write_failure() {
+         let mappings: Vec<_> = (0..2048).map(|i| Mapping {
+             source: PathBuf::from(format!("g{}.mem", i % 3)),
+--- a/hypervisor/vmm/src/vm.rs
++++ b/hypervisor/vmm/src/vm.rs
+@@ -1326,12 +1326,17 @@
+         Ok(())
+     }
+ 
++    pub(crate) fn arm_prefetch(&self) {
++        self.memory_manager.lock().unwrap().arm_prefetch();
++    }
++
+     pub fn shutdown(&mut self) -> Result<()> {
+         let mut state = self.state.try_write().map_err(|_| Error::PoisonedState)?;
+         let new_state = VmState::Shutdown;
+ 
+         state.valid_transition(new_state)?;
+ 
++        self.memory_manager.lock().unwrap().cancel_prefetch();
+         if self.on_tty {
+             // Don't forget to set the terminal in canonical mode
+             // before to exit.
+@@ -2639,7 +2644,8 @@
+             MigratableError::Pause(anyhow!("Error activating pending virtio devices: {:?}", e))
+         })?;
+ 
++        self.memory_manager.lock().unwrap().cancel_prefetch();
+         self.cpu_manager.lock().unwrap().pause()?;
+         self.device_manager.lock().unwrap().pause()?;
+ 
+         *state = new_state;

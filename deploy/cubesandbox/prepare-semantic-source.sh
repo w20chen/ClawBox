@@ -28,6 +28,7 @@ REUSE_NO_RECLAIM_PATCH_FILE=$SCRIPT_DIR/reuse-without-forced-reclaim.patch
 PRIVATE_DESTROY_PATCH_FILE=$SCRIPT_DIR/private-destroy.patch
 TRACKED_LINEAGE_PATCH_FILE=$SCRIPT_DIR/tracked-lineage-reclaim.patch
 TRACKED_RECLAIM_PATCH_FILE=$SCRIPT_DIR/tracked-private-reclaim.patch
+ASYNC_PREFETCH_PATCH_FILE=$SCRIPT_DIR/async-uffd-prefetch.patch
 STREAM_SYNC_PATCH_FILE=$SCRIPT_DIR/snapshot-stream-sync.patch
 CGROUP_TIMING_PATCH_FILE=$SCRIPT_DIR/cgroup-destroy-timing.patch
 CGROUP_DRAIN_PATCH_FILE=$SCRIPT_DIR/cgroup-drain-before-reuse.patch
@@ -86,6 +87,9 @@ require awk
 
 if [[ ${1:-} == --unified-snapshot-only && $# == 1 ]]; then
   [[ -d "$SOURCE_DIR/.git" ]] || { echo 'existing prepared CubeSandbox source required' >&2; exit 1; }
+  if git -C "$SOURCE_DIR" apply --reverse --check "$ASYNC_PREFETCH_PATCH_FILE" >/dev/null 2>&1; then
+    exit 0
+  fi
   if ! git -C "$SOURCE_DIR" apply --reverse --check "$UNIFIED_PATCH_FILE" >/dev/null 2>&1; then
     git -C "$SOURCE_DIR" apply --check "$UNIFIED_PATCH_FILE"
     git -C "$SOURCE_DIR" apply "$UNIFIED_PATCH_FILE"
@@ -95,6 +99,7 @@ if [[ ${1:-} == --unified-snapshot-only && $# == 1 ]]; then
     git -C "$SOURCE_DIR" apply "$UNIFIED_RAW_DIRECT_PATCH_FILE"
   fi
   cp "$UNIFIED_SOURCE_FILE" "$SOURCE_DIR/hypervisor/vmm/src/unified_snapshot.rs"
+  git -C "$SOURCE_DIR" apply "$ASYNC_PREFETCH_PATCH_FILE"
   git -C "$SOURCE_DIR" diff --check
   echo "unified snapshot backend prepared: $SOURCE_DIR"
   exit 0
@@ -164,7 +169,8 @@ PRE_DESTROY_PATCH_FILES=(
   "$REUSE_NO_RECLAIM_PATCH_FILE"
 )
 PRE_TRACKED_PATCH_FILES=("${PRE_DESTROY_PATCH_FILES[@]}" "$PRIVATE_DESTROY_PATCH_FILE")
-PATCH_FILES=("${PRE_TRACKED_PATCH_FILES[@]}" "$TRACKED_LINEAGE_PATCH_FILE" "$TRACKED_RECLAIM_PATCH_FILE")
+PRE_ASYNC_PATCH_FILES=("${PRE_TRACKED_PATCH_FILES[@]}" "$TRACKED_LINEAGE_PATCH_FILE" "$TRACKED_RECLAIM_PATCH_FILE")
+PATCH_FILES=("${PRE_ASYNC_PATCH_FILES[@]}" "$ASYNC_PREFETCH_PATCH_FILE")
 for patch_file in "${PATCH_FILES[@]}"; do
   [[ -f "$patch_file" ]] || { echo "missing CubeSandbox patch: $patch_file" >&2; exit 1; }
 done
@@ -174,6 +180,13 @@ PATCHSET_DIGEST=$(
   done | sha256sum | awk '{print $1}'
 )
 PATCHSET_ID="$CUBE_SOURCE_TAG $PATCHSET_DIGEST"
+
+previous_sync_patchset() {
+  local digest
+  digest=$(sha256sum "${PRE_ASYNC_PATCH_FILES[@]}" | awk '{print $1}' | sha256sum | awk '{print $1}')
+  [[ "$(cat "$PATCHSET_STAMP")" == "$CUBE_SOURCE_TAG $digest" ]] &&
+    cmp -s "$UNIFIED_SOURCE_FILE" "$SOURCE_DIR/hypervisor/vmm/src/unified_snapshot.rs"
+}
 
 # Upgrade earlier builds only if the installed
 # restore source still matches its recorded digest. Keep unrelated edits.
@@ -260,6 +273,10 @@ check_restore_stack() (
   trap 'rm -f "$scratch/index" "$scratch/index.lock"; rmdir "$scratch"' EXIT
   export GIT_INDEX_FILE="$scratch/index"
   git -C "$SOURCE_DIR" add -- hypervisor/vmm/src/{memory_manager,lib,warm_blocks,seccomp_filters}.rs
+  if git -C "$SOURCE_DIR" apply --reverse --check "$ASYNC_PREFETCH_PATCH_FILE" >/dev/null 2>&1; then
+    git -C "$SOURCE_DIR" add -- hypervisor/vmm/src/{vm,unified_snapshot}.rs
+    git -C "$SOURCE_DIR" apply --cached --reverse "$ASYNC_PREFETCH_PATCH_FILE"
+  fi
   if git -C "$SOURCE_DIR" apply --reverse --check "$DIRECT_CHECKPOINT_PATCH_FILE" >/dev/null 2>&1; then
     git -C "$SOURCE_DIR" add -- hypervisor/vmm/src/cold_snapshot_write.rs
     git -C "$SOURCE_DIR" apply --cached --reverse "$DIRECT_CHECKPOINT_PATCH_FILE"
@@ -271,6 +288,12 @@ check_restore_stack() (
 
 finish_patchset() {
   local patch_file
+  if git -C "$SOURCE_DIR" apply --reverse --check "$ASYNC_PREFETCH_PATCH_FILE" >/dev/null 2>&1; then
+    git -C "$SOURCE_DIR" diff --check
+    printf '%s\n' "$PATCHSET_ID" > "$PATCHSET_STAMP"
+    rm -f "$PATCHSET_PENDING"
+    return
+  fi
   for patch_file in "$STREAM_SYNC_PATCH_FILE" "$CGROUP_TIMING_PATCH_FILE" "$CGROUP_DRAIN_PATCH_FILE" "$CLEANUP_TIMING_PATCH_FILE" "$LINEAGE_METRICS_PATCH_FILE" "$LINEAR_LINEAGE_PATCH_FILE" "$SPARSE_RECLAIM_PATCH_FILE" "$LOCAL_RETIRE_PATCH_FILE" "$BOUNDED_RECLAIM_PATCH_FILE" "$STARTUP_NETWORK_PATCH_FILE" "$DIRECT_CHECKPOINT_PATCH_FILE" "$COALESCE_RECLAIM_PATCH_FILE" "$REUSE_NO_RECLAIM_PATCH_FILE" "$PRIVATE_DESTROY_PATCH_FILE"; do
     if [[ "$patch_file" == "$LINEAR_LINEAGE_PATCH_FILE" ]] &&
        git -C "$SOURCE_DIR" apply --reverse --check "$TRACKED_LINEAGE_PATCH_FILE" >/dev/null 2>&1; then
@@ -340,6 +363,8 @@ finish_patchset() {
       git -C "$SOURCE_DIR" apply "$patch_file"
     fi
   done
+  git -C "$SOURCE_DIR" apply --check "$ASYNC_PREFETCH_PATCH_FILE"
+  git -C "$SOURCE_DIR" apply "$ASYNC_PREFETCH_PATCH_FILE"
   git -C "$SOURCE_DIR" diff --check
   printf '%s\n' "$PATCHSET_ID" > "$PATCHSET_STAMP"
   rm -f "$PATCHSET_PENDING"
@@ -365,6 +390,7 @@ require_current_patchset() {
 if [[ -d "$SOURCE_DIR/.git" ]]; then
   if [[ -f "$PATCHSET_STAMP" ]] && {
     [[ "$(cat "$PATCHSET_STAMP")" == "$PATCHSET_ID" ]] ||
+    previous_sync_patchset ||
     previous_destroy_patchset destroy || previous_destroy_patchset reuse || previous_destroy_patchset forced ||
     previous_uncoalesced_patchset || previous_buffered_checkpoint_patchset || previous_unbounded_patchset || previous_snapshot_patchset linear || previous_snapshot_patchset drain ||
     previous_snapshot_patchset lineage || previous_snapshot_patchset timing ||
@@ -440,9 +466,14 @@ apply_upstream_pagemap_fix() {
   # PR #1343 was merged after v0.7.0. Fetch its immutable merged head, verify
   # the pin, and use a three-way merge because ClawBox's earlier incremental
   # snapshot patch changes the same file on the supported v0.7.0 base.
-  git -C "$SOURCE_DIR" fetch --no-tags --depth=50 \
-    "$CUBE_SOURCE_URL" refs/pull/1343/head
-  fetched_tip=$(git -C "$SOURCE_DIR" rev-parse FETCH_HEAD)
+  if git -C "$SOURCE_DIR" cat-file -e "$tip_revision^{commit}" 2>/dev/null &&
+     git -C "$SOURCE_DIR" cat-file -e "$base_revision^{commit}" 2>/dev/null; then
+    fetched_tip=$(git -C "$SOURCE_DIR" rev-parse "$tip_revision^{commit}")
+  else
+    git -C "$SOURCE_DIR" fetch --no-tags --depth=50 \
+      "$CUBE_SOURCE_URL" refs/pull/1343/head
+    fetched_tip=$(git -C "$SOURCE_DIR" rev-parse FETCH_HEAD)
+  fi
   [[ "$fetched_tip" == "$tip_revision" ]] || {
     echo "CubeSandbox PR #1343 moved: expected $tip_revision, fetched $fetched_tip" >&2
     exit 1
@@ -787,7 +818,9 @@ else
       echo "CubeSandbox source has local changes; refusing to overwrite: $SOURCE_DIR" >&2
       exit 1
     }
-    git -C "$SOURCE_DIR" fetch --depth 1 origin "refs/tags/$CUBE_SOURCE_TAG:refs/tags/$CUBE_SOURCE_TAG"
+    if ! git -C "$SOURCE_DIR" rev-parse --verify --quiet "refs/tags/$CUBE_SOURCE_TAG^{commit}" >/dev/null; then
+      git -C "$SOURCE_DIR" fetch --depth 1 origin "refs/tags/$CUBE_SOURCE_TAG:refs/tags/$CUBE_SOURCE_TAG"
+    fi
     git -C "$SOURCE_DIR" checkout --detach "$CUBE_SOURCE_TAG"
   fi
 fi

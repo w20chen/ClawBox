@@ -3,6 +3,7 @@ from pathlib import Path
 import ctypes as C
 import mmap
 import os
+import subprocess
 import tempfile
 import threading
 import time
@@ -51,6 +52,16 @@ def read(lib,obj,offset,length):
     output=C.create_string_buffer(length)
     assert lib.cb_store_read(obj,offset,length,output)==0,lib.cb_store_error()
     return output.raw
+
+
+def test_async_prefetch_under_real_faults(root):
+    binary = root/'prefetch'
+    subprocess.run(['gcc', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
+                    str(Path(__file__).with_name('snapshot_prefetch_async.c')),
+                    '-pthread', '-Wl,-l:libzstd.so.1', '-Wl,-l:libnuma.so.1',
+                    '-o', str(binary)], check=True)
+    subprocess.run([binary], cwd=root, check=True, timeout=70,
+                   env={**os.environ, 'CB_STORE_QOS_SHM_PATH': str(root/'pressure')})
 
 
 def test_packed_sparse_runs_keep_independent_frames_and_atomic_limits(library, root):

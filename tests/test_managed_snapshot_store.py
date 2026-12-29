@@ -926,6 +926,10 @@ def test_prefetch_includes_unencoded_private_increment_but_not_template(store):
     vm = SimpleNamespace(_replica_memory_path=str(snapshot), sandbox_id='raw-vm')
     service.prefetch(vm, 65536)
     assert json.loads(Path(str(snapshot)+'.managed-hot.json').read_text()) == [[4096, 4096]]
+    service.async_uffd_prefetch = True
+    service.prefetch(vm, 65536)
+    assert json.loads(Path(str(snapshot)+'.managed-hot.json').read_text()) == [
+        {'gpa': 4096, 'length': 4096, 'async': True}]
 
 
 def test_prefetch_respects_split_blocks_and_checks_template_once(store, monkeypatch):

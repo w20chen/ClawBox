@@ -42,6 +42,17 @@ void *cb_pager_create(void);
    start succeeds. On registration failure discard the pager. */
 int cb_pager_map(void *, void *, void *, uint64_t, uint64_t);
 int cb_pager_prefetch(void *, void *, uint64_t);
+enum cb_prefetch_state_v1 {
+    CB_PREFETCH_RUNNING, CB_PREFETCH_QUIESCING, CB_PREFETCH_DRAINING, CB_PREFETCH_CLOSED
+};
+struct cb_prefetch_stats_v1 {
+    uint64_t state, completed, copied_bytes, promotions, yields, errors;
+};
+int cb_pager_enqueue_v1(void *, void *, uint64_t);
+int cb_pager_arm_v1(void *);
+int cb_pager_cancel_v1(void *);
+int cb_pager_drain_v1(void *);
+int cb_pager_stats_v1(void *, struct cb_prefetch_stats_v1 *);
 int cb_pager_start(void *);
 void cb_pager_close(void *);
 const char *cb_store_error(void);
