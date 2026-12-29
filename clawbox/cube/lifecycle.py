@@ -268,6 +268,15 @@ class CubeSandboxLifecycle:
         with self._lock:
             return [asdict(item) for item in self._timings]
 
+    @property
+    def checkpoint_local_anon_drop_bytes(self) -> int | None:
+        """Return only the latest successful save's observation, without copying manifests."""
+        with self._lock:
+            last = self._timings[-1] if self._timings else None
+            if last is None or last.operation != 'checkpoint' or last.status != 'ok':
+                return None
+            return (last.victim_memory or {}).get('local_anon_drop_bytes')
+
     def checkpoint_since(self, since: float) -> tuple[float, float] | None:
         """Read response timing without copying earlier snapshots and their manifests."""
         with self._lock:

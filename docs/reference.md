@@ -488,6 +488,22 @@ This requires the same creation ticket, LOCAL budget pressure only, no waiting
 progress requests and a successful pool reservation. Look for the reason
 `creation_gap_during_checkpoint`. No additional worker or budget is required.
 
+Under joint scheduling, a low-watermark return from shared memory also
+checks the space needed for the first local creation or, between placement
+attempts, one compatible waiting request. Its VM size, startup and return
+allowances, operation headroom and existing claims must fit after migration.
+Only the optional return is deferred. The ordinary creation checks and
+the order of new requests are unchanged. This applies to resident and
+snapshot groups. A residual page can retain a shared reservation after
+migration. See `shared_memory_returned.reservation_released`.
+
+For native VM placement the worker uses one read-only helper process to
+read each current member's thread name and CPU mask during verification.
+The worker checks the cgroup, enforces and verifies vCPU affinity and
+records placement for every creation and restore. Reads are never cached
+across VMs or generations. These changes require requalification and a new
+run ID with no host apply or template rebuild.
+
 In the two-domain Paper12 profile, at most two such jobs per domain share the
 existing eight snapshot transfer slots. Each job saves Tool before deciding
 whether to save Runtime. A domain issues at most one job at a time if its last

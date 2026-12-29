@@ -646,6 +646,49 @@ def test_native_vm_verification_waits_for_vcpu_threads(monkeypatch, tmp_path):
     assert [thread['tid'] for thread in result['threads']] == [101]
 
 
+@pytest.mark.skipif(not Path('/proc/self/status').is_file(), reason='Linux thread status')
+def test_native_placement_reader_refreshes_live_membership_and_closes(tmp_path, monkeypatch):
+    from threading import get_native_id
+    from clawbox.experiments.priority import _read_vm_threads
+
+    parent = tmp_path / 'cube_sandbox' / 'sandbox'
+    parent.mkdir(parents=True)
+    domain = PriorityDomain(parent, concurrency=1, repetition=0, legacy=False,
+                            registry=tmp_path / 'run' / 'registry', cgroup_mount=tmp_path)
+    monkeypatch.setattr(domain, '_enable', lambda path: None)
+    monkeypatch.setattr(os, 'geteuid', lambda: 0)
+    # Exercise the same process boundary, with our own thread as the only
+    # live member and a private file in place of the kernel membership list.
+    leaf = parent / '42'
+    leaf.mkdir()
+    members = leaf / 'cgroup.threads'
+    tid = get_native_id()
+    members.write_text(f'{tid}\n99999999\n')
+    original = Path.lstat
+    def stat(path):
+        if path == domain.registry or path == domain.registry.parent:
+            from types import SimpleNamespace
+            return SimpleNamespace(st_uid=0, st_mode=0o700)
+        return original(path)
+    monkeypatch.setattr(Path, 'lstat', stat)
+    try:
+        domain.start()
+        reader = domain._thread_reader
+        found = reader.submit(_read_vm_threads, leaf).result(timeout=15)
+        assert found == _read_vm_threads(leaf)
+        assert len(found) == 1 and found[0]['tid'] == tid
+        members.write_text('')
+        assert reader.submit(_read_vm_threads, leaf).result(timeout=15) == []
+        members.unlink()
+        with pytest.raises(FileNotFoundError):
+            reader.submit(_read_vm_threads, leaf).result(timeout=15)
+    finally:
+        domain.close()
+    assert domain._thread_reader is None
+    with pytest.raises(RuntimeError):
+        reader.submit(_read_vm_threads, leaf)
+
+
 def test_cpu_accounting_does_not_double_count_guest(tmp_path):
     from clawbox.experiments.priority import _cpu_times
     path = tmp_path/'stat'

@@ -15,6 +15,8 @@ D、E、F 的新建队头受内存阻塞时，先计算本节点实际缺口，�
 
 在 `sandbox_paused.victim_selection` 中检查 `order`。通常按单位成本可释放的内存与时间的乘积排序，记录为 `released_byte_seconds_per_cost`。本地缺口超过所有单台候选 Tool 时，若已有实测数据，则按工作线程每秒能释放的本地内存及可复用时间占比排序，记录为 `local_bytes_per_worker_second`。按容量和首次或重复保存分别估算连带换出 Runtime 的释放量和耗时。保留 Runtime 记零，缺测不计。核对 `gap_bytes`、`estimated_bytes`、`expected_runtime_local_bytes` 和 `in_flight_bytes`。估计的 Runtime 释放量只参与排序。同批 Tool 都在换出且仍不足时，若仅有本节点预算阻塞且没有进度请求排队，可用共享池空余额度迁移另一台空闲 VM 一次。查看 `creation_gap_during_checkpoint`。
 
+六组都在共享内存迁回本地前检查是否仍能容纳一个正在等待的新建请求，含额定容量、各项余量和已承诺的增长。请求跨节点重新选点的间隙也会保留这项检查。空间不足就暂缓迁回。用 `shared_memory_returned.reservation_released` 区分迁回和真正释放共享预约。新建和恢复的线程状态由同一个只读辅助进程批量读取，仍逐次核验 vCPU 亲和性与内存归属。用 `verify_cgroup_s` 和 `runtime_memory_placement` 核对。
+
 每节点分别取最近 32 次观测的中位数。checkpoint 或 restore 达到 0.95 秒，或恢复准入等待达到 1 秒时，普通新建回收降至单个，已有操作正常结束。缓解后再允许并行。整窗是否达标仍须用原始事件验收。
 
 恢复余量以待恢复各 VM 的保存、恢复、就绪和排队耗时分位数之和为一个周期。无有效预测或一个周期内返回时全额预留，之后线性降至两个周期时为零。预热时 SSH 连接失败可再试一次，身份不符立即拒绝。C、F 对同一任务下一轮排队时哈希匹配的可驱逐 KV 块延续保护，最长从到达引擎起 2 秒，首次分配成功或取消即结束。用 `queued_returns` 和 `queued_blocks_bypassed` 核对实际触发情况，另查前缀命中率和任务延迟判断收益。

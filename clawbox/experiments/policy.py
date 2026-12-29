@@ -33,6 +33,8 @@ _LOCAL_RESTORE_BLOCKERS = frozenset({'configured_memory_budget', 'emergency_free
 class Pausable(Protocol):
     @property
     def resident(self) -> bool: ...
+    @property
+    def checkpoint_local_anon_drop_bytes(self) -> int | None: ...
     def checkpoint_and_evict(self, *, tier: SnapshotTier | None = None) -> float | None: ...
     def set_snapshot_next_use(self, deadline: float | None, revision: int = 0, *, expires_at: float | None = None) -> None: ...
 
@@ -2837,16 +2839,10 @@ class PolicyCoordinator:
         with self._condition:
             return self._pending_reclaim_locked(scope) >= max(1, gap)
 
-    def _record_runtime_release(self, vm, repeated, elapsed, service):
+    def _record_runtime_release(self, vm, repeated, released, service):
         """Learn incremental local relief per Tool decision, including skips."""
-        if elapsed is None:
-            released = service = 0.
-        else:
-            timings = getattr(vm, 'timings', ())
-            memory = getattr(timings[-1], 'victim_memory', None) if timings else None
-            released = (memory or {}).get('local_anon_drop_bytes')
-            if released is None:
-                return
+        if released is None:
+            return
         key = (getattr(vm, 'configured_memory_bytes', None), repeated)
         samples = self._runtime_release_samples.get(key)
         if samples is None:
@@ -3073,11 +3069,18 @@ class PolicyCoordinator:
                             key = self.snapshot_cost_key(victim.session_id, role)
                             self.snapshot_costs.observe(key, 'checkpoint', elapsed, total_seconds=cost)
             paused = sum(v is not None for v in (tool_elapsed, runtime_elapsed))
+            # Read the lifecycle under its own lock, outside the admission
+            # condition. Retaining an eligible Runtime is an observed zero.
+            sample_runtime = (runtime_candidate is not None and tool_elapsed is not None
+                              and candidate is not None and candidate.release_s > 0
+                              and candidate.scope == 'local')
+            if sample_runtime:
+                released = (runtime_candidate.checkpoint_local_anon_drop_bytes
+                            if runtime_elapsed is not None else 0)
             with self._condition:
-                if (runtime_candidate is not None and tool_elapsed is not None
-                        and candidate is not None and candidate.release_s > 0 and scope == 'local'):
+                if sample_runtime:
                     self._record_runtime_release(runtime_candidate, victim.runtime_saves > 0,
-                                                 runtime_elapsed, runtime_cost)
+                                                 released, runtime_cost if runtime_elapsed is not None else 0.)
                 if runtime_elapsed is not None:
                     victim.runtime_saves += 1
                 self.pause_count += paused

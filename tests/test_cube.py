@@ -2847,7 +2847,9 @@ def test_checkpoint_victim_memory_excludes_reused_leaves(tmp_path, inode, popula
     lifecycle = CubeSandboxLifecycle(
         CubeSandboxClient(sandbox_class=_Sandbox), template="tpl", node_name="node-a",
         ownership=_owner(), cold_snapshot_root=str(tmp_path), victim_sample=lambda: next(rows))
+    assert lifecycle.checkpoint_local_anon_drop_bytes is None
     lifecycle.start()
+    assert lifecycle.checkpoint_local_anon_drop_bytes is None
     lifecycle.checkpoint_and_evict()
     result = lifecycle.timings[-1]['victim_memory']
     timing = lifecycle.timings[-1]
@@ -2855,6 +2857,7 @@ def test_checkpoint_victim_memory_excludes_reused_leaves(tmp_path, inode, popula
         timing['started_unix_s'], timing['completed_unix_s'])
     assert lifecycle.checkpoint_since(timing['completed_unix_s'] + 1) is None
     assert result.get('local_anon_drop_bytes') == (493 if valid else None)
+    assert lifecycle.checkpoint_local_anon_drop_bytes == (493 if valid else None)
     assert result.get('charge_drop_bytes') == (800 if valid else None)
     assert result['before']['local_anon_bytes'] == 500
 

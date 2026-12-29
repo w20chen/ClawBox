@@ -77,7 +77,8 @@ class SessionPlacement:
         self.capacity = {key: len(parse_cpu_list(d.cpus))*cpu_overcommit for key, d in domains.items()}
         self.sessions = {}
         self.suspended = {}
-        self.waiting = set()
+        # One entry survives admission timeouts and re-ranking across domains.
+        self.waiting: dict[str, tuple[str | None, int]] = {}
         self.session_placement_count = 0
         self._memory_feedback = {}
         # A session waiting for capacity repeatedly releases the admission
@@ -119,7 +120,7 @@ class SessionPlacement:
         with timed_lock(self.condition, 'placement.condition'):
             if session_id in self.sessions or session_id in self.waiting:
                 raise RuntimeError(f'duplicate session placement: {session_id}')
-            self.waiting.add(session_id)
+            self.waiting[session_id] = fixed, memory_mib * MIB
         try:
             gate = (
                 self._fixed_placement_gates[fixed]
@@ -142,7 +143,7 @@ class SessionPlacement:
                 gate.release()
         finally:
             with timed_lock(self.condition, 'placement.condition'):
-                self.waiting.remove(session_id)
+                del self.waiting[session_id]
 
     def _acquire(self, session_id, *, vcpus, memory_mib, timeout, fixed=None,
                  template_id=None):

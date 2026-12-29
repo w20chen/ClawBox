@@ -1511,6 +1511,10 @@ class ExperimentWorker:
                 monitor=CpuMonitor({k:d.cpus for k,d in domains.items()},
                                    interval=arm.execution.memory_sample_interval_seconds),
                 emit=events.write) if arm.resources.compute_nodes else None)
+            if placement is not None:
+                for domain in domains.values():
+                    if domain.controller is not None:
+                        domain.controller.placement_waiting = placement.waiting
             futures = {
                 pool.submit(run_placed_session, index): index
                 for index in range(arm.concurrency)

@@ -10,10 +10,12 @@ from __future__ import annotations
 import json
 import math
 import hashlib
+import multiprocessing
 import os
 import re
 import time
 from pathlib import Path
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack, contextmanager
 from threading import RLock
 from .admission_lock import AdmissionLock, ProgressLock
@@ -26,6 +28,22 @@ REGISTRY = Path('/run/clawbox/cgroups')
 TOKEN_ENV = 'CLAWBOX_CGROUP_TOKEN'
 OFFICIAL_CGROUP = re.compile(r'^/cube_sandbox/sandbox/[0-9]+$')
 PLACEMENT_SAMPLE_MIN_BYTES = 8 * 1024 * 1024
+
+
+def _read_vm_threads(leaf: Path) -> list[dict]:
+    """One live, read-only snapshot. An exiting shim thread may disappear."""
+    threads = []
+    for tid_text in (leaf / 'cgroup.threads').read_text().split():
+        tid = int(tid_text)
+        try:
+            lines = Path(f'/proc/{tid}/status').read_text().splitlines()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        status = dict(line.split(':', 1) for line in lines
+                      if line.startswith(('Name:', 'Cpus_allowed_list:')))
+        threads.append({'tid': tid, 'name': status['Name'].strip(),
+                        'cpus_allowed': status['Cpus_allowed_list'].strip()})
+    return threads
 
 
 def tool_call_cpu_applies(execution_scope: str | None, operation: str | None, *, track_all_calls=False) -> bool:
@@ -220,6 +238,7 @@ class PriorityDomain:
         self.parent = parent.resolve()
         self.cgroup_mount = cgroup_mount.resolve()
         self.legacy = legacy
+        self._thread_reader = None
         if cpu_qos_policy not in {'off', 'idle', 'idle_core'}:
             raise ValueError(f'unsupported CPU QoS policy: {cpu_qos_policy}')
         requested_classes = qos_classes or {}
@@ -1032,6 +1051,12 @@ class PriorityDomain:
                 if self.cpu_qos_policy == 'idle_core':
                     self.core_groups = CoreSchedulingGroups()
                     self.core_groups.start()
+                # Hundreds of concurrent sessions can delay each /proc read
+                # while its thread reacquires the GIL. Batch just the reads in
+                # one interpreter. Placement and affinity checks stay here.
+                self._thread_reader = ProcessPoolExecutor(
+                    max_workers=1, mp_context=multiprocessing.get_context('spawn'))
+                self._thread_reader.submit(os.getpid).result()  # start before the first VM
                 return
             events = dict(
                 line.split()
@@ -1222,22 +1247,8 @@ class PriorityDomain:
             )
         deadline = time.monotonic() + self.native_vcpu_ready_grace_seconds
         while True:
-            threads = []
-            for tid_text in (actual/'cgroup.threads').read_text().split():
-                tid = int(tid_text)
-                try:
-                    status = dict(
-                        line.split(':', 1)
-                        for line in Path(f'/proc/{tid}/status').read_text().splitlines()
-                        if ':' in line
-                    )
-                except (FileNotFoundError, ProcessLookupError):
-                    continue
-                threads.append({
-                    'tid': tid,
-                    'name': status['Name'].strip(),
-                    'cpus_allowed': status['Cpus_allowed_list'].strip(),
-                })
+            threads = (_read_vm_threads(actual) if self._thread_reader is None else
+                       self._thread_reader.submit(_read_vm_threads, actual).result())
             vcpus = [
                 thread for thread in threads
                 if thread['name'].startswith('vcpu')
@@ -1347,6 +1358,9 @@ class PriorityDomain:
         return evidence
 
     def close(self):
+        if self._thread_reader is not None:
+            self._thread_reader.shutdown()
+            self._thread_reader = None
         if self.mpam is not None:
             self.mpam.close()
         if self.core_groups is not None:

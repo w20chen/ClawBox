@@ -50,6 +50,7 @@ class WatermarkController:
         self._creation_scan = Lock()
         self._creation_jobs = set()
         self._creation_borrow = None
+        self.placement_waiting: dict[str, tuple[str | None, int]] | None = None
         self._stop = Event()
         self._wake = Event()
         self._thread: Thread | None = None
@@ -712,8 +713,40 @@ class WatermarkController:
             'local_high_or_blocked_demand' if self.memory_scheduling == 'joint'
             else 'observed_local_hard_guard')))
 
+    def _return_room(self, local_used_bytes: int) -> int:
+        """Leave room for one real creation, even between NUMA retries."""
+        room = self.high - local_used_bytes
+        if self.placement_waiting is None:
+            return room
+        c = self.coordinator
+        with c._condition:
+            # Prefer the actual local ticket. Placement keeps the original
+            # request while its 200 ms admission ticket moves between nodes.
+            waiting = self.placement_waiting
+            if not waiting:
+                return room
+            request = (next(r for r in c._waiter_requests.values() if r.wait_class == 'create')
+                       if c._waiter_requests.creation_count else None)
+            if request is not None:
+                sid, amount = request.session_id, request.amount_bytes
+            else:
+                for sid, (fixed, amount) in waiting.items():
+                    if ((fixed is None or fixed == c.demand_scope)
+                            and (sid, 'create') not in c.demand.claims):
+                        break
+                else:
+                    return room
+            # An optional return can defer on the nominal bound. Never sample
+            # cgroups, grant a claim or credit expected relief on this path.
+            spare = (c.budget_bytes - max(local_used_bytes, sum(c._capacity_claims.values()))
+                     - c.demand.pending_upper_bound(c.demand_scope)
+                     - c.operation_headroom_bytes - amount)
+            if spare <= 0:
+                return spare
+            return min(room, spare - sum(c.creation_headroom(sid)))
+
     def _return_one(self, local_used_bytes: int) -> bool:
-        """Return one VM only when observed shared pages fit below LOCAL HIGH."""
+        """Return a VM only when observed shared pages fit the spare LOCAL space."""
         if self.borrower is None or self.memory_scheduling != 'joint':
             return False
         now = time.monotonic()
@@ -721,6 +754,9 @@ class WatermarkController:
             return False
         borrowed = set(self.borrower.borrowed())
         if not borrowed:
+            return False
+        room = self._return_room(local_used_bytes)
+        if room <= 0:
             return False
         with self._lock:
             lifecycles = {
@@ -744,16 +780,18 @@ class WatermarkController:
             # a VM already rebound to LOCAL is not another return candidate.
             if observation.effective_mems != str(self.borrower.shared_node):
                 continue
-            if local_used_bytes + observation.shared_bytes <= self.high:
+            if observation.shared_bytes <= room:
                 candidates.append((observation.shared_bytes, sandbox_id,
                                    session_id, lifecycle, observation))
         if not candidates:
             return False
+        # An arrival or new claim can consume spare space during the scan.
+        room = self._return_room(local_used_bytes)
         record = None
         before = None
         lifecycle = None
-        for _shared, _sandbox_id, session_id, candidate, observation in sorted(candidates):
-            if self._stop.is_set():
+        for shared, _sandbox_id, session_id, candidate, observation in sorted(candidates):
+            if self._stop.is_set() or shared > room:
                 return False
             binding = getattr(candidate, '_session_binding', None)
             if binding is not None and binding.restore_domain.borrower is not self.borrower:

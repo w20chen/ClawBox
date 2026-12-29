@@ -79,7 +79,6 @@ def test_unrelated_release_intervals_cannot_form_one_batch(tmp_path):
 
 
 def test_large_local_gap_learns_runtime_relief_without_crediting_it(tmp_path):
-    from types import SimpleNamespace
     c, ticket, _ = blocked(tmp_path, need=100)
     a, b = c._sessions['first'], c._sessions['second']
     for state in (a, b):
@@ -88,11 +87,9 @@ def test_large_local_gap_learns_runtime_relief_without_crediting_it(tmp_path):
     a.runtime_saves = 1
     # A previous decision kept Runtime. Count the zero alongside the save.
     vm = b.runtime_lifecycle
-    c._record_runtime_release(vm, False, None, .01)
-    vm.timings = [SimpleNamespace(victim_memory={'local_anon_drop_bytes': 600*MIB})]
-    c._record_runtime_release(vm, False, .7, .8)
-    vm.timings = [SimpleNamespace(victim_memory={'local_anon_drop_bytes': 50*MIB})]
-    c._record_runtime_release(vm, True, 1.7, 1.8)
+    c._record_runtime_release(vm, False, 0, 0.)
+    c._record_runtime_release(vm, False, 600*MIB, .8)
+    c._record_runtime_release(vm, True, 50*MIB, 1.8)
     plan = c.victim_plan('', gap=100*MIB, creation=True, limit=2)
     assert [v.state for v in plan] == [b, a]
     assert plan[0].runtime_local_bytes == 300*MIB
@@ -108,23 +105,28 @@ def test_large_local_gap_learns_runtime_relief_without_crediting_it(tmp_path):
 
 
 def test_creation_save_feeds_observed_runtime_drop_back_to_next_batch(tmp_path):
-    from types import SimpleNamespace
+    from test_cube import CubeSandboxClient, CubeSandboxLifecycle, _Sandbox, _owner
     c, ticket, _ = blocked(tmp_path, need=100)
     for state in c._sessions.values():
         runtime = state.runtime_lifecycle
         runtime.resident = True
         runtime.configured_memory_bytes = 1024*MIB
+    _Sandbox.items = {}
+    rows = iter([dict(inode=42, populated=1, node=0, local_anon_bytes=251*MIB, charge_bytes=300*MIB),
+                 dict(inode=42, populated=0, node=0, local_anon_bytes=MIB, charge_bytes=2*MIB)])
+    vm = CubeSandboxLifecycle(CubeSandboxClient(sandbox_class=_Sandbox), template='runtime',
+                              node_name='node-a', ownership=_owner(), role='runtime',
+                              cold_snapshot_root=str(tmp_path), configured_memory_bytes=1024*MIB,
+                              victim_sample=lambda: next(rows))
+    vm.start()
+    c._sessions['first'].runtime_lifecycle = vm
     first = c.victim_plan('', gap=100*MIB, creation=True)[0]
-    vm = first.state.runtime_lifecycle
-    def save():
-        vm.timings = [SimpleNamespace(victim_memory={'local_anon_drop_bytes': 250*MIB})]
-        vm.resident = False
-        return .25
-    vm.checkpoint_and_evict = save
+    assert first.state.runtime_lifecycle is vm
     assert not first.rank_by_worker_time
     assert c.evict_one_for_watermark(exclude='incoming', candidate=first, gap=100*MIB,
                                      ticket=ticket)
     assert first.state.runtime_saves == 1
+    assert vm.timings[-1]['victim_memory']['local_anon_drop_bytes'] == 250*MIB
     other = c.victim_plan(first.state.session_id, gap=100*MIB, creation=True)[0]
     assert other.rank_by_worker_time and other.runtime_local_bytes == 250*MIB
     assert not c.demand.reclaiming
@@ -133,7 +135,7 @@ def test_creation_save_feeds_observed_runtime_drop_back_to_next_batch(tmp_path):
 def test_unknown_runtime_observations_do_not_count_as_zero(tmp_path):
     from types import SimpleNamespace
     c, _, _ = blocked(tmp_path)
-    c._record_runtime_release(SimpleNamespace(timings=[]), False, .7, 1.)
+    c._record_runtime_release(SimpleNamespace(), False, None, 1.)
     assert not c._runtime_release_mean
 
 

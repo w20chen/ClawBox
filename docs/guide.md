@@ -38,6 +38,12 @@ with fresh return estimates beyond two replacement cycles add no reserve.
 For large local deficits inspect `sandbox_paused.victim_selection.order`
 and `creation_gap_during_checkpoint` for the actual choice of victims and
 concurrent borrowing. Check actual admissions after memory is released.
+When a session is waiting, both resident and snapshot groups check whether a
+return from shared memory would still leave room for one new VM pair.
+Compare `shared_memory_returned` with `shared_memory_borrowed` and inspect
+`reservation_released` separately. For VM verification, the native worker
+batches thread status reads in a child process. Check the thread list in
+`runtime_memory_placement` and `verify_cgroup_s` in lifecycle timings.
 Check `tool_route_ready` for readiness through both the bridge
 and SSH identity verification. Preparation may retry one failed SSH connection.
 For C and F, compare `cpu_kv.counts.queued_returns` and
