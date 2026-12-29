@@ -927,6 +927,37 @@ def test_direct_tool_placement(tmp_path, role, remaining, ttl, capacity, expecte
     assert pool.reserved_bytes == pool.committed_bytes == 0
 
 
+@pytest.mark.parametrize('pressure', ['available', 'full', 'busy'])
+def test_runtime_raw_warm_without_forecast_never_spills(tmp_path, monkeypatch, pressure):
+    from contextlib import nullcontext
+    from clawbox.cube.managed_snapshot import SnapshotStore
+    _Sandbox.items = {}
+    pool = WarmSnapshotPool(8192)
+    monkeypatch.setattr(pool, 'spill_for_admission', lambda *args, **kwargs: pytest.fail('synchronous spill'))
+    if pressure == 'full':
+        pool.reserve_cache('busy', 4096)
+    store = SimpleNamespace(private_storage='predictive', runtime_warm_admission=True, used=0,
+                            low=.75, capacity=8192, headroom=lambda: 8192 - pool.accounted_bytes,
+                            _runtime_late_bytes=lambda: 256 << 20,
+                            register_lineage_async=lambda *args, **kwargs: False,
+                            release_owner=lambda *args: None, check=lambda: None)
+    store.runtime_warm_candidate = lambda *args: SnapshotStore.runtime_warm_candidate(store, *args)
+    vm = CubeSandboxLifecycle(CubeSandboxClient(sandbox_class=_Sandbox),
+        template='tpl', node_name='node-a', ownership=_owner(), role='runtime',
+        warm_snapshot_root=str(tmp_path/'warm'), cold_snapshot_root=str(tmp_path/'cold'),
+        managed_snapshot_store=store, snapshot_pool=pool, snapshot_reservation_bytes=8192)
+    vm.start()
+    with pool._admission_lock if pressure == 'busy' else nullcontext(), vm.reserve_checkpoint():
+        vm.checkpoint_and_evict()
+    assert vm.tier is (SnapshotTier.WARM if pressure == 'available' else SnapshotTier.COLD)
+    assert vm.timings[-1]['snapshot_metrics']['placement_basis'] == (
+        'runtime_warm' if pressure == 'available' else 'capacity')
+    assert not pool.reserved_bytes
+    vm.restore()
+    vm.close()
+    assert not pool.committed_bytes
+
+
 def test_close_removes_only_own_empty_snapshot_directory(tmp_path):
     _Sandbox.items = {}
     cold, warm = tmp_path / "cold", tmp_path / "warm"

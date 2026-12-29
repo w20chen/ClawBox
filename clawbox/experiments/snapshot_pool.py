@@ -750,11 +750,16 @@ class WarmSnapshotPool:
                 with self._changed:
                     self._changed.wait(timeout=min(remaining, 0.2))
 
-    def reserve_without_spill(self, key: SnapshotKey, upper_bound_bytes: int) -> None:
+    def reserve_without_spill(self, key: SnapshotKey, upper_bound_bytes: int, *, blocking=True) -> None:
         """Reserve the full physical bound without displacing another VM."""
-        with self._admission_lock, self._lock:
-            self.reserve(key, upper_bound_bytes)
-            self._warm_admissions += 1
+        if not self._admission_lock.acquire(blocking=blocking):
+            raise WarmCapacityError('WARM admission busy')
+        try:
+            with self._lock:
+                self.reserve(key, upper_bound_bytes)
+                self._warm_admissions += 1
+        finally:
+            self._admission_lock.release()
 
     def spill_for_admission(self, required_bytes: int, *,
                             exclude: set[SnapshotKey] | None = None,

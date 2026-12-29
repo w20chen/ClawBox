@@ -81,6 +81,7 @@ class SessionState:
     checkpoint_failure: str | None = None
     tool_evicted_at: float | None = None
     short_restores: deque[float] = field(default_factory=lambda: deque(maxlen=4))
+    model_durations: deque[float] = field(default_factory=lambda: deque(maxlen=8))
 
     def check_checkpoint(self) -> None:
         if self.checkpoint_failure:
@@ -683,7 +684,9 @@ class PolicyCoordinator:
             state.snapshot_next_use_revision += 1
             revision = state.snapshot_next_use_revision
             self._condition.notify_all()
-        self._publish_snapshot_next_use(state, None, revision)
+            durations = sorted(state.model_durations)
+        estimate = now + durations[len(durations)//2] if durations else None
+        self._publish_snapshot_next_use(state, None, revision, runtime_estimate=estimate)
 
     def protect_shared_runtime(self, session_id: str) -> bool:
         """An individual child's wait never establishes whole-Runtime idleness."""
@@ -1020,13 +1023,18 @@ class PolicyCoordinator:
 
     def _publish_snapshot_next_use(
         self, state: SessionState, deadline: float | None, revision: int,
-        expires_at: float | None = None,
+        expires_at: float | None = None, *, runtime_estimate: float | None = None,
     ) -> None:
-        if not self.policy.snapshot_next_use_residency:
-            return
-        state.lifecycle.set_snapshot_next_use(deadline, revision, expires_at=expires_at)
-        if state.runtime_lifecycle is not None and not state.shared_runtime:
-            state.runtime_lifecycle.set_snapshot_next_use(deadline, revision, expires_at=expires_at)
+        if self.policy.snapshot_next_use_residency:
+            state.lifecycle.set_snapshot_next_use(deadline, revision, expires_at=expires_at)
+        runtime = state.runtime_lifecycle
+        if runtime is not None and not state.shared_runtime:
+            store = getattr(runtime, 'managed_snapshot_store', None)
+            proactive = getattr(store, 'runtime_warm_promotion', False)
+            if proactive and runtime_estimate is not None:
+                deadline = expires_at = runtime_estimate
+            if self.policy.snapshot_next_use_residency or proactive or getattr(store, 'runtime_warm_admission', False):
+                runtime.set_snapshot_next_use(deadline, revision, expires_at=expires_at)
 
     def complete_model_wait(self, session_id: str, wait_id: str, *, response_at: float | None = None) -> dict:
         with self.demand.progress_lock:
@@ -1035,6 +1043,9 @@ class PolicyCoordinator:
             if wait is None:
                 return {}
             state.completed_model_waits.add(wait_id)
+            if self.policy.runtime_keep_local or getattr(
+                    getattr(state.runtime_lifecycle, 'managed_snapshot_store', None), 'runtime_warm_promotion', False):
+                state.model_durations.append(max(0., time.monotonic() - wait.started_monotonic_s))
             state.response_ready = True
             # Authority stays here until the destination's native restore
             # finishes. Its speculative admission may already be queued.
@@ -3013,6 +3024,9 @@ class PolicyCoordinator:
                        and bool(victim.model_waits) and not victim.response_ready
                        and victim.runtime_lifecycle is not None
                        and victim.runtime_lifecycle.resident else None)
+            recheck = runtime is not None and (self.policy.runtime_recheck_after_tool or self.policy.runtime_keep_local)
+            if recheck and ticket is None and exclude:
+                ticket = next((key for key in self._waiters if self._waiter_requests[key].session_id == exclude), None)
         capacity_skipped = False
         reservations_ready = False
         paused = 0
@@ -3038,10 +3052,18 @@ class PolicyCoordinator:
                     self.memory_released()
                 runtime_elapsed = None
                 runtime_checkpoint_started = time.monotonic()
-                if (runtime is not None
-                        and self.policy.runtime_checkpoint != 'always'):
+                if runtime is not None and (recheck or self.policy.runtime_checkpoint != 'always'):
+                    sampled = None
+                    if recheck and tool_elapsed is not None:
+                        pending = self.demand.pending_observation(progress=True) if self.demand.claims else {}
+                        sampled = (*self._admission_observations(), pending)
                     with self._condition:
-                        decision = self._runtime_checkpoint_decision_locked(victim)
+                        if sampled is not None:
+                            decision = self._after_tool_locked(victim, ticket, gap, scope, reason, sampled)
+                        elif self.policy.runtime_checkpoint == 'always':
+                            decision = dict(checkpoint=True, reason='tool_not_paused', policy='always')
+                        else:
+                            decision = self._runtime_checkpoint_decision_locked(victim)
                         victim.runtime_checkpoint_decision = decision
                     if not decision['checkpoint']:
                         runtime = None
@@ -3083,6 +3105,65 @@ class PolicyCoordinator:
                 self.release_victim(victim)
                 if capacity_skipped:
                     victim.eviction_eligible = not victim.tool_active and not victim.response_ready
+
+    def _after_tool_locked(self, state, ticket, gap, scope, reason, sampled):
+        """Reprice only the second pause. Never credit a forecast to admission."""
+        request = self._waiter_requests.get(ticket)
+        if request is None:
+            request = next((self._waiter_requests[key] for key in self._waiters
+                            if self._waiter_requests[key].wait_class == 'restore'
+                            and not self._waiter_requests[key].speculative), None)
+        info = {}
+        if request is not None:
+            blockers = self._queued_pressure_locked(request, *sampled, info=info)
+        else:
+            physical, global_sample, claims = sampled
+            blockers = self._pressure_reasons(admission_info=info, physical_observation=physical,
+                                              global_observation=global_sample, pending_observation=claims)
+        drop = max(0, getattr(state.lifecycle, 'checkpoint_local_anon_drop_bytes', None) or 0)
+        pending = self._pending_reclaim_locked(scope)
+        remaining = max(0, info.get('checked_charge_bytes', 0) - info.get('effective_budget_bytes', 0),
+                        self.emergency_free_bytes - info.get('local_available_bytes', 0))
+        if ticket is None and request is None and gap:
+            remaining = max(remaining, gap - drop - pending)
+        hard = (reason == 'cube_restore_capacity' or scope != 'local' or self.resident_capacity_accounting
+                or info.get('local_used_bytes', 0) >= self.progress_budget_bytes
+                or 'emergency_free_memory' in blockers or self._global_pressure(blockers))
+        decision = dict(policy=self.policy.runtime_checkpoint, checkpoint=True,
+                        local_anon_drop_bytes=drop, in_flight_bytes=pending, remaining_gap_bytes=remaining)
+        if hard or blockers or remaining:
+            if self.policy.runtime_checkpoint != 'always':
+                decision.update(self._runtime_checkpoint_decision_locked(state))
+            else:
+                decision['reason'] = 'hard_pressure' if hard else 'gap_remaining'
+            return decision
+        if self.policy.runtime_recheck_after_tool and (ticket is not None or request is not None or gap or drop):
+            return dict(decision, checkpoint=False, reason='tool_satisfied_gap')
+        decision.update(self._runtime_checkpoint_decision_locked(state))
+        if self.policy.runtime_keep_local and decision['checkpoint']:
+            self._price_runtime_residency_locked(state, decision)
+        return decision
+
+    def _price_runtime_residency_locked(self, state, decision):
+        now = time.monotonic()
+        values = [self._gpu_response_remaining(wait, now) for wait in state.model_waits.values()]
+        interval = min((value for value in values if value is not None), default=None)
+        if interval is None and state.model_durations:
+            durations = sorted(state.model_durations)
+            elapsed = now - min(wait.started_monotonic_s for wait in state.model_waits.values())
+            if durations[len(durations)//2] >= elapsed:
+                interval = durations[len(durations)//2] - elapsed
+        cost = self.policy.gpu_prewarm_lead_seconds
+        if self.snapshot_costs is not None:
+            key = self.snapshot_cost_key(state.session_id, 'runtime')
+            checkpoint, restore, _ = self.snapshot_costs.reclaim_costs(key)
+            cost = checkpoint + restore
+        store = getattr(state.runtime_lifecycle, 'managed_snapshot_store', None)
+        late = store.runtime_late_seconds() if hasattr(store, 'runtime_late_seconds') else 0.
+        threshold = max(1., cost + late)
+        decision.update(remaining_seconds=interval, threshold_seconds=threshold, late_read_seconds=late)
+        if interval is not None and interval <= threshold:
+            decision.update(checkpoint=False, reason='keep_local')
 
     def _runtime_checkpoint_decision_locked(self, state: SessionState) -> dict:
         """Recheck the second VM after Tool checkpoint, without undoing Tool reclaim.

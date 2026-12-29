@@ -27,6 +27,102 @@ def setup_pressure(tmp_path):
     return watermark, coordinator, events
 
 
+@pytest.mark.parametrize('used,expected', [(25, 'tool_satisfied_gap'), (30, 'gap_remaining'), (32, 'hard_pressure')])
+def test_runtime_rechecks_live_restore_after_tool(tmp_path, used, expected):
+    watermark, coordinator, _ = setup_pressure(tmp_path)
+    coordinator.policy = coordinator.policy.model_copy(update={'runtime_recheck_after_tool': True})
+    state = coordinator._sessions['idle']
+    state.runtime_lifecycle.resident = True
+    paused = []
+    ticket = object()
+    coordinator._waiters.append(ticket)
+    coordinator._waiter_requests[ticket] = AdmissionRequest('restore', 4*MIB, 'restore', False)
+    coordinator._waiter_events[ticket] = Event()
+
+    def tool():
+        paused.append('tool')
+        watermark.sampler.local = used*MIB
+        state.lifecycle.checkpoint_local_anon_drop_bytes = 5*MIB
+        return .1
+
+    state.lifecycle.checkpoint_and_evict = tool
+    state.runtime_lifecycle.checkpoint_and_evict = lambda: paused.append('runtime') or .1
+    assert coordinator.evict_one_for_watermark(exclude='restore', gap=3*MIB, ticket=ticket)
+    assert state.runtime_checkpoint_decision['reason'] == expected
+    assert paused == (['tool'] if used == 25 else ['tool', 'runtime'])
+    assert not coordinator.demand.reclaiming and not state.eviction_in_progress
+
+
+@pytest.mark.parametrize('pending,pauses', [(0, 2), (2*MIB, 1)])
+def test_runtime_recheck_uses_measured_anon_and_other_inflight_only(tmp_path, pending, pauses):
+    _, coordinator, _ = setup_pressure(tmp_path)
+    coordinator.policy = coordinator.policy.model_copy(update={'runtime_recheck_after_tool': True})
+    state = coordinator._sessions['idle']
+    state.runtime_lifecycle.resident = True
+    state.runtime_lifecycle.checkpoint_and_evict = lambda: .1
+
+    def checkpoint():
+        state.lifecycle.checkpoint_local_anon_drop_bytes = MIB
+        coordinator.demand.reclaiming[coordinator.demand_scope, 'another'] = {'local': pending}
+        return .1
+
+    state.lifecycle.checkpoint_and_evict = checkpoint
+    assert coordinator.evict_one_for_watermark(gap=3*MIB)
+    assert coordinator.pause_count == pauses
+    assert state.runtime_checkpoint_decision['remaining_gap_bytes'] == 2*MIB - pending
+    assert state.runtime_checkpoint_decision['in_flight_bytes'] == pending
+
+
+def test_restore_admitted_while_tool_pauses_does_not_trigger_runtime(tmp_path):
+    _, coordinator, _ = setup_pressure(tmp_path)
+    coordinator.policy = coordinator.policy.model_copy(update={'runtime_recheck_after_tool': True})
+    state = coordinator._sessions['idle']
+    state.runtime_lifecycle.resident = True
+    ticket = object()
+    coordinator._waiters.append(ticket)
+    coordinator._waiter_requests[ticket] = AdmissionRequest('restore', 4*MIB, 'restore', False)
+    started, resume = Event(), Event()
+
+    def checkpoint():
+        started.set()
+        assert resume.wait(3)
+        return .1
+
+    state.lifecycle.checkpoint_and_evict = checkpoint
+    with ThreadPoolExecutor(1) as executor:
+        job = executor.submit(coordinator.evict_one_for_watermark, ticket=ticket, gap=3*MIB, exclude='restore')
+        assert started.wait(3)
+        with coordinator._condition:
+            coordinator._waiters.remove(ticket)
+            coordinator._waiter_requests.pop(ticket)
+            resume.set()
+        assert job.result(timeout=3)
+    assert coordinator.pause_count == 1 and state.runtime_lifecycle.resident
+
+
+@pytest.mark.parametrize('interval,used,keep', [(3, 25, True), (8, 25, False), (3, 32, False)])
+def test_keep_local_prices_late_demand_and_yields_to_emergency(tmp_path, interval, used, keep):
+    from types import SimpleNamespace
+    watermark, coordinator, _ = setup_pressure(tmp_path)
+    coordinator.policy = coordinator.policy.model_copy(update={'runtime_keep_local': True})
+    state = coordinator._sessions['idle']
+    state.runtime_lifecycle.resident = True
+    state.runtime_lifecycle.managed_snapshot_store = SimpleNamespace(runtime_late_seconds=lambda: 1.5)
+    state.runtime_lifecycle.checkpoint_and_evict = lambda: .1
+
+    def tool():
+        signal(coordinator, sid='idle', remaining_s=interval)
+        watermark.sampler.local = used*MIB
+        return .1
+
+    state.lifecycle.checkpoint_and_evict = tool
+    assert coordinator.evict_one_for_watermark()
+    assert coordinator.pause_count == (1 if keep else 2)
+    assert (state.runtime_checkpoint_decision['reason'] == 'keep_local') is keep
+    if keep:
+        assert state.runtime_checkpoint_decision['threshold_seconds'] == 3.5
+
+
 def test_grant_wakes_before_high_without_credit_or_repeated_pause(tmp_path):
     watermark, coordinator, events = setup_pressure(tmp_path)
     paused = Event()

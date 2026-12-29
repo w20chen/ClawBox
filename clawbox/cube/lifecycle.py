@@ -140,6 +140,8 @@ class CubeSandboxLifecycle:
         self._snapshot_next_use_monotonic_s: float | None = None
         self._snapshot_next_use_revision = 0
         self._placement_basis = None
+        self._runtime_private_bytes = None
+        self.checkpoint_local_anon_drop_bytes = None
         self._snapshot_next_use_expires_at: float | None = None
         self._snapshot_next_use_lock = Lock()
         self.snapshot_reservation_bytes = snapshot_reservation_bytes
@@ -230,6 +232,11 @@ class CubeSandboxLifecycle:
                             next_use_expires_at=self._snapshot_next_use_expires_at,
                             next_use_revision=self._snapshot_next_use_revision)
         owner = (self.ownership.session_id, self.role)
+        if self.uses_runtime_warm:
+            self._runtime_private_bytes = int(manifest.get('private_delta_bytes') or manifest['allocated_bytes'])
+            if self._placement_basis == 'runtime_warm':
+                return {**manifest, 'managed_encoding_pending': False, 'managed_objects': [],
+                        'managed_shared_bytes': store.used}
         if hasattr(store, 'register_lineage_async'):
             accepted = store.register_lineage_async(
                 path, owner=owner, home_node=self.snapshot_home_node, **forecast,
@@ -567,10 +574,25 @@ class CubeSandboxLifecycle:
                 and getattr(self.managed_snapshot_store, 'private_storage', None) == 'tool_warm')
 
     @property
+    def uses_runtime_warm(self):
+        return (self.role == 'runtime' and self.snapshot_storage != 'warm-only'
+                and getattr(self.managed_snapshot_store, 'runtime_warm_admission', False))
+
+    @property
     def uses_encoded_storage(self):
         return getattr(self.managed_snapshot_store, 'private_storage', None) == 'predictive'
 
     def _managed_checkpoint_tier(self):
+        if self.uses_runtime_warm:
+            self._placement_basis = 'capacity'
+            if self.snapshot_pool and self.warm_snapshot_root and self.snapshot_reservation_bytes:
+                with self._snapshot_next_use_lock:
+                    warm = self.managed_snapshot_store.runtime_warm_candidate(
+                        self._runtime_private_bytes, self._snapshot_next_use_monotonic_s,
+                        self._snapshot_next_use_expires_at)
+                self._placement_basis = 'runtime_warm' if warm else 'low_reuse'
+                if warm:
+                    return SnapshotTier.WARM
         if self.uses_tool_warm:
             with self._snapshot_next_use_lock:
                 warm, self._placement_basis = self.managed_snapshot_store.tool_return_soon(
@@ -710,6 +732,7 @@ class CubeSandboxLifecycle:
             with self._measure_stage(stage_seconds, 'physical_observation_before_s'):
                 host_memory_before = self._observe_physical()
             victim_memory = None
+            self.checkpoint_local_anon_drop_bytes = None
             if self.victim_sample is not None:
                 victim_memory = {'before': self._victim_observation()}
             key = None
@@ -729,7 +752,7 @@ class CubeSandboxLifecycle:
                         and self.snapshot_reservation_bytes > self.snapshot_pool.capacity_bytes):
                     if self.snapshot_storage == "warm-only":
                         raise WarmCapacityError("WARM pool is too small; disk fallback is disabled")
-                    if self.uses_tool_warm:
+                    if self.uses_tool_warm or self.uses_runtime_warm:
                         self._placement_basis = 'capacity'
                     tier = SnapshotTier.COLD
                 if tier is SnapshotTier.LOCAL:
@@ -741,7 +764,10 @@ class CubeSandboxLifecycle:
                     if self.snapshot_pool is None or self.snapshot_reservation_bytes is None:
                         raise RuntimeError("WARM snapshot accounting is not configured")
                     try:
-                        if self.uses_tool_warm:
+                        if self.uses_runtime_warm:
+                            self.snapshot_pool.reserve_without_spill(
+                                key, self.snapshot_reservation_bytes, blocking=False)
+                        elif self.uses_tool_warm:
                             # No tier copies or peer evictions on the pause path.
                             self.snapshot_pool.reserve_without_spill(key, self.snapshot_reservation_bytes)
                         elif key not in self._pending_snapshot_keys:
@@ -756,7 +782,7 @@ class CubeSandboxLifecycle:
                     except WarmCapacityError:
                         if self.snapshot_storage == "warm-only":
                             raise
-                        if self.uses_tool_warm:
+                        if self.uses_tool_warm or self.uses_runtime_warm:
                             self._placement_basis = 'capacity'
                         tier = SnapshotTier.COLD
                 root = (self.warm_snapshot_root if tier is SnapshotTier.WARM
@@ -810,12 +836,13 @@ class CubeSandboxLifecycle:
                     if (pre.get('populated') == 1 and post.get('populated') == 0
                             and pre['inode'] == post['inode'] and pre['node'] == post['node']):
                         victim_memory['local_anon_drop_bytes'] = pre['local_anon_bytes'] - post['local_anon_bytes']
+                        self.checkpoint_local_anon_drop_bytes = victim_memory['local_anon_drop_bytes']
                         victim_memory['charge_drop_bytes'] = pre['charge_bytes'] - post['charge_bytes']
                 manifest = self._annotate_snapshot_lineage(
                     manifest, key=key, parent=lineage_parent, tier=tier,
                 )
                 manifest = self._commit_managed_snapshot(manifest, path)
-                if self.uses_tool_warm:
+                if self.uses_tool_warm or self.uses_runtime_warm:
                     manifest['placement_basis'] = self._placement_basis
                 if tier is SnapshotTier.WARM:
                     self.snapshot_pool.commit(
@@ -937,7 +964,7 @@ class CubeSandboxLifecycle:
                             manifest, key=key, parent=lineage_parent, tier=tier,
                         )
                         manifest = self._commit_managed_snapshot(manifest, path)
-                        if self.uses_tool_warm:
+                        if self.uses_tool_warm or self.uses_runtime_warm:
                             manifest['placement_basis'] = self._placement_basis
                         if tier is SnapshotTier.WARM:
                             if self.snapshot_pool is None:

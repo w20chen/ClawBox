@@ -46,6 +46,26 @@ def signal(c, *, sid="session", rid="request", **fields):
     return c.observe_gpu_signal(sid, rid, event)
 
 
+def test_runtime_promotion_publishes_learned_wait_then_forecast_and_cancellation(monkeypatch):
+    from types import SimpleNamespace
+    now = [10.]
+    monkeypatch.setattr('clawbox.experiments.policy.time.monotonic', lambda: now[0])
+    coordinator_instance = coordinator(gpu_prewarm='off')
+    waiting(coordinator_instance)
+    state = coordinator_instance._sessions['session']
+    runtime = state.runtime_lifecycle
+    runtime.managed_snapshot_store = SimpleNamespace(runtime_warm_promotion=True)
+    now[0] += 10
+    coordinator_instance.complete_model_wait('session', 'request')
+    coordinator_instance.begin_model_wait('session', 'next')
+    assert runtime.next_use[-1] == (30., 3, 30.)
+    signal(coordinator_instance, rid='next', remaining_s=5.)
+    assert runtime.next_use[-1] == (25., 4, 22.)
+    coordinator_instance.complete_model_wait('session', 'next')
+    assert runtime.next_use[-1] == (None, 5, None)
+    assert not state.lifecycle.next_use
+
+
 def test_finished_request_does_not_queue_for_admission():
     c = coordinator()
     waiting(c)

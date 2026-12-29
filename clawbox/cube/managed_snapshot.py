@@ -21,6 +21,7 @@ import time
 import uuid
 
 from .fault_profile import FaultEpoch, PROFILE
+from clawbox.experiments.snapshot_pool import WarmCapacityError
 from .snapshot_lineage import (PreparedPages, fault_layers, fault_lookup, layer_path, page_lookup,
                                planning_document)
 
@@ -37,6 +38,7 @@ ENCODE_QUEUE_LIMIT = 8
 # the service estimate for the next multi-GiB checkpoint.
 MIN_ENCODE_WORK = 16 * 1024**2
 INITIAL_ENCODE_RATE = 64 * 1024**2
+RUNTIME_LATE_PRIOR = 256 * 1024**2
 CONFIG_PATH = Path('/run/clawbox-snapshot-store.json')
 
 
@@ -353,6 +355,8 @@ class SnapshotStore:
         result.private_storage = settings.private_storage
         result.encoded_placement = settings.encoded_placement
         result.tool_warm_seconds = settings.tool_warm_seconds
+        result.runtime_warm_admission = settings.runtime_warm_admission
+        result.runtime_warm_promotion = settings.runtime_warm_promotion
         result.restore_fault_history = settings.restore_fault_history
         result.runtime_history = runtime_history
         if snapshots_enabled and (settings.hot_prefetch_mib or runtime_history):
@@ -371,6 +375,10 @@ class SnapshotStore:
         self.encoded_placement = 'next-use'
         self.restore_fault_history = False
         self.runtime_history = False
+        self.runtime_warm_admission = self.runtime_warm_promotion = False
+        self._runtime_late = deque(maxlen=32)
+        self._layer_late = {}
+        self._bucket_late = {}
         self._boot_history = {}
         self._fault_windows = {}
         self._fault_epochs = {}
@@ -512,6 +520,24 @@ class SnapshotStore:
         return stored/self.reclaim_rate+data/self.restore_rate + (
             delay if time.monotonic()-observed < 5 else 0)
 
+    def _runtime_late_bytes(self):
+        with self.lock:
+            samples = sorted(self._runtime_late)
+        return samples[len(samples)//2] if samples else RUNTIME_LATE_PRIOR
+
+    def runtime_late_seconds(self):
+        return self._runtime_late_bytes() / self.restore_rate
+
+    def runtime_warm_candidate(self, private_bytes, deadline, expiry):
+        """Price expected late reads per private byte; reserve the full bound separately."""
+        now = time.monotonic()
+        known = deadline is not None and (expiry is None or expiry > now)
+        reuse = 1 / (1 + max(0., deadline-now)/30.) if known else .5
+        private = max(1, private_bytes or RUNTIME_LATE_PRIOR)
+        benefit = reuse * min(private, self._runtime_late_bytes()) / private
+        tight = self.headroom() <= (1-self.low)*self.capacity
+        return benefit >= (1/8 if tight else 1/32)
+
     def _promotion_estimate(self, record):
         """Return transfer bytes and seconds for explicit tier promotion."""
         stored = allocated(record.container)
@@ -521,9 +547,19 @@ class SnapshotStore:
             history = self._object_reads.get(record.object_id)
             bucket = self._bucket_reads.get((role, stored.bit_length()), ())
             reads = sorted(map(sum, history) if history else (bucket if role else self._boot_read_bytes))
+            proactive = self.runtime_warm_promotion and role == 'runtime'
+            if proactive:
+                late = sorted(self._layer_late.get(record.object_id)
+                              or self._bucket_late.get(stored.bit_length(), ()))
         useful = min(stored, reads[len(reads)//2]) if history or len(reads) >= 4 else stored
+        if proactive:
+            verified = reads[len(reads)//2] if reads else 0
+            extra = late[len(late)//2] if late else min(self._runtime_late_bytes(), stored*3//4)
+            useful = min(stored, verified + extra)
         cost = stored/self.reclaim_rate
-        if len(copies) >= 4:
+        if proactive and copies:
+            cost = copies[(3*len(copies)-1)//4] * max(stored, 1024**2)
+        elif len(copies) >= 4:
             cost = max(cost, copies[(3*len(copies)-1)//4] * max(stored, 1024**2))
         return dict(stored=stored, copy_seconds=cost,
                     saved_seconds=useful/self.restore_rate)
@@ -533,10 +569,13 @@ class SnapshotStore:
         # Aim to finish copying before restore admission. Include one placement
         # tick so a small object does not miss its entire opportunity.
         remaining = deadline-time.monotonic()
+        window = self._placement_interval + max(self._cost(estimate['stored'], record.data_bytes),
+                                                estimate['copy_seconds'])
+        if self.runtime_warm_promotion and self._object_roles.get(record.object_id) == 'runtime':
+            window = max(window, 2*self._placement_interval + estimate['copy_seconds']
+                         + estimate['saved_seconds'])
         return (record.tier == 'ssd' and estimate['saved_seconds'] > estimate['copy_seconds']
-                and (0. if copied else estimate['copy_seconds']) < remaining <=
-                self._placement_interval + max(self._cost(estimate['stored'], record.data_bytes),
-                                               estimate['copy_seconds']))
+                and (0. if copied else estimate['copy_seconds']) < remaining <= window)
 
     @property
     def used(self):
@@ -563,7 +602,7 @@ class SnapshotStore:
         local_reserve = amount if tier == 'local_compressed' else 0
         with self.lock:
             if reserve > self.headroom():
-                raise RuntimeError('shared snapshot reservation no longer fits')
+                raise WarmCapacityError('shared snapshot reservation no longer fits')
             if local_reserve > self._local_headroom(home_node):
                 raise RuntimeError('local snapshot reservation no longer fits')
             if self.pool is not None:
@@ -783,6 +822,10 @@ class SnapshotStore:
                     try:
                         with self._allocation(tier, estimate, record.home_node):
                             with self._codec():
+                                if forecast and self.runtime_warm_promotion:
+                                    deadline = self._deadline(record.object_id)
+                                    if deadline is None or not self._promotion_due(record, deadline):
+                                        return False
                                 if record.encoding == 'zstd' and tier != 'shared_raw':
                                     self.native.copy(record.container, target, node)
                                 else:
@@ -818,6 +861,11 @@ class SnapshotStore:
                             record.__dict__.update(updated.__dict__)
                             published = True
                             previous.unlink()
+                    except WarmCapacityError:
+                        if not published and forecast and self.runtime_warm_promotion:
+                            target.unlink(missing_ok=True)
+                            return False
+                        raise
                     except BaseException:
                         if not published:
                             target.unlink(missing_ok=True)
@@ -1055,6 +1103,9 @@ class SnapshotStore:
     def wait_lineage(self, owner, *, cancel_if_queued=False, reason='restore'):
         """Fence publication, or retain raw backing when restore beats encoding."""
         with self.lock:
+            if (self.runtime_warm_promotion and cancel_if_queued and reason == 'restore'
+                    and isinstance(owner, tuple) and owner[1] == 'runtime'):
+                self.forecasts.pop(owner, None)
             pending = self._pending_lineages.get(owner)
             if cancel_if_queued and owner in self._lineage_queue:
                 self._drop_queued(owner, reason)
@@ -1142,7 +1193,15 @@ class SnapshotStore:
             candidates = [(deadlines[r.object_id], r) for r in records
                           if r.tier == 'ssd' and r.object_id in deadlines]
             blocked = set()
-            for deadline, record in sorted(candidates, key=lambda item: item[0]):
+            def priority(item):
+                deadline, record = item
+                if self.runtime_warm_promotion and self._object_roles.get(record.object_id) == 'runtime':
+                    estimate = self._promotion_estimate(record)
+                    gain = estimate['saved_seconds'] - estimate['copy_seconds']
+                    return -gain / max(estimate['stored'], 1), deadline
+                return 0., deadline
+
+            for deadline, record in sorted(candidates, key=priority):
                 self._promote(record, deadline, deadlines=deadlines, victims=victims, blocked=blocked)
             self.make_room(0, deadlines=deadlines)
 
@@ -1266,6 +1325,7 @@ class SnapshotStore:
                                 del self.records[key]
                                 self._object_roles.pop(key, None)
                                 self._object_reads.pop(key, None)
+                                self._layer_late.pop(key, None)
             self._account()
 
     def release_owner(self, owner):
@@ -1349,6 +1409,8 @@ class SnapshotStore:
                 if words is None:
                     continue  # the layer can be completely superseded
                 attached += 1
+                if vm.role == 'runtime' and self.runtime_warm_promotion:
+                    epoch.runtime_layers.append((key, size_bucket, words[1026]))
                 packed += len(words) == 1032
                 if self.private_storage == 'predictive':
                     demand_bytes = words[1026]
@@ -1407,6 +1469,13 @@ class SnapshotStore:
                 return {}
             report = epoch.sample(stage)
             if stage == 'steady':
+                if vm.role == 'runtime':
+                    self._runtime_late.append(max(0, epoch.previous['physical_read_bytes'] - epoch.verified_bytes))
+                    for (legacy, _), (key, bucket, verified) in zip(epoch.layers, epoch.runtime_layers):
+                        late = max(0, memoryview(legacy).cast('Q')[1026] - verified)
+                        self._bucket_late.setdefault(bucket, deque(maxlen=32)).append(late)
+                        if key in self.records:
+                            self._layer_late.setdefault(key, deque(maxlen=8)).append(late)
                 self.discard_fault_epoch(vm)
         self.emit(dict(event='snapshot_uffd_stage', sandbox_id=vm.sandbox_id, role=vm.role, **report))
         return report

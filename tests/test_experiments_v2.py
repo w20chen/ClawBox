@@ -443,6 +443,25 @@ def raw_spec() -> dict:
     }
 
 
+@pytest.mark.parametrize('enabled', [False, True])
+def test_runtime_placement_yaml_and_legacy_arm_identity(enabled):
+    raw = raw_spec()
+    raw['resources']['managed_snapshot'] = dict(runtime_warm_admission=enabled, runtime_warm_promotion=enabled)
+    raw['policies'][1].update(runtime_recheck_after_tool=enabled, runtime_keep_local=enabled)
+    spec = ExperimentSpec.model_validate(raw)
+    document = yaml.safe_dump(spec.model_dump(mode='json'))
+    restored = ExperimentSpec.model_validate(yaml.safe_load(document))
+    assert restored == spec
+    for field in ('runtime_warm_admission', 'runtime_warm_promotion', 'runtime_recheck_after_tool', 'runtime_keep_local'):
+        assert (field in document) == enabled
+    if not enabled:
+        assert spec_digest(restored) == '75efb02e7143a0850392567a782a9ca427e54704155ba55b6320b85a1942d71d'
+        assert [arm.arm_id for arm in expand_matrix(restored)] == [
+            'baa8b15f4bc95edeff405d49', 'd6fff09908d72f06e8b7c94b', 'db0cf5cb9eb4f9cf110e681d',
+            'bc5e7e5a140dcf5596f3e912', 'edc35ee92cbd1328e6d2cad1', 'a0c13b692055ea7b766291fe',
+            '997dfeda1414779750b33fb7', 'd901b66ebd9cce148f5b710e']
+
+
 def test_v2_matrix_is_complete_stable_and_randomized() -> None:
     spec = ExperimentSpec.model_validate(raw_spec())
     first = expand_matrix(spec)

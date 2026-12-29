@@ -248,6 +248,22 @@ def test_full_single_capability_ablation_retains_context_coordination(switch, va
 
 
 
+def test_runtime_placement_design_roundtrip_and_default_identity():
+    raw = base()
+    raw['mechanisms']['idle_reclaim'].update(policy='wait', scope='agent_and_tool')
+    baseline = ExperimentSpec.model_validate(raw)
+    assert expand_matrix(baseline)[0].arm_id == '392d8ed969c6911962feb1c1'
+    raw['environment']['resources']['managed_snapshot'] = dict(
+        runtime_warm_admission=True, runtime_warm_promotion=True)
+    raw['mechanisms']['idle_reclaim']['runtime_recheck_after_tool'] = True
+    raw['comparison']['arms'] = [dict(name='local', override={'idle_reclaim.runtime_keep_local': True})]
+    spec = ExperimentSpec.model_validate(raw)
+    assert spec.policies[0].runtime_keep_local and spec.policies[0].runtime_recheck_after_tool
+    assert spec.resources.managed_snapshot.runtime_warm_admission
+    assert spec.resources.managed_snapshot.runtime_warm_promotion
+    assert ExperimentSpec.model_validate(yaml.safe_load(dump_experiment(spec))['specification']) == spec
+
+
 def test_wait_checkpoint_does_not_require_llm_duration_evidence():
     raw = base()
     raw['mechanisms']['idle_reclaim'].update(policy='wait', scope='agent_and_tool')

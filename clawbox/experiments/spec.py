@@ -797,6 +797,8 @@ class ManagedSnapshotSpec(StrictFrozenModel):
     placement_interval_seconds: float = Field(default=1., gt=0, allow_inf_nan=False)
     hot_prefetch_mib: int = Field(default=64, ge=0)
     runtime_hot_prefetch_mib: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
+    runtime_warm_admission: bool = Field(default=False, exclude_if=lambda value: not value)
+    runtime_warm_promotion: bool = Field(default=False, exclude_if=lambda value: not value)
     restore_fault_history: bool = False
     local_compressed_mib: int = Field(default=256, ge=0)
     local_root: str = '/dev/shm'
@@ -1038,6 +1040,8 @@ class PolicySpec(StrictFrozenModel):
     gpu_prewarm_lead_seconds: float = Field(default=2., gt=0, allow_inf_nan=False)
     snapshot_cost_aware_reclaim: bool = False
     runtime_checkpoint: Literal['always', 'response_pending', 'amortized'] = 'always'
+    runtime_recheck_after_tool: bool = Field(default=False, exclude_if=lambda value: not value)
+    runtime_keep_local: bool = Field(default=False, exclude_if=lambda value: not value)
     snapshot_victim_order: Literal['lru', 'next_use'] = 'lru'
     snapshot_timing: SnapshotTimingSpec | None = None
     gpu_signals: bool = False

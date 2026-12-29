@@ -75,6 +75,8 @@ IdleReclaim = subset('IdleReclaim', ResourcesSpec, RESOURCE_FIELDS['idle_reclaim
                      policy=(Literal['off', 'wait', 'gpu'], 'off'),
                      cost_aware=(bool, False),
                      runtime_checkpoint=(Literal['always', 'response_pending', 'amortized'], 'always'),
+                     runtime_recheck_after_tool=(bool | None, Field(default=None, exclude_if=lambda value: value is None)),
+                     runtime_keep_local=(bool | None, Field(default=None, exclude_if=lambda value: value is None)),
                      order=(Literal['lru', 'next_use'], 'lru'),
                      gpu_reclaim_min_remaining_seconds=(float, Field(default=1.0, ge=0, allow_inf_nan=False)),
                      gpu_signal_max_age_seconds=(float, Field(default=5.0, gt=0, allow_inf_nan=False)),
@@ -173,7 +175,9 @@ def override_mechanisms(common, overrides):
             if field not in target or not isinstance(target[field], dict):
                 raise ValueError(f'unknown mechanism field: {path}')
             target = target[field]
-        if fields[-1] not in target and path != 'admission.create_reservation':
+        if fields[-1] not in target and path not in {
+                'admission.create_reservation', 'idle_reclaim.runtime_recheck_after_tool',
+                'idle_reclaim.runtime_keep_local'}:
             raise ValueError(f'unknown mechanism field: {path}')
         target[fields[-1]] = value
     return Mechanisms.model_validate(raw).model_dump(mode='json')
@@ -299,6 +303,8 @@ def lower_arm(design, name, m):
              gpu_prewarm_lead_seconds=m['restore']['prewarm_lead_seconds'],
              snapshot_cost_aware_reclaim=idle['cost_aware'],
              runtime_checkpoint=idle['runtime_checkpoint'],
+             runtime_recheck_after_tool=idle.get('runtime_recheck_after_tool', False),
+             runtime_keep_local=idle.get('runtime_keep_local', False),
              snapshot_victim_order=idle['order'],
              snapshot_timing=m['restore']['timing'],
              gpu_signals=False,
@@ -335,7 +341,7 @@ def compile_design(raw):
     frozen['comparison']['arms'] = [dict(name=p['name'], override={
         f'{dimension}.{key}': value for dimension in GROUPS
         for key, value in p['mechanisms'][dimension].items()
-        if common[dimension][key] != value or f'{dimension}.{key}' in arm.override})
+        if common[dimension].get(key) != value or f'{dimension}.{key}' in arm.override})
         for p, arm in zip(policies, d.comparison.arms)]
     return dict(schema_version=4, design=frozen, experiment_id=d.experiment_id,
                 workload=d.workload.model_dump(mode='json'), agent=d.agent.model_dump(mode='json'),
@@ -360,7 +366,7 @@ def export_design(spec):
     raw['comparison']['arms'] = [dict(name=p.name, override={
         f'{dimension}.{key}': value for dimension in GROUPS
         for key, value in p.mechanisms[dimension].items()
-        if common[dimension][key] != value or f'{dimension}.{key}' in declared.get(p.name, {})}) for p in spec.policies]
+        if common[dimension].get(key) != value or f'{dimension}.{key}' in declared.get(p.name, {})}) for p in spec.policies]
     return Design.model_validate(raw).model_dump(mode='json')
 
 

@@ -572,6 +572,95 @@ def test_promotion_uses_per_layer_reads_before_role_and_size_bucket(store):
     assert [service._promotion_due(record, deadline) for record in records] == [False, True, False, True, True]
 
 
+def test_runtime_warm_value_accounts_for_density_reuse_and_capacity(store):
+    service, _, _ = store
+    assert service.runtime_warm_candidate(512 << 20, None, None)
+    service._runtime_late.append(64 << 20)
+    assert service.runtime_warm_candidate(512 << 20, None, None)
+    assert not service.runtime_warm_candidate(2048 << 20, None, None)
+    assert not service.runtime_warm_candidate(512 << 20, time.monotonic()+600, None)
+    service.pool.reserve_cache('cache', 5 << 20)
+    assert not service.runtime_warm_candidate(512 << 20, None, None)
+    service.pool.release_cache('cache')
+
+
+def test_runtime_warm_promotion_prioritizes_net_late_benefit(store, monkeypatch):
+    service, disk, _ = store
+    service.runtime_warm_promotion = True
+    records = [register(service, disk, name=name, data=os.urandom(1 << 20)) for name in ('cool', 'hot')]
+    owner = ('vm', 'runtime')
+    service.owners[owner] = {record.object_id for record in records}
+    service.update_next_use(owner, time.monotonic()+.8, None)
+    for record, amount in zip(records, [640 << 10, 1024 << 10]):
+        service._object_roles[record.object_id] = 'runtime'
+        service._layer_late[record.object_id] = [amount]
+    order = []
+    monkeypatch.setattr(service, '_promote', lambda record, *args, **kwargs: order.append(record))
+    service.rebalance()
+    assert order == records[::-1]
+
+
+@pytest.mark.parametrize('reader', [False, True])
+def test_runtime_wait_promotion_uses_late_faults_and_reader_wins(store, monkeypatch, reader):
+    import mmap
+    import struct
+    from types import SimpleNamespace
+    service, disk, _ = store
+    service.restore_fault_history = service.runtime_warm_promotion = True
+    service._placement_interval = .05
+    service.restore_rate = 2 << 20
+    snapshot = disk/'feedback'
+    layers = disk/'feedback.layers'
+    layers.mkdir()
+    record = register(service, layers, data=os.urandom(1 << 20))
+    owner = ('feedback', 'runtime')
+    service.owners[owner] = {record.object_id}
+    vm = SimpleNamespace(sandbox_id='vm', role='runtime', template='tpl', _generation=1)
+    service._arm_fault_windows(vm, snapshot, [dict(name='input', ranges=[dict(offset=0, gpa=0, length=4096)])])
+    with open(record.container+'.fault-window', 'r+b') as trace, mmap.mmap(trace.fileno(), 0) as counters:
+        struct.pack_into('=Q', counters, 0, 1)
+        struct.pack_into('=Q', counters, 1026*8, 4096)
+        service.observe_restore_faults(vm)
+        for stage, amount in [('relay', 65536), ('tool_q', 262144), ('steady', 1048576)]:
+            struct.pack_into('=Q', counters, 1026*8, amount)
+            service.fault_stage(vm, stage)
+    assert service.runtime_late_seconds() == (1048576-4096)/service.restore_rate
+    assert service._promotion_estimate(record)['saved_seconds'] == .5
+    service._promotion_seconds_per_byte.append(1/(1 << 20))
+    assert not service._promotion_due(record, time.monotonic()+1.5)
+    service._promotion_seconds_per_byte.clear()
+    service._promotion_seconds_per_byte.append(1/(8 << 20))
+    assert service._promotion_due(record, time.monotonic()+.6)
+    started, resume, finished = threading.Event(), threading.Event(), threading.Event()
+    copy = service.native.copy
+
+    def gated_copy(*args):
+        started.set()
+        assert resume.wait(3)
+        copy(*args)
+
+    def observe(event):
+        if event['event'] in ('snapshot_object_move_aborted', 'snapshot_object_tier_changed'):
+            finished.set()
+
+    monkeypatch.setattr(service.native, 'copy', gated_copy)
+    service.emit = observe
+    service.update_next_use(owner, time.monotonic()+1, time.monotonic()+2)
+    service.start(disk/'config', lock_path=disk/'guard')
+    with (service.registry/(record.object_id+'.lease')).open('rb') as lease:
+        assert started.wait(3)
+        try:
+            if reader:
+                service.wait_lineage(owner, cancel_if_queued=True)
+                fcntl.flock(lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        finally:
+            resume.set()
+        assert finished.wait(3)
+        with service._placement_lock:
+            assert record.tier == ('ssd' if reader else 'shared_compressed')
+            assert not service.pending and bool(list(service.shared.iterdir())) != reader
+
+
 def test_promotion_needs_time_space_and_positive_copy_benefit(store):
     service, disk, _ = store
     record = register(service, disk, data=os.urandom(1024**2))

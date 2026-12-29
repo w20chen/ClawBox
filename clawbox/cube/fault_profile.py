@@ -21,6 +21,8 @@ class FaultEpoch:
         self.initial = []
         self.previous = {}
         self.stage = 'restore'
+        self.runtime_layers = []
+        self.verified_bytes = 0
 
     def attach(self, path):
         with path.open('rb') as stream:
@@ -56,6 +58,8 @@ class FaultEpoch:
                 hits = delta[prefix+'cache_hits']
                 count = hits + delta[prefix+'cache_misses']
                 report[f'uffd_{prefix}cache_hit_rate'] = hits/count if count else None
+        if stage == 'verified':
+            self.verified_bytes = totals['physical_read_bytes']
         self.previous, self.stage = totals, stage
         self.initial.clear()
         return report
