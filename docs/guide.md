@@ -2727,7 +2727,12 @@ launch configuration, enable `execution.clawtune_signals.gpu_scheduler_bridge`,
 and use a fresh run ID. Keep the CPU policy and resource budgets identical to
 the native ThunderAgent control (`collaboration_policy: off`). Inspect
 `cpu_kv.counts.changed_allocations`, `decode_boundaries_bypassed`,
-`return_promotions` and `return_watermark_steps`. Check actual local prefix hits,
+`return_promotions`, `regular_head_checks` and `return_watermark_steps`.
+The hybrid scheduler handles requests that already hold KV blocks first.
+It checks headroom again each time it looks at the ordinary queue, including
+after a transfer finishes in the same step. The final two counters count
+ordinary queue checks with extra headroom and steps ending with it enabled.
+Multiple checks can occur in one step. Check actual local prefix hits,
 transfers, time to first token and completion rates separately. See the option
 reference for `cpu_kv` timing and search bounds. Updating this Python policy on
 an existing compatible installation needs a new run ID and qualification.

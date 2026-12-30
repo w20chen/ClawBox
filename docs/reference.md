@@ -1910,6 +1910,13 @@ Paper12 enables `reorder_kv`, `rank_native_pauses` and
 prefers near returns among free blocks. On a hybrid engine with aligned Mamba
 groups it also changes the order of waiting prefills and the native free-block
 watermark. The pool size and block reference counts stay unchanged.
+Each ordinary waiting head is checked after KV holders, even within one
+scheduler step. With an active hybrid prompt boundary and at most twice
+the reserve in free blocks, the scheduler raises the prefill watermark to
+the larger of the native value and the reserve. The reserve is the smaller
+of `scan_blocks` and one third of the pool, rounded down. Preempted heads
+use the native value. Native allocation ignores the watermark when no
+other request is running. The prior value is restored on step exit.
 The table lists generic defaults.
 
 | Field | Default | Meaning |
@@ -1919,7 +1926,7 @@ The table lists generic defaults.
 | `scan_blocks` | 256 | Maximum additional free blocks inspected per allocation. On hybrid engines this also bounds the optional prefill watermark in blocks. |
 | `reorder_kv` | true | Prefer matching free blocks during decode and CPU handoff, prioritize cached continuations and adjust prefill headroom on hybrid engines. Set false to test native classifier changes alone. |
 | `rank_native_pauses` | false | Use fresh CPU return forecasts to pause far-returning Acting programs before unknown and near-returning programs. Do not resume idle far-returning programs solely to reserve capacity. Actual GPU requests override forecasts; expired information restores native behavior. Requires rebuilding the bundled Dynamo shim with `bash serving_sim/routers/dynamo_shim_d66/build.sh`. |
-| `pause_horizon_s` | 5 | Seconds separating near and far CPU forecasts. With hybrid KV reordering, a new return cannot pass a request aged twice this interval. A queue head aged four intervals disables the optional watermark. These thresholds do not guarantee service by a deadline. |
+| `pause_horizon_s` | 5 | Seconds separating near and far CPU forecasts. With hybrid KV reordering, a new return cannot pass a request aged twice this interval. This age limit controls queue order only. |
 | `lend_native_reservations` | false | With `rank_native_pauses`, let an actual waiting GPU request reclaim native logical retention capacity from freshly predicted far-returning Acting programs. Pause only enough such programs for that request to fit the native resume threshold. Without waiting GPU demand, preserve their charges. Actual GPU requests override earlier CPU forecasts; physical KV allocation remains native. |
 
 Unknown/expired forecasts follow native order. Parallel tools must all be accounted

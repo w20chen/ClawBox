@@ -51,6 +51,7 @@ class CpuKVState:
         self.active = {}
         self.boundaries = Counter()
         self.state_groups = ()
+        self.native_watermark = None
 
     def track_active(self, request):
         # vLLM can retire a prompt checkpoint while the same turn is still
@@ -111,30 +112,30 @@ class CpuKVState:
             queue.insert(i + 1, request)
             self.counts['return_promotions'] += 1
 
-    def return_space(self):
-        # Charge one evictable checkpoint per sparse group of each decode
-        # plus the distinct free blocks of imminent CPU returns. The estimate
-        # only influences the native prefill watermark, never the allocation.
-        s = self.scheduler
-        if not s.waiting or not s.running or s.kv_holding_waiting:
-            return 0
-        limit = self.config['scan_blocks']
-        if self.pool.get_num_free_blocks() > limit * 2:
-            return 0
-        head = s.waiting.peek_request()
-        now = self.clock()
-        if (head.status.name != 'WAITING'
-                or now - head.arrival_time >= 4 * self.config['pause_horizon_s']):
-            return 0
-        ids = set()
-        blocks = self.pool.blocks
-        for e in self.programs.values():
-            if not e.queued and self.imminent(e, now):
-                for bid, key in e.blocks.items():
-                    b = blocks[bid]
-                    if not b.ref_cnt and b.block_hash == key:
-                        ids.add(bid)
-        return min(limit, len(ids) + len(self.state_groups) * len(s.running))
+    def install_prefill_reserve(self):
+        # vLLM 0.31 drains KV holders before peeking at the regular queue.
+        # Both queues can run in one step. Computing a reserve only at step
+        # start misses new prefills in a step that began with a remote load.
+        manager = self.scheduler.kv_cache_manager
+        regular = self.scheduler.waiting
+        peek = regular.peek_request
+        # Leave at least two thirds of even a small pool for active work.
+        # This is a prefill watermark, not a pin or an allocation.
+        limit = min(self.config['scan_blocks'], len(self.pool.blocks) // 3)
+
+        def peek_regular():
+            head = peek()
+            base = self.native_watermark
+            if base is not None:
+                reserve = base
+                if (self.active and head.status.name == 'WAITING' and limit > base
+                        and self.pool.get_num_free_blocks() <= 2 * limit):
+                    reserve = limit
+                    self.counts['regular_head_checks'] += 1
+                manager.watermark_blocks = reserve
+            return head
+
+        regular.peek_request = peek_regular
 
     def discard(self, program):
         entry = self.programs.pop(program, None)
@@ -398,6 +399,8 @@ class CpuKV:
                         for group in manager.coordinator.single_type_managers
                         if getattr(group, 'mamba_cache_mode', None) == 'align'
                         and group.block_pool is state.pool)
+                    if state.state_groups:
+                        state.install_prefill_reserve()
                 record = manager.record_prefix_cache_stats
 
                 def record_prefix_cache_stats(request, *args, **kwargs):
@@ -427,17 +430,18 @@ class CpuKV:
             def schedule_returns(scheduler, *args, **kwargs):
                 state = scheduler._cpu_kv
                 manager = scheduler.kv_cache_manager
-                reserve = state.return_space() if state.state_groups else 0
-                if reserve <= manager.watermark_blocks:
+                if not state.state_groups:
                     return schedule(scheduler, *args, **kwargs)
                 previous = manager.watermark_blocks
-                manager.watermark_blocks = reserve
-                state.counts['return_watermark_steps'] += 1
-                state.counts['return_watermark_blocks'] += reserve
+                state.native_watermark = previous
                 try:
                     return schedule(scheduler, *args, **kwargs)
                 finally:
+                    if manager.watermark_blocks > previous:
+                        state.counts['return_watermark_steps'] += 1
+                        state.counts['return_watermark_blocks'] += manager.watermark_blocks
                     manager.watermark_blocks = previous
+                    state.native_watermark = None
 
             cls.schedule = schedule_returns
 

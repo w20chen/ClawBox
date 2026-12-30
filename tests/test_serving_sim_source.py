@@ -11,6 +11,13 @@ def test_bundled_simulator_assets_are_verified():
     assert source.bundled_continuum_profile().is_file()
 
 
+def test_paper12_and_service_report_the_same_simulator_tree():
+    root = Path(__file__).resolve().parents[1]
+    manifest = read_document(root / 'configs/experiments/full1280/paper12/manifest.json')
+    assert manifest['simulator_tree'] == source.SERVING_SIM_REVISION
+    assert manifest['simulator_upstream_revision'] == source.SERVING_SIM_UPSTREAM_REVISION
+
+
 def test_missing_bundled_simulator_assets_fail(tmp_path, monkeypatch):
     monkeypatch.setattr(source, 'bundled_simulator_root', lambda: tmp_path)
     with pytest.raises(ValueError, match='missing bundled simulator assets'):

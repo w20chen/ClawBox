@@ -338,7 +338,7 @@ def test_no_queued_protection_when_return_is_ineligible(reason):
     assert scheduler.waiting == [req]
 
 
-def hybrid_scheduler(*, enabled=True):
+def hybrid_scheduler(*, enabled=True, blocks=36, scan=256):
     from collections import deque
 
     class Waiting(deque):
@@ -352,8 +352,11 @@ def hybrid_scheduler(*, enabled=True):
             self.kv_holding_waiting = []
             self.lookup = 192
             self.fail = False
-            pool = NS(blocks={}, hash_block_size=64, get_new_blocks=lambda n: n,
-                      get_num_free_blocks=lambda: 10)
+            self.free = 10
+            self.seen = []
+            pool = NS(blocks=dict.fromkeys(range(blocks), NS(is_null=True)),
+                      hash_block_size=64,
+                      get_new_blocks=lambda n: n, get_num_free_blocks=lambda: self.free)
             native = NS(single_type_managers=[
                 NS(block_pool=pool),
                 NS(mamba_cache_mode='align', block_pool=pool,
@@ -375,12 +378,20 @@ def hybrid_scheduler(*, enabled=True):
             return req.request_id
 
         def schedule(self, throttle_prefills=False):
+            manager = self.kv_cache_manager
+            if self.kv_holding_waiting:
+                self.seen.append(('holding', manager.watermark_blocks))
+                self.kv_holding_waiting.clear()
+            if self.waiting:
+                head = self.waiting.peek_request()
+                self.seen.append((head.status.name, manager.watermark_blocks))
             if self.fail:
                 raise RuntimeError('native failure')
-            return self.kv_cache_manager.watermark_blocks, throttle_prefills
+            return manager.watermark_blocks, throttle_prefills
 
     sim = NS(t=10.)
-    cfg = dict(cpu_kv=CpuKVSpec(reorder_kv=enabled).model_dump(), cache_layout='hybrid')
+    cfg = dict(cpu_kv=CpuKVSpec(reorder_kv=enabled, scan_blocks=scan).model_dump(),
+               cache_layout='hybrid')
     CpuKV(sim, cfg).install(Scheduler)
     return sim, Scheduler()
 
@@ -457,32 +468,55 @@ def test_warm_continuation_only_bypasses_unaged_cold_prefills(age, earlier, hit,
     assert 'p' not in state.programs and 'q' in state.programs
 
 
-def test_watermark_counts_live_and_imminent_once_and_yields_to_progress():
+def test_only_regular_prefill_uses_headroom_after_a_kv_holder_in_the_same_step():
     sim, scheduler = hybrid_scheduler()
+    manager = scheduler.kv_cache_manager
     state = scheduler._cpu_kv
-    m = scheduler.kv_cache_manager
-    b = NS(ref_cnt=0, block_hash=b'shared')
-    m.block_pool.blocks[1] = b
-    for p in ('p', 'q'):
-        state.programs[p] = IdlePrefix(1, Counter(exec=1), blocks={1:b'shared'}, awaiting_tool_until=11.)
-    scheduler.add_request(hybrid_request('cold'))
-    assert scheduler.schedule() == (1, False)
-    scheduler.running = [NS(), NS()]
-    assert scheduler.schedule(throttle_prefills=True) == (5, True)
-    assert m.watermark_blocks == 1 and b.ref_cnt == 0
-    b.ref_cnt = 2
-    assert scheduler.schedule()[0] == 4
-    b.ref_cnt = 0
-    b.block_hash = b'replaced'
-    assert scheduler.schedule()[0] == 4
+    scheduler.running = [NS()]
     scheduler.kv_holding_waiting.append(NS())
-    assert scheduler.schedule()[0] == 1
-    scheduler.kv_holding_waiting.clear()
+    request = hybrid_request('next')
+    scheduler.add_request(request)
+    manager.watermark_blocks = 3
+    assert scheduler.waiting.peek_request() is request
+    assert manager.watermark_blocks == 3
+    assert scheduler.schedule(throttle_prefills=True) == (12, True)
+    assert scheduler.seen == [('holding', 3), ('WAITING', 12)]
+    assert manager.watermark_blocks == 3 and state.native_watermark is None
+    assert state.counts['return_watermark_steps'] == 1
+    assert state.counts['return_watermark_blocks'] == 12
+    assert list(scheduler.waiting) == [request]
+
     scheduler.fail = True
     with pytest.raises(RuntimeError, match='native failure'):
         scheduler.schedule()
-    assert m.watermark_blocks == 1
+    assert manager.watermark_blocks == 3 and state.native_watermark is None
     scheduler.fail = False
-    sim.t += 20.
-    assert scheduler.schedule()[0] == 1
-    assert len(scheduler.waiting) == 1
+    request.status.name = 'PREEMPTED'
+    assert scheduler.schedule()[0] == 3
+    request.status.name = 'WAITING'
+    sim.t += 30.
+    # An aged head cannot be overtaken. It need not evict every active
+    # prefix to make progress. Native admission ignores the watermark
+    # when no request has been scheduled.
+    assert scheduler.schedule()[0] == 12
+    assert manager.watermark_blocks == 3
+
+
+@pytest.mark.parametrize('free,scan,default,enabled,lookup,want', [
+    (24, 256, 1, True, True, 12), (25, 256, 1, True, True, 1),
+    (10, 6, 1, True, True, 6), (10, 256, 13, True, True, 13),
+    (10, 256, 1, False, True, 1), (10, 256, 1, True, False, 1),
+])
+def test_prefill_watermark_respects_capacity_native_floor_and_active_hashes(
+        free, scan, default, enabled, lookup, want):
+    _, scheduler = hybrid_scheduler(enabled=enabled, scan=scan)
+    scheduler.free = free
+    scheduler.running = [NS()]
+    manager = scheduler.kv_cache_manager
+    manager.watermark_blocks = default
+    req = hybrid_request('first')
+    req.lookup = lookup
+    scheduler.add_request(req)
+    assert scheduler.schedule()[0] == want
+    assert manager.watermark_blocks == default
+    assert scheduler._cpu_kv.counts['regular_head_checks'] == int(want > default)

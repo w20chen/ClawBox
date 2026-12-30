@@ -24,7 +24,7 @@ for the paper runs.
 | Replay | Collector in the Tool image, five pinned system-Python cases and the prepared preflight bundle. |
 
 F combines CPU-KV scheduling with decode-state retention, bounded priority
-for cached continuations and a load-dependent prefill watermark,
+for cached continuations and a prefill watermark checked at each ordinary queue head,
 a 5 s pause horizon, GPU-aware reclaim, pressure-aware ETA preparation,
 amortized Runtime checkpoints and home restore. It uses direct SSD reads,
 background block compression and placement by expected next use. A uses native GPU scheduling without cross-device signals
