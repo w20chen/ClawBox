@@ -62,7 +62,7 @@ static void destroy(struct pager *pager) {
 static void test_clock(struct object *source,struct object *other) {
     struct pager *pager=cb_pager_create();
     assert(pager && !((uintptr_t)pager->decoded%PAGE));
-    struct mapping map={.object=source},alias={.object=other};
+    struct mapping map={.object=source,.length=source->size},alias={.object=other,.length=other->size};
     for(unsigned index=0;index<CB_PAGER_CACHE_BLOCKS;index++){
         uint64_t base=index*BLOCK;
         unsigned char *data=cached_block(pager,&map,base,base,base+PAGE,0);
@@ -138,9 +138,9 @@ static void test_sparse(struct object *source) {
     assert(!cb_pager_map(pager,source,view+2*BLOCK,source->size-2*PAGE,2*PAGE));
     reads=bytes_read=0;
     assert(!cb_pager_prefetch(pager,view,3*PAGE));
-    assert(reads==2 && bytes_read==5*PAGE && view[0]==16 && view[PAGE]==32 && view[2*PAGE]==30);
-    assert(!cb_pager_prefetch(pager,view+BLOCK,PAGE) && bytes_read==5*PAGE+BLOCK);
-    assert(!cb_pager_prefetch(pager,view+2*BLOCK,2*PAGE) && bytes_read==7*PAGE+BLOCK);
+    assert(reads==2 && bytes_read==4*PAGE && view[0]==16 && view[PAGE]==32 && view[2*PAGE]==30);
+    assert(!cb_pager_prefetch(pager,view+BLOCK,PAGE) && bytes_read==4*PAGE+BLOCK);
+    assert(!cb_pager_prefetch(pager,view+2*BLOCK,2*PAGE) && bytes_read==6*PAGE+BLOCK);
     assert(pager->slots[pager->recent].valid_len==2*PAGE);
     destroy(pager);
     pager=cb_pager_create();
@@ -162,15 +162,43 @@ static void *lifecycle(void *unused) {
     return unused;
 }
 
+static void test_fragmented_demand(struct object *source) {
+    struct pager *pager=cb_pager_create();
+    unsigned char *view=buffer(2*BLOCK);
+    assert(pager && view);
+    memset(view,99,2*BLOCK);
+    assert(!cb_pager_map(pager,source,view,0,2*PAGE));
+    assert(!cb_pager_map(pager,source,view+13*PAGE,13*PAGE,5*PAGE));
+    assert(!register_mappings(pager));
+    struct uffdio_range covered={0};
+    reads=bytes_read=wakes=0;
+    assert(!service_fault(pager,(uintptr_t)view+PAGE,&covered,0));
+    assert(!service_fault(pager,(uintptr_t)view+14*PAGE,&covered,0));
+    assert(!service_fault(pager,(uintptr_t)view+BLOCK,&covered,0));
+    assert(reads==3 && bytes_read==7*PAGE);
+    for(unsigned index=0;index<32;index++)
+        assert(view[index*PAGE]==(index<2 || (index>=13 && index<18)?index+1:99));
+    destroy(pager);
+    free(view);
+}
+
 int main(void) {
+    assert(!setenv("CB_PAGER_CACHE_BLOCKS","128",1));
+    struct pager *pager=cb_pager_create();
+    assert(pager && pager->cache_blocks==128);
+    destroy(pager);
+    assert(!setenv("CB_PAGER_CACHE_BLOCKS","129",1) && cache_blocks()==CB_PAGER_CACHE_BLOCKS);
+    assert(!setenv("CB_PAGER_CACHE_BLOCKS","0",1) && cache_blocks()==CB_PAGER_CACHE_BLOCKS);
+    assert(!setenv("CB_PAGER_CACHE_BLOCKS","2x",1) && cache_blocks()==CB_PAGER_CACHE_BLOCKS);
+    assert(!unsetenv("CB_PAGER_CACHE_BLOCKS"));
     _Alignas(PAGE) unsigned char page[PAGE];
     int file=open("source",O_RDWR|O_CREAT|O_EXCL,0600);
     assert(file>=0 && !unlink("source"));
-    for(unsigned index=0;index<64*16+2;index++){
+    for(unsigned index=0;index<CACHE_LIMIT*16+2;index++){
         memset(page,index+1,sizeof(page));
         assert(write(file,page,PAGE)==PAGE);
     }
-    struct object source={.source=file,.size=64*BLOCK+2*PAGE,.raw_source=1};
+    struct object source={.source=file,.size=CACHE_LIMIT*BLOCK+2*PAGE,.raw_source=1};
     struct object other={.source=memfd_create("other",MFD_CLOEXEC),.size=PAGE,.raw_source=1};
     memset(page,99,sizeof(page));
     assert(other.source>=0 && write(other.source,page,PAGE)==PAGE);
@@ -181,6 +209,7 @@ int main(void) {
     test_sparse(&source);
     assert(!fcntl(file,F_SETFL,O_DIRECT));
     test_sparse(&source);
+    test_fragmented_demand(&source);
     close(file);
     close(other.source);
     pthread_t threads[4];

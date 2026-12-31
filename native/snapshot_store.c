@@ -72,11 +72,11 @@ struct object {
     _Atomic size_t recorded;
 };
 #ifndef CB_PAGER_CACHE_BLOCKS
-#define CB_PAGER_CACHE_BLOCKS 16
+#define CB_PAGER_CACHE_BLOCKS 64
 #endif
-_Static_assert(CB_PAGER_CACHE_BLOCKS>=1 && CB_PAGER_CACHE_BLOCKS<=64,
-               "CB_PAGER_CACHE_BLOCKS must be in 1..64");
-enum { RAW_SMALL=4*CB_STORE_ALIGN, FAULT_BATCH=16, PREFETCH_QUIET_NS=500000 };
+enum { CACHE_LIMIT=128, RAW_CLUSTER=CB_STORE_BLOCK/2, FAULT_BATCH=16, PREFETCH_QUIET_NS=500000 };
+_Static_assert(CB_PAGER_CACHE_BLOCKS>=1 && CB_PAGER_CACHE_BLOCKS<=CACHE_LIMIT,
+               "CB_PAGER_CACHE_BLOCKS must be in 1..128");
 struct mapping {
     struct object *object;
     uintptr_t address;
@@ -118,8 +118,8 @@ struct pager {
     size_t count, capacity;
     int registered;
     atomic_int stopping;
-    struct cache_slot slots[CB_PAGER_CACHE_BLOCKS];
-    unsigned hand, recent;
+    struct cache_slot slots[CACHE_LIMIT];
+    unsigned cache_blocks, hand, recent;
     uint64_t hits, misses;
     unsigned char *decoded;
     ZSTD_DCtx *decoder;
@@ -730,11 +730,23 @@ int cb_store_read(void *handle,uint64_t offset,uint64_t length,void *destination
     }
     return 0;
 }
+static unsigned cache_blocks(void) {
+    const char *value=getenv("CB_PAGER_CACHE_BLOCKS");
+    if(!value || !*value)return CB_PAGER_CACHE_BLOCKS;
+    unsigned count=0;
+    for(;*value;value++){
+        if(*value<'0' || *value>'9')return CB_PAGER_CACHE_BLOCKS;
+        count=count*10+(*value-'0');
+        if(count>CACHE_LIMIT)return CB_PAGER_CACHE_BLOCKS;
+    }
+    return count?count:CB_PAGER_CACHE_BLOCKS;
+}
 void *cb_pager_create(void) {
     struct pager *p=calloc(1,sizeof(*p));if(!p){fail("pager allocation failed");return NULL;}
     p->fd=p->stop=-1;
     atomic_init(&p->stopping,0);
-    p->decoded=buffer(CB_PAGER_CACHE_BLOCKS*CB_STORE_BLOCK);
+    p->cache_blocks=cache_blocks();
+    p->decoded=buffer(p->cache_blocks*CB_STORE_BLOCK);
     p->decoder=ZSTD_createDCtx();
     if(!p->decoded||!p->decoder){fail("pager decode allocation failed");goto error;}
     p->fd=syscall(SYS_userfaultfd,O_CLOEXEC|O_NONBLOCK);
@@ -767,32 +779,26 @@ static int by_source(const void *left,const void *right) {
 static void plan_raw_reads(struct pager *pager) {
     struct mapping *maps=pager->maps;
     size_t count=pager->count,first=0;
-    while(first<count && (!maps[first].object->raw_source || maps[first].length>RAW_SMALL))first++;
+    while(first<count && (!maps[first].object->raw_source || maps[first].length>RAW_CLUSTER))first++;
     if(first==count)return;
     qsort(maps,count,sizeof(*maps),by_source);
-    uint64_t covered_end=0;
     for(first=0;first<count;){
         struct object *object=maps[first].object;
         uint64_t start=maps[first].offset,block=start-start%CB_STORE_BLOCK;
-        if(!first || maps[first-1].object!=object)covered_end=0;
-        int overlaps_previous=covered_end>block;
-        size_t next=first;
-        do {
-            uint64_t end=maps[next].offset+maps[next].length;
-            if(end>covered_end)covered_end=end;
+        uint64_t end=start+maps[first].length;
+        size_t next=first+1;
+        while(object->raw_source && next<count && maps[next].object==object &&
+              maps[next].offset<=end+2*CB_STORE_ALIGN){
+            uint64_t stop=maps[next].offset+maps[next].length;
+            if(end>stop)stop=end;
+            if(stop>block+CB_STORE_BLOCK || stop-start>RAW_CLUSTER)break;
+            end=stop;
             next++;
-        } while(next<count && maps[next].object==object && maps[next].offset<block+CB_STORE_BLOCK);
-        if(object->raw_source && !overlaps_previous && covered_end<=block+CB_STORE_BLOCK &&
-           covered_end-start<=RAW_SMALL){
-            uint64_t limit=object->size-block;
-            if(limit>CB_STORE_BLOCK)limit=CB_STORE_BLOCK;
-            uint64_t bytes=covered_end-start==CB_STORE_ALIGN?CB_STORE_ALIGN:RAW_SMALL;
-            if(bytes>limit)bytes=limit;
-            start-=block;
-            if(start+bytes>limit)start=limit-bytes;
+        }
+        if(next>first+1){
             for(size_t index=first;index<next;index++){
-                maps[index].raw_start=start;
-                maps[index].raw_len=bytes;
+                maps[index].raw_start=start-block;
+                maps[index].raw_len=end-start;
             }
         }
         first=next;
@@ -842,7 +848,7 @@ static size_t first_mapping(struct pager *p,uintptr_t address) {
 static unsigned clock_victim(struct pager *pager) {
     for(;;){
         unsigned index=pager->hand;
-        pager->hand=(index+1)%CB_PAGER_CACHE_BLOCKS;
+        pager->hand=index+1==pager->cache_blocks?0:index+1;
         if(!pager->slots[index].referenced)return index;
         pager->slots[index].referenced=0;
     }
@@ -892,7 +898,7 @@ static unsigned char *cached_block(struct pager *pager,const struct mapping *map
             if(profile)atomic_fetch_add_explicit(&profile[CB_PROFILE_HITS],1,memory_order_relaxed);
             return pager->decoded+index*CB_STORE_BLOCK;
         }
-        index=(index+1)%CB_PAGER_CACHE_BLOCKS;
+        index=index+1==pager->cache_blocks?0:index+1;
     } while(index!=pager->recent);
 
     struct prefetch_engine *engine=pager->engine;
@@ -908,15 +914,26 @@ static unsigned char *cached_block(struct pager *pager,const struct mapping *map
     struct cache_slot *slot=&pager->slots[index];
     slot->object=NULL;
     unsigned char *data=pager->decoded+index*CB_STORE_BLOCK;
-    size_t start=map->raw_start,bytes=object->size-block;
+    size_t start=0,bytes=object->size-block;
     if(bytes>CB_STORE_BLOCK)bytes=CB_STORE_BLOCK;
-    if(map->raw_len)bytes=map->raw_len;
+    if(object->raw_source && !shared){
+        if(map->raw_len){
+            start=map->raw_start;
+            bytes=map->raw_len;
+        }else{
+            if(map->offset>block)start=map->offset-block;
+            uint64_t end=map->offset+map->length-block;
+            if(bytes>end)bytes=end;
+            bytes-=start;
+        }
+    }
     if(first-block<start || last-block>start+bytes){
         fail("invalid snapshot cache extent");return NULL;
     }
     if(shared)memcpy(data+start,engine->scratch+start,bytes);
     else if(read_block(object,block,data,start,bytes,pager->decoder,profile,exact,NULL))return NULL;
-    *slot=(struct cache_slot){.object=object,.block=block_index,.valid_start=start,.valid_len=bytes,.referenced=1};
+    *slot=(struct cache_slot){.object=object,.block=block_index,.valid_start=start,.valid_len=bytes,
+                              .referenced=exact || !object->raw_source || map->raw_len || shared};
     pager->recent=index;
     return data;
 }
@@ -1185,7 +1202,6 @@ static int prefetch_start(struct pager *pager) {
     engine->scratch=buffer(CB_STORE_BLOCK);
     engine->decoder=ZSTD_createDCtx();
     if(!engine->index || !engine->scratch || !engine->decoder)return fail("prefetch allocation failed");
-    if(!pager->misses)memset(pager->decoded,0,CB_PAGER_CACHE_BLOCKS*CB_STORE_BLOCK);
     for(size_t index=0;index<engine->count;index++)engine->index[index]=&engine->jobs[index];
     qsort(engine->index,engine->count,sizeof(*engine->index),compare_jobs);
     int code=pthread_create(&engine->worker,NULL,prefetch_main,pager);

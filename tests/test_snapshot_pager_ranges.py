@@ -30,7 +30,7 @@ def test_cross_process_qos(tmp_path):
 
 @pytest.mark.skipif(not sys.platform.startswith('linux') or not shutil.which('gcc'),
                     reason='requires Linux and gcc')
-@pytest.mark.parametrize('blocks', [1, 3, None, 64])
+@pytest.mark.parametrize('blocks', [1, 3, 16, None, 128])
 def test_pager_cache_and_drain(tmp_path, blocks):
     binary = tmp_path / 'pager-cache'
     flags = [] if blocks is None else [f'-DCB_PAGER_CACHE_BLOCKS={blocks}']

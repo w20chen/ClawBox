@@ -25,6 +25,17 @@ of the four native control functions are missing.
    `cb_pager_close`. It drains prefetch before joining demand. Only then
    may the caller unmap RAM, release source objects or unload the library.
 
+## Demand cache
+
+`CB_PAGER_CACHE_BLOCKS` selects 1–128 CLOCK slots per pager at creation.
+Missing or invalid values use the build default (64 slots, at most 4 MiB of
+payload). Starting async prefetch does not pre-touch those pages. A packed
+miss still verifies the whole block. Raw reads stop at the mapping and block
+boundaries, except that nearby fragments of the same source can share a read
+of up to 32 KiB across gaps of at most two pages each. These clusters get a
+CLOCK second chance on insertion; standalone raw demand reads earn it on a
+hit. Only the faulting mapping is populated, never the intervening gaps.
+
 ## Linux verification
 
 Build `tests/snapshot_prefetch_async.c` with `-std=c11 -O2 -Wall -Wextra

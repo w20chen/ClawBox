@@ -76,8 +76,8 @@ int main(void) {
     assert(fd>=0 && !ftruncate(fd,2*CB_STORE_BLOCK));
     struct object *raw=cb_store_open_raw("raw");
     assert(raw && raw->pressure);
-    struct pager pager={.decoded=buffer(CB_PAGER_CACHE_BLOCKS*CB_STORE_BLOCK)};
-    struct mapping map={.object=raw};
+    struct pager pager={.cache_blocks=CB_PAGER_CACHE_BLOCKS,.decoded=buffer(CB_PAGER_CACHE_BLOCKS*CB_STORE_BLOCK)};
+    struct mapping map={.object=raw,.length=raw->size};
     expected=1;
     assert(cached_block(&pager,&map,0,0,4096,0));
     expected=0;
