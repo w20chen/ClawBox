@@ -1,7 +1,7 @@
 from pathlib import Path
 import pytest
 
-from clawbox.experiments.memory import NumaNodeMemorySampler, read_numa_meminfo
+from clawbox.experiments.memory import NodeMemorySampler, NumaNodeMemorySampler, read_numa_meminfo
 from clawbox.experiments.memory import CgroupMemorySampler, NumaCgroupMemorySampler
 
 
@@ -24,6 +24,21 @@ def test_numa_meminfo_and_baseline_delta(tmp_path: Path) -> None:
     observation = sampler.observe()
     assert observation["numa_node"] == 1
     assert observation["experiment_used_delta_bytes"] == 100 * 1024
+
+
+@pytest.mark.parametrize('numa', [False, True])
+def test_admission_headroom_does_not_change_memory_telemetry(tmp_path, numa):
+    path = tmp_path / 'devices/system/node/node1/meminfo' if numa else tmp_path / 'meminfo'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    prefix = 'Node 1 ' if numa else ''
+    path.write_text(''.join(f'{prefix}{key}: {value} kB\n' for key, value in {
+        'MemTotal': 1000, 'MemFree': 20, 'MemAvailable': 900,
+        'Inactive(file)': 700, 'Dirty': 50, 'Writeback': 10,
+    }.items()))
+    sampler = (NumaNodeMemorySampler(1, sys_root=tmp_path, storage=tmp_path) if numa else
+               NodeMemorySampler(meminfo=path, storage=tmp_path))
+    assert sampler.admission_current() == (0, 660*1024)
+    assert sampler.current() == (0, (20 if numa else 900)*1024)
 
 
 def test_local_cgroup_uses_absolute_usage_and_host_emergency_guard(tmp_path: Path) -> None:

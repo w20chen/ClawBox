@@ -12,6 +12,49 @@ from test_experiments_v2 import raw_spec
 MIB = 1024**2
 
 
+@pytest.mark.parametrize('inactive,dirty,writeback,available', [
+    (116122, 1, 0, 116581), (564, 0, 0, 1024), (563, 0, 0, 1023),
+    (2048, 1800, 0, 708), (2048, 0, 1800, 708), (2048, 1500, 600, 460),
+])
+@pytest.mark.parametrize('limited', ['node', 'host'])
+def test_emergency_floor_credits_only_clean_inactive_file(
+        tmp_path, limited, inactive, dirty, writeback, available):
+    from clawbox.experiments.admission import DemandLedger
+    from clawbox.experiments.memory import CgroupMemorySampler, NumaCgroupMemorySampler
+
+    node = tmp_path / 'node1'
+    node.mkdir()
+    for scope, path, prefix in [('host', tmp_path, ''), ('node', node, 'Node 1 ')]:
+        counters = {'MemTotal': 256*1024, 'MemAvailable': 200*1024, 'MemFree': 128*1024}
+        if scope == limited:
+            counters.update({'MemFree': 460, 'Inactive(file)': inactive,
+                             'Dirty': dirty, 'Writeback': writeback})
+        (path / 'meminfo').write_text(''.join(f'{prefix}{key}: {value*1024} kB\n'
+                                              for key, value in counters.items()))
+    capacity = 128*1024*MIB
+    (tmp_path / 'memory.max').write_text(str(capacity))
+    (tmp_path / 'memory.current').write_text('0')
+    (tmp_path / 'memory.numa_stat').write_text('inactive_anon N1=0\n')
+    (tmp_path / 'cpuset.mems.effective').write_text('1')
+    host = CgroupMemorySampler(tmp_path, capacity_bytes=capacity, meminfo=tmp_path/'meminfo')
+    local = NumaCgroupMemorySampler(tmp_path, local_capacity_bytes=capacity,
+        total_capacity_bytes=capacity, local_numa_node=1, shared_numa_node=None,
+        meminfo=tmp_path/'meminfo')
+    local.numa_allocation_root = tmp_path
+    assert local.admission_current()[1] == available*MIB
+    assert local.current() == (0, 200*1024*MIB)
+    ledger = DemandLedger(sample=host.admission_current, capacity=capacity, free_floor=1024*MIB)
+    coordinator = PolicyCoordinator(fixture_policy('default-resident'), budget_mib=128*1024,
+        emergency_free_mib=1024, operation_headroom_mib=0,
+        physical_sample=local.admission_current, demand_ledger=ledger)
+    with coordinator._condition:
+        reasons = coordinator._pressure_reasons()
+    expected = () if available >= 1024 else ('emergency_free_memory',)
+    if expected and limited == 'host':
+        expected += ('host_free_floor',)
+    assert reasons == expected
+
+
 def test_os_creation_has_no_hidden_admission_budget():
     free = [100 * MIB]
     c = PolicyCoordinator(fixture_policy('default-resident'),

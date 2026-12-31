@@ -179,7 +179,10 @@ def test_numa_admission_keeps_host_occupancy_out_of_vm_measurement(tmp_path):
     node.mkdir()
     info = node / 'meminfo'
     info.write_text(f'Node 0 MemTotal: {504*1024**2} kB\nNode 0 MemFree: {8*1024**2} kB\n')
-    sampler.current = lambda: (420*gib, 900*gib)
+    sampler.meminfo = tmp_path / 'meminfo'
+    sampler.meminfo.write_text(f'MemTotal: {1000*1024**2} kB\nMemFree: {900*1024**2} kB\n'
+                               f'MemAvailable: {900*1024**2} kB\n')
+    sampler._local_charge = lambda: 420*gib
     # Abundant remote memory and charges below LOW must not hide LOCAL pressure.
     assert sampler.admission_current() == (492*gib, 8*gib)
     assert sampler.current() == (420*gib, 900*gib)
@@ -207,16 +210,18 @@ def test_numa_pressure_excludes_only_clean_inactive_file_and_preserves_floor(tmp
         info.write_text(''.join(f'Node 0 {k}: {v*1024**2} kB\n'
                                 for k,v in counters.items() if v is not None))
     write()
-    assert sampler.pressure_usage(0) == (418*gib, 18*gib)
-    assert sampler.pressure_usage(460*gib) == (460*gib, 18*gib)
-    write(FilePages=196)
-    assert sampler.pressure_usage(0) == (475*gib, 18*gib)
-    for changes in (dict(Writeback=None), dict(Dirty=70), dict(Shmem=456)):
+    assert sampler.pressure_usage(0) == (418*gib, 82*gib)
+    assert sampler.pressure_usage(460*gib) == (460*gib, 82*gib)
+    write(FilePages=None, Shmem=None)
+    assert sampler.pressure_usage(0) == (418*gib, 82*gib)
+    for changes in (dict(Writeback=None), dict(Dirty=70), dict(Dirty=None), dict(Writeback=-1)):
         write(**changes)
         assert sampler.pressure_usage(0) == (482*gib, 18*gib)
     write(MemFree=0)
-    sampler.current = lambda: (10*gib, 900*gib)
-    assert sampler.admission_current() == (436*gib, 0)
+    sampler._local_charge = lambda: 10*gib
+    sampler.meminfo = tmp_path / 'meminfo'
+    sampler.meminfo.write_text(f'MemTotal: {1000*1024**2} kB\nMemFree: {900*1024**2} kB\n')
+    assert sampler.admission_current() == (436*gib, 64*gib)
 
 
 def test_sandbox_rss_sampler_reports_execution_increment(tmp_path: Path) -> None:

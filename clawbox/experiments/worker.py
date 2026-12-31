@@ -988,7 +988,7 @@ class ExperimentWorker:
             physical_limit_bytes=(arm.resources.physical_live_limit_mib * 1024**2 if arm.resources.physical_live_limit_mib else None),
             capacity_bytes=((arm.resources.local_memory_capacity_mib or arm.resources.pool_memory_budget_mib)
                             + (shared_borrow_mib or 0))*1024**2)
-        demand_ledger = DemandLedger(sample=global_sampler.current, capacity=global_sampler.total,
+        demand_ledger = DemandLedger(sample=global_sampler.admission_current, capacity=global_sampler.total,
                                     free_floor=arm.resources.emergency_free_memory_mib*1024**2,
                                     margin=arm.resources.admission_margin_mib*1024**2,
                                     cgroup=Path(arm.resources.local_memory_cgroup))
@@ -1098,9 +1098,7 @@ class ExperimentWorker:
                 restore_growth_margin_mib=domain_arm.resources.restore_growth_margin_mib,
                 os_managed_lifecycle=domain_arm.resources.lifecycle_admission == "os-managed",
                 resident_capacity_accounting=domain_arm.resources.resident_capacity_accounting,
-                physical_sample=(domain_sampler.admission_current
-                                 if isinstance(domain_sampler, NumaCgroupMemorySampler)
-                                 else domain_sampler.current),
+                physical_sample=domain_sampler.admission_current,
                 reclaim_cache=(reclaim_local_cache if isinstance(sampler, CgroupMemorySampler)
                                and arm.resources.proactive_cache_reclaim else None),
                 on_pressure_pause=record_pressure_pause,
