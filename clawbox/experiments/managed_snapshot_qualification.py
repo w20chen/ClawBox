@@ -129,6 +129,7 @@ def probe(spec, artifact_root, node=None, *, peer_nodes=()):
         store.start()
         for role, sandbox in (('tool', spec.sandbox), ('runtime', spec.runtime)):
             store.private_storage = spec.resources.managed_snapshot.private_storage
+            store.runtime_warm_admission = False
             vm = CubeSandboxLifecycle(client, template=sandbox.template, node_name=spec.resources.target_node,
                 ownership=Ownership(probe_id, 'qualification', probe_id, spec.experiment_id, role, 'unified'),
                 role=role, cold_snapshot_root=spec.resources.cold_snapshot_root,
@@ -189,7 +190,8 @@ time.sleep(600)
                     continue
                 source = (Path(layer['external_path']) if layer.get('external_path')
                           else Path(str(snapshot)+'.layers')/layer['name'])
-                if 'user.clawbox.object' not in os.listxattr(source):
+                from ..cube.managed_snapshot import managed_key as _managed_key
+                if _managed_key(source) is None:
                     raw_sources.append(source)
             if not raw_sources:
                 raise RuntimeError('forced skip did not retain an unencoded private increment')

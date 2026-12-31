@@ -78,7 +78,7 @@ impl Restore {
             identity.as_mut_ptr() as _,identity.len())};
         if count<0 {
             let error=io::Error::last_os_error();
-            if error.raw_os_error()==Some(libc::ENODATA) {
+            if matches!(error.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP)) {
                 if !private_increment{return Ok(None);}
                 let object=unsafe{(self.open_raw)(cpath(source)?.as_ptr())};
                 if object.is_null(){return Err(self.last_error());}

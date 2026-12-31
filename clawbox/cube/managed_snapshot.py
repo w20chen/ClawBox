@@ -159,7 +159,7 @@ def managed_key(path: Path):
         key = os.getxattr(path, 'user.clawbox.object').decode('ascii')
     except OSError as exc:
         import errno
-        if exc.errno != errno.ENODATA:
+        if exc.errno not in (errno.ENODATA, errno.EOPNOTSUPP, errno.ENOTSUP):
             raise
         return None
     if len(key) != 32 or any(c not in '0123456789abcdef' for c in key):

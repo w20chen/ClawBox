@@ -1386,3 +1386,15 @@ def test_offline_plan_identity_budget_and_fallback(store, monkeypatch, budget):
     if budget:
         assert not events[-1]['plan_cache_hit'] and json.loads(hints.read_text()) == []
     service.clear_prefetch(vm)
+
+
+def test_managed_key_treats_tmpfs_eopnotsupp_as_unmanaged(tmp_path, monkeypatch):
+    import errno
+    from clawbox.cube.managed_snapshot import managed_key, source_key
+    sample = tmp_path / 'warm-layer.mem'
+    sample.write_bytes(b'x' * 4096)
+    def raise_eopnotsupp(path, attr):
+        raise OSError(errno.EOPNOTSUPP, 'Operation not supported', str(path))
+    monkeypatch.setattr(os, 'getxattr', raise_eopnotsupp)
+    assert managed_key(sample) is None
+    assert '-' in source_key(sample)
