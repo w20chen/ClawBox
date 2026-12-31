@@ -346,6 +346,18 @@ validation checks their dependencies.
 | `deployment` | `mode: managed` (`managed`, `os-default`); `resident_capacity_accounting: false`; `lifecycle_reservation_scale: 1.0` |
 | `coordination` | `action_selection: context-first` |
 
+With a fixed measurement window and `mechanisms.runtime.proactive_memory_reclaim`
+enabled, the worker requires an idle `/sys/fs/cgroup/cube_sandbox/sandbox`
+when using that VM pool. Before starting the workload clock it requests one
+local `memory.reclaim` bounded by estimated inactive, unmapped clean file bytes
+and pool capacity. Inspect `pre_window_cache_reclaim` for requested, before
+and after bytes, status and elapsed seconds. Partial reclaim is possible.
+Admission uses actual charges. Wait for any active pool to drain before retrying.
+Use a new run ID and qualification. No host apply, image rebuild or retraining
+is needed on a configured host with writable cgroup v2 reclaim.
+Validated sessions with successful cleanup across the cutoff retain their
+original completion time. Inspect `measurement_cleanup_settled` for those IDs.
+
 Predicted reservations are `ceil(predicted_MiB * prediction_reservation_scale)`,
 with minimum zero. `static_tool_memory_mib` sets fixed admission;
 `non_command_tool_memory_mib` sets filesystem/maintenance admission and falls

@@ -248,6 +248,55 @@ def _ignore_scheduler_cleanup_conflict(
     )
 
 
+class _SessionDeadline(TimeoutError):
+    """Retain the actual pending set until the normal cleanup barrier."""
+
+    def __init__(self, pending):
+        self.pending = pending
+        super().__init__(f'{len(pending)} session futures unfinished')
+
+    def settle(self, cutoff_unix_s, sessions, events):
+        # session_complete follows validation. The same future still has to
+        # destroy both VMs, release its placement and persist the result.
+        # Never wait for more work or count a cancelled/failed cleanup.
+        drained = []
+        for future in self.pending:
+            if not future.done() or future.cancelled() or future.exception() is not None:
+                continue
+            result = future.result()
+            completed = result['timeline'].get('session_complete_unix_s')
+            if result['valid'] and completed is not None and completed < cutoff_unix_s:
+                sessions.append(result)
+                drained.append(result['session_id'])
+        if not drained:
+            return self
+        remaining = len(self.pending) - len(drained)
+        events.write(dict(event='measurement_cleanup_settled', pending_at_cutoff=len(self.pending),
+                          completed_before_cutoff=sorted(drained), unfinished=remaining))
+        return TimeoutError(f'{remaining} session futures unfinished')
+
+
+_CUBE_VM_POOL = Path('/sys/fs/cgroup/cube_sandbox/sandbox')
+
+
+def _prepare_window_cache(arm, sampler, events):
+    """Bound carryover from the previous run in the exclusive, idle Cube VM pool."""
+    if (arm.execution.measurement_window_seconds is None
+            or not arm.resources.proactive_cache_reclaim
+            or not isinstance(sampler, CgroupMemorySampler)
+            or sampler.cgroup != _CUBE_VM_POOL):
+        return
+    if 'populated 0' not in (sampler.cgroup / 'cgroup.events').read_text().splitlines():
+        raise RuntimeError('Cube VM pool is active. Wait for cleanup before starting a new window.')
+    # The live path caps each request at 8 GiB to protect running VMs.
+    # With no VM resident make one request, still bounded by the measured
+    # inactive, unmapped clean file estimate. Admission always uses real charge.
+    started = time.monotonic()
+    sample = sampler.reclaim_file_cache(maximum_bytes=sampler.total)
+    events.write(dict(event='pre_window_cache_reclaim', elapsed_seconds=time.monotonic()-started,
+                      **sample))
+
+
 def collect_session_results(futures, *, timeout, sessions, failures, events,
                             arm_id, check_health):
     """Drain independent outcomes; only shared failures escape to arm cleanup."""
@@ -259,7 +308,7 @@ def collect_session_results(futures, *, timeout, sessions, failures, events,
             check_health()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError(f'{len(pending)} session futures unfinished')
+                raise _SessionDeadline(pending)
             done, pending = wait(pending, timeout=min(1.0, remaining),
                                  return_when=FIRST_COMPLETED)
             yield from done
@@ -1471,6 +1520,7 @@ class ExperimentWorker:
                             f"placement cleanup incomplete for {session_id}") from exc
         try:
             from clawbox.cube.managed_snapshot import SnapshotStore
+            _prepare_window_cache(arm, sampler, events)
             managed_store = SnapshotStore.for_experiment(arm.resources,
                 self.output_root/'snapshot-store'/arm.arm_id, self.run_id,
                 pool=snapshot_pool, emit=events.write,
@@ -1691,6 +1741,9 @@ class ExperimentWorker:
             pool_budget_bytes = arm.resources.pool_memory_budget_mib * 1024 * 1024
             # The admission budget is a policy threshold, not memory.max.
             # Exceeding it is measured in every arm, including admission OFF.
+        if isinstance(failure, _SessionDeadline) and measurement_cutoff is not None:
+            cutoff_unix_s = arm_started_wall + min(offer_offsets, default=0.) + measurement_seconds
+            failure = failure.settle(cutoff_unix_s, sessions, events)
         node_results = {}
         for node_id, domain in domains.items():
             c = domain.controller
@@ -3369,7 +3422,10 @@ class ExperimentWorker:
             coordinator.set_tool_active(session_id, False)
             finalization_active = False
             signals.finish(False, completed=valid)
-            events.write({"event": "session_complete", "session_id": session_id, "valid": valid})
+            completed_ns = time.time_ns()
+            timeline["session_complete_unix_s"] = completed_ns / 1e9
+            events.write({"event": "session_complete", "session_id": session_id, "valid": valid,
+                          "wall_time_ns": str(completed_ns)})
             if not valid:
                 raise RuntimeError(f"validation failed for {session_id}")
             events.write({

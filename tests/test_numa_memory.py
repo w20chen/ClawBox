@@ -1,8 +1,43 @@
 from pathlib import Path
+from types import SimpleNamespace
 import pytest
 
 from clawbox.experiments.memory import NumaNodeMemorySampler, read_numa_meminfo
 from clawbox.experiments.memory import CgroupMemorySampler, NumaCgroupMemorySampler
+
+
+def test_window_preparation_uses_only_idle_cube_pool_and_actual_cache(tmp_path, monkeypatch):
+    from clawbox.experiments.worker import _prepare_window_cache
+    for name, value in {'memory.max':'1024000', 'memory.current':'200000',
+                        'memory.stat':'file 100000\nshmem 30000\ninactive_file 60000\nfile_dirty 5000\n',
+                        'meminfo':'MemTotal: 10000 kB\nMemAvailable: 7000 kB\n'}.items():
+        (tmp_path / name).write_text(value)
+    sampler = CgroupMemorySampler(tmp_path, capacity_bytes=1024000,
+                                  meminfo=tmp_path / 'meminfo', storage=tmp_path)
+    arm = SimpleNamespace(resources=SimpleNamespace(proactive_cache_reclaim=True),
+                          execution=SimpleNamespace(measurement_window_seconds=900))
+    rows = []
+    events = SimpleNamespace(write=rows.append)
+    _prepare_window_cache(arm, sampler, events)
+    assert not rows and not (tmp_path / 'memory.reclaim').exists()
+    # Keep all filesystem access inside the fake pool.
+    monkeypatch.setattr('clawbox.experiments.worker._CUBE_VM_POOL', tmp_path)
+    arm.resources.proactive_cache_reclaim = False
+    _prepare_window_cache(arm, sampler, events)
+    arm.resources.proactive_cache_reclaim = True
+    arm.execution.measurement_window_seconds = None
+    _prepare_window_cache(arm, sampler, events)
+    arm.execution.measurement_window_seconds = 900
+    (tmp_path / 'cgroup.events').write_text('populated 1\n')
+    with pytest.raises(RuntimeError, match='pool is active'):
+        _prepare_window_cache(arm, sampler, events)
+    assert not rows and not (tmp_path / 'memory.reclaim').exists()
+    (tmp_path / 'cgroup.events').write_text('populated 0\n')
+    _prepare_window_cache(arm, sampler, events)
+    assert (tmp_path / 'memory.reclaim').read_text() == '55000'
+    assert rows[0]['event'] == 'pre_window_cache_reclaim'
+    assert rows[0]['requested_bytes'] == 55000
+    assert rows[0]['before_bytes'] == rows[0]['after_bytes'] == 200000
 
 
 def test_numa_meminfo_and_baseline_delta(tmp_path: Path) -> None:

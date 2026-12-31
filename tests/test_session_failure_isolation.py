@@ -6,7 +6,7 @@ import pytest
 
 from clawbox.experiments.worker import (
     ArmInfrastructureError, _ignore_scheduler_cleanup_conflict,
-    collect_session_results, classify_arm_failure,
+    collect_session_results, classify_arm_failure, _SessionDeadline,
 )
 from clawbox.experiments.results import FailureCategory
 
@@ -82,6 +82,39 @@ def test_arm_deadline_still_stops_unfinished_agents():
             events=SimpleNamespace(write=lambda record: None), arm_id="arm",
             check_health=lambda: None,
         )
+
+
+def test_cutoff_recovers_only_successful_cleanup_for_pre_cutoff_completions():
+    futures = {Future(): i for i in range(7)}
+    early, crossed, at_end, late, failed, cancelled, active = futures
+    logs, sessions = [], []
+    events = SimpleNamespace(write=logs.append)
+
+    def result(slot, t):
+        return dict(valid=True, session_id=slot, timeline={'session_complete_unix_s': t})
+
+    early.set_result(result('early', 820.))
+    with pytest.raises(_SessionDeadline, match='6 session futures unfinished') as deadline:
+        collect_session_results(futures, timeout=.05, sessions=sessions, failures=[],
+                                events=events, arm_id='arm', check_health=lambda: None)
+    crossed.set_result(result('0528', 898.06))
+    at_end.set_result(result('boundary', 900.))
+    late.set_result(result('late', 900.1))
+    failed.set_exception(ArmInfrastructureError('cleanup incomplete'))
+    cancelled.cancel()
+    timeout = deadline.value.settle(900., sessions, events)
+    assert str(timeout) == '5 session futures unfinished'
+    assert [x['session_id'] for x in sessions] == ['early', '0528']
+    assert not active.done()
+    assert logs == [dict(event='measurement_cleanup_settled', pending_at_cutoff=6,
+                         completed_before_cutoff=['0528'], unfinished=5)]
+
+
+def test_cutoff_does_not_change_unresolved_results():
+    cancelled = Future()
+    cancelled.cancel()
+    deadline = _SessionDeadline({cancelled, Future()})
+    assert deadline.settle(900., [], None) is deadline
 
 
 def test_unknown_local_error_is_not_reported_as_shared_infrastructure_failure():
