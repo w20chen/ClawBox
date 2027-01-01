@@ -870,16 +870,19 @@ checks COLD residency with `mincore` before and after restore. Native restore wr
 private anonymous VM pages charged to compute-node running memory.
 
 With `predictive`, checkpoint completes at durable native-lineage publication. Managed block encoding
-uses one background worker only when a fresh next-use forecast leaves enough time
-for the estimated service and the worker is idle. Work is the allocated bytes
+uses one background worker. The next-use forecast must cover estimated service
+plus any remaining work on the encoder. At most one other owner can wait.
+The worker rechecks the waiting owner's forecast before reading any layers.
+A stale, missing or shortened window cancels that job with reason
+`forecast_at_dispatch`. Work is the allocated bytes
 of owned layers with a 16 MiB minimum for setup. The estimate uses p90 seconds
 per byte from the last 32 completed jobs, capped in speed at 64 MiB/s until
 four samples and at the SSD restore rate throughout. New encoded objects start
 on SSD. With next-use placement, the store also checks the recent p75 copy cost
 and caps potential read savings at the median sampled private restore bytes
 when each history has at least four samples. Unknown, stale, near-use and busy cases record
-`snapshot_lineage_encode_skipped` and retain the durable raw SSD increment instead
-of queueing work. Restore or release cancels queued or active background work.
+`snapshot_lineage_encode_skipped` and retain the durable raw SSD increment.
+Restore or release cancels queued or active background work.
 The request wakes the encoder even during a foreground checkpoint and discards
 unpublished output at a 64 KiB boundary. An outstanding I/O or final publication
 can still delay restore. Completed layers and referenced parents stay valid.
@@ -1626,8 +1629,11 @@ image rebuild or retraining is needed.
 
 Each compute domain estimates restore admission wait by VM role and configured
 capacity. Checkpoint (including pause fencing), restore service and Runtime
-relay/Tool bridge readiness each additionally distinguish template, compression
-and snapshot tier. No old-run costs are
+relay/Tool bridge readiness each additionally distinguish compression and
+snapshot tier. Predictive incremental storage pools templates by first versus
+subsequent generation. Restore uses the generation being read. Reclaim of
+a resident VM prices the upcoming save. Other modes distinguish templates.
+No old-run costs are
 silently imported. Current restore preparation is the sum of missing roles'
 restore, readiness and queue estimates plus margin. The full queue estimate
 advances eligibility. The queue dispatches due pairs by smallest priority

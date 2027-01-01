@@ -416,11 +416,19 @@ class PolicyCoordinator:
         self.snapshot_costs = SnapshotCostModel(policy.snapshot_timing) if policy.snapshot_timing else None
         self._restore_cost_keys: dict[tuple[str, str], tuple] = {}
 
-    def snapshot_cost_key(self, session_id: str, role: str, *, tier=None) -> tuple:
+    def snapshot_cost_key(self, session_id: str, role: str, *, tier=None,
+                          next_save: bool = False) -> tuple:
         state = self._sessions[session_id]
         vm = state.lifecycle if role == 'tool' else state.runtime_lifecycle
         tier = tier or getattr(vm, '_snapshot_tier', None) or getattr(vm, 'default_snapshot_tier', None)
-        return (role, getattr(vm, 'template', ''), getattr(vm, 'configured_memory_bytes', 0),
+        cohort = getattr(vm, 'template', '')
+        if getattr(vm, 'uses_encoded_storage', False):
+            # Incremental saves after lazy restore must also process a prior
+            # lineage. Pool sparse templates within the same generation class.
+            # A completed save and its restore both price the published generation.
+            generation = getattr(vm, '_generation', 0)
+            cohort = ('incremental', generation > 1 or (next_save and generation == 1))
+        return (role, cohort, getattr(vm, 'configured_memory_bytes', 0),
                 getattr(vm, 'snapshot_compression', 'none'), getattr(tier, 'value', tier) or 'cold')
 
     def observe_restore_cost(self, session_id, role, key, service_seconds, queue_seconds,
@@ -523,7 +531,7 @@ class PolicyCoordinator:
         for role, vm in roles:
             if not reclaim and vm.resident and not state.eviction_in_progress:
                 continue
-            key = self.snapshot_cost_key(state.session_id, role)
+            key = self.snapshot_cost_key(state.session_id, role, next_save=reclaim and vm.resident)
             if reclaim:
                 # Victim scans and storage deadlines only need the two totals.
                 ck, resume, wait = self.snapshot_costs.reclaim_costs(key)
@@ -2881,7 +2889,7 @@ class PolicyCoordinator:
         with self._condition:
             if self._sessions.get(state.session_id) is not state or state.runtime_lifecycle is not runtime:
                 return item
-            key = self.snapshot_cost_key(state.session_id, 'runtime')
+            key = self.snapshot_cost_key(state.session_id, 'runtime', next_save=True)
             save, resume, _ = self.snapshot_costs.reclaim_costs(key)
         # Both the time to free space and the whole round trip must buy
         # more useful bytes per second. Never credit forecast bytes.
@@ -2921,7 +2929,7 @@ class PolicyCoordinator:
                 if not hasattr(reader, 'reclaim_bytes'):
                     continue
                 cost, restore, _ = (self.snapshot_costs.reclaim_costs(
-                    self.snapshot_cost_key(state.session_id, 'tool'))
+                    self.snapshot_cost_key(state.session_id, 'tool', next_save=True))
                     if self.snapshot_costs is not None else (1., 0., 0.))
                 release = 0.
                 if creation:
@@ -3178,7 +3186,7 @@ class PolicyCoordinator:
             # A single imminent response is enough to need Runtime, even if
             # another concurrent request has no usable forecast.
             remaining = min((v for v in values if v is not None), default=None)
-            key = self.snapshot_cost_key(state.session_id, 'runtime')
+            key = self.snapshot_cost_key(state.session_id, 'runtime', next_save=True)
             cost = sum(self.snapshot_costs.estimate(key, op)[0]
                        for op in ('checkpoint', 'restore', 'ready'))
             config = self.policy.snapshot_timing

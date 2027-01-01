@@ -1049,9 +1049,10 @@ Cube's durable native increment is the checkpoint completion boundary. The store
 may compress and publish its private layers on one bounded background worker.
 When native checkpoints overlap, the worker yields before each batch of up
 to 1 MiB of reads. It resumes immediately when the last checkpoint finishes,
-or makes limited progress if checkpoints keep arriving. Encoding is accepted
-only when the worker is idle and a fresh return forecast leaves at least the
-estimated service time for the allocated private layers. The first estimate
+or makes limited progress if checkpoints keep arriving. A fresh return forecast
+must cover the estimated service time for the allocated private layers. One
+additional owner can wait if the forecast also covers the estimated backlog.
+The worker checks the latest forecast again before starting that job. The first estimate
 uses 64 MiB/s, then the worker learns the 90th percentile of time per byte
 from up to 32 completed jobs including foreground stalls. Other increments
 remain as durable raw SSD snapshots. Restore and teardown interrupt unpublished
@@ -2601,6 +2602,12 @@ uses the total lifecycle budget, so it does not wait merely because all eight
 checkpoint slots are occupied. Checkpoint and restore can still contend for the
 same physical storage bandwidth. Changing either limit requires a new run ID and
 qualification, but no host apply, image rebuild or retraining.
+
+For predictive storage, check first and later generations separately when
+interpreting the measured costs. The controller shares samples across templates
+of the same role, capacity, compression and tier in each compute domain. A
+restored VM's next save uses the later-generation history. Queue estimates
+still cover both generations. Use a fresh run ID and qualification on upgrade.
 
 Choose the speculative memory budget to fit at least one intended VM pair within
 the existing host budget. It counts configured Runtime/Tool capacities and remains

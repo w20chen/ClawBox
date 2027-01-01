@@ -300,6 +300,9 @@ def test_async_lineage_admission_skips_unprofitable_and_busy_work(store, monkeyp
         next_use=now+10, next_use_expires_at=now+30)
     assert one_active.wait(5)
 
+    queued, waiting = lineage('queued')
+    assert service.register_lineage_async(queued, owner='queued', owned_bytes=32768,
+        next_use=now+10, next_use_expires_at=now+30)
     skipped = {}
     for owner, placement in {
         'busy': dict(next_use=now+1000, next_use_expires_at=now+30),
@@ -313,6 +316,10 @@ def test_async_lineage_admission_skips_unprofitable_and_busy_work(store, monkeyp
         assert service.wait_lineage(owner, cancel_if_queued=True) == []
 
     assert calls == 1
+    # Restore of a waiting owner cannot wait for the running owner's I/O.
+    assert service.wait_lineage('queued', cancel_if_queued=True) == []
+    assert waiting.read_bytes() == b'queued'*4096
+    assert 'user.clawbox.object' not in os.listxattr(waiting)
     for source, raw in skipped.values():
         assert source.read_bytes() == raw and source.stat().st_blocks > 0
         assert 'user.clawbox.object' not in os.listxattr(source)
@@ -327,6 +334,48 @@ def test_async_lineage_admission_skips_unprofitable_and_busy_work(store, monkeyp
 
     release.set()
     service.wait_lineage('accepted')
+
+
+@pytest.mark.parametrize('forecast', ['fresh', 'shortened', 'expired'])
+def test_waiting_lineage_revalidates_gpu_forecast_before_packing(store, monkeypatch, forecast):
+    service, disk, _ = store
+    started, release = threading.Event(), threading.Event()
+    pack, calls, events = service.native.pack, [], []
+    service.emit = events.append
+
+    def blocking(source, *args, **kwargs):
+        calls.append(source.name)
+        if len(calls) == 1:
+            started.set()
+            assert release.wait(5)
+        return pack(source, *args, **kwargs)
+
+    monkeypatch.setattr(service.native, 'pack', blocking)
+    for name in ('one', 'two'):
+        head = disk/name
+        layers = Path(str(head)+'.layers')
+        layers.mkdir()
+        source = layers/name
+        source.write_bytes(b'A'*65536)
+        Path(str(head)+'.lineage.json').write_text(json.dumps({'layers': [{'name': name}]}))
+        now = time.monotonic()
+        assert service.register_lineage_async(head, owner=name, owned_bytes=65536,
+            next_use=now+10, next_use_expires_at=now+5, next_use_revision=2)
+        assert started.wait(5)
+    assert calls == ['one']
+    service.update_next_use('two', now if forecast == 'shortened' else now+10,
+                            now-1 if forecast == 'expired' else now+5, revision=3)
+    release.set()
+    assert service.wait_lineage('one')
+    result = service.wait_lineage('two')
+    if forecast == 'fresh':
+        assert result and calls == ['one', 'two']
+        assert 'user.clawbox.object' in os.listxattr(source)
+    else:
+        assert not result and calls == ['one']
+        assert source.read_bytes() == b'A'*65536
+        assert any(e.get('reason') == 'forecast_at_dispatch' for e in events)
+    assert not service._lineage_finish
 
 
 def test_async_lineage_failure_is_reported_and_raw_source_survives(store, monkeypatch):

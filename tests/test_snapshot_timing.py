@@ -21,6 +21,41 @@ def coordinator(*, gpu_prewarm='eta', snapshot_timing=None, **kwargs):
     return PolicyCoordinator(policy, budget_mib=8192, emergency_free_mib=0, operation_headroom_mib=0)
 
 
+def test_incremental_price_follows_serviced_generation_and_shares_sparse_templates():
+    c = coordinator()
+    for sid in ('a', 'b'):
+        waiting(c, sid)
+        vm = c._sessions[sid].lifecycle
+        vm.template = sid
+        vm.uses_encoded_storage = True
+        vm._generation = 0
+    a = c._sessions['a'].lifecycle
+    first = c.snapshot_cost_key('a', 'tool', next_save=True)
+    a._generation = 1
+    a.resident = False
+    assert c.snapshot_cost_key('a', 'tool') == first
+    c.snapshot_costs.observe(first, 'checkpoint', .7)
+    c.snapshot_costs.observe(first, 'restore', .6)
+    c.snapshot_costs.observe(first, 'queue', .1)
+    assert c._snapshot_budget(c._sessions['a'])['restore_seconds'] == .6
+    a.resident = True
+    repeat = c.snapshot_cost_key('a', 'tool', next_save=True)
+    assert repeat != first
+    assert c.snapshot_costs.estimate(repeat, 'queue') == (.1, 1)
+    assert c.snapshot_costs.estimate(repeat, 'checkpoint') == (1., 0)
+    a._generation = 2
+    a.resident = False
+    assert c.snapshot_cost_key('a', 'tool') == repeat
+    c.snapshot_costs.observe(repeat, 'restore', 1.5)
+    assert c._snapshot_budget(c._sessions['a'])['restore_seconds'] == 1.5
+    assert c.snapshot_cost_key('b', 'tool', next_save=True) == first
+    assert c.snapshot_costs.reclaim_costs(first) == (.7, .6, .1)
+    assert c.snapshot_cost_key('a', 'tool', tier='warm') != repeat
+    assert c.snapshot_cost_key('a', 'runtime') != first
+    a.uses_encoded_storage = False
+    assert c.snapshot_cost_key('a', 'tool')[1] == 'a'
+
+
 def return_coordinator(*, margin=256, mode='pressure', startup=128):
     policy = coordinator(snapshot_timing=timing(prewarm_forecast=mode)).policy
     return PolicyCoordinator(policy, budget_mib=8192, emergency_free_mib=0,

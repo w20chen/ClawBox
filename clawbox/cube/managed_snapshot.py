@@ -27,8 +27,8 @@ ALIGN = 4096
 CODEC_CONCURRENCY = 4
 # Native checkpoint writes are foreground work.  One background lineage
 # encoder preserves profitable compaction without letting a checkpoint wave
-# compete with four simultaneous full-memory scans and SSD writers. Work is
-# skipped instead of queued when the encoder or predicted idle window is short.
+# compete with four simultaneous full-memory scans and SSD writers. Allow
+# one cancellable successor to cover idle gaps between checkpoint waves.
 BACKGROUND_ENCODE_CONCURRENCY = 1
 # Fixed setup includes walking sparse extents, writing the index and fsync.
 # Normalize by at least one small increment so tiny objects cannot poison
@@ -391,7 +391,7 @@ class SnapshotStore:
             thread_name_prefix='snapshot-encode',
         )
         self._pending_lineages = {}
-        self._lineage_active_owner = None
+        self._lineage_finish = {}
         self._encode_seconds_per_byte = deque(maxlen=32)
         self._promotion_seconds_per_byte = deque(maxlen=16)
         self._boot_read_bytes = deque(maxlen=32)
@@ -854,8 +854,8 @@ class SnapshotStore:
 
         Until publication completes the native files remain authoritative and
         unmodified; successful registration atomically tags each source before
-        releasing its redundant staging blocks. Work is accepted only when the
-        encoder is idle and a fresh forecast leaves enough time to finish.
+        releasing its redundant staging blocks. One waiting owner may follow
+        the active encoder if the forecast covers both wait and service.
         """
         if owner is None:
             raise ValueError('asynchronous lineage registration requires an owner')
@@ -877,6 +877,8 @@ class SnapshotStore:
             deadline = placement.get('next_use')
             expiry = placement.get('next_use_expires_at')
             remaining = None if deadline is None else deadline-submitted
+            active = next(iter(self._lineage_finish), None)
+            wait = max(0., self._lineage_finish[active]-submitted) if active is not None else 0.
             if deadline is None:
                 reason = 'next_use_unknown'
             elif self.private_storage != 'predictive':
@@ -887,7 +889,7 @@ class SnapshotStore:
                 reason = 'no_private_blocks'
             elif remaining < estimate:
                 reason = 'idle_window_too_short'
-            elif self._lineage_active_owner is not None:
+            elif len(self._lineage_finish) >= 2 or remaining < wait + estimate:
                 reason = 'encoder_busy'
             else:
                 reason = None
@@ -898,15 +900,26 @@ class SnapshotStore:
                     next_use_remaining_seconds=max(0., remaining) if remaining is not None else None,
                     forecast_expires_in_seconds=(max(0., expiry-submitted)
                         if expiry is not None else None),
-                    active_owner=(repr(self._lineage_active_owner)
-                        if self._lineage_active_owner is not None else None))
+                    active_owner=repr(active) if active is not None else None)
                 self.emit(event)
                 return False
-            self._lineage_active_owner = owner
+            self._lineage_finish[owner] = submitted + wait + estimate
             timing = dict(stop=C.c_uint(0), cancelled=False)
 
             def encode():
                 timing['started'] = time.monotonic()
+                if active is not None:
+                    # A GPU update or a foreground stall may have consumed
+                    # the window. No source or registry changes on this path.
+                    with self.lock:
+                        now = time.monotonic()
+                        self._lineage_finish[owner] = now + estimate
+                        due, valid = deadline, expiry
+                        if self._forecast_revisions.get(owner, -1) >= placement.get('next_use_revision', 0):
+                            due, valid = self.forecasts[owner]
+                        if due is None or (valid is not None and valid <= now) or due-now < estimate:
+                            timing.update(cancelled=True, reason='forecast_at_dispatch')
+                            return []
                 cpu = time.thread_time()
                 try:
                     return self.register_lineage(snapshot, owner=owner, _job=timing, **placement)
@@ -916,7 +929,7 @@ class SnapshotStore:
             try:
                 future = self._lineage_pool.submit(encode)
             except BaseException:
-                self._lineage_active_owner = None
+                self._lineage_finish.pop(owner)
                 raise
             pending = dict(future=future, submitted=submitted,
                            snapshot=str(snapshot), timing=timing)
@@ -930,8 +943,8 @@ class SnapshotStore:
             service_seconds = (max(0., completed_at-started)
                                if started is not None else 0.)
             with self.lock:
-                if self._lineage_active_owner == owner:
-                    self._lineage_active_owner = None
+                if self._pending_lineages.get(owner) is pending:
+                    self._lineage_finish.pop(owner, None)
             if done.cancelled() or (done.exception() is None and timing['cancelled']):
                 self.emit(dict(event='snapshot_lineage_encode_cancelled',
                                owner=repr(owner), snapshot=str(snapshot),
@@ -962,6 +975,7 @@ class SnapshotStore:
         self.emit(dict(event='snapshot_lineage_encode_submitted', owner=repr(owner),
                        snapshot=str(snapshot), owned_bytes=owned_bytes,
                        concurrency=BACKGROUND_ENCODE_CONCURRENCY,
+                       estimated_queue_seconds=wait,
                        estimated_service_seconds=estimate,
                        next_use_remaining_seconds=max(0., remaining)))
         return True
@@ -994,6 +1008,7 @@ class SnapshotStore:
             with self.lock:
                 if self._pending_lineages.get(owner) is pending:
                     self._pending_lineages.pop(owner, None)
+                    self._lineage_finish.pop(owner, None)
             self.emit(dict(event='snapshot_lineage_encode_wait', owner=repr(owner), reason=reason,
                            wait_seconds=time.monotonic()-started, status=status))
 
