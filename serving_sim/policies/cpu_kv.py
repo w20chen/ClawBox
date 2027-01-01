@@ -39,6 +39,7 @@ class IdlePrefix:
     runtime_ready: bool = False
     queued: QueuedReturn | None = None
     awaiting_tool_until: float = 0.
+    recent_until: float = 0.
 
 
 class CpuKVState:
@@ -181,7 +182,11 @@ class CpuKVState:
             return
         entry = IdlePrefix(meta['step_index'], Counter(meta['this_func_calls']))
         if self.state_groups:
-            entry.awaiting_tool_until = self.clock() + self.config['horizon_s']
+            now = self.clock()
+            entry.awaiting_tool_until = now + self.config['horizon_s']
+            # A restore or a slow Tool dispatch can outlive the short
+            # pre-tool preference. Keep recency separate from a ready ETA.
+            entry.recent_until = now + 2 * self.config['pause_horizon_s']
         manager = self.scheduler.kv_cache_manager
         groups = manager.get_blocks(request.request_id).blocks
         live_groups = len(groups)
@@ -232,10 +237,13 @@ class CpuKVState:
             entry.runtime_observed = observed
             if kind == 'runtime.ready':
                 entry.runtime_ready = True
+                if self.state_groups:
+                    entry.recent_until = observed + self.config['pause_horizon_s']
                 return False  # Never infer that the tools have finished.
             if self.runtime_delay(event, now) is None:
                 self.counts['runtime_no_far_window'] += 1
                 return False
+            entry.recent_until = 0.
         elif 'tool_call_id' in event:
             names = event.get('tool_names', [])
             if len(names) != 1 or names[0] not in entry.expected:
@@ -252,6 +260,8 @@ class CpuKVState:
             else:
                 return False
             entry.tools[key] = value
+            if self.state_groups and kind == 'tool.finished':
+                entry.recent_until = max(entry.recent_until, observed + self.config['pause_horizon_s'])
         elif kind == 'handoff.forecast' and forecast:
             if entry.handoff and entry.handoff[0] > observed:
                 return False
@@ -302,17 +312,34 @@ class CpuKVState:
         value = self.forecast(entry, now)
         return value is not None and value[0] <= now + self.config['horizon_s']
 
-    def protect(self, block, now, ready, queued_candidates=None):
+    def _recent_handoff(self, entry, now):
+        # A fresh forecast or a pending tool in a parallel batch takes
+        # precedence. Never extend queued protection past its own deadline.
+        if entry.queued is not None or now >= entry.recent_until:
+            return False
+        if entry.handoff and entry.handoff[2] > now:
+            return False
+        if not entry.tools:
+            return True
+        return (len(entry.tools) == entry.expected.total()
+                and all(tool[2] is None for tool in entry.tools.values()))
+
+    def protect(self, block, now, ready, queued_candidates=None, recent=None):
         if block.block_hash is None:
             return False
         if self.boundaries and block.block_hash in self.boundaries:
             return True
+        second_choice = False
         for program, key in self.owners.get(block.block_id, {}).items():
             if key != block.block_hash:
                 continue
             if program not in ready:
-                ready[program] = self.imminent(self.programs[program], now)
-            if ready[program]:
+                entry = self.programs[program]
+                ready[program] = (2 if self.imminent(entry, now) else
+                                  1 if self._recent_handoff(entry, now) else 0)
+            if ready[program] == 1:
+                second_choice = True
+            elif ready[program] == 2:
                 queued = self.programs[program].queued
                 if queued is not None:
                     if not queued.matches(key):
@@ -320,6 +347,9 @@ class CpuKVState:
                     if queued_candidates is not None:
                         queued_candidates.append(block.block_id)
                 return True
+        if second_choice and recent is not None:
+            recent.append(block)
+            return True
         return False
 
     def before_allocate(self, n):
@@ -333,18 +363,22 @@ class CpuKVState:
             return  # all blocks are needed, so there is no alternative victim
         now, ready = self.clock(), {}
         block = q.fake_free_list_head.next_free_block
-        prefix, selected, queued = [], [], []
+        prefix, selected, queued, recent = [], [], [], []
         budget = min(q.num_free_blocks, n + self.config['scan_blocks'])
         for i in range(budget):
             if i < n:
                 prefix.append(block)
-            if not self.protect(block, now, ready, queued):
+            if not self.protect(block, now, ready, queued, recent):
                 selected.append(block)
             block = block.next_free_block
             if len(selected) == n:
                 if i + 1 == n:
                     return  # native first n are all eligible, no set construction
                 break
+        # Native capacity wins. Spend the weaker handoff preference before
+        # taking a decode boundary or a matching imminent return.
+        if recent and len(selected) < n:
+            selected.extend(recent[:n-len(selected)])
         if len(selected) < n:
             used = {b.block_id for b in selected}
             selected.extend(b for b in prefix if b.block_id not in used)
@@ -359,6 +393,9 @@ class CpuKVState:
         q.prepend_n(selected)
         self.counts['changed_allocations'] += 1
         self.counts['protected_blocks_bypassed'] += len(spared)
+        if recent:
+            self.counts['recent_handoff_blocks_bypassed'] += sum(
+                b.block_id in spared for b in recent)
         if self.boundaries:
             self.counts['decode_boundaries_bypassed'] += sum(
                 b.block_id in spared and b.block_hash in self.boundaries for b in prefix)

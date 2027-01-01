@@ -217,6 +217,22 @@ def test_free_queue_fallback_keeps_all_capacity_and_native_order_without_hints()
     assert s.counts['queued_blocks_bypassed'] == 2
     assert q.num_free_blocks == 5 and all(b.ref_cnt == 0 for b in q.blocks)
 
+    # A recently restored program has weaker preference than a real hit.
+    # Shared ownership of 0 must not demote the queued request.
+    s.programs['other'] = IdlePrefix(3, Counter(exec=1), recent_until=now[0] + 5)
+    for b in (blocks[0], blocks[2]):
+        s.owners.setdefault(b.block_id, {})['other'] = b.block_hash
+    q.blocks = blocks.copy()
+    q.relink()
+    s.before_allocate(3)
+    assert [b.block_id for b in q.blocks] == [3, 4, 2, 0, 1]
+    q.blocks = [blocks[2], blocks[3], blocks[4], blocks[0], blocks[1]]
+    q.relink()
+    s.before_allocate(2)
+    assert [b.block_id for b in q.blocks] == [3, 4, 2, 0, 1]
+    assert s.counts['recent_handoff_blocks_bypassed'] == 1
+    assert q.num_free_blocks == 5 and all(b.ref_cnt == 0 for b in q.blocks)
+
 
 def queued_scheduler(*, enabled=True):
     class Scheduler:
@@ -440,8 +456,35 @@ def test_first_fresh_tool_prediction_supersedes_brief_post_decode_preference():
     assert not state.active and not state.boundaries
     assert state.protect(block, clock.t, {})
     assert not state.protect(block, clock.t + 2, {})
+    recent = []
+    assert state.protect(block, clock.t + 6, {}, recent=recent)
+    assert recent == [block]
+    assert not state.protect(block, clock.t + 10, {}, recent=[])
     assert signal(state, 1, remaining_s=8., valid_for_s=9.)
     assert not state.protect(block, clock.t, {})
+    assert not state.protect(block, clock.t, {}, recent=[])
+
+
+def test_recent_restoration_is_not_an_eta_or_a_partial_tool_batch():
+    s, now = state()
+    s.state_groups = ((bytes(4), False),)
+    s.config['rank_native_pauses'] = True
+    e = s.programs['p']
+    e.recent_until = 18.
+    eta = dict(program_id='p', turn_id=1, observed_at=10., event='runtime.restore_eta',
+               remaining_s=9., valid_for_s=9.)
+    assert s.observe(eta) and not s._recent_handoff(e, 10.)
+    now[0] = 19.
+    assert not s.observe(dict(eta, event='runtime.ready', observed_at=19.))
+    assert not s.imminent(e, 19.) and s._recent_handoff(e, 19.)
+    assert not s._recent_handoff(e, 24.)
+    assert signal(s, 1, 'tool.finished')
+    assert not s._recent_handoff(e, 20.)
+    now[0] = 22.
+    assert signal(s, 2, 'tool.finished')
+    assert s._recent_handoff(e, 26.) and not s._recent_handoff(e, 27.)
+    assert s.observe(dict(eta, event='handoff.forecast', observed_at=22.))
+    assert not s._recent_handoff(e, 23.)
 
 
 @pytest.mark.parametrize('age,earlier,hit,promote', [

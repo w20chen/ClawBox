@@ -2745,7 +2745,11 @@ It checks headroom again each time it looks at the ordinary queue, including
 after a transfer finishes in the same step. The final two counters count
 ordinary queue checks with extra headroom and steps ending with it enabled.
 Multiple checks can occur in one step. Check actual local prefix hits,
-transfers, time to first token and completion rates separately. See the option
+transfers, time to first token and completion rates separately.
+On hybrid engines, inspect `recent_handoff_blocks_bypassed` alongside the
+time from one model response to the next submission. This counter tracks
+free blocks spared during a short gap in CPU feedback. Such blocks remain
+available when the scan runs out of ordinary replacement candidates. See the option
 reference for `cpu_kv` timing and search bounds. Updating this Python policy on
 an existing compatible installation needs a new run ID and qualification.
 It requires no change to the host plan, template, training data or native libraries.
