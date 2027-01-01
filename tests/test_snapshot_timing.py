@@ -715,6 +715,37 @@ def test_least_slack_and_residency_budget_survive_job_completion(monkeypatch):
         q.close()
 
 
+def test_cutoff_seals_queue_before_waiting_and_preserves_real_probe_failure():
+    events = []
+    q = PreparationQueue(timing(), emit=events.append)
+    entered, release = Event(), Event()
+
+    def probe():
+        entered.set()
+        assert release.wait(3)
+        raise RuntimeError('identity mismatch')
+
+    try:
+        job = q.try_response(('s', 'req'), 1024, probe)
+        assert entered.wait(1)
+        q.drain_at_cutoff(timeout=0)
+        assert events[-1]['remaining'] == events[-1]['active'] == 1
+        assert q.try_response(('other', 'req'), 1024, probe) is None
+        q.submit(('eta', 'req'), lambda: plan(), probe)
+        release.set()
+        q.drain_at_cutoff(timeout=2)
+        job.result(timeout=1)
+        assert events[-1]['event'] == 'snapshot_preparation_drain'
+        assert events[-1]['remaining'] == q.metrics()['pending'] == 0
+        failure, = [e for e in events if e['event'] == 'snapshot_preparation_failed']
+        assert failure['error'] == 'identity mismatch' and failure['fatal_to_arm']
+        with pytest.raises(RuntimeError, match='snapshot preparation failed'):
+            q.check()
+    finally:
+        release.set()
+        q.close()
+
+
 def test_queue_operation_failure_is_session_scoped_and_falls_back_to_demand():
     events = []
     q = PreparationQueue(timing(poll_interval_seconds=.01), emit=events.append)

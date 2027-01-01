@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 from itertools import pairwise
 import math
 from pathlib import Path
@@ -13,7 +14,8 @@ from clawbox.common.execution import LifecycleError
 from .pressure import locate_cgroup
 from .control_timing import operation, span, trace_callback
 from .memory import SandboxRSSSampler
-from .openclaw_driver import NativeSSHRoute, native_ssh_host_key_alias, openclaw_real_ssh_path
+from .openclaw_driver import (NativeSSHRoute, native_ssh_host_key_alias, openclaw_real_ssh_path,
+                              ssh_control_directory)
 from .prediction import PredictionUnavailable
 from .priority import tool_call_cpu_applies, tool_duration_prediction
 from .session_binding import SessionResources, tool_lifecycle_lock
@@ -33,6 +35,7 @@ class ToolRoute:
 
     route: NativeSSHRoute | None
     needs_preflight: bool = True
+    control_persist_seconds: int = 0
 
     def invalidate(self) -> None:
         self.route = None
@@ -50,12 +53,14 @@ class ToolRoute:
             bridge()
             route = resolve(phase)
             check_tool_identity(runtime_executor, route, session_id, execution_id,
-                                timeout, events, request_id=request_id, on_response=on_response)
+                                timeout, events, request_id=request_id, on_response=on_response,
+                                control_persist_seconds=self.control_persist_seconds)
         else:
             route = resolve(phase)
             # Bridge setup runs in Tool, the independent SSH probe in Runtime.
             probe = pool.submit(check_tool_identity, runtime_executor, route, session_id,
-                                execution_id, timeout, events, request_id=request_id, on_response=on_response)
+                                execution_id, timeout, events, request_id=request_id, on_response=on_response,
+                                control_persist_seconds=self.control_persist_seconds)
             try:
                 bridge()
             finally:
@@ -77,17 +82,27 @@ class ToolRoute:
         self.needs_preflight = False
 
 
-def native_ssh_identity_command(route: NativeSSHRoute, session_id: str) -> str:
+def native_ssh_identity_command(route: NativeSSHRoute, session_id: str, *,
+                                control_persist_seconds: int = 0) -> str:
     """Build the strict identity probe used before Agent Tool execution."""
     identity_file = f"/state/openclaw/{session_id}/ssh/id_ed25519"
     known_hosts_file = f"/state/openclaw/{session_id}/ssh/known_hosts"
     endpoint_host = f"[{route.host}]" if ":" in route.host else route.host
+    alias = native_ssh_host_key_alias(route.sandbox_id)
+    control = []
+    if control_persist_seconds:
+        # The shim uses this exact key. Force a new authenticated master for
+        # the probe. Only subsequent calls on this route may attach to it.
+        key = f"{route.sandbox_id}:{route.epoch}:{route.host}:{route.port}:{alias}"
+        path = ssh_control_directory(session_id) + "/tool-" + hashlib.sha256(key.encode()).hexdigest()[:24]
+        control = ["-o", "ControlMaster=yes", "-o", f"ControlPersist={control_persist_seconds}",
+                   "-o", f"ControlPath={path}"]
     return shlex.join([
         openclaw_real_ssh_path(session_id), "-i", identity_file,
         "-o", f"UserKnownHostsFile={known_hosts_file}",
         "-o", "StrictHostKeyChecking=yes",
         "-o", "UpdateHostKeys=no",
-        "-o", f"HostKeyAlias={native_ssh_host_key_alias(route.sandbox_id)}",
+        "-o", f"HostKeyAlias={alias}", *control,
         "-o", "BatchMode=yes", "-o", "ConnectTimeout=2",
         "-p", str(route.port), f"executor@{endpoint_host}",
         'printf %s "$TASK_ID"',
@@ -95,10 +110,11 @@ def native_ssh_identity_command(route: NativeSSHRoute, session_id: str) -> str:
 
 
 def check_tool_identity(runtime_executor, route, session_id, execution_id, timeout, events,
-                        *, request_id=None, on_response=False):
+                        *, request_id=None, on_response=False, control_persist_seconds=0):
     # Use the preserved SSH binary. Calling the Agent shim would recursively
     # request admission while holding this session's lifecycle lock.
-    command = native_ssh_identity_command(route, session_id)
+    command = native_ssh_identity_command(route, session_id,
+                                          control_persist_seconds=control_persist_seconds)
     started = time.monotonic()
     last_error = None
     # A restored endpoint can miss the first SSH connection under load.
@@ -111,7 +127,9 @@ def check_tool_identity(runtime_executor, route, session_id, execution_id, timeo
             candidate = runtime_executor.execute(command, 30)
         except Exception as exc:
             last_error = exc
+            reason = type(exc).__name__
         else:
+            last_error = None
             if candidate.exit_code == 0 and candidate.stdout.strip() == session_id:
                 events.write({
                     "event": "native_ssh_identity_ready", "session_id": session_id,
@@ -120,16 +138,18 @@ def check_tool_identity(runtime_executor, route, session_id, execution_id, timeo
                        else {"execution_id": execution_id}),
                     "sandbox_id": route.sandbox_id,
                     "endpoint_epoch": route.epoch, "attempts": attempt,
+                    "control_persist_seconds": control_persist_seconds,
                     "service_seconds": time.monotonic() - started,
                 })
                 return
+            reason = 'identity mismatch' if candidate.exit_code == 0 else f'exit {candidate.exit_code}'
             if request_id is not None and candidate.exit_code == 0:
                 break
         if attempt < limit:
             time.sleep(0.5)
     raise RuntimeError(
         "native SSH endpoint did not present the intended Tool "
-        f"identity for {session_id} after {attempt} attempts"
+        f"identity for {session_id} after {attempt} attempts ({reason}, epoch {route.epoch})"
     ) from last_error
 
 
@@ -414,6 +434,7 @@ def bind_tool_admission(
                     check_tool_identity(
                         runtime_executor, route, session_id, execution_id,
                         arm.execution.command_timeout_seconds, events,
+                        control_persist_seconds=route_cache.control_persist_seconds,
                     )
                     route_cache.needs_preflight = False
                 control_marks["restore_and_route"] = time.monotonic()

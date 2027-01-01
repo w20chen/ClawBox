@@ -1332,6 +1332,9 @@ For a Paper12 swap run, inspect `sandbox_paused.victim_selection` for
 (`gap_bytes`) with `estimated_bytes` and `in_flight_bytes`. Check each actual
 release against the next admission sample. Two independent Tools can pause
 at once on a node, and admission can proceed after the first one frees enough
+memory. For a LOCAL shortfall larger than each sampled Tool, compare
+`gap_worker_seconds` with `expected_release_seconds` and the actual time
+away. Very short releases may end before the other saves can free enough
 memory. Report checkpoint and restore medians separately for the whole run.
 The recent service medians only control whether to issue a second pause.
 
@@ -1719,7 +1722,9 @@ across resource targets; measured statistics and prediction ordering are unchang
 reuses the authenticated Runtime-to-Tool OpenSSH connection for Tool calls whose
 idle gap is at most 60 seconds. The control socket is private to the Runtime and
 keyed by Tool sandbox, endpoint epoch and route, so a recreated or rerouted Tool
-VM cannot inherit an old connection. Set it to `0` to force a fresh handshake per
+VM cannot inherit an old connection. After restore, the identity probe opens a
+fresh master. The first Tool call can use it once both the strict host key and
+task identity checks pass and the Tool bridge is ready. Set it to `0` to force a fresh handshake per
 call; the supported range is 0 to 300 seconds. Cancellation still uses a separate
 SSH channel and Tool commands retain independent deadlines. Deploying connection
 reuse needs updated host source, the updated ToolBridge in the Tool image, Tool

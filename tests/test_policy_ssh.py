@@ -362,6 +362,31 @@ def test_policy_route_replaces_stale_explicit_port_and_route_options() -> None:
     assert command[-2:] == ["executor@192.0.2.9", "true"]
 
 
+@pytest.mark.parametrize("persist", [0, 60, 300])
+def test_verified_restore_uses_the_agent_socket_only_for_the_same_route(monkeypatch, persist):
+    from clawbox.experiments.openclaw_driver import NativeSSHRoute, ssh_control_directory
+    from clawbox.experiments.tool_admission import native_ssh_identity_command
+    monkeypatch.setenv("CLAWBOX_SSH_CONTROL_DIR", ssh_control_directory("session"))
+    monkeypatch.setenv("CLAWBOX_SSH_CONTROL_PERSIST_SECONDS", str(persist))
+    paths = set()
+    for epoch in (8, 9):
+        route = NativeSSHRoute("tool-a", 2222, epoch, "192.0.2.20", 20020)
+        args = shlex.split(native_ssh_identity_command(
+            route, "session", control_persist_seconds=persist))
+        assert "StrictHostKeyChecking=yes" in args and "TASK_ID" in args[-1]
+        if persist:
+            assert "ControlMaster=yes" in args and f"ControlPersist={persist}" in args
+            path = next(x for x in args if x.startswith("ControlPath="))
+            actual = policy_ssh._ssh_args_for_route(["executor@tool", "true"], {
+                "sandbox_id": route.sandbox_id, "epoch": epoch, "host": route.host,
+                "port": route.port, "host_key_alias": "clawbox-tool-tool-a"})
+            assert path in actual and "ControlMaster=auto" in actual
+            paths.add(path)
+        else:
+            assert not any(x.startswith("Control") for x in args)
+    assert len(paths) == (2 if persist else 0)
+
+
 def test_policy_route_changes_control_path_with_endpoint_epoch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

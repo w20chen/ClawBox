@@ -499,7 +499,12 @@ Only overlapping release intervals contribute to the same batch.
 
 If no single sampled Tool covers the remaining LOCAL shortfall, the controller
 can rank by useful LOCAL bytes per checkpoint worker second weighted by the
-fraction of the cycle available for reuse (`local_bytes_per_worker_second`).
+expected duration of relief (`local_bytes_per_worker_second`). Divide the
+remaining gap by the fastest estimated local release rate among candidates
+to obtain `gap_worker_seconds`. Weight each rate by its predicted release
+duration divided by that duration plus the larger of the worker time and
+the Tool round trip plus expected Runtime save time. This ranks candidates
+without changing eligibility, reservations or memory limits.
 It learns the incremental Runtime release and service time by capacity and
 first versus subsequent saves over `sample_window` local creation decisions.
 Keeping an eligible Runtime contributes zero. Missing measurements are omitted.
@@ -1406,7 +1411,11 @@ host source and a new qualified run ID, not host apply, images or retraining.
 0 through 300, default `60`. It bounds the idle lifetime of the per-Runtime
 OpenSSH master used for authenticated Tool calls; `0` disables connection reuse.
 The private control path includes a digest of sandbox ID, endpoint epoch, host,
-port and host-key alias. A changed route therefore creates a new master. Each
+port and host-key alias. A restored endpoint's identity check opens a fresh
+master when reuse is enabled. `native_ssh_identity_ready` records the configured
+idle lifetime in seconds for these probes. At a fixed measurement cutoff,
+`snapshot_preparation_drain` records active and remaining probes during up to
+eight seconds of post-window cleanup before bulk VM destruction. Each
 Tool command still receives a separate channel, admission, timeout, cancellation
 and completion record. This needs updated host source and ToolBridge, a rebuilt
 and qualified Tool image, and a new run ID; no Runtime image, host apply or

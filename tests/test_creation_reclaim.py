@@ -104,6 +104,21 @@ def test_large_local_gap_learns_runtime_relief_without_crediting_it(tmp_path):
         c.release_victim(b)
 
 
+def test_large_gap_prefers_relief_that_can_survive_the_next_saves(tmp_path):
+    c = _priced_tools(tmp_path, [('brief', 16*MIB, 9, .2), ('long', 10*MIB, 80, .2)],
+                      snapshot_cost_aware_reclaim=True)
+    for state in c._sessions.values():
+        state.runtime_lifecycle.resident = True
+        state.runtime_lifecycle.configured_memory_bytes = 1024*MIB
+    c._record_runtime_release(state.runtime_lifecycle, False, MIB, .2)
+    plan = c.victim_plan('', gap=1000*MIB, creation=True, limit=2)
+    assert [v.state.session_id for v in plan] == ['long', 'brief']
+    assert plan[0].gap_worker_seconds == pytest.approx(1000 * .4 / 17)
+    assert c._pending_reclaim_locked('local') == 0
+    assert c.victim_plan('', gap=20*MIB, creation=True)[0].state.session_id == 'brief'
+    assert c.victim_plan('', gap=1000*MIB)[0].state.session_id == 'brief'
+
+
 def test_creation_save_feeds_observed_runtime_drop_back_to_next_batch(tmp_path):
     from test_cube import CubeSandboxClient, CubeSandboxLifecycle, _Sandbox, _owner
     c, ticket, _ = blocked(tmp_path, need=100)

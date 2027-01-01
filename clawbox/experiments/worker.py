@@ -1372,7 +1372,7 @@ class ExperimentWorker:
             except Exception as exc:
                 raise ArmInfrastructureError("shared policy controller failed") from exc
 
-        def cancel_sessions():
+        def cancel_sessions(*, at_cutoff=False):
             nonlocal infrastructure_error
             # Cube resets pooled cpusets during bulk destruction. Stop all
             # NUMA controllers before any VM can lose its verified placement.
@@ -1384,6 +1384,13 @@ class ExperimentWorker:
             for future in futures:
                 future.cancel()
             pool.shutdown(wait=False, cancel_futures=True)
+            if at_cutoff and policy_events.preparation is not None:
+                # The window is closed. Give outstanding SSH/bridge probes
+                # time to finish before bulk teardown removes their endpoints.
+                try:
+                    policy_events.preparation.drain_at_cutoff()
+                except Exception as exc:
+                    infrastructure_error = infrastructure_error or exc
             for controller in controllers:
                 try:
                     controller.drain_placement()
@@ -1588,12 +1595,13 @@ class ExperimentWorker:
             interrupted = True
             raise
         except Exception as exc:
-            close_measurement('cutoff' if isinstance(exc, TimeoutError) and measurement_cutoff is not None
-                              and time.monotonic() >= measurement_cutoff else 'failure')
+            at_cutoff = (isinstance(exc, _SessionDeadline) and measurement_cutoff is not None
+                         and time.monotonic() >= measurement_cutoff)
+            close_measurement('cutoff' if at_cutoff else 'failure')
             interrupted = True
             if isinstance(exc, ArmInfrastructureError):
                 infrastructure_error = exc
-            cancel_sessions()
+            cancel_sessions(at_cutoff=at_cutoff)
             failure = exc
             events.write({"event": "arm_failed", "error": str(exc), "type": type(exc).__name__})
         finally:
@@ -2796,7 +2804,8 @@ class ExperimentWorker:
             # first collector initialization is warmed in parallel with the
             # Runtime startup below. Each restore must verify its new endpoint
             # even if CubeSandbox reused the sandbox ID.
-            route_cache = ToolRoute(setup_route)
+            route_cache = ToolRoute(setup_route, control_persist_seconds=inference_configuration.get(
+                'policy_ssh_control_persist_seconds', 60))
             replay_testbed = (arm.inference.backend.value in {'replay', 'serving_sim'}
                               and arm.sandbox.workspace == '/testbed')
             system_python = arm.case.case_id in arm.execution.replay_system_python_cases

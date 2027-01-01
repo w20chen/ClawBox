@@ -356,6 +356,18 @@ class PreparationQueue:
         if failure is not None:
             raise RuntimeError('snapshot preparation failed') from failure
 
+    def drain_at_cutoff(self, timeout=8.0):
+        """Seal the queue and give active probes a bounded interval before VM teardown."""
+        started = time.monotonic()
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+            active = self._active
+            self._condition.wait_for(lambda: self._active == 0, timeout=timeout)
+            remaining = self._active
+        self.emit(dict(event='snapshot_preparation_drain', active=active,
+                       remaining=remaining, elapsed_seconds=time.monotonic() - started))
+
     def close(self, *, wait=True):
         with self._condition:
             self._closed = True

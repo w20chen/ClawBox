@@ -118,6 +118,7 @@ class ReclaimVictim:
     runtime_local_bytes: float = 0.
     runtime_save_s: float = 0.
     rank_by_worker_time: bool = False
+    gap_worker_seconds: float = 0.
     # Set only when the primary save is Runtime and Tool stays resident.
     selected_runtime: Pausable | None = None
     retained_tool_local_bytes: int = 0
@@ -2978,24 +2979,35 @@ class PolicyCoordinator:
             large_gap = (creation and scope == 'local'
                          and all(v.estimates[scope] < remaining for v in candidates)
                          and any(v.runtime_local_bytes for v in candidates))
+            # A short release can end before enough other saves finish to
+            # admit even one pair. Price the remaining gap at the fastest
+            # observed candidate rate. This is worker time, not an ETA or
+            # capacity credit. The actual grant still needs a fresh sample.
+            gap_s = 0.
+            if large_gap:
+                gap_s = remaining * min(
+                    (v.checkpoint_s + v.runtime_save_s) / (v.estimates[scope] + v.runtime_local_bytes)
+                    for v in candidates)
+
             def score(item):
                 value = item.estimates[scope]
                 useful = min(remaining, value) if gap else value
                 if large_gap:
                     useful = min(remaining, value + item.runtime_local_bytes)
                     seconds = item.checkpoint_s + item.runtime_save_s
-                    duty = item.release_s / (item.release_s + item.roundtrip_s + item.runtime_save_s)
+                    horizon = max(gap_s, item.roundtrip_s + item.runtime_save_s)
+                    duty = item.release_s / (item.release_s + horizon)
                     return useful * duty / max(seconds, 1e-6), value, item.slack_s
                 if creation:
                     return useful * item.release_s / max(item.roundtrip_s, 1e-6), value, item.slack_s
                 shared = item.estimates['shared_anon'] if scope == 'warm' else 0
                 return useful / max(item.checkpoint_s, 1e-6), shared, item.slack_s
             best = max(candidates, key=score)
-            chosen = (self._creation_role(replace(best, rank_by_worker_time=True), remaining)
-                      if large_gap else best)
+            primary = replace(best, rank_by_worker_time=True, gap_worker_seconds=gap_s) if large_gap else best
+            chosen = self._creation_role(primary, remaining) if large_gap else best
             if chosen.selected_runtime is not None and not all(chosen.overlaps(v) for v in plan):
                 # Only the original Tool interval was checked by the filter.
-                chosen = replace(best, rank_by_worker_time=True)
+                chosen = primary
             plan.append(chosen)
             remaining -= chosen.estimates[scope]
             if remaining <= 0:
@@ -3043,6 +3055,7 @@ class PolicyCoordinator:
             gap_bytes=gap, checkpoint_seconds=item.checkpoint_s, slack_seconds=item.slack_s,
             expected_runtime_local_bytes=item.runtime_local_bytes,
             expected_runtime_save_seconds=item.runtime_save_s,
+            gap_worker_seconds=item.gap_worker_seconds,
             primary_role='runtime' if item.selected_runtime is not None else 'tool',
             retained_tool_local_bytes=item.retained_tool_local_bytes,
             requester=exclude, claimed_monotonic_s=time.monotonic(),

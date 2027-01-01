@@ -201,6 +201,10 @@ def openclaw_real_ssh_path(session_id: str) -> str:
     return f"/state/openclaw/{session_id}/bin/ssh.real"
 
 
+def ssh_control_directory(session_id: str) -> str:
+    return "/tmp/clawbox-ssh-" + hashlib.sha256(session_id.encode()).hexdigest()[:16]
+
+
 @dataclass(frozen=True, slots=True)
 class NativeSSHConfig:
     target: str
@@ -606,9 +610,7 @@ def run_openclaw(*, prompt: str, session_id: str, configuration: dict,
     openclaw_model = model
     trace_dir = f"/state/clawtune/{session_id}/traces"
     ssh_dir = f"{home}/ssh"
-    ssh_control_dir = "/tmp/clawbox-ssh-" + hashlib.sha256(
-        session_id.encode()
-    ).hexdigest()[:16]
+    ssh_control_dir = ssh_control_directory(session_id)
     identity_file = f"{ssh_dir}/id_ed25519"
     known_hosts_file = f"{ssh_dir}/known_hosts"
     launcher_dir = f"{home}/bin"
