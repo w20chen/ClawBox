@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import subprocess
 import time
 
 from cubesandbox import Template
@@ -12,6 +14,33 @@ from clawbox.cube.api_retry import read_with_backoff
 
 def ready(value: str) -> bool:
     return value.lower() in {"ready", "succeeded", "success", "completed"}
+
+
+def template_environment(image: str, free_pages: bool) -> dict[str, str] | None:
+    if not free_pages:
+        return None
+    if not re.fullmatch(r".+@sha256:[0-9a-f]{64}", image):
+        raise ValueError("free-page reporting requires an immutable registry/name@sha256 image")
+    # Cube's explicit env replaces the image environment rather than merging it.
+    # Preserve the image's Runtime/collector settings before adding the device flag.
+    try:
+        entries = json.loads(subprocess.check_output(
+            ["docker", "image", "inspect", "--format", "{{json .Config.Env}}", image],
+            text=True, stderr=subprocess.PIPE,
+        )) or []
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise RuntimeError(
+            "cannot inspect the image environment; pull this exact image with Docker "
+            "and allow Docker read access before registering the template"
+        ) from exc
+    environment = {}
+    for entry in entries:
+        key, separator, value = entry.partition("=")
+        if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            raise ValueError("image has an invalid environment entry")
+        environment[key] = value
+    environment["CLAWBOX_GUEST_FREE_PAGE_REPORTING"] = "true"
+    return environment
 
 
 def main() -> int:
@@ -49,6 +78,7 @@ def main() -> int:
         help="exact Cube guest-kernel component ID reported by the target node",
     )
     args = parser.parse_args()
+    environment = template_environment(args.image, args.guest_free_page_reporting)
 
     templates = read_with_backoff(Template.list, label="Template.list before build")
     for item in templates:
@@ -68,8 +98,7 @@ def main() -> int:
             writable_layer_size=args.writable_layer_size,
             exposed_ports=args.exposed_port or [49983], probe_port=args.probe_port,
             command=[args.command] if args.command else None,
-            envs={"CLAWBOX_GUEST_FREE_PAGE_REPORTING": "true"}
-            if args.guest_free_page_reporting else None,
+            envs=environment,
         )
     except Exception as exc:
         inventory = read_with_backoff(Template.list, label="Template.list after ambiguous build")
@@ -98,6 +127,14 @@ def main() -> int:
                     f"template {info.template_id} kernel binding mismatch: {bound_hashes}; "
                     f"expected {args.expected_kernel_version}"
                 )
+            if environment is not None:
+                containers = (info.create_request or {}).get("containers") or []
+                actual = {entry["key"]: entry.get("value") for container in containers
+                          for entry in container.get("envs", [])}
+                if any(actual.get(key) != value for key, value in environment.items()):
+                    raise RuntimeError(
+                        f"template {info.template_id} did not preserve the requested image environment"
+                    )
             print(json.dumps({"template_id": info.template_id, "alias": info.name,
                               "build_id": build.build_id,
                               "image": info.image_info or args.image, "reused": False,

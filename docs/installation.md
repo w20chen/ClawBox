@@ -252,6 +252,10 @@ driver in a real guest, then measure host memory before and after freeing guest
 pages and after another checkpoint/restore. Refresh template-sharing evidence
 and qualify the new pair before a formal experiment. The flag requests a zero
 balloon target; it does not shrink the VM's declared RAM.
+The reporting flag requires the exact immutable image to be present in local
+Docker and readable by the registration user. Registration inherits its full
+environment before adding the flag, and checks the saved template environment.
+No image rebuild is needed when reusing the same image digest.
 
 Template cold boot uses the default Shim on PATH when Cubelet has no runtime
 path override. Keep `/usr/local/bin/containerd-shim-cube-rs`, the service copy,

@@ -12,6 +12,9 @@ create new templates, refresh template-sharing evidence, and qualify a new run
 ID. Reusing the same container image requires no image rebuild or KB retraining.
 The registration receipt records the requested setting; READY alone does not
 prove that the guest negotiated reporting or that physical memory was released.
+With reporting enabled, registration reads the immutable image's environment
+from local Docker and preserves it, including `CLAWTUNE_REVISION`, PATH and
+Runtime settings. Pull the exact image first and provide Docker read access.
 
 Template cold boot uses the default Shim on PATH when Cubelet has no runtime
 path override. Keep `/usr/local/bin/containerd-shim-cube-rs`, the service copy,

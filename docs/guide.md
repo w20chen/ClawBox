@@ -75,6 +75,8 @@ and [option prerequisites](reference.md). For a checkpoint comparison, use the
 same reporting-enabled pair in the resident and snapshot arms. Preserve
 arrivals, tool concurrency and declared RAM. Measure physical release and
 post-restore tool performance; reported byte counts alone are not freed memory.
+Registration with reporting enabled needs the exact image in local Docker;
+it retains the image environment and verifies the saved Runtime revision.
 
 For a different host, provision the host and templates as described
 below, build a direct library with
