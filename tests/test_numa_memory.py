@@ -81,46 +81,6 @@ def test_local_cgroup_uses_absolute_usage_and_host_emergency_guard(tmp_path: Pat
         CgroupMemorySampler(group, capacity_bytes=1024000, numa_node=1, storage=tmp_path)
 
 
-def test_pool_reclaim_coalesces_only_overlapping_requests_and_retries():
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Event
-    from clawbox.experiments.worker import _pool_cache_reclaimer
-
-    entered, finish = Event(), Event()
-    rows = []
-
-    def scan():
-        entered.set()
-        assert finish.wait(5)
-        return dict(status="requested", observed_net_reclaimed_bytes=0)
-
-    events = SimpleNamespace(write=rows.append)
-    pool = SimpleNamespace(reclaim_file_cache=scan)
-    reclaim = _pool_cache_reclaimer(pool, events)
-    with ThreadPoolExecutor(max_workers=2) as threads:
-        first = threads.submit(reclaim)
-        try:
-            assert entered.wait(5)
-            threads.submit(reclaim).result(timeout=2)
-            assert rows == [{"event": "local_cache_reclaim_started"},
-                            {"event": "local_cache_reclaim_coalesced"}]
-        finally:
-            finish.set()
-        first.result()
-    assert rows[-1]["observed_net_reclaimed_bytes"] == 0
-
-    def fail():
-        raise OSError("denied")
-
-    pool.reclaim_file_cache = fail
-    with pytest.raises(RuntimeError, match="reclamation failed"):
-        reclaim()
-    assert rows[-1]["status"] == "failed"
-    pool.reclaim_file_cache = scan
-    reclaim()
-    assert rows[-1]["status"] == "requested"
-
-
 def test_local_cache_reclaim_excludes_shmem_and_keeps_actual_accounting(tmp_path: Path) -> None:
     for name, value in {"memory.max": "1024000", "memory.current": "200000",
                         "memory.stat": "file 100000\nshmem 30000\ninactive_file 80000\n"}.items():

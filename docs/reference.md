@@ -387,10 +387,6 @@ local `memory.reclaim` bounded by estimated inactive, unmapped clean file bytes
 and pool capacity. Inspect `pre_window_cache_reclaim` for requested, before
 and after bytes, status and elapsed seconds. Partial reclaim is possible.
 Admission uses actual charges. Wait for any active pool to drain before retrying.
-During the run, NUMA coordinators sharing the pool issue at most one
-`memory.reclaim` at a time. A `local_cache_reclaim_coalesced` event records
-an overlapping request without crediting any bytes. If pressure persists,
-the coordinator retries after its usual two-second interval.
 Use a new run ID and qualification. No host apply, image rebuild or retraining
 is needed on a configured host with writable cgroup v2 reclaim.
 Validated sessions with successful cleanup across the cutoff retain their

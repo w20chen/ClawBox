@@ -297,34 +297,6 @@ def _prepare_window_cache(arm, sampler, events):
                       **sample))
 
 
-def _pool_cache_reclaimer(sampler, events):
-    """All NUMA coordinators in this worker reclaim the same VM cgroup."""
-    running = Lock()
-
-    def reclaim():
-        # The next pressure check retries against fresh charges. Never queue
-        # another kernel scan against the same estimate of clean file bytes.
-        if not running.acquire(blocking=False):
-            events.write({"event": "local_cache_reclaim_coalesced"})
-            return
-        try:
-            events.write({"event": "local_cache_reclaim_started"})
-            try:
-                observation = sampler.reclaim_file_cache()
-            except OSError as exc:
-                events.write({
-                    "event": "local_cache_reclaim",
-                    "status": "failed",
-                    "error": f"{type(exc).__name__}: {exc}",
-                })
-                raise RuntimeError('LOCAL cache reclamation failed') from exc
-            events.write({"event": "local_cache_reclaim", **observation})
-        finally:
-            running.release()
-
-    return reclaim
-
-
 def collect_session_results(futures, *, timeout, sessions, failures, events,
                             arm_id, check_health):
     """Drain independent outcomes; only shared failures escape to arm cleanup."""
@@ -943,8 +915,19 @@ class ExperimentWorker:
                 events.write({'event': 'peer_cpu_sample', **peer_cpu.sample()})
                 placement.suspend_pair(state.session_id, tool=state.lifecycle,
                                        runtime=state.runtime_lifecycle)
+        def reclaim_local_cache() -> None:
+            events.write({"event": "local_cache_reclaim_started"})
+            try:
+                observation = sampler.reclaim_file_cache()
+            except OSError as exc:
+                events.write({
+                    "event": "local_cache_reclaim",
+                    "status": "failed",
+                    "error": f"{type(exc).__name__}: {exc}",
+                })
+                raise RuntimeError('LOCAL cache reclamation failed') from exc
+            events.write({"event": "local_cache_reclaim", **observation})
 
-        reclaim_local_cache = _pool_cache_reclaimer(sampler, events)
         prediction_provider = next(iter(prediction_providers.values()), None)
         global_sampler = CgroupMemorySampler(Path(arm.resources.local_memory_cgroup),
             physical_limit_bytes=(arm.resources.physical_live_limit_mib * 1024**2 if arm.resources.physical_live_limit_mib else None),
