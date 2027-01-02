@@ -93,13 +93,15 @@ PY
   declare -A targets=(
     [cubelet]="/usr/local/services/cubetoolbox/Cubelet/bin/cubelet"
     [shim]="/usr/local/services/cubetoolbox/cube-shim/bin/containerd-shim-cube-rs"
+    [default-shim]="/usr/local/bin/containerd-shim-cube-rs"
     [runtime]="/usr/local/services/cubetoolbox/cube-shim/bin/cube-runtime"
     [component-shim]="/data/cubelet/root/component_versions/cube-shim/v0.7.0-clawbox-standalone/bin/containerd-shim-cube-rs"
     [component-runtime]="/data/cubelet/root/component_versions/cube-shim/v0.7.0-clawbox-standalone/bin/cube-runtime"
   )
+  builds[default-shim]=${builds[shim]}
   builds[component-shim]=${builds[shim]}
   builds[component-runtime]=${builds[runtime]}
-  for key in cubelet shim runtime component-shim component-runtime; do
+  for key in cubelet shim default-shim runtime component-shim component-runtime; do
     [[ -x ${builds[$key]} && -x ${targets[$key]} ]] || { echo "missing built/installed $key" >&2; exit 1; }
   done
   install -d -m 700 /data/clawbox-backend-backups
@@ -139,7 +141,7 @@ PY
   done
   # Compare each installed copy with its own build before starting services.
   # A mismatch triggers the existing lifecycle rollback trap.
-  for key in cubelet shim runtime component-shim component-runtime; do
+  for key in cubelet shim default-shim runtime component-shim component-runtime; do
     cmp -- "${builds[$key]}" "${targets[$key]}"
   done
   install -D -m 644 "$backup/proposed.conf" "$config"

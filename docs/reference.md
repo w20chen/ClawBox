@@ -13,6 +13,12 @@ ID. Reusing the same container image requires no image rebuild or KB retraining.
 The registration receipt records the requested setting; READY alone does not
 prove that the guest negotiated reporting or that physical memory was released.
 
+Template cold boot uses the default Shim on PATH when Cubelet has no runtime
+path override. Keep `/usr/local/bin/containerd-shim-cube-rs`, the service copy,
+and the selected versioned component on the same tested build. Updating only
+the versioned restore binary does not enable the new device in a template.
+The lifecycle installer updates all three paths.
+
 Use the [experiment walkthrough](guide.md) for command order and the
 [installation guide](installation.md) for host setup and update requirements.
 This page describes the baseline/workload interface. The complete machine-readable

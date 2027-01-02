@@ -253,6 +253,12 @@ pages and after another checkpoint/restore. Refresh template-sharing evidence
 and qualify the new pair before a formal experiment. The flag requests a zero
 balloon target; it does not shrink the VM's declared RAM.
 
+Template cold boot uses the default Shim on PATH when Cubelet has no runtime
+path override. Keep `/usr/local/bin/containerd-shim-cube-rs`, the service copy,
+and the selected versioned component on the same tested build. Updating only
+the versioned restore binary does not enable the new device in a template.
+The lifecycle installer updates all three paths.
+
 Verify CubeSandbox's semantic TCP endpoint instead of guessing guest IPs:
 
 ```bash

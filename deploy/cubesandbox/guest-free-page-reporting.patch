@@ -305,3 +305,42 @@
  	tmpSpecs = append(tmpSpecs, oci.WithAnnotations(annotations))
  
  	return tmpSpecs
+--- a/hypervisor/vmm/src/seccomp_filters.rs
++++ b/hypervisor/vmm/src/seccomp_filters.rs
+@@ -262,6 +262,7 @@
+         and![Cond::new(1, ArgLen::Dword, Eq, 0xc020aa00)?], // UFFDIO_REGISTER
+         and![Cond::new(1, ArgLen::Dword, Eq, 0x8010aa02)?], // UFFDIO_WAKE
+         and![Cond::new(1, ArgLen::Dword, Eq, 0xc028aa03)?], // UFFDIO_COPY
++        and![Cond::new(1, ArgLen::Dword, Eq, 0xc020aa04)?], // UFFDIO_ZEROPAGE
+         and![Cond::new(1, ArgLen::Dword, Eq, BLKSSZGET)?],
+         and![Cond::new(1, ArgLen::Dword, Eq, BLKPBSZGET)?],
+         and![Cond::new(1, ArgLen::Dword, Eq, BLKIOMIN)?],
+--- a/hypervisor/vmm/tests/cold_snapshot_seccomp.rs
++++ b/hypervisor/vmm/tests/cold_snapshot_seccomp.rs
+@@ -32,3 +32,26 @@
+     }
+     std::fs::remove_file(path).unwrap();
+ }
++
++#[test]
++fn reported_free_zero_page_ioctl_is_allowed_by_production_filters() {
++    for (action, thread) in [(SeccompAction::Trap, Thread::Vmm),
++                             (SeccompAction::KillProcess, Thread::All)] {
++        let filter = get_seccomp_filter(&action, thread, HypervisorType::Kvm).unwrap();
++        let pid = unsafe { libc::fork() };
++        assert!(pid >= 0);
++        if pid == 0 {
++            if seccompiler::apply_filter(&filter).is_err() {
++                unsafe { libc::_exit(1) };
++            }
++            // A bad descriptor must reach the kernel and return EBADF.
++            // Missing allow-list coverage kills the child with SIGSYS.
++            let rc = unsafe { libc::ioctl(-1, 0xc020aa04 as libc::c_ulong, 0) };
++            let valid = rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EBADF);
++            unsafe { libc::_exit(if valid { 0 } else { 2 }) };
++        }
++        let mut status = 0;
++        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
++        assert_eq!(status, 0, "zero-page ioctl rejected by production filter: {status}");
++    }
++}

@@ -361,6 +361,9 @@ sudo bash scripts/install-incremental-cubesandbox.sh --shim-only \
 The last argument must be Cubelet's installed versioned executable. Replacing
 only a similarly named binary in `/usr/local/bin` does not update running VMs.
 The installer checks for live VMs and reports a backup and rollback command.
+When building a template with a new device, also update the default Shim on
+PATH and the service copy. The lifecycle installer updates all three paths;
+using only the versioned restore binary leaves template cold boot unchanged.
 No kernel or guest-template rebuild, predictor retraining, or Cubelet restart
 is needed for this Shim/library update. Mount/NUMA changes still need host apply.
 Keep the shared tmpfs and SSD roots configured; normal file page cache elsewhere
