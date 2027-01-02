@@ -1545,6 +1545,12 @@ with either `scope: tool` or `agent_and_tool`. Its editable options are:
 | `gpu_reclaim_min_remaining_seconds` | 1.0 seconds | Nonnegative minimum remaining time. Cost-aware selection takes the larger of this floor and checkpoint + restore + readiness + safety margin + minimum released time. |
 | `gpu_signal_max_age_seconds` | 5.0 seconds | Positive upper bound on forecast age. The earlier of this limit and the forecast's own expiry applies (2 seconds with the default simulator). Missing or expired forecasts cannot authorize initial GPU-aware selection. |
 
+Native queue-rank refreshes preserve the last forecast's timestamp and expiry.
+Changing the native engine, phase or queue layer invalidates that forecast.
+Forecast phase names remain in diagnostics; only a transition into usable reclaim
+eligibility requests another forecast-driven pressure sweep. Ordinary memory
+admission and the pressure controller still recheck actual usage independently.
+
 `mechanisms.restore.prewarm` is independent of reclaim policy and scope:
 `off` (default) or `eta`. ETA mode requires snapshot reclaim and serving_sim.
 Without `restore.timing`, `prewarm_lead_seconds` sets the fixed lead including

@@ -768,9 +768,11 @@ class PolicyCoordinator:
                     and 0 <= early <= estimate else None)
                 wait.gpu_response_observed_monotonic_s = received - age
                 wait.gpu_response_valid_for_s = min(validity, self.policy.gpu_signal_max_age_seconds) if valid else 0.
-            elif phase in {"queued", "prefill_start", "first_token", "finish"}:
-                # Native boundaries never stand in for response ETA. P-leg finish
-                # must not imply completion of the logical request.
+            elif phase_changed and phase in {"queued", "prefill_start", "first_token", "finish"}:
+                # A native boundary invalidates the previous phase's ETA. A
+                # queue-rank refresh is not a boundary: keep the current forecast
+                # with its original timestamp and expiry. Clearing it on every
+                # refresh makes the following forecast spuriously reclaimable.
                 wait.gpu_response_estimate_s = None
             remaining = self._gpu_response_remaining(wait, now)
             budget = self._snapshot_budget(state)
@@ -817,7 +819,7 @@ class PolicyCoordinator:
             # add token-driven eviction sweeps to the normal pressure path.
             should_recheck_pressure = (
                 self.policy.eviction is EvictionPolicy.GPU_AWARE_PRESSURE
-                and phase == "response_forecast" and (phase_changed or eligibility_changed))
+                and phase == "response_forecast" and eligibility_changed and reclaimable)
             frequent = phase in {"queued", "response_forecast"}
             should_log = (not frequent or phase_changed or eligibility_changed or protection_changed
                           or due or now - self._gpu_last_queued_log_monotonic_s >= 1.)
@@ -832,7 +834,10 @@ class PolicyCoordinator:
             self._gpu_policy_log_count += int(should_log)
             self._gpu_policy_log_suppressed_total += int(not should_log)
             self._gpu_pressure_recheck_count += int(should_recheck_pressure)
-            if (phase_changed or eligibility_changed or protection_changed
+            # Native/forecast phase names are diagnostic state, not available
+            # memory. Wake accounting only when the usable decision changes.
+            # A missing or expired ETA cannot supply a new reclaim candidate.
+            if (eligibility_changed or protection_changed
                     or previously_requested != wait.gpu_prewarm_requested):
                 self._gpu_progress_notification_count += 1
                 self._condition.notify_all()

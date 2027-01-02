@@ -2076,6 +2076,12 @@ manifest is loaded. In joint.yaml set `inference.backend: serving_sim`, and unde
 `inference.configuration` set `model`, `base_url`, `api_key_env` and
 `serving_sim_catalog_manifest` to the verified simulator and bundle values.
 Choose idle reclaim and prewarm independently; GPU reclaim requires serving_sim.
+Repeated queue-rank updates keep a current forecast until its original expiry;
+they do not renew it. A real queue-layer or native phase change invalidates it.
+Inspect `callback_queue_seconds` and `signal_age_seconds` in the simulator
+observations when forecasts arrive late. Unavailable phase changes are logged
+without initiating another memory-pressure sweep. This controller update needs
+a new run ID and qualification, but no host apply, image rebuild or training.
 
 ```bash
 clawbox experiment validate --baseline joint.yaml --workload workload.yaml --inputs

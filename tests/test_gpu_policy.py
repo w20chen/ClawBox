@@ -597,8 +597,9 @@ def test_alternating_queue_refresh_and_blocked_forecast_do_not_wake_waiters(monk
     monkeypatch.setattr(c._condition, 'notify_all', lambda: notifications.append(now[0]))
     first_queue = signal(c, event='queued', layer='kv_transfer')
     first_forecast = signal(c, phase='blocked', remaining_s=None)
-    assert first_queue['phase_changed'] and first_forecast['should_recheck_pressure']
-    assert len(notifications) == 2
+    assert first_queue['phase_changed'] and first_forecast['phase_changed']
+    assert not first_forecast['should_recheck_pressure']
+    assert not notifications
     for _ in range(20):
         now[0] += .01
         queued = signal(c, event='queued', layer='kv_transfer')
@@ -607,34 +608,73 @@ def test_alternating_queue_refresh_and_blocked_forecast_do_not_wake_waiters(monk
             assert result['accepted'] and not result['phase_changed']
             assert not result['should_recheck_pressure'] and not result['should_log']
             assert result['estimated_response_remaining_seconds'] is None
-    assert len(notifications) == 2
+    assert not notifications
     assert signal(c, event='queued', layer='decode')['phase_changed']
-    assert len(notifications) == 3
+    assert not notifications
     changed = signal(c, phase='decoding', remaining_s=30)
     assert changed['phase_changed'] and changed['should_recheck_pressure']
-    assert len(notifications) == 4
+    assert len(notifications) == 1
     assert signal(c, remaining_s=1)['should_prewarm']
-    assert len(notifications) == 5
+    assert len(notifications) == 2
     metrics = c.gpu_signal_metrics()
     assert metrics['progress_notifications'] == len(notifications)
     assert metrics['policy_log_records_suppressed'] >= 40
 
 
-def test_queue_invalidation_and_forecast_thresholds_remain_effective(monkeypatch):
+def test_queue_refresh_preserves_forecast_age_and_reclaim_eligibility(monkeypatch):
     now = [100.]
     monkeypatch.setattr('clawbox.experiments.policy.time.monotonic', lambda: now[0])
     c = coordinator(gpu_reclaim_min_remaining_seconds=3)
     waiting(c)
     signal(c, event='queued', layer='queue')
     signal(c, phase='queued', remaining_s=30)
-    # Even an unchanged queue phase retains the existing native-boundary
-    # invalidation rule; diagnostics must record this eligibility crossing.
-    queued = signal(c, event='queued', layer='queue')
-    assert not queued['phase_changed'] and queued['should_log']
-    assert queued['estimated_response_remaining_seconds'] is None
+    for _ in range(10):
+        now[0] += .1
+        queued = signal(c, event='queued', layer='queue')
+        assert not queued['phase_changed'] and not queued['should_recheck_pressure']
+        assert queued['estimated_response_remaining_seconds'] == pytest.approx(130 - now[0])
+    assert c.gpu_signal_metrics()['pressure_rechecks'] == 1
+    # Queue refreshes must not renew the original two-second validity.
+    now[0] = 102.
+    assert signal(c, event='queued', layer='queue')['estimated_response_remaining_seconds'] is None
+    assert c.victim_for_restore('other') is None
     refreshed = signal(c, phase='queued', remaining_s=30)
     assert not refreshed['phase_changed'] and refreshed['should_recheck_pressure']
     assert c.victim_for_restore('other') is not None
+
+
+@pytest.mark.parametrize('boundary', [dict(event='queued', layer='kv_transfer'),
+                                     dict(event='prefill_start'), dict(event='first_token'),
+                                     dict(event='finish')])
+def test_native_phase_boundary_still_invalidates_current_forecast(monkeypatch, boundary):
+    monkeypatch.setattr('clawbox.experiments.policy.time.monotonic', lambda: 100.)
+    c = coordinator(gpu_reclaim_min_remaining_seconds=3)
+    waiting(c)
+    signal(c, event='queued', layer='queue', signal_sequence=1)
+    signal(c, phase='queued', remaining_s=30, signal_sequence=2)
+    result = signal(c, **boundary, signal_sequence=3)
+    assert result['phase_changed']
+    assert result['estimated_response_remaining_seconds'] is None
+    assert c.victim_for_restore('other') is None
+
+
+def test_unavailable_forecast_phases_do_not_sweep_memory_pressure(monkeypatch):
+    now = [100.]
+    monkeypatch.setattr('clawbox.experiments.policy.time.monotonic', lambda: now[0])
+    c = coordinator(gpu_reclaim_min_remaining_seconds=3)
+    waiting(c)
+    notifications = []
+    monkeypatch.setattr(c._condition, 'notify_all', lambda: notifications.append(now[0]))
+    for phase in ('blocked', 'prefill', 'unknown', 'decoding', 'finished'):
+        result = signal(c, phase=phase, remaining_s=None)
+        assert result['phase_changed'] and result['should_log']
+        assert not result['should_recheck_pressure']
+    # A forecast already expired in the callback queue also cannot reclaim.
+    result = signal(c, phase='queued', remaining_s=30, signal_age_seconds=3.)
+    assert result['estimated_response_remaining_seconds'] is None
+    assert not result['should_recheck_pressure'] and not notifications
+    assert signal(c, phase='queued', remaining_s=30)['should_recheck_pressure']
+    assert len(notifications) == 1
 
 
 def test_next_use_deadline_is_age_adjusted_and_published_to_both_vms(monkeypatch):
