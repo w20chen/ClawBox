@@ -37,6 +37,12 @@ void *cb_pager_create(void);
 int cb_pager_map(void *, void *, void *, uint64_t, uint64_t);
 int cb_pager_prefetch(void *, void *, uint64_t);
 int cb_pager_start(void *);
+/* Return guest-reported free pages inside this pager's private anonymous
+   mappings. The caller must keep the guest from reusing the range until this
+   returns, and mark it dirty in the next snapshot even without a guest write.
+   Later faults supply zeroes, never resurrect immutable ancestor contents.
+   No file, template, unregistered gap or other VM is changed. */
+int cb_pager_discard(void *, void *, uint64_t);
 void cb_pager_close(void *);
 const char *cb_store_error(void);
 #endif

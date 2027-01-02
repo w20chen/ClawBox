@@ -26,6 +26,7 @@ def library():
     lib.cb_pager_map.argtypes=[C.c_void_p,C.c_void_p,C.c_void_p,C.c_uint64,C.c_uint64]
     lib.cb_pager_prefetch.argtypes=[C.c_void_p,C.c_void_p,C.c_uint64]
     lib.cb_pager_start.argtypes=[C.c_void_p]
+    lib.cb_pager_discard.argtypes=[C.c_void_p,C.c_void_p,C.c_uint64]
     lib.cb_pager_close.argtypes=[C.c_void_p]
     return lib
 
@@ -173,6 +174,102 @@ def test_hot_prefetch_materializes_only_requested_pages(library, root):
     finally:
         lib.cb_pager_close(pager); del ref; view.close(); lib.cb_store_close(obj)
 
+
+@pytest.mark.parametrize('packed', [False, True])
+def test_guest_free_pages_do_not_resurrect_parent_or_overwrite_reuse(library, root, packed):
+    lib = library
+    page, block = 4096, 65536
+    original = b'A'*block + b'B'*block + b'C'*block
+    if packed:
+        path = pack(lib, root, original)
+    else:
+        path = root/'private.mem'
+        path.write_bytes(original)
+    obj = (lib.cb_store_open if packed else lib.cb_store_open_raw)(os.fsencode(path))
+    assert obj, lib.cb_store_error()
+    views, pagers = [], []
+    addresses = []
+    try:
+        for _ in range(2):
+            view = mmap.mmap(-1, len(original), flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+            address = C.addressof(C.c_char.from_buffer(view))
+            pager = lib.cb_pager_create()
+            assert pager, lib.cb_store_error()
+            views.append(view); pagers.append(pager); addresses.append(address)
+            # Split one source at a sub-block boundary, exercising both maps.
+            assert lib.cb_pager_map(pager, obj, address, 0, 5*page) == 0
+            assert lib.cb_pager_map(pager, obj, address+5*page, 5*page, len(original)-5*page) == 0
+            assert lib.cb_pager_start(pager) == 0
+            assert view[:] == original
+        view, pager, address = views[0], pagers[0], addresses[0]
+        assert lib.cb_pager_discard(pager, address+1, page) == -1
+        assert lib.cb_pager_discard(pager, address, len(original)+page) == -1
+        assert view[:] == original  # Whole-range validation preceded mutation.
+        first, length = page, 2*block+page
+        assert lib.cb_pager_discard(pager, address+first, length) == 0, lib.cb_store_error()
+        expected = bytearray(original)
+        expected[first:first+length] = bytes(length)
+        assert view[:] == expected
+        assert views[1][:] == original
+        # Guest reuses a reported page. A later neighbouring fault must not
+        # replace it with a zero or a byte from the immutable ancestor.
+        view[4*page:5*page] = b'X'*page
+        expected[4*page:5*page] = b'X'*page
+        for _ in range(20):
+            assert lib.cb_pager_discard(pager, address+5*page, page) == 0
+            with ThreadPoolExecutor(4) as pool:
+                values = list(pool.map(lambda _: view[3*page:7*page], range(4)))
+            assert all(x == expected[3*page:7*page] for x in values)
+        assert view[:] == expected
+        assert read(lib, obj, 0, len(original)) == original
+        # A subsequent snapshot must serialize the current zeroes and writes.
+        next_path = pack(lib, root, view[:], name='next-generation')
+        next_obj = lib.cb_store_open(os.fsencode(next_path))
+        assert next_obj, lib.cb_store_error()
+        try:
+            assert read(lib, next_obj, 0, len(original)) == expected
+        finally:
+            lib.cb_store_close(next_obj)
+    finally:
+        for pager in pagers: lib.cb_pager_close(pager)
+        for view in views: view.close()
+        lib.cb_store_close(obj)
+
+
+def test_guest_free_pages_drop_physical_residency(library, root):
+    lib = library
+    size = 32*1024**2
+    path = pack(lib, root, b'P'*size)
+    obj = lib.cb_store_open(os.fsencode(path))
+    assert obj, lib.cb_store_error()
+    view = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    address = C.addressof(C.c_char.from_buffer(view))
+    pager = lib.cb_pager_create()
+    assert pager, lib.cb_store_error()
+    libc = C.CDLL(None, use_errno=True)
+    libc.mincore.argtypes = [C.c_void_p, C.c_size_t, C.c_void_p]
+    present = (C.c_ubyte*(size//4096))()
+
+    def resident():
+        assert libc.mincore(address, size, present) == 0
+        return sum(bool(x & 1) for x in present)*4096
+
+    try:
+        assert lib.cb_pager_map(pager, obj, address, 0, size) == 0
+        assert lib.cb_pager_start(pager) == 0
+        assert view[:] == b'P'*size
+        before = resident()
+        assert before == size
+        assert lib.cb_pager_discard(pager, address+4096, size-8192) == 0, lib.cb_store_error()
+        after = resident()
+        assert after == 8192
+        print(f'guest-free private resident bytes: before={before}, after={after}, released={before-after}')
+        assert view[0] == view[-1] == ord('P')
+        assert view[4096:8192] == bytes(4096)
+        assert read(lib, obj, 4096, 4096) == b'P'*4096
+    finally:
+        lib.cb_pager_close(pager); view.close(); lib.cb_store_close(obj)
+
 @pytest.mark.parametrize('compressed',[False,True])
 def test_roundtrip_sparse_tail_repack_and_parallel_reads(library,root,compressed):
     lib=library;data=b'A'*65536+bytes(65536)+os.urandom(65536)+b'tail'*1024
@@ -307,6 +404,11 @@ def test_fault_window_skips_gaps_and_prefetched_pages(library, root, packed):
         assert lib.cb_pager_start(pager) == 0
         assert view[12288] == ord('A')
         assert view[4096] == ord('B')
+        # Even when both ends belong to the pager, a template/gap in the
+        # middle must reject the entire discard before dropping either end.
+        view[8192] = ord('G')
+        assert lib.cb_pager_discard(pager, address+4096, 12288) == -1
+        assert view[4096] == ord('B') and view[8192] == ord('G') and view[12288] == ord('A')
     finally:
         lib.cb_pager_close(pager)
         view.close()
