@@ -79,6 +79,9 @@ in every arm. Preserve arrivals, tool concurrency and declared RAM. Measure
 physical release and post-restore tool performance; reported byte counts alone
 are not freed memory. Updating only the default Tool template does not cover
 task-specific templates in a replay workload.
+The sharing proof checks the template RAM file's device/inode and size, plus
+actual shared pages in both VMs. Reclaimed pages can leave a smaller file mapping;
+the proof records that mapping size without requiring the guest to retain free pages.
 
 For a different host, provision the host and templates as described
 below, build a direct library with

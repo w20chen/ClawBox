@@ -15,6 +15,11 @@ refresh template-sharing and real-VM qualification with reporting enabled;
 qualification verifies the guest driver and negotiated reporting feature.
 No template/image rebuild, host-budget apply or KB retraining is needed.
 Requested device configuration alone does not prove physical release.
+Template-sharing evidence identifies the backing RAM file by device/inode and
+file size, then requires measured `Shared_Clean + Shared_Dirty > 0` in both VMs.
+The remaining mapped size may shrink after free-page reporting; it is recorded
+separately from backing-file size. Raw proofs retain failed-template mappings
+and errors as well as successful observations.
 
 For newly registered templates, `--guest-free-page-reporting` on
 `scripts/register-machine-templates.sh` or `scripts/register-cube-template.py`

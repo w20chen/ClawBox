@@ -145,6 +145,54 @@ def test_template_sharing_evidence_excludes_shared_root_filesystems():
     assert not qualification_module._same_template_ram_mapping(rootfs, dict(rootfs))
 
 
+def test_template_ram_backing_binds_the_observed_device_and_inode(monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(qualification_module.os, 'makedev', lambda major, minor: major * 256 + minor,
+                        raising=False)
+
+    class RamFile:
+        def __str__(self):
+            return '/data/volumes/template-memory'
+
+        def stat(self):
+            return SimpleNamespace(st_dev=64768, st_ino=42, st_size=3 * 1024**3)
+
+    assert qualification_module._template_ram_backing(('fd:00', 42), RamFile())['size_bytes'] == 3 * 1024**3
+    for identity in [('fd:00', 43), ('08:01', 42)]:
+        with pytest.raises(ValueError, match='identity changed'):
+            qualification_module._template_ram_backing(identity, RamFile())
+
+
+@pytest.mark.parametrize('backing_bytes,shared_kib,passes', [
+    (3 * 1024**3, 32, True), (1024**2, 32, False), (3 * 1024**3, 0, False),
+])
+def test_reclaimed_mapping_still_requires_real_large_ram_backing_and_shared_pages(
+    tmp_path, monkeypatch, backing_bytes, shared_kib, passes,
+):
+    spec = worker_fixture(EXAMPLE)
+    template = spec.sandbox.template
+    path = f'/data/volumes/{template}-memory/{template}-memory'
+    small_mapping = dict(path=path, size_kib=64, rss_kib=64, pss_kib=48,
+                         shared_clean_kib=shared_kib)
+    prior = tmp_path/'prior.json'
+    prior.write_text(json.dumps(dict(cleanup_errors=[], guest_free_page_reporting=True,
+        templates={template: [dict(device_inode=['fd:00', 42],
+                                   vm_0=small_mapping, vm_1=small_mapping)]})))
+    monkeypatch.setattr(qualification_module, '_template_ram_backing',
+        lambda identity, path: dict(path=str(path), device_inode=list(identity), size_bytes=backing_bytes))
+
+    def check():
+        return qualification_module._validated_prior_template_evidence(
+            prior, {template: spec.sandbox}, guest_free_page_reporting=True)
+
+    if passes:
+        observed, _ = check()
+        assert observed[template][0]['backing_file']['size_bytes'] == backing_bytes
+    else:
+        with pytest.raises(ValueError, match='too small|not shared'):
+            check()
+
+
 def test_cached_template_proof_uses_registered_identity_not_cache_filename(monkeypatch):
     from clawbox.experiments import base_cache
     path = Path('/warm/.clawbox-base-cache/prepared-one/000000.mem')
@@ -300,6 +348,8 @@ def test_template_sharing_probe_releases_each_pair_before_next_template(
     monkeypatch.setattr(qualification_module, "CubeSandboxClient", Client)
     monkeypatch.setattr(qualification_module, "CubeSandboxLifecycle", Lifecycle)
     monkeypatch.setattr(qualification_module, "_sandbox_file_mappings", mappings)
+    monkeypatch.setattr(qualification_module, '_template_ram_backing',
+        lambda identity, path: dict(path=str(path), device_inode=list(identity), size_bytes=3 * 1024**3))
 
     prior = tmp_path / "prior-result.json"
     prior.write_text(json.dumps({

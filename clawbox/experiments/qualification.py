@@ -1020,6 +1020,15 @@ def _shared_ram_kib(mapping: dict[str, Any]) -> int:
     return int(mapping.get("shared_clean_kib", 0)) + int(mapping.get("shared_dirty_kib", 0))
 
 
+def _template_ram_backing(identity, path: Path) -> dict[str, Any]:
+    """Bind a smaps identity to the actual RAM file, including reclaimed VMAs."""
+    status = path.stat()
+    device = os.makedev(*(int(part, 16) for part in identity[0].split(':')))
+    if (status.st_dev, status.st_ino) != (device, int(identity[1])):
+        raise ValueError(f"template RAM file identity changed: {path}")
+    return {"path": str(path), "device_inode": list(identity), "size_bytes": status.st_size}
+
+
 def _ram_path_identifies_template(path: Path, template: str) -> bool:
     if '.clawbox-base-cache' in path.parts:
         from .base_cache import status
@@ -1217,13 +1226,15 @@ def _validated_prior_template_evidence(
                 raise ValueError(f"prior template-sharing paths differ for {template}")
             if not _ram_path_identifies_template(Path(str(left.get("path", ""))), template):
                 raise ValueError(f"prior template-sharing path does not identify {template}")
-            if min(int(left.get("size_kib", 0)), int(right.get("size_kib", 0))) < minimum_kib:
-                raise ValueError(f"prior template-sharing mapping is too small for {template}")
+            backing = _template_ram_backing(row['device_inode'], Path(str(left['path'])))
+            if backing['size_bytes'] < minimum_kib * 1024:
+                raise ValueError(f"prior template-sharing RAM file is too small for {template}")
             if min(
                 _shared_ram_kib(left),
                 _shared_ram_kib(right),
             ) <= 0:
                 raise ValueError(f"prior template-sharing mapping is not shared for {template}")
+            row['backing_file'] = backing
         validated[template] = rows
     resolved = path.resolve()
     return validated, {
@@ -1286,6 +1297,8 @@ def template_base_sharing_test(
     activity_lock = Lock()
     active_probe_vms = 0
     peak_probe_vms = 0
+    mapping_observations = {}
+    template_failures = {}
 
     def verify_template(
         index: int, template: str, sandbox: Any, retry: int = 0,
@@ -1319,18 +1332,31 @@ def template_base_sharing_test(
                     peak_probe_vms = max(peak_probe_vms, active_probe_vms)
             maps = [_sandbox_file_mappings(lifecycle.sandbox_id) for lifecycle in pair]
             minimum_kib = sandbox.memory_mib * 1024 // 2
+            observed = []
             for identity in maps[0].keys() & maps[1].keys():
                 left, right = maps[0][identity], maps[1][identity]
                 if not _same_template_ram_mapping(left, right):
                     continue
-                if min(left["size_kib"], right["size_kib"]) < minimum_kib:
+                path = Path(str(left['path']))
+                if not _ram_path_identifies_template(path, template):
+                    continue
+                backing = _template_ram_backing(identity, path)
+                row = {"device_inode": list(identity), "vm_0": left, "vm_1": right,
+                       "backing_file": backing}
+                observed.append(row)
+                # Reported free pages leave the file mapping. Identify the RAM
+                # backing by its real inode and size; requiring half the guest
+                # RAM to remain file-mapped would reject successful reclamation.
+                if backing['size_bytes'] < minimum_kib * 1024:
                     continue
                 if min(_shared_ram_kib(left), _shared_ram_kib(right)) <= 0:
                     continue
-                common.append({"device_inode": list(identity), "vm_0": left, "vm_1": right})
+                common.append(row)
+            with activity_lock:
+                mapping_observations[template] = observed
             if not common:
                 raise RuntimeError(
-                    f"template {template} has no physically shared large file-backed RAM mapping"
+                    f"template {template} has no physically shared template RAM backing"
                 )
         except BaseException as exc:
             failure = exc
@@ -1370,6 +1396,7 @@ def template_base_sharing_test(
                     try:
                         verified_template, common = future.result()
                     except Exception as exc:
+                        template_failures[template] = f"{type(exc).__name__}: {exc}"
                         if _retryable_template_probe_error(exc):
                             retryable_failures[template] = (
                                 index, sandbox,
@@ -1393,6 +1420,7 @@ def template_base_sharing_test(
                         break
                 else:
                     evidence[verified_template] = common
+                    template_failures.pop(template, None)
                     break
             if template not in evidence:
                 terminal_failures.append(last_error)
@@ -1413,6 +1441,8 @@ def template_base_sharing_test(
         "required": True, "passed": primary_error is None and not cleanup_errors,
         "guest_free_page_reporting": spec.resources.guest_free_page_reporting,
         "supported": primary_error is None, "templates": evidence,
+        "mapping_observations": mapping_observations,
+        "template_failures": template_failures,
         "template_count": len(templates),
         "max_parallel_templates": worker_count,
         "live_probe_vm_bound": worker_count * 2,
