@@ -1291,9 +1291,12 @@ For `prewarm: eta` with `mechanisms.restore.timing`, the defaults are
 `prewarm_forecast: pressure` and `admission_mode: queued`. Paper12 and its optional
 LLC policies select both explicitly. Remove any fixed
 `median` or `p25` override from a custom baseline to inherit the new forecast.
-Under local pressure the dispatcher prepares a paused VM for the earlier P25 forecast.
-Otherwise it uses the median. Check `prewarm_quantile` and `prewarm_reason`
-in the dispatch event.
+The dispatcher uses the earlier P25 forecast only when measured restore
+admission waiting exceeds restore service and readiness. Memory pressure alone
+keeps the median forecast so that released RAM remains available longer.
+Check `prewarm_quantile`, `prewarm_reason`, `queue_median_sum_seconds` and
+`restore_seconds` in the dispatch event. Repeated Runtime saves use the same
+fresh median return, retaining the additional round-trip amortization check.
 
 For a shared-SSD run, inspect `snapshot_preparation_dispatch.runtime_only` when
 several responses are due or the pair does not fit. Runtime can reconnect first.

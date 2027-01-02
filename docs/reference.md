@@ -1613,7 +1613,7 @@ waits for the existing checkpoint fence, including when Runtime is retained.
 Explicit qualification/page-profile checkpoints retain their prescribed pair scope.
 
 For repeated Runtime saves with pressure and `runtime_respect_prewarm`,
-use the earliest available P25 or median return and require a released
+use the fresh median return and require a released
 interval at least as long as one estimated Runtime round trip. For queued
 home-node preparation with independent VMs, when only P25 makes the pair
 due and Tool alone can still wait, prepare Runtime first and recheck Tool
@@ -1633,7 +1633,7 @@ one already in progress.
 | `initial_restore_seconds` | required, positive seconds | Per-VM bootstrap restore budget; include expected readiness work until samples are available. |
 | `initial_queue_seconds` | 0 seconds in the schema, 4 in Paper12 | Estimated restore admission wait per VM until the first observation for its NUMA domain, role and size. |
 | Demand ordering under `demand_restore_headroom` | enabled with the allowance | With HARD above HIGH, the oldest runnable demand restore may pass a creation or speculative queue head up to twice per head. A demand restore blocked by the local budget can be overtaken twice by smaller demand restores within the existing wake batch. Each checks local and global memory again. Speculative work cannot use this path until promoted. In joint mode a confirmed LOCAL-only deficit wakes the controller to reclaim idle VMs before borrowing. See `restore_admission.bypassed_class` and the `demand_restore` decision context. |
-| `prewarm_forecast` | `pressure` | With ETA prewarm, select P25 under local pressure and P50 otherwise. Explicit `median` and `p25` select fixed forecasts for comparisons. Requalify with a new run ID. |
+| `prewarm_forecast` | `pressure` | With ETA prewarm, select P25 when measured restore admission waiting dominates service and readiness; otherwise use P50. Explicit `median` and `p25` select fixed forecasts for comparisons. Requalify with a new run ID. |
 | `runtime_respect_prewarm` | `false` in the schema, `true` in Paper12 | Requires `amortized` and ETA prewarm. Before Runtime pause, require a fresh return estimate exceeding Runtime checkpoint time plus the pair's restore lead (queue, restore, readiness, margin) and minimum release. This also applies when saving only Runtime for a large LOCAL creation gap. Requalify and use a new run ID. No host apply, image rebuild or retraining. |
 | `demand_restore_headroom` | `true` | With restore timing, demand restores may use LOCAL node capacity (MiB) above the normal budget, including when pending reservations fill the budget before observed usage reaches it. Creation and speculative restores retain the ordinary budget. A prewarm blocked at that budget yields to actual progress. Once a response is ready for the pair, the same restore ticket can use demand admission after a fresh budget check. The event then reports `promoted_on_response: true` and `speculative: false`. Set `false` to keep demand restores at the ordinary limit. Both modes keep the selected restore reservation, global limits and the emergency floor. The restore event reports speculative status and byte counts for observed usage, checked request and charge (possibly including earlier requests), operation headroom, ordinary and effective budgets. When `pending_upper_bound` is true the check used nominal pending reservations, which can exceed actual growth. Requalify with a new run ID. No host apply, rebuild or retraining. |
 | `interleave_restores` | `false` | For timed snapshots, insert a restore after earlier restores and the next pending Tool request when available. Applies to demand and speculative restores alike. Uses existing admission checks. This can delay Tools. Requalify with a new run ID. No host apply, rebuild or retraining. |
@@ -1652,17 +1652,16 @@ With `idle_only`, dispatch waits for an empty queue and checks that each
 missing VM would fit individually in the ordinary memory budget. Requests
 on the same node with the same memory requirement share that check for one
 poll. Actual admission rechecks capacity. The default
-forecast selects P25 for pending restores when any of the following conditions
-holds in their compute domain.
+forecast selects P25 for pending restores only when, for the missing VMs,
+the sum of observed queue medians exceeds the estimated restore service and
+readiness time. An empty window contributes zero to this pressure test; its
+bootstrap delay still applies to the lead. HIGH or a memory-blocked admission
+ticket alone keeps the median forecast: restoring earlier in those conditions
+can occupy RAM that another session needs. The ordinary lead still includes
+measured queue, service, readiness and margin. Pressure reasons remain in the
+dispatch record even when the selected quantile is the median.
 
-- HIGH is latched until LOW.
-- A restore is queued or an admission ticket is blocked on memory. A FIFO
-  predecessor alone does not flag a waiting Tool or creation.
-- For the missing VMs, the sum of observed queue medians exceeds the
-  estimated restore service and readiness time. An empty window contributes
-  zero to this pressure test. Its bootstrap delay still applies to the lead.
-
-Otherwise the policy uses the median. The queue medians come from the same
+The queue medians come from the same
 `sample_window` as the lead estimate. The lead still uses `quantile`.
 The dispatcher and the final claim each recheck pressure and forecast age.
 Missing or invalid P25 falls back to a fresh median. Expired forecasts

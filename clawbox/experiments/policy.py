@@ -952,14 +952,19 @@ class PolicyCoordinator:
         if timing.prewarm_forecast == 'pressure':
             if not budget['estimates']:
                 return remaining, 'median', 'resident'
+            # Memory pressure calls for keeping released RAM available. It
+            # does not establish that a restore needs an earlier deadline.
+            # Advance only when measured admission waiting dominates service;
+            # otherwise the normal lead already covers queue and readiness.
+            if budget['queue_median_sum_seconds'] > budget['restore_seconds']:
+                return self._early_remaining(wait, now), 'p25', 'queue_dominates'
             if self._new_session_admission_blocked:
                 reason = 'high_watermark'
             elif self._prewarm_pressure_tickets:
                 reason = 'admission_pressure'
-            elif budget['queue_median_sum_seconds'] > budget['restore_seconds']:
-                reason = 'queue_dominates'
             else:
-                return remaining, 'median', 'no_pressure'
+                reason = 'no_pressure'
+            return remaining, 'median', reason
         return self._early_remaining(wait, now), 'p25', reason
 
     @staticmethod
@@ -3218,14 +3223,11 @@ class PolicyCoordinator:
                 if state.runtime_saves and config.prewarm_forecast == 'pressure':
                     # A repeatedly dirtied Runtime is expensive to freeze.
                     # Require one additional round trip of useful residency
-                    # before the early return, with the Tool already released.
-                    early = min((self._early_remaining(w, now) for w in state.model_waits.values()
-                                 if w.gpu_response_early_s is not None
-                                 and self._gpu_response_remaining(w, now) is not None), default=None)
-                    decision.update(median_remaining_seconds=remaining, previous_saves=state.runtime_saves,
-                                    early_remaining_seconds=early, runtime_roundtrip_seconds=cost)
-                    if early is not None:
-                        remaining = min(remaining, early)
+                    # before the median return, with Tool already released.
+                    # P25 is a congestion-dependent restore deadline, not a
+                    # second eviction forecast that discards useful residency.
+                    decision.update(previous_saves=state.runtime_saves,
+                                    runtime_roundtrip_seconds=cost)
                     threshold += max(0., cost - config.minimum_released_seconds)
             decision.update(remaining_seconds=remaining, threshold_seconds=threshold)
             if remaining is None:

@@ -106,19 +106,20 @@ def test_runtime_can_require_a_window_before_pair_preparation(remaining, expecte
     assert decision['threshold_seconds'] == 10.5
 
 
-@pytest.mark.parametrize('early,expected', [(3., False), (5., False), (9., True)])
-def test_repeated_runtime_funds_round_trip_before_early_return(early, expected):
+@pytest.mark.parametrize('remaining,expected', [(4.6, False), (5., False), (9., True)])
+def test_repeated_runtime_funds_round_trip_before_median_return(remaining, expected):
     c = setup('amortized')
     timing = c.policy.snapshot_timing.model_copy(update={'runtime_respect_prewarm': True})
     c.policy = c.policy.model_copy(update={'gpu_prewarm': 'eta', 'snapshot_timing': timing})
-    signal(c, remaining_s=20., remaining_p25_s=early)
+    signal(c, remaining_s=remaining, remaining_p25_s=.1)
     state = c._sessions['session']
     assert c._runtime_checkpoint_decision_locked(state)['checkpoint']
     state.runtime_saves = 1
     decision = c._runtime_checkpoint_decision_locked(state)
     assert decision['checkpoint'] is expected
     assert decision['threshold_seconds'] == 5.5
-    assert decision['early_remaining_seconds'] <= early
+    assert decision['remaining_seconds'] <= remaining
+    assert decision['previous_saves'] == 1
 
 
 def test_restore_interleaving_preserves_tool_progress_and_prospective_charges():

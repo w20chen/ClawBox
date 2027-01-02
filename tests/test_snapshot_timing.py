@@ -339,7 +339,7 @@ def test_forecast_only_changes_dispatch_not_victim_or_storage(monkeypatch, mode)
     assert victim is not None
     c.release_victim(victim)
     vm.resident = False
-    assert c.wait_for_gpu_prewarm('session', 'request', claim=True) == (mode != 'median')
+    assert c.wait_for_gpu_prewarm('session', 'request', claim=True) == (mode == 'p25')
 
 
 def pressure_coordinator(**options):
@@ -348,7 +348,7 @@ def pressure_coordinator(**options):
     return c
 
 
-def test_pressure_only_advances_restore_and_rechecks_before_claim(monkeypatch):
+def test_memory_pressure_preserves_release_until_restore_queue_dominates(monkeypatch):
     now = [100.]
     monkeypatch.setattr('clawbox.experiments.policy.time.monotonic', lambda: now[0])
     c = pressure_coordinator()
@@ -360,12 +360,22 @@ def test_pressure_only_advances_restore_and_rechecks_before_claim(monkeypatch):
     c.release_victim(victim)
     victim.lifecycle.resident = False
     plan = c.prewarm_plan('session', 'request')
-    assert plan['prewarm_quantile'] == 'p25' and plan['prewarm_reason'] == 'high_watermark'
-    assert plan['remaining_seconds'] == .2 and plan['slack_seconds'] < 0
+    assert plan['prewarm_quantile'] == 'median' and plan['prewarm_reason'] == 'high_watermark'
+    assert plan['remaining_seconds'] == 15. and plan['slack_seconds'] > 0
+    assert not c.wait_for_gpu_prewarm('session', 'request', claim=True)
     c.set_new_session_admission_blocked(False)
     assert c.prewarm_plan('session', 'request')['slack_seconds'] > 0
     assert not c.wait_for_gpu_prewarm('session', 'request', claim=True)
     c.set_new_session_admission_blocked(True)
+    key = c.snapshot_cost_key('session', 'tool')
+    c.snapshot_costs.observe(key, 'queue', 3.)
+    plan = c.prewarm_plan('session', 'request')
+    assert plan['prewarm_quantile'] == 'p25' and plan['prewarm_reason'] == 'queue_dominates'
+    assert plan['remaining_seconds'] == .2 and plan['slack_seconds'] < 0
+    assert c.wait_for_gpu_prewarm('session', 'request', claim=False)
+    c.snapshot_costs.observe(key, 'ready', 2.)
+    assert not c.wait_for_gpu_prewarm('session', 'request', claim=True)
+    c.snapshot_costs.observe(key, 'queue', 7.)
     assert signal(c, remaining_s=15., remaining_p25_s=16.)['prewarm_quantile'] == 'median'
     assert not signal(c, remaining_s=15.)['should_prewarm']
     assert signal(c, remaining_s=15., remaining_p25_s=3., signal_age_seconds=1.)['should_prewarm']
@@ -433,6 +443,8 @@ def test_pressure_follows_memory_blocked_creation_and_clears_on_timeout():
         pending = pool.submit(c.acquire, 'new', 8193, .2, wait_class='create')
         assert blocked.wait(1)
         assert c.prewarm_plan('session', 'request')['prewarm_reason'] == 'admission_pressure'
+        assert c.prewarm_plan('session', 'request')['prewarm_quantile'] == 'median'
+        assert not c.wait_for_gpu_prewarm('session', 'request', claim=True)
         with pytest.raises(AdmissionTimeout):
             pending.result(timeout=1)
     assert c.prewarm_plan('session', 'request')['prewarm_reason'] == 'no_pressure'
@@ -1033,7 +1045,10 @@ def test_wide_forecast_advances_runtime_then_rechecks_tool_even_when_budget_fits
     q = executor.preparation
     try:
         env.session.coordinator.set_new_session_admission_blocked(True)
-        env.on_model_signal(dict(event, remaining_s=20., remaining_p25_s=4.))
+        c = env.session.coordinator
+        for role in ('runtime', 'tool'):
+            c.snapshot_costs.observe(c.snapshot_cost_key('session', role), 'queue', 3.)
+        env.on_model_signal(dict(event, remaining_s=20., remaining_p25_s=6.))
         dispatch_and_drain(q)
         assert restored == ['runtime'] and q.metrics()['reserved_mib'] == 4
         dispatch_and_drain(q)
@@ -1119,11 +1134,13 @@ def test_default_worker_queues_and_waits_for_real_admission_before_native_restor
             event = forecast()
             if mode == 'pressure':
                 event.update(remaining_s=30., remaining_p25_s=1.)
+                for role in ('runtime', 'tool'):
+                    c.snapshot_costs.observe(c.snapshot_cost_key('session', role), 'queue', 3.)
             env.on_model_signal({'session_id': 'session', 'request_id': 'request', **event})
             assert prewarm_joined.wait(2)
             if mode == 'pressure':
                 dispatch = next(e for e in events if e['event']=='snapshot_preparation_dispatch')
-                assert dispatch['prewarm_reason'] == 'admission_pressure'
+                assert dispatch['prewarm_reason'] == 'queue_dominates'
                 assert dispatch['prewarm_quantile'] == 'p25'
             assert restored == []
             assert set(c.demand.claims) == {('occupied', 'restore')}
