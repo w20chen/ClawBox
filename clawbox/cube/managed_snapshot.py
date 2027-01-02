@@ -1299,11 +1299,11 @@ class SnapshotStore:
         # Publish GPA hints only; native code batches decode before vCPUs resume.
         started = time.monotonic()
         if not budget_bytes:
-            # A demand-only restore still needs a clean hint file and may
-            # collect native fault counters independently of Tool sampling.
+            # The native pager treats missing hints as empty. Remove any
+            # stale hints without fsyncing an empty file on every restore.
             path = vm._replica_memory_path
             if path:
-                atomic_json(Path(path+'.managed-hot.json'), [])
+                Path(path+'.managed-hot.json').unlink(missing_ok=True)
                 if self.restore_fault_history:
                     layers = json.loads(Path(path+'.lineage.json').read_text())['layers']
                     self._arm_fault_windows(vm, Path(path), layers)

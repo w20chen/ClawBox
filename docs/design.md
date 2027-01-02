@@ -82,7 +82,9 @@ qualifies. Neither path skips execution or final validation.
 
 ## Runtime pressure control
 
-The maintained presets reclaim file cache under pressure. Optional working-set
+The maintained presets reclaim file cache under pressure. Compute nodes sharing
+a VM pool share one outstanding cache scan. Admission continues to check measured
+usage while the scan runs. Optional working-set
 protection uses memory PSI and page scans to decide whether to raise
 `memory.low` on active Tool VMs. Protection resets on completion, timeout,
 loss of pressure or VM replacement. The default path skips the controller

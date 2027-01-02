@@ -1006,5 +1006,7 @@ def test_demand_only_clears_stale_hints_without_tool_tracker(store, record_fault
     armed = []
     monkeypatch.setattr(service, "_arm_fault_windows", lambda *args: armed.append(args))
     service.prefetch(vm, 0)
-    assert json.loads(hints.read_text()) == []
-    assert armed == ([(vm, path, [])] if record_faults else [])
+    assert not hints.exists()
+    service.prefetch(vm, 0)
+    assert not hints.exists()
+    assert armed == ([(vm, path, [])] * 2 if record_faults else [])
