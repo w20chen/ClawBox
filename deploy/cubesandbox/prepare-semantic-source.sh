@@ -70,6 +70,9 @@ PRIVATE_PAGES_PATCH_FILE=$SCRIPT_DIR/private-page-reclaim.patch
 UNIFIED_PATCH_FILE=$SCRIPT_DIR/unified-snapshot.patch
 UNIFIED_RAW_DIRECT_PATCH_FILE=$SCRIPT_DIR/unified-snapshot-raw-direct.patch
 UNIFIED_SOURCE_FILE=$SCRIPT_DIR/unified_snapshot.rs
+FREE_PAGES_PATCH_FILE=$SCRIPT_DIR/guest-free-page-reporting.patch
+FREE_SPARSE_PATCH_FILE=$SCRIPT_DIR/guest-free-sparse-write.patch
+FREE_PAGES_SOURCE_FILE=$SCRIPT_DIR/guest_free_pages.rs
 SOURCE_DIR=${CUBE_SOURCE_DIR:-$SCRIPT_DIR/../../.cubesandbox}
 PATCHSET_STAMP=$SOURCE_DIR/.clawbox-patchset.sha256
 PATCHSET_PENDING=$SOURCE_DIR/.clawbox-patchset.pending
@@ -84,15 +87,13 @@ require awk
 
 if [[ ${1:-} == --unified-snapshot-only && $# == 1 ]]; then
   [[ -d "$SOURCE_DIR/.git" ]] || { echo 'existing prepared CubeSandbox source required' >&2; exit 1; }
-  if ! git -C "$SOURCE_DIR" apply --reverse --check "$UNIFIED_PATCH_FILE" >/dev/null 2>&1; then
-    git -C "$SOURCE_DIR" apply --check "$UNIFIED_PATCH_FILE"
-    git -C "$SOURCE_DIR" apply "$UNIFIED_PATCH_FILE"
-  fi
-  if ! git -C "$SOURCE_DIR" apply --reverse --check "$UNIFIED_RAW_DIRECT_PATCH_FILE" >/dev/null 2>&1; then
-    git -C "$SOURCE_DIR" apply --check "$UNIFIED_RAW_DIRECT_PATCH_FILE"
-    git -C "$SOURCE_DIR" apply "$UNIFIED_RAW_DIRECT_PATCH_FILE"
-  fi
+  git -C "$SOURCE_DIR" apply --reverse --check "$FREE_PAGES_PATCH_FILE" >/dev/null 2>&1 || {
+    echo 'updated restore module requires the full guest free-page patch set; rerun full source preparation first' >&2
+    exit 1
+  }
+  git -C "$SOURCE_DIR" apply --reverse --check "$FREE_SPARSE_PATCH_FILE"
   cp "$UNIFIED_SOURCE_FILE" "$SOURCE_DIR/hypervisor/vmm/src/unified_snapshot.rs"
+  cp "$FREE_PAGES_SOURCE_FILE" "$SOURCE_DIR/hypervisor/virtio-devices/src/reported_free.rs"
   git -C "$SOURCE_DIR" diff --check
   echo "unified snapshot backend prepared: $SOURCE_DIR"
   exit 0
@@ -161,7 +162,8 @@ PRE_DESTROY_PATCH_FILES=(
   "$COALESCE_RECLAIM_PATCH_FILE"
   "$REUSE_NO_RECLAIM_PATCH_FILE"
 )
-PATCH_FILES=("${PRE_DESTROY_PATCH_FILES[@]}" "$PRIVATE_DESTROY_PATCH_FILE")
+PATCH_FILES=("${PRE_DESTROY_PATCH_FILES[@]}" "$PRIVATE_DESTROY_PATCH_FILE"
+  "$FREE_SPARSE_PATCH_FILE" "$FREE_PAGES_PATCH_FILE" "$FREE_PAGES_SOURCE_FILE")
 for patch_file in "${PATCH_FILES[@]}"; do
   [[ -f "$patch_file" ]] || { echo "missing CubeSandbox patch: $patch_file" >&2; exit 1; }
 done
@@ -171,6 +173,20 @@ PATCHSET_DIGEST=$(
   done | sha256sum | awk '{print $1}'
 )
 PATCHSET_ID="$CUBE_SOURCE_TAG $PATCHSET_DIGEST"
+
+# Upgrade the immediately preceding complete source without guessing which
+# version of the copied restore module it contains.
+previous_guest_free_patchset() {
+  local installed="$SOURCE_DIR/hypervisor/vmm/src/unified_snapshot.rs" patch_file digest
+  [[ -f "$installed" ]] || return 1
+  digest=$(
+    for patch_file in "${PRE_DESTROY_PATCH_FILES[@]}" "$PRIVATE_DESTROY_PATCH_FILE"; do
+      [[ "$patch_file" == "$UNIFIED_SOURCE_FILE" ]] && patch_file="$installed"
+      sha256sum "$patch_file" | awk '{print $1}'
+    done | sha256sum | awk '{print $1}'
+  )
+  [[ "$(cat "$PATCHSET_STAMP")" == "$CUBE_SOURCE_TAG $digest" ]]
+}
 
 # Upgrade earlier builds only if the installed
 # restore source still matches its recorded digest. Keep unrelated edits.
@@ -322,6 +338,11 @@ finish_patchset() {
     git -C "$SOURCE_DIR" apply "$UNIFIED_RAW_DIRECT_PATCH_FILE"
   fi
   cp "$UNIFIED_SOURCE_FILE" "$SOURCE_DIR/hypervisor/vmm/src/unified_snapshot.rs"
+  for patch_file in "$FREE_SPARSE_PATCH_FILE" "$FREE_PAGES_PATCH_FILE"; do
+    git -C "$SOURCE_DIR" apply --check "$patch_file"
+    git -C "$SOURCE_DIR" apply "$patch_file"
+  done
+  cp "$FREE_PAGES_SOURCE_FILE" "$SOURCE_DIR/hypervisor/virtio-devices/src/reported_free.rs"
   git -C "$SOURCE_DIR" diff --check
   printf '%s\n' "$PATCHSET_ID" > "$PATCHSET_STAMP"
   rm -f "$PATCHSET_PENDING"
@@ -345,9 +366,18 @@ require_current_patchset() {
 # cross-tier patch means the final patch landed before the process was
 # interrupted.
 if [[ -d "$SOURCE_DIR/.git" ]]; then
+  if [[ -f "$PATCHSET_STAMP" && "$(cat "$PATCHSET_STAMP")" == "$PATCHSET_ID" ]]; then
+    git -C "$SOURCE_DIR" apply --reverse --check "$FREE_PAGES_PATCH_FILE"
+    git -C "$SOURCE_DIR" apply --reverse --check "$FREE_SPARSE_PATCH_FILE"
+    cmp "$UNIFIED_SOURCE_FILE" "$SOURCE_DIR/hypervisor/vmm/src/unified_snapshot.rs"
+    cmp "$FREE_PAGES_SOURCE_FILE" "$SOURCE_DIR/hypervisor/virtio-devices/src/reported_free.rs"
+    git -C "$SOURCE_DIR" diff --check
+    echo "standalone patch set already prepared: $SOURCE_DIR"
+    exit 0
+  fi
   if [[ -f "$PATCHSET_STAMP" ]] && {
     [[ "$(cat "$PATCHSET_STAMP")" == "$PATCHSET_ID" ]] ||
-    previous_destroy_patchset reuse || previous_destroy_patchset forced ||
+    previous_guest_free_patchset || previous_destroy_patchset reuse || previous_destroy_patchset forced ||
     previous_uncoalesced_patchset || previous_buffered_checkpoint_patchset || previous_unbounded_patchset || previous_snapshot_patchset linear || previous_snapshot_patchset drain ||
     previous_snapshot_patchset lineage || previous_snapshot_patchset timing ||
     previous_snapshot_patchset baseline || previous_snapshot_patchset cleanup;

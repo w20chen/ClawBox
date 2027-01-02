@@ -5,6 +5,7 @@ project=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 machine=${CLAWBOX_MACHINE_ENV:-$HOME/.config/clawbox/machine.env}
 output=
 profile=
+free_pages=()
 runtime_memory=1024 tool_memory=3072 cpu=2000 runtime_disk=20G tool_disk=40G
 kernel=/usr/local/services/cubetoolbox/cube-kernel-scf/version.json
 while (( $# )); do
@@ -14,7 +15,9 @@ while (( $# )); do
       echo 'Options: --runtime-memory-mib 1024 --tool-memory-mib 3072 --cpu-millicores 2000'
       echo '         --runtime-disk 20G --tool-disk 40G --kernel-manifest FILE'
       echo '         --profile HOST.json (use the applied images and node, e.g. when resizing existing templates)'
+      echo '         --guest-free-page-reporting (new templates; requires matching Cubelet/shim and kernel)'
       exit 0 ;;
+    --guest-free-page-reporting) free_pages=(--guest-free-page-reporting); shift ;;
     --output-dir|--machine-env|--profile|--runtime-memory-mib|--tool-memory-mib|--cpu-millicores|--runtime-disk|--tool-disk|--kernel-manifest)
       (( $# >= 2 )) || { echo "$1 requires a value" >&2; exit 2; }
       case "$1" in
@@ -53,12 +56,12 @@ mkdir -p "$output"
 suffix=$(date -u +%Y%m%d%H%M%S)-$$
 printf 'runtime-%s\ntool-%s\n' "$suffix" "$suffix" > "$output/aliases.txt"
 export PYTHONPATH="$project${PYTHONPATH:+:$PYTHONPATH}"
-"$python" "$project/scripts/register-cube-template.py" "$CLAWBOX_RUNTIME_IMAGE" \
+"$python" "$project/scripts/register-cube-template.py" "${free_pages[@]}" "$CLAWBOX_RUNTIME_IMAGE" \
   --alias "runtime-$suffix" --node "$CUBE_NODE" --cpu-millicores "$cpu" \
   --memory-mib "$runtime_memory" --writable-layer-size "$runtime_disk" \
   --exposed-port 49983 --probe-port 49983 --command /usr/local/bin/cube-runtime-entrypoint.sh \
   --expected-kernel-version "$component" > "$output/runtime.json"
-"$python" "$project/scripts/register-cube-template.py" "$CLAWBOX_TOOL_IMAGE" \
+"$python" "$project/scripts/register-cube-template.py" "${free_pages[@]}" "$CLAWBOX_TOOL_IMAGE" \
   --alias "tool-$suffix" --node "$CUBE_NODE" --cpu-millicores "$cpu" \
   --memory-mib "$tool_memory" --writable-layer-size "$tool_disk" \
   --exposed-port 49983 --exposed-port 2222 --probe-port 49983 --command /usr/local/bin/cube-tool-entrypoint.sh \

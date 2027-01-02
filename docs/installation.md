@@ -243,6 +243,16 @@ The helper registers both templates, waits for READY, verifies kernel binding,
 and updates `machine.env` only after both succeed. Use a new output directory and
 new template aliases when changing an image or VM size.
 
+To study guest free-page reporting, first update the Cubelet, shim and managed
+snapshot library using the source/build steps above. Add
+`--guest-free-page-reporting` to the registration command to create a new pair
+from the same images and memory sizes. Preserve the previous templates. The
+guest kernel must support virtio-balloon and page reporting. Verify the balloon
+driver in a real guest, then measure host memory before and after freeing guest
+pages and after another checkpoint/restore. Refresh template-sharing evidence
+and qualify the new pair before a formal experiment. The flag requests a zero
+balloon target; it does not shrink the VM's declared RAM.
+
 Verify CubeSandbox's semantic TCP endpoint instead of guessing guest IPs:
 
 ```bash

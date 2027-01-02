@@ -1,5 +1,18 @@
 # Command and configuration reference
 
+`scripts/register-machine-templates.sh --guest-free-page-reporting` opts new
+Runtime and Tool templates into virtio-balloon free-page reporting. The same
+boolean flag is available in `scripts/register-cube-template.py`. It defaults
+to off. The balloon target is zero bytes: guest RAM capacity and tool admission
+remain unchanged. The guest reports pages already free to its allocator.
+This requires the matching Cubelet and shim build, a guest kernel with
+`CONFIG_VIRTIO_BALLOON=y` and `CONFIG_PAGE_REPORTING=y`, and an updated managed
+snapshot library for restored private pages. Rebuild the backend and library,
+create new templates, refresh template-sharing evidence, and qualify a new run
+ID. Reusing the same container image requires no image rebuild or KB retraining.
+The registration receipt records the requested setting; READY alone does not
+prove that the guest negotiated reporting or that physical memory was released.
+
 Use the [experiment walkthrough](guide.md) for command order and the
 [installation guide](installation.md) for host setup and update requirements.
 This page describes the baseline/workload interface. The complete machine-readable

@@ -1,0 +1,307 @@
+--- a/hypervisor/virtio-devices/src/lib.rs
++++ b/hypervisor/virtio-devices/src/lib.rs
+@@ -25,6 +25,7 @@
+ #[macro_use]
+ mod device;
+ pub mod balloon;
++pub mod reported_free;
+ pub mod block;
+ mod console;
+ pub mod epoll_helper;
+--- a/hypervisor/virtio-devices/src/balloon.rs
++++ b/hypervisor/virtio-devices/src/balloon.rs
+@@ -19,6 +19,7 @@
+     VIRTIO_F_VERSION_1,
+ };
+ use anyhow::anyhow;
++use crate::reported_free::ReportedFreeRanges;
+ use seccompiler::SeccompAction;
+ use serde::{Deserialize, Serialize};
+ use std::io::{self, Write};
+@@ -63,8 +64,8 @@
+     UnexpectedWriteOnlyDescriptor,
+     #[error("Guest sent us invalid request")]
+     InvalidRequest,
+-    #[error("Fallocate fail.: {0}")]
+-    FallocateFail(std::io::Error),
++    #[error("Guest free-page report failed: {0}")]
++    FreePageReport(std::io::Error),
+     #[error("Madvise fail.: {0}")]
+     MadviseFail(std::io::Error),
+     #[error("Failed to EventFd write.: {0}")]
+@@ -98,6 +99,7 @@
+ unsafe impl ByteValued for VirtioBalloonConfig {}
+ 
+ struct BalloonEpollHandler {
++    reported_free_ranges: Arc<ReportedFreeRanges>,
+     mem: GuestMemoryAtomic<GuestMemoryMmap>,
+     queues: Vec<Queue>,
+     interrupt_cb: Arc<dyn VirtioInterrupt>,
+@@ -134,33 +136,6 @@
+         Ok(())
+     }
+ 
+-    fn release_memory_range(
+-        memory: &GuestMemoryMmap,
+-        range_base: GuestAddress,
+-        range_len: usize,
+-    ) -> result::Result<(), Error> {
+-        let region = memory.find_region(range_base).ok_or(Error::GuestMemory(
+-            GuestMemoryError::InvalidGuestAddress(range_base),
+-        ))?;
+-        if let Some(f_off) = region.file_offset() {
+-            let offset = range_base.0 - region.start_addr().0;
+-            let res = unsafe {
+-                libc::fallocate64(
+-                    f_off.file().as_raw_fd(),
+-                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+-                    (offset + f_off.start()) as libc::off64_t,
+-                    range_len as libc::off64_t,
+-                )
+-            };
+-
+-            if res != 0 {
+-                return Err(Error::FallocateFail(io::Error::last_os_error()));
+-            }
+-        }
+-
+-        Self::advise_memory_range(memory, range_base, range_len, libc::MADV_DONTNEED)
+-    }
+-
+     fn process_queue(&mut self, queue_index: usize) -> result::Result<(), Error> {
+         let mut used_descs = false;
+         while let Some(mut desc_chain) =
+@@ -194,7 +169,8 @@
+ 
+                 match queue_index {
+                     0 => {
+-                        Self::release_memory_range(desc_chain.memory(), range_base, range_len)?;
++                        self.reported_free_ranges.report(desc_chain.memory(), range_base, range_len)
++                            .map_err(Error::FreePageReport)?;
+                     }
+                     1 => {
+                         Self::advise_memory_range(
+@@ -229,7 +205,8 @@
+             let mut descs_len = 0;
+             while let Some(desc) = desc_chain.next() {
+                 descs_len += desc.len();
+-                Self::release_memory_range(desc_chain.memory(), desc.addr(), desc.len() as usize)?;
++                self.reported_free_ranges.report(desc_chain.memory(), desc.addr(), desc.len() as usize)
++                    .map_err(Error::FreePageReport)?;
+             }
+ 
+             self.queues[queue_index]
+@@ -338,6 +315,7 @@
+ 
+ // Virtio device for exposing entropy to the guest OS through virtio.
+ pub struct Balloon {
++    reported_free_ranges: Arc<ReportedFreeRanges>,
+     common: VirtioCommon,
+     id: String,
+     config: VirtioBalloonConfig,
+@@ -384,6 +362,7 @@
+         }
+ 
+         Ok(Balloon {
++            reported_free_ranges: Arc::new(ReportedFreeRanges::new()),
+             common: VirtioCommon {
+                 device_type: VirtioDeviceType::Balloon as u32,
+                 avail_features,
+@@ -401,6 +380,10 @@
+         })
+     }
+ 
++    pub fn set_reported_free_ranges(&mut self, ranges: Arc<ReportedFreeRanges>) {
++        self.reported_free_ranges = ranges;
++    }
++
+     pub fn resize(&mut self, size: u64) -> Result<(), Error> {
+         self.config.num_pages = (size >> VIRTIO_BALLOON_PFN_SHIFT) as u32;
+ 
+@@ -522,6 +505,7 @@
+         self.interrupt_cb = Some(interrupt_cb.clone());
+ 
+         let mut handler = BalloonEpollHandler {
++            reported_free_ranges: self.reported_free_ranges.clone(),
+             mem,
+             queues: virtqueues,
+             interrupt_cb,
+--- a/hypervisor/virtio-devices/src/seccomp_filters.rs
++++ b/hypervisor/virtio-devices/src/seccomp_filters.rs
+@@ -75,10 +75,6 @@
+         and![Cond::new(1, ArgLen::Dword, Eq, VFIO_IOMMU_MAP_DMA).unwrap()],
+         and![Cond::new(1, ArgLen::Dword, Eq, VFIO_IOMMU_UNMAP_DMA).unwrap()],
+     ]
+-}
+-
+-fn virtio_balloon_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
+-    vec![(libc::SYS_fallocate, vec![])]
+ }
+ 
+ fn virtio_block_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
+@@ -424,7 +420,7 @@
+ 
+ fn get_seccomp_rules(thread_type: Thread) -> Vec<(i64, Vec<SeccompRule>)> {
+     let mut rules = match thread_type {
+-        Thread::VirtioBalloon => virtio_balloon_thread_rules(),
++        Thread::VirtioBalloon => Vec::new(),
+         Thread::VirtioBlock => virtio_block_thread_rules(),
+         Thread::VirtioConsole => virtio_console_thread_rules(),
+         Thread::VirtioIommu => virtio_iommu_thread_rules(),
+--- a/hypervisor/vmm/src/device_manager.rs
++++ b/hypervisor/vmm/src/device_manager.rs
+@@ -3084,6 +3084,8 @@
+                 .map_err(DeviceManagerError::CreateVirtioBalloon)?,
+             ));
+ 
++            let reports = self.memory_manager.lock().unwrap().reported_free_ranges.clone();
++            virtio_balloon_device.lock().unwrap().set_reported_free_ranges(reports);
+             self.balloon = Some(virtio_balloon_device.clone());
+ 
+             devices.push(MetaVirtioDevice {
+--- a/hypervisor/vmm/src/memory_manager.rs
++++ b/hypervisor/vmm/src/memory_manager.rs
+@@ -423,7 +423,8 @@
+     dynamic: bool,
+     dirty_log: bool,
+     snapshot_parent: Option<(PathBuf, crate::snapshot_lineage::Lineage)>,
+-    unified_snapshot: Option<crate::unified_snapshot::Restore>,
++    unified_snapshot: Option<Arc<crate::unified_snapshot::Restore>>,
++    pub(crate) reported_free_ranges: Arc<virtio_devices::reported_free::ReportedFreeRanges>,
+     snapshot_parent_valid: AtomicBool,
+ 
+     // Keep track of calls to create_userspace_mapping() for guest RAM.
+@@ -1418,6 +1419,7 @@
+             dirty_log: config.dirty_log || std::env::var("CLAWBOX_KVM_DIRTY_TRACKING").as_deref() == Ok("1"),
+             snapshot_parent: None,
+             unified_snapshot: None,
++            reported_free_ranges: Arc::new(virtio_devices::reported_free::ReportedFreeRanges::new()),
+             snapshot_parent_valid: AtomicBool::new(true),
+             #[cfg(target_arch = "aarch64")]
+             uefi_flash: None,
+@@ -1734,7 +1736,10 @@
+                     }
+                 }
+                 if let Some(store) = unified.as_mut() {store.start().map_err(Error::SnapshotOpen)?;}
+-                manager.unified_snapshot = unified.take();
++                manager.unified_snapshot = unified.take().map(Arc::new);
++                if let Some(store) = manager.unified_snapshot.as_ref() {
++                    manager.reported_free_ranges.set_reclaimer(store.clone());
++                }
+                 manager.snapshot_parent = Some((memory_file_target.path.clone(), lineage));
+             }
+             crate::checkpoint_metrics::record(
+@@ -3703,6 +3708,12 @@
+         if self.snapshot_memory_ranges.is_empty() {
+             return Ok(());
+         }
++        self.reported_free_ranges.publish(&self.guest_memory.memory(), || self.send_frozen(config))
++    }
++}
++
++impl MemoryManager {
++    fn send_frozen(&self, config: &SnapshotConfig) -> result::Result<(), MigratableError> {
+ 
+         let destination_url = &config.destination_url;
+         let memory_file_target = MemorySnapshotFile::from_snapshot_url(
+--- a/CubeShim/shim/src/hypervisor/config.rs
++++ b/CubeShim/shim/src/hypervisor/config.rs
+@@ -18,7 +18,7 @@
+ use cube_hypervisor::config::{RateLimiterConfig, TokenBucketConfig};
+ use cube_hypervisor::vm_config::{
+     ConsoleConfig, ConsoleOutputMode, CpuTopology, DiskConfig, FsConfig, IvshmemConfig, MacAddr,
+-    NetConfig, PayloadConfig, PmemConfig, RngConfig, VmConfig as VC, VsockConfig,
++    BalloonConfig, NetConfig, PayloadConfig, PmemConfig, RngConfig, VmConfig as VC, VsockConfig,
+ };
+ use cube_hypervisor::vmm_config::VmmConfig;
+ 
+@@ -59,6 +59,7 @@
+     pub vcpus: u32,
+     pub memory_size: u64,
+     pub dirty_log: bool,
++    pub free_page_reporting: bool,
+     pub cmdlines: Vec<String>,
+     pub kernel: String,
+     pub disks: Option<Vec<DiskConfig>>,
+@@ -129,6 +130,7 @@
+             vcpus: 0,
+             memory_size: 0,
+             dirty_log: false,
++            free_page_reporting: false,
+             cmdlines: params,
+             kernel: String::default(),
+             disks: Some(Vec::new()),
+@@ -169,6 +171,9 @@
+ 
+         vc.memory.size = self.memory_size * MI_B;
+         vc.memory.dirty_log = self.dirty_log;
++        if self.free_page_reporting {
++            vc.balloon = Some(BalloonConfig { size: 0, deflate_on_oom: true, free_page_reporting: true });
++        }
+ 
+         let cmds = self.cmdlines.join(" ").to_string();
+         let payload = PayloadConfig {
+--- a/CubeShim/shim/src/sandbox/config.rs
++++ b/CubeShim/shim/src/sandbox/config.rs
+@@ -74,6 +74,7 @@
+     pub use_passfd_io: bool,
+     /// Extra kernel cmdline parameters injected through annotations.
+     pub extra_kernel_params: Vec<String>,
++    pub free_page_reporting: bool,
+ }
+ 
+ impl Default for Config {
+@@ -103,6 +104,7 @@
+             app_snapshot_restore: false,
+             use_passfd_io: true,
+             extra_kernel_params: Vec::new(),
++            free_page_reporting: false,
+         }
+     }
+ }
+@@ -248,6 +250,9 @@
+             Vec::new()
+         };
+ 
++        let free_page_reporting = anno.get("cube.vm.free-page-reporting")
++            .map(|v| v.parse::<bool>().map_err(|_| "cube.vm.free-page-reporting must be true or false".to_string()))
++            .transpose()?.unwrap_or(false);
+         let c = Config {
+             net,
+             disk,
+@@ -273,6 +278,7 @@
+             app_snapshot_restore,
+             use_passfd_io,
+             extra_kernel_params,
++            free_page_reporting,
+         };
+         Ok(c)
+     }
+--- a/CubeShim/shim/src/sandbox/sb.rs
++++ b/CubeShim/shim/src/sandbox/sb.rs
+@@ -903,6 +903,7 @@
+ 
+     pub async fn prepare_resource(&mut self) -> CResult<VmConfig> {
+         let mut vc = VmConfig::new(&self.conf.os_image_path, &self.conf.agent_path);
++        vc.free_page_reporting = self.conf.free_page_reporting;
+         vc.set_kernel(self.conf.kernel.clone())
+             .set_vcpus(self.conf.vm_res.cpu)
+             .set_memory(self.conf.vm_res.memory, false)
+--- a/Cubelet/services/cubebox/annotation.go
++++ b/Cubelet/services/cubebox/annotation.go
+@@ -219,6 +219,15 @@
+ 	if cgInfo.ClawboxPlacement {
+ 		annotations["clawbox.numa_node"] = strconv.Itoa(int(cgInfo.ClawboxNumaNode))
+ 	}
++	// Template opt-in travels with its existing environment. Preserve the
++	// value so the shim rejects malformed booleans rather than ignoring them.
++	for _, container := range opts.ReqInfo.GetContainers() {
++		for _, entry := range container.GetEnvs() {
++			if entry.GetKey() == "CLAWBOX_GUEST_FREE_PAGE_REPORTING" {
++				annotations["cube.vm.free-page-reporting"] = entry.GetValue()
++			}
++		}
++	}
+ 	tmpSpecs = append(tmpSpecs, oci.WithAnnotations(annotations))
+ 
+ 	return tmpSpecs

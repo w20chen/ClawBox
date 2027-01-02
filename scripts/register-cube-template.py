@@ -25,6 +25,10 @@ def main() -> int:
     )
     parser.add_argument("--memory-mib", type=int, default=3072)
     parser.add_argument(
+        "--guest-free-page-reporting", action="store_true",
+        help="boot a new template with virtio-balloon free-page reporting; requires the matching Cubelet/shim and guest kernel",
+    )
+    parser.add_argument(
         "--writable-layer-size", default="20G",
         help=(
             "per-VM writable root/workspace disk size passed to CubeSandbox "
@@ -64,6 +68,8 @@ def main() -> int:
             writable_layer_size=args.writable_layer_size,
             exposed_ports=args.exposed_port or [49983], probe_port=args.probe_port,
             command=[args.command] if args.command else None,
+            envs={"CLAWBOX_GUEST_FREE_PAGE_REPORTING": "true"}
+            if args.guest_free_page_reporting else None,
         )
     except Exception as exc:
         inventory = read_with_backoff(Template.list, label="Template.list after ambiguous build")
@@ -96,6 +102,7 @@ def main() -> int:
                               "build_id": build.build_id,
                               "image": info.image_info or args.image, "reused": False,
                               "node": args.node, "guest_kernel_component": args.expected_kernel_version,
+                              "guest_free_page_reporting_requested": args.guest_free_page_reporting,
                               "template_kernel_hashes": sorted(bound_hashes)}, sort_keys=True))
             return 0
         if status.status.lower() in {"failed", "error", "cancelled"}:

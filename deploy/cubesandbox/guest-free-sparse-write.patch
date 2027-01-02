@@ -1,0 +1,263 @@
+--- a/hypervisor/vmm/src/cold_snapshot_write.rs
++++ b/hypervisor/vmm/src/cold_snapshot_write.rs
+@@ -3,6 +3,96 @@
+ use std::fs::File;
+ use std::io;
+ use std::os::unix::io::AsRawFd;
++use crate::snapshot_lineage::Range;
++use crate::GuestMemoryMmap;
++use vm_memory::{Address, GuestAddress, GuestMemory, GuestMemoryRegion};
++
++fn invalid() -> io::Error {
++    io::Error::new(io::ErrorKind::InvalidInput, "invalid or unaligned snapshot extent")
++}
++
++pub(crate) fn prepare(file: &File, logical: u64) -> io::Result<()> {
++    let metadata = file.metadata()?;
++    if !metadata.is_file() || logical > i64::MAX as u64 {
++        return Err(invalid());
++    }
++    if metadata.len() != 0 {
++        file.set_len(0)?;
++    }
++    file.set_len(logical)
++}
++
++fn address(memory: &GuestMemoryMmap, range: &Range, page: u64) -> io::Result<(*mut u8, u64)> {
++    let region = memory.find_region(GuestAddress(range.gpa)).ok_or_else(invalid)?;
++    let start = range.gpa - region.start_addr().raw_value();
++    if range.length == 0 || range.length > region.len() - start
++        || range.offset % page != 0 || range.length % page != 0 || range.gpa % page != 0
++    {
++        return Err(invalid());
++    }
++    let ptr = region.as_ptr().wrapping_add(start as usize);
++    if ptr as u64 % page != 0 { return Err(invalid()); }
++    Ok((ptr, region.start_addr().raw_value()))
++}
++
++pub(crate) fn payload(memory: &GuestMemoryMmap, ranges: &[Range], logical: u64, page: u64)
++    -> io::Result<Vec<Range>>
++{
++    if !page.is_power_of_two() || page < 8 || logical % page != 0 { return Err(invalid()); }
++    let mut result: Vec<Range> = Vec::new();
++    let mut end = 0;
++    for range in ranges {
++        if range.offset < end || range.offset > logical || range.length > logical - range.offset {
++            return Err(invalid());
++        }
++        end = range.offset + range.length;
++        let (ptr, region_start) = address(memory, range, page)?;
++        for delta in (0..range.length).step_by(page as usize) {
++            let words = ptr.wrapping_add(delta as usize).cast::<u64>();
++            if (0..page as usize / 8).all(|index| unsafe { words.add(index).read_volatile() == 0 }) {
++                continue;
++            }
++            let gpa = range.gpa + delta;
++            let offset = range.offset + delta;
++            if let Some(last) = result.last_mut() {
++                if last.gpa >= region_start && last.gpa + last.length == gpa
++                    && last.offset + last.length == offset
++                {
++                    last.length += page;
++                    continue;
++                }
++            }
++            result.push(Range { gpa, offset, length: page });
++        }
++    }
++    Ok(result)
++}
++
++pub(crate) fn write(file: &File, memory: &GuestMemoryMmap, payload: &[Range], page: u64)
++    -> io::Result<()>
++{
++    for range in payload {
++        let (ptr, _) = address(memory, range, page)?;
++        let mut done = 0;
++        while done < range.length {
++            let count = (range.length - done).min(64 * 1024 * 1024);
++            let written = unsafe {
++                libc::pwrite(file.as_raw_fd(), ptr.add(done as usize).cast(), count as usize,
++                    (range.offset + done) as libc::off_t)
++            };
++            if written < 0 {
++                let error = io::Error::last_os_error();
++                if error.kind() == io::ErrorKind::Interrupted { continue; }
++                return Err(error);
++            }
++            if written == 0 || written as u64 % page != 0 {
++                return Err(io::Error::new(io::ErrorKind::WriteZero, "short or unaligned snapshot write"));
++            }
++            done += written as u64;
++        }
++    }
++    Ok(())
++}
+ 
+ pub(crate) fn enable(file: &File) -> io::Result<()> {
+     let fd = file.as_raw_fd();
+@@ -26,6 +116,32 @@
+     use std::io::{Seek, SeekFrom, Write};
+     use std::path::PathBuf;
+     use std::sync::atomic::{AtomicUsize, Ordering};
++    use vm_memory::Bytes;
++
++    #[test]
++    fn merge_dirty_fragments_without_crossing_clean_pages_or_tail() {
++        let page = crate::pagemap_anon::host_page_size();
++        let size = 5 * page;
++        let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), size as usize)]).unwrap();
++        let dirty = |index: u64| Range { gpa: index * page, offset: index * page, length: page };
++        let input = [dirty(0), dirty(1), dirty(3), dirty(4)];
++        assert!(payload(&memory, &input, size, page).unwrap().is_empty());
++        for index in [0, 1, 2, 4] {
++            memory.write_slice(&[0x55], GuestAddress((index + 1) * page - 1)).unwrap();
++        }
++        let runs = payload(&memory, &input, size, page).unwrap();
++        assert_eq!(runs, [Range { length: 2 * page, ..dirty(0) }, dirty(4)]);
++        let target = test_file();
++        prepare(&target.1, size).unwrap();
++        enable(&target.1).unwrap();
++        write(&target.1, &memory, &runs, page).unwrap();
++        let data = std::fs::read(&target.0).unwrap();
++        assert!(data[(2 * page) as usize..(4 * page) as usize].iter().all(|v| *v == 0));
++        assert_eq!(data[size as usize - 1], 0x55);
++        for bad in [Range { length: page - 1, ..dirty(0) }, Range { offset: 1, ..dirty(0) }, dirty(5)] {
++            assert!(payload(&memory, &[bad], size, page).is_err());
++        }
++    }
+ 
+     static NEXT: AtomicUsize = AtomicUsize::new(0);
+ 
+--- a/hypervisor/vmm/src/memory_manager.rs
++++ b/hypervisor/vmm/src/memory_manager.rs
+@@ -3549,7 +3549,7 @@
+         let layout = Self::snapshot_layout(&self.snapshot_memory_ranges);
+         let file = target.open_for_fresh_write()?;
+         let logical_bytes = layout.iter().map(|r| r.length).sum();
+-        file.set_len(logical_bytes).map_err(io_error)?;
++        crate::cold_snapshot_write::prepare(&file, logical_bytes).map_err(io_error)?;
+         let target_path = target.path.to_string_lossy().into_owned();
+         let target_volatile = snapshot_lineage::volatile(&file).map_err(io_error)?;
+         if !target_volatile {
+@@ -3587,10 +3587,14 @@
+             None
+         });
+         let ranges = if parent.is_some() { self.snapshot_dirty_ranges()? } else { layout };
++        let memory = self.guest_memory.memory();
++        let page = host_page_size();
++        let payload = crate::cold_snapshot_write::payload(&memory, &ranges, logical_bytes, page)
++            .map_err(io_error)?;
+         if target_volatile {
+             // Cubelet allocates just these pages in its storage cgroup under
+             // the tmpfs NUMA1 policy before the LOCAL VMM writes them.
+-            snapshot_lineage::allocate_warm(&target.path, &ranges).map_err(io_error)?;
++            snapshot_lineage::allocate_warm(&target.path, &payload).map_err(io_error)?;
+         }
+         let lineage = crate::checkpoint_metrics::measure(
+             "memory.lineage_inherit", &target_path, None, || {
+@@ -3598,29 +3602,16 @@
+                     parent.map(|(path, lineage)| (path.as_path(), lineage)), logical_bytes,
+                     &ranges)
+             }).map_err(io_error)?;
+-        let mut cold_bytes_since_discard = 0_u64;
+-        for r in &ranges {
+-            self.save_range_to_file(&file, &MemoryRange { gpa: r.gpa, length: r.length }, r.offset)?;
+-            if !target_volatile {
+-                // The streaming writer already synced and discarded the whole
+-                // file after its last write, including preceding small ranges.
+-                if r.length > COLD_BATCH {
+-                    cold_bytes_since_discard = 0;
+-                    continue;
+-                }
+-                cold_bytes_since_discard += r.length;
+-                if cold_bytes_since_discard >= COLD_BATCH {
+-                    discard_cold_snapshot_cache(&file).map_err(io_error)?;
+-                    cold_bytes_since_discard = 0;
+-                }
+-            }
+-        }
++        crate::cold_snapshot_write::write(&file, &memory, &payload, page).map_err(io_error)?;
++        crate::checkpoint_metrics::record_details(
++            "memory.checkpoint_sparse_payload", &target_path, 0.0, None, None,
++            serde_json::json!({"dirty_bytes": ranges.iter().map(|r| r.length).sum::<u64>(),
++                "payload_bytes": payload.iter().map(|r| r.length).sum::<u64>(),
++                "payload_ranges": payload.len()}),
++        );
+         crate::checkpoint_metrics::measure(
+             "memory.lineage_publish", &target_path, None,
+             || lineage.publish(&target.path, ranges, !target_volatile)).map_err(io_error)?;
+-        if !target_volatile && cold_bytes_since_discard != 0 {
+-            discard_cold_snapshot_cache(&file).map_err(io_error)?;
+-        }
+         Ok(())
+     }
+ 
+--- a/hypervisor/vmm/src/snapshot_lineage.rs
++++ b/hypervisor/vmm/src/snapshot_lineage.rs
+@@ -1048,4 +1048,63 @@
+         assert!(restored[2 * page as usize..].iter().all(|byte| *byte == 0x5a));
+ 
+     }
+-}
++    #[test]
++    fn reported_free_zero_masks_ancestor_and_keeps_reused_pages() {
++        use crate::cold_snapshot_write as writer;
++        use virtio_devices::reported_free::ReportedFreeRanges;
++        use vm_memory::{Bytes, GuestAddress, GuestMemory, GuestMemoryRegion};
++        use vm_migration::protocol::MemoryRangeTable;
++        for reuse in [false, true] {
++            let directory = Directory::new();
++            let base = directory.0.join("base.mem");
++            let delta = directory.0.join("delta.mem");
++            let page = crate::pagemap_anon::host_page_size();
++            let size = 4*page;
++            let gpa = 0x40000000;
++            let layout = vec![Range { gpa, offset: 0, length: size }];
++            let original = vec![0x5a; size as usize];
++            fs::write(&base, &original).unwrap();
++            let parent = Lineage::external_base(base.clone(), layout.clone());
++            let memory = crate::GuestMemoryMmap::from_ranges(&[(GuestAddress(gpa), size as usize)]).unwrap();
++            memory.write_slice(&original, GuestAddress(gpa)).unwrap();
++            let reports = ReportedFreeRanges::new();
++            reports.report(&memory, GuestAddress(gpa+page), (2*page) as usize).unwrap();
++            let mut expected = original.clone();
++            expected[page as usize..(3*page) as usize].fill(0);
++            if reuse {
++                expected[(3*page-1) as usize] = 0x73;
++                memory.write_obj(0x73u8, GuestAddress(gpa+3*page-1)).unwrap();
++            }
++            let bitmap = memory.find_region(GuestAddress(gpa)).unwrap().bitmap();
++            bitmap.reset();
++            let file = File::create(&delta).unwrap();
++            writer::prepare(&file, size).unwrap();
++            writer::enable(&file).unwrap();
++            reports.publish(&memory, || {
++                let table = MemoryRangeTable::from_bitmap(bitmap.get_and_reset(), gpa, page);
++                let ranges: Vec<_> = table.regions().iter().map(|r| Range {
++                    gpa: r.gpa, offset: r.gpa-gpa, length: r.length,
++                }).collect();
++                assert_eq!(ranges, [Range { gpa:gpa+page, offset:page, length:2*page }]);
++                let payload = writer::payload(&memory, &ranges, size, page)?;
++                assert_eq!(payload.iter().map(|r| r.length).sum::<u64>(), if reuse { page } else { 0 });
++                let child = Lineage::inherit(&delta, Some((&base, &parent)), size, &ranges)?;
++                writer::write(&file, &memory, &payload, page)?;
++                child.publish(&delta, ranges, true)
++            }).unwrap();
++            if !reuse { assert_eq!(file.metadata().unwrap().blocks(), 0); }
++            let child = Lineage::load(&delta, &layout, page).unwrap().unwrap();
++            let mut restored = vec![0xff; size as usize];
++            for layer in &child.layers {
++                let source = File::open(layer.file_path(&delta)).unwrap();
++                for range in &layer.ranges {
++                    let start = (range.gpa-gpa) as usize;
++                    source.read_exact_at(&mut restored[start..start+range.length as usize], range.offset).unwrap();
++                }
++            }
++            assert_eq!(restored, expected);
++            assert_eq!(fs::read(base).unwrap(), original);
++        }
++    }
++
++}

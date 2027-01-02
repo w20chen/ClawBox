@@ -27,6 +27,7 @@ type Size=unsafe extern "C" fn(Handle)->u64;
 type Map=unsafe extern "C" fn(Handle,Handle,Handle,u64,u64)->i32;
 type Prefetch=unsafe extern "C" fn(Handle,Handle,u64)->i32;
 type Start=unsafe extern "C" fn(Handle)->i32;
+type Discard=unsafe extern "C" fn(Handle,Handle,u64)->i32;
 type Error=unsafe extern "C" fn()->*const libc::c_char;
 pub struct Restore {
     library: Handle, pager: Handle, registry: PathBuf,
@@ -125,6 +126,7 @@ impl Restore {
     }
     pub fn start(&mut self)->io::Result<()> {
         if self.pager.is_null(){return Ok(());}
+        self.mappings.sort_by_key(|mapping| mapping.hva);
         // Access sampling uses explicit anonymous HVA/GPA translations, never
         // guesses addresses from unrelated process mappings.
         let path=self.registry.join(format!("vm-{}.json",std::process::id()));
@@ -132,6 +134,29 @@ impl Restore {
         write_mappings(File::create(&temporary)?, &self.mappings)?;
         fs::rename(temporary,path)?;
         if unsafe{(self.start)(self.pager)}!=0{return Err(self.last_error());}Ok(())
+    }
+}
+impl virtio_devices::reported_free::GuestFreeReclaim for Restore {
+    unsafe fn reclaim(&self,address:usize,length:usize)->io::Result<()> {
+        let end=address.checked_add(length).ok_or_else(||invalid("free range overflow"))?;
+        let mut cursor=address;
+        let discard:Discard=symbol(self.library,b"cb_pager_discard\0")?;
+        for mapping in &self.mappings {
+            let start=mapping.hva as usize;
+            let limit=start+mapping.length as usize;
+            if limit<=cursor{continue;}
+            if start>=end{break;}
+            if start>cursor {
+                virtio_devices::reported_free::reset_private_pages(cursor,start-cursor)?;
+                cursor=start;
+            }
+            let stop=end.min(limit);
+            if discard(self.pager,cursor as _,(stop-cursor) as u64)!=0{return Err(self.last_error());}
+            cursor=stop;
+            if cursor==end{return Ok(());}
+        }
+        if cursor<end{virtio_devices::reported_free::reset_private_pages(cursor,end-cursor)?;}
+        Ok(())
     }
 }
 impl Drop for Restore {
