@@ -6,8 +6,13 @@ from pathlib import Path
 import uuid
 
 from .priority import PriorityDomain
+from clawbox.cube.guest_memory import verify_free_page_reporting
 
 MIB = 1024**2
+
+
+def _verify_guest_free_page_reporting(lifecycle) -> dict:
+    return verify_free_page_reporting(lifecycle.sandbox)
 
 
 def _qualification_compute_placement(resources) -> tuple[int, str]:
@@ -73,6 +78,7 @@ def runtime_roundtrip_test(spec, *, artifact_root: Path) -> dict:
                     ownership=Ownership(probe_id,'runtime-roundtrip',probe_id,spec.experiment_id,
                                         f'{index}-{role}','qualification-priority'),
                     role=role, allow_internet_access=vm.allow_internet_access,
+                    guest_free_page_reporting=spec.resources.guest_free_page_reporting,
                     cgroup_token=domain.token(index,role), verify_cgroup=verify,
                     prepare_cgroup=lambda index=index,role=role: domain.prepare(index,role),
                     warm_snapshot_root=spec.resources.warm_snapshot_root,
@@ -85,6 +91,10 @@ def runtime_roundtrip_test(spec, *, artifact_root: Path) -> dict:
                     **peer_options)
                 lifecycles.append(lifecycle)
                 lifecycle.start()
+                if spec.resources.guest_free_page_reporting:
+                    observations.append(dict(phase='guest_free_page_reporting', role=role,
+                        sandbox_id=lifecycle.sandbox_id,
+                        **_verify_guest_free_page_reporting(lifecycle)))
                 leaf=domain.leaves[index,role]
                 observations.append({'phase':'created', 'role':role,'priority':domain.priorities[index],
                     'current_bytes':int((leaf/'memory.current').read_text()),

@@ -243,19 +243,23 @@ The helper registers both templates, waits for READY, verifies kernel binding,
 and updates `machine.env` only after both succeed. Use a new output directory and
 new template aliases when changing an image or VM size.
 
-To study guest free-page reporting, first update the Cubelet, shim and managed
-snapshot library using the source/build steps above. Add
-`--guest-free-page-reporting` to the registration command to create a new pair
-from the same images and memory sizes. Preserve the previous templates. The
-guest kernel must support virtio-balloon and page reporting. Verify the balloon
-driver in a real guest, then measure host memory before and after freeing guest
-pages and after another checkpoint/restore. Refresh template-sharing evidence
-and qualify the new pair before a formal experiment. The flag requests a zero
-balloon target; it does not shrink the VM's declared RAM.
-The reporting flag requires the exact immutable image to be present in local
-Docker and readable by the registration user. Registration inherits its full
-environment before adding the flag, and checks the saved template environment.
-No image rebuild is needed when reusing the same image digest.
+To study guest free-page reporting, first update the Cubelet, Shim and managed
+snapshot library using the source/build steps above. Set
+`environment.resources.guest_free_page_reporting: true` in the experiment
+baseline. Each restored Runtime and task-specific Tool VM receives a zero-target
+reporting device without rewriting its template. The guest kernel must support
+virtio-balloon, page reporting and PCI hotplug. Refresh template-sharing evidence
+with reporting enabled, then qualify with a new run ID before formal execution.
+The qualification checks guest negotiation; also measure host physical memory
+after freeing pages and after another checkpoint/restore. This does not shrink
+declared RAM or require an image rebuild.
+
+When registering new templates, `--guest-free-page-reporting` can instead include
+the device at cold boot. That registration flag requires the exact immutable
+image in local Docker and readable by the registration user. Registration
+inherits its full environment before adding the flag and checks the saved
+template environment. Preserve existing templates. A new default Tool template
+does not replace the workload's task-specific templates.
 
 Template cold boot uses the default Shim on PATH when Cubelet has no runtime
 path override. Keep `/usr/local/bin/containerd-shim-cube-rs`, the service copy,

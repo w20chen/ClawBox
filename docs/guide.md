@@ -69,14 +69,16 @@ page sampling. For the resident control use the [Paper12 comparison
 instructions](full1280-controls.zh-CN.md). Use a fresh qualification and
 run ID for each generated pair.
 
-Guest free-page reporting requires a separately registered template pair; see
-the [registration procedure](installation.md#4-register-templates-and-verify-vm-access)
-and [option prerequisites](reference.md). For a checkpoint comparison, use the
-same reporting-enabled pair in the resident and snapshot arms. Preserve
-arrivals, tool concurrency and declared RAM. Measure physical release and
-post-restore tool performance; reported byte counts alone are not freed memory.
-Registration with reporting enabled needs the exact image in local Docker;
-it retains the image environment and verifies the saved Runtime revision.
+To enable guest free-page reporting on all actual task templates, set
+`environment.resources.guest_free_page_reporting: true` in the baseline after
+installing its [backend and kernel prerequisites](reference.md). This requests
+the device on each restored Runtime and Tool VM; keep the original templates.
+Refresh template-sharing evidence with this setting and use a new run ID and
+independent qualification. For a checkpoint comparison, enable the same setting
+in every arm. Preserve arrivals, tool concurrency and declared RAM. Measure
+physical release and post-restore tool performance; reported byte counts alone
+are not freed memory. Updating only the default Tool template does not cover
+task-specific templates in a replay workload.
 
 For a different host, provision the host and templates as described
 below, build a direct library with

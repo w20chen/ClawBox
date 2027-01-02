@@ -17,6 +17,7 @@ from clawbox.common.execution import LifecycleError
 from clawbox.experiments.control_timing import capture_spans
 
 from .client import CubeSandboxClient, Ownership
+from .guest_memory import verify_free_page_reporting
 from clawbox.experiments.snapshot_pool import SnapshotKey, SnapshotManifest, WarmSnapshotPool, WarmCapacityError
 from clawbox.experiments.spec_types import SnapshotTier
 
@@ -81,6 +82,7 @@ class CubeSandboxLifecycle:
                  peer_control_socket: str | None = None,
                  allow_internet_access: bool = True,
                  env_vars: Mapping[str, str] | None = None,
+                 guest_free_page_reporting: bool = False,
                  network_allow_out: list[str] | None = None,
                  network_deny_out: list[str] | None = None,
                  physical_observation: Callable[[], Mapping[str, Any]] | None = None,
@@ -122,6 +124,9 @@ class CubeSandboxLifecycle:
         self.ownership = ownership
         self.allow_internet_access = allow_internet_access
         self.env_vars = dict(env_vars or {})
+        self.guest_free_page_reporting = guest_free_page_reporting
+        if guest_free_page_reporting:
+            self.env_vars["CLAWBOX_GUEST_FREE_PAGE_REPORTING"] = "true"
         if cgroup_token:
             self.env_vars['CLAWBOX_CGROUP_TOKEN'] = cgroup_token
         self.verify_cgroup = verify_cgroup
@@ -470,6 +475,9 @@ class CubeSandboxLifecycle:
                                 stage_seconds.get(name, 0.0) + attempt_stages.get(name, 0.0)
                             )
                 self.sandbox_id = self.client.sandbox_id(self.sandbox)
+                if self.guest_free_page_reporting:
+                    with self._measure_stage(stage_seconds, "guest_free_page_reporting_s"):
+                        verify_free_page_reporting(self.sandbox, rescan_if_missing=True)
                 verified = None
                 if self.verify_cgroup is not None:
                     with self._measure_stage(stage_seconds, "verify_cgroup_s"):

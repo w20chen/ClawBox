@@ -714,6 +714,7 @@ def live_borrow_roundtrip_test(
             session_id=probe_id, policy_name="qualification-live-borrow",
         ),
         allow_internet_access=spec.sandbox.allow_internet_access,
+        guest_free_page_reporting=spec.resources.guest_free_page_reporting,
         role="tool", numa_borrower=borrower,
         managed_snapshot_store=store, snapshot_home_node=spec.resources.local_numa_node,
         configured_memory_bytes=spec.sandbox.memory_mib * 1024 * 1024,
@@ -1083,6 +1084,10 @@ def write_template_base_sharing_artifact(
     required = [probe for probe in probes if probe.get("required") is True]
     if not required or any(probe.get("passed") is not True for probe in required):
         raise ValueError("template-sharing artifact requires passed real-VM probes")
+    if spec.resources.guest_free_page_reporting and any(
+        probe.get("guest_free_page_reporting") is not True for probe in required
+    ):
+        raise ValueError("template-sharing proof did not enable guest free-page reporting")
     evidence_hashes = {}
     for probe in required:
         evidence = probe.get("templates") or {}
@@ -1114,6 +1119,7 @@ def write_template_base_sharing_artifact(
         raise ValueError("template-sharing proof has no persisted result.json")
     payload = {
         "schema": "clawbox_template_base_sharing_v1",
+        "guest_free_page_reporting": spec.resources.guest_free_page_reporting,
         "passed": True,
         "generated_unix_s": time.time(),
         "target_node": spec.resources.target_node,
@@ -1149,6 +1155,9 @@ def validate_template_base_sharing_artifact(
         raise ValueError("template-sharing artifact schema/status mismatch")
     if payload.get("target_node") != spec.resources.target_node:
         raise ValueError("template-sharing artifact target node differs")
+    if (spec.resources.guest_free_page_reporting
+            and payload.get("guest_free_page_reporting") is not True):
+        raise ValueError("template-sharing artifact did not enable guest free-page reporting")
     expected = _template_sharing_identities(spec)
     observed = payload.get("templates") or {}
     stripped = {
@@ -1173,7 +1182,7 @@ def validate_template_base_sharing_artifact(
 
 
 def _validated_prior_template_evidence(
-    path: Path, templates: dict[str, Any],
+    path: Path, templates: dict[str, Any], *, guest_free_page_reporting: bool = False,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, str]]:
     """Load only complete mappings from a cleanup-safe earlier proof attempt."""
     try:
@@ -1182,6 +1191,8 @@ def _validated_prior_template_evidence(
         raise ValueError(f"cannot read prior template-sharing result {path}: {exc}") from exc
     if raw.get("cleanup_errors"):
         raise ValueError(f"prior template-sharing result has cleanup errors: {path}")
+    if guest_free_page_reporting and raw.get("guest_free_page_reporting") is not True:
+        raise ValueError(f"prior template-sharing result did not enable guest free-page reporting: {path}")
     observed = raw.get("templates")
     if not isinstance(observed, dict):
         raise ValueError(f"prior template-sharing result has no template mappings: {path}")
@@ -1242,6 +1253,7 @@ def template_base_sharing_test(
         payload = validate_template_base_sharing_artifact(spec, path)
         return {
             "required": True, "passed": True, "supported": True, "reused": True,
+            "guest_free_page_reporting": spec.resources.guest_free_page_reporting,
             "artifact": str(path),
             "artifact_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
             "template_count": payload["template_count"],
@@ -1257,7 +1269,9 @@ def template_base_sharing_test(
     evidence: dict[str, list[dict[str, Any]]] = {}
     prior_result_files: list[dict[str, str]] = []
     for path in prior_results:
-        reused, receipt = _validated_prior_template_evidence(path, templates)
+        reused, receipt = _validated_prior_template_evidence(
+            path, templates, guest_free_page_reporting=spec.resources.guest_free_page_reporting,
+        )
         for template, rows in reused.items():
             evidence.setdefault(template, rows)
         prior_result_files.append(receipt)
@@ -1295,6 +1309,7 @@ def template_base_sharing_test(
                         f"{session_prefix}-{pair_index}", "qualification-template-base",
                     ),
                     allow_internet_access=sandbox.allow_internet_access,
+                    guest_free_page_reporting=spec.resources.guest_free_page_reporting,
                     **_peer_probe_options(spec),
                 )
                 lifecycle.start()
@@ -1396,6 +1411,7 @@ def template_base_sharing_test(
         cleanup_errors.append(f"owned cleanup: {type(exc).__name__}: {exc}")
     result = {
         "required": True, "passed": primary_error is None and not cleanup_errors,
+        "guest_free_page_reporting": spec.resources.guest_free_page_reporting,
         "supported": primary_error is None, "templates": evidence,
         "template_count": len(templates),
         "max_parallel_templates": worker_count,

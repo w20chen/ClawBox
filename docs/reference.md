@@ -1,20 +1,27 @@
 # Command and configuration reference
 
-`scripts/register-machine-templates.sh --guest-free-page-reporting` opts new
-Runtime and Tool templates into virtio-balloon free-page reporting. The same
-boolean flag is available in `scripts/register-cube-template.py`. It defaults
-to off. The balloon target is zero bytes: guest RAM capacity and tool admission
-remain unchanged. The guest reports pages already free to its allocator.
-This requires the matching Cubelet and shim build, a guest kernel with
-`CONFIG_VIRTIO_BALLOON=y` and `CONFIG_PAGE_REPORTING=y`, and an updated managed
-snapshot library for restored private pages. Rebuild the backend and library,
-create new templates, refresh template-sharing evidence, and qualify a new run
-ID. Reusing the same container image requires no image rebuild or KB retraining.
-The registration receipt records the requested setting; READY alone does not
-prove that the guest negotiated reporting or that physical memory was released.
-With reporting enabled, registration reads the immutable image's environment
-from local Docker and preserves it, including `CLAWTUNE_REVISION`, PATH and
-Runtime settings. Pull the exact image first and provide Docker read access.
+`environment.resources.guest_free_page_reporting` is a boolean, default `false`.
+When enabled, each Runtime and Tool VM requests a zero-target virtio balloon,
+including VMs restored from task-specific templates. The VMM hotplugs a missing
+device using its PCI notification path. VM creation also scans guest PCI when
+the device is absent (needed by ARM Device Tree templates), then verifies the
+negotiated reporting feature. This work is included in creation timing as
+`guest_free_page_reporting_s`; later snapshots retain the device.
+Original templates, declared RAM and tool admission remain unchanged. The guest
+reports pages already free to its allocator. Install the matching Cubelet, Shim
+and managed snapshot library first. The guest kernel needs PCI hotplug,
+`CONFIG_VIRTIO_BALLOON=y` and `CONFIG_PAGE_REPORTING=y`. Use a new run ID and
+refresh template-sharing and real-VM qualification with reporting enabled;
+qualification verifies the guest driver and negotiated reporting feature.
+No template/image rebuild, host-budget apply or KB retraining is needed.
+Requested device configuration alone does not prove physical release.
+
+For newly registered templates, `--guest-free-page-reporting` on
+`scripts/register-machine-templates.sh` or `scripts/register-cube-template.py`
+can include the device at cold boot. This flag defaults to off and requires the
+exact immutable image in local Docker with read access. Registration preserves
+its environment, including `CLAWTUNE_REVISION`, PATH and Runtime settings.
+Changing only the default Tool template does not change task-specific templates.
 
 Template cold boot uses the default Shim on PATH when Cubelet has no runtime
 path override. Keep `/usr/local/bin/containerd-shim-cube-rs`, the service copy,

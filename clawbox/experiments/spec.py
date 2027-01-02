@@ -822,6 +822,7 @@ class ResourcesSpec(StrictFrozenModel):
     resident_capacity_accounting: bool = False
     lifecycle_reservation_scale: float = Field(default=1.0, gt=0, le=1, allow_inf_nan=False)
     proactive_cache_reclaim: bool = True
+    guest_free_page_reporting: bool = False
     compute_nodes: tuple[ComputeNode, ...] = ()
     snapshot_scheduling_storage: SnapshotSchedulingStorageSpec | None = None
     target_node: str = Field(min_length=1)

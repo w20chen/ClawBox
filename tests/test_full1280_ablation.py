@@ -94,6 +94,18 @@ def test_only_six_paper_arms_are_public(inputs):
     assert b['environment']['resources']['managed_snapshot']['hot_prefetch_mib'] == 1
 
 
+@pytest.mark.parametrize('variant', 'ABCDEF')
+def test_page_reporting_remains_common_to_all_arms(tmp_path, inputs, variant):
+    b, _ = resolved_documents(*inputs)
+    b['environment']['resources']['guest_free_page_reporting'] = True
+    source = tmp_path / 'reporting.yaml'
+    source.write_text(yaml.safe_dump(b), encoding='utf-8')
+    out = tmp_path / 'arm'
+    generate(source, inputs[1], variant, 900, out)
+    spec = load_configuration(out/'baseline.yaml', out/'workload.yaml')
+    assert spec.resources.guest_free_page_reporting is True
+
+
 def test_reject_non_native_model_timing(inputs):
     b, w = resolved_documents(*inputs)
     b['inference']['configuration']['serving_sim_launch']['tpot_ms'] = 50

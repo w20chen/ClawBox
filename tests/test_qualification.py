@@ -397,6 +397,20 @@ def test_template_sharing_artifact_reuses_exact_templates_and_raw_proof(
     with pytest.raises(ValueError, match="exact Tool templates"):
         template_base_sharing_test(changed, artifact_root=tmp_path / "changed")
 
+    reporting = reused.model_copy(update={
+        "resources": reused.resources.model_copy(update={"guest_free_page_reporting": True}),
+    })
+    with pytest.raises(ValueError, match="did not enable guest free-page reporting"):
+        template_base_sharing_test(reporting, artifact_root=tmp_path / "reporting")
+    with pytest.raises(ValueError, match="did not enable guest free-page reporting"):
+        qualification_module.write_template_base_sharing_artifact(
+            reporting, result, artifact_root=proof_root, output=tmp_path / "invalid.json",
+        )
+    with pytest.raises(ValueError, match="did not enable guest free-page reporting"):
+        qualification_module._validated_prior_template_evidence(
+            proof_root / "result.json", {}, guest_free_page_reporting=True,
+        )
+
 
 def test_dense_multi_numa_qualification_does_not_require_shared_memory(tmp_path):
     from clawbox.experiments.topology import ComputeNode

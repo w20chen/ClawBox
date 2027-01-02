@@ -71,6 +71,7 @@ UNIFIED_PATCH_FILE=$SCRIPT_DIR/unified-snapshot.patch
 UNIFIED_RAW_DIRECT_PATCH_FILE=$SCRIPT_DIR/unified-snapshot-raw-direct.patch
 UNIFIED_SOURCE_FILE=$SCRIPT_DIR/unified_snapshot.rs
 FREE_PAGES_PATCH_FILE=$SCRIPT_DIR/guest-free-page-reporting.patch
+FREE_HOTPLUG_PATCH_FILE=$SCRIPT_DIR/guest-free-page-hotplug.patch
 FREE_SPARSE_PATCH_FILE=$SCRIPT_DIR/guest-free-sparse-write.patch
 FREE_PAGES_SOURCE_FILE=$SCRIPT_DIR/guest_free_pages.rs
 SOURCE_DIR=${CUBE_SOURCE_DIR:-$SCRIPT_DIR/../../.cubesandbox}
@@ -92,6 +93,7 @@ if [[ ${1:-} == --unified-snapshot-only && $# == 1 ]]; then
     exit 1
   }
   git -C "$SOURCE_DIR" apply --reverse --check "$FREE_SPARSE_PATCH_FILE"
+  git -C "$SOURCE_DIR" apply --reverse --check "$FREE_HOTPLUG_PATCH_FILE"
   cp "$UNIFIED_SOURCE_FILE" "$SOURCE_DIR/hypervisor/vmm/src/unified_snapshot.rs"
   cp "$FREE_PAGES_SOURCE_FILE" "$SOURCE_DIR/hypervisor/virtio-devices/src/reported_free.rs"
   git -C "$SOURCE_DIR" diff --check
@@ -163,7 +165,7 @@ PRE_DESTROY_PATCH_FILES=(
   "$REUSE_NO_RECLAIM_PATCH_FILE"
 )
 PATCH_FILES=("${PRE_DESTROY_PATCH_FILES[@]}" "$PRIVATE_DESTROY_PATCH_FILE"
-  "$FREE_SPARSE_PATCH_FILE" "$FREE_PAGES_PATCH_FILE" "$FREE_PAGES_SOURCE_FILE")
+  "$FREE_SPARSE_PATCH_FILE" "$FREE_PAGES_PATCH_FILE" "$FREE_HOTPLUG_PATCH_FILE" "$FREE_PAGES_SOURCE_FILE")
 for patch_file in "${PATCH_FILES[@]}"; do
   [[ -f "$patch_file" ]] || { echo "missing CubeSandbox patch: $patch_file" >&2; exit 1; }
 done
@@ -338,7 +340,7 @@ finish_patchset() {
     git -C "$SOURCE_DIR" apply "$UNIFIED_RAW_DIRECT_PATCH_FILE"
   fi
   cp "$UNIFIED_SOURCE_FILE" "$SOURCE_DIR/hypervisor/vmm/src/unified_snapshot.rs"
-  for patch_file in "$FREE_SPARSE_PATCH_FILE" "$FREE_PAGES_PATCH_FILE"; do
+  for patch_file in "$FREE_SPARSE_PATCH_FILE" "$FREE_PAGES_PATCH_FILE" "$FREE_HOTPLUG_PATCH_FILE"; do
     git -C "$SOURCE_DIR" apply --check "$patch_file"
     git -C "$SOURCE_DIR" apply "$patch_file"
   done
@@ -369,6 +371,7 @@ if [[ -d "$SOURCE_DIR/.git" ]]; then
   if [[ -f "$PATCHSET_STAMP" && "$(cat "$PATCHSET_STAMP")" == "$PATCHSET_ID" ]]; then
     git -C "$SOURCE_DIR" apply --reverse --check "$FREE_PAGES_PATCH_FILE"
     git -C "$SOURCE_DIR" apply --reverse --check "$FREE_SPARSE_PATCH_FILE"
+    git -C "$SOURCE_DIR" apply --reverse --check "$FREE_HOTPLUG_PATCH_FILE"
     cmp "$UNIFIED_SOURCE_FILE" "$SOURCE_DIR/hypervisor/vmm/src/unified_snapshot.rs"
     cmp "$FREE_PAGES_SOURCE_FILE" "$SOURCE_DIR/hypervisor/virtio-devices/src/reported_free.rs"
     git -C "$SOURCE_DIR" diff --check

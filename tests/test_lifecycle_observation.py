@@ -3,6 +3,20 @@ from threading import Event, RLock, Thread
 import pytest
 
 from clawbox.cube.lifecycle import CubeSandboxLifecycle, SandboxState
+from clawbox.cube.client import Ownership
+
+
+@pytest.mark.parametrize('enabled', [False, True])
+def test_page_reporting_preserves_per_vm_environment(enabled):
+    original = {'SESSION_ID': 'kept', 'PYTHONPATH': '/original'}
+    vm = CubeSandboxLifecycle(object(), template='task-specific-template', node_name='node',
+        ownership=Ownership('run', 'attempt', 'task', 'experiment', 'session', 'policy'),
+        env_vars=original, guest_free_page_reporting=enabled)
+    assert original == {'SESSION_ID': 'kept', 'PYTHONPATH': '/original'}
+    expected = dict(original)
+    if enabled:
+        expected['CLAWBOX_GUEST_FREE_PAGE_REPORTING'] = 'true'
+    assert vm.env_vars == expected
 
 
 def test_resident_observation_does_not_wait_for_lifecycle_operation():

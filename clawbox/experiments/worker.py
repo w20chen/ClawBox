@@ -2311,6 +2311,7 @@ class ExperimentWorker:
             ownership=runtime_ownership,
             allow_internet_access=arm.runtime.allow_internet_access,
             env_vars=runtime_env,
+            guest_free_page_reporting=arm.resources.guest_free_page_reporting,
             network_allow_out=runtime_allow_out,
             network_deny_out=_runtime_network_deny_out(
                 arm.runtime.allow_internet_access, runtime_allow_out,
@@ -2362,6 +2363,7 @@ class ExperimentWorker:
             node_name=arm.resources.target_node,
             ownership=tool_ownership, allow_internet_access=arm.sandbox.allow_internet_access,
             env_vars=tool_env,
+            guest_free_page_reporting=arm.resources.guest_free_page_reporting,
             network_allow_out=tool_allow_out,
             network_deny_out=_runtime_network_deny_out(
                 arm.sandbox.allow_internet_access, tool_allow_out),

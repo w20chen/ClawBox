@@ -132,6 +132,7 @@ def probe(spec, artifact_root, node=None, *, peer_nodes=()):
             vm = CubeSandboxLifecycle(client, template=sandbox.template, node_name=spec.resources.target_node,
                 ownership=Ownership(probe_id, 'qualification', probe_id, spec.experiment_id, role, 'unified'),
                 role=role, cold_snapshot_root=spec.resources.cold_snapshot_root,
+                guest_free_page_reporting=spec.resources.guest_free_page_reporting,
                 warm_snapshot_root=spec.resources.warm_snapshot_root,
                 snapshot_reservation_bytes=(sandbox.memory_mib + 256)*1024**2,
                 snapshot_pool=pool, managed_snapshot_store=store,

@@ -301,6 +301,33 @@ def test_journal_trace_keeps_fsync_failure_and_releases_lock(tmp_path: Path, mon
     assert journal.sandbox_ids(task_uid="task") == ["sandbox-1", "sandbox-2"]
 
 
+@pytest.mark.parametrize('enabled,negotiated', [(False, False), (True, False), (True, True)])
+def test_lifecycle_checks_requested_page_reporting_and_accounts_startup(monkeypatch, enabled, negotiated):
+    calls = []
+
+    def run(_commands, command, **kwargs):
+        calls.append(command)
+        return SimpleNamespace(exit_code=0, stdout=json.dumps({'negotiated': negotiated}), stderr='')
+
+    monkeypatch.setattr(_Commands, 'run', run)
+    lifecycle = CubeSandboxLifecycle(
+        CubeSandboxClient(sandbox_class=_Sandbox), template='original-task-template',
+        node_name='node', ownership=_owner(), guest_free_page_reporting=enabled,
+    )
+    try:
+        if enabled and not negotiated:
+            with pytest.raises(RuntimeError, match='evidence is incomplete'):
+                lifecycle.start()
+            assert lifecycle.timings[-1]['status'] == 'error'
+        else:
+            lifecycle.start()
+            assert lifecycle.state.value == 'running'
+        assert len(calls) == int(enabled)
+        assert ('guest_free_page_reporting_s' in lifecycle.timings[-1]['stage_seconds']) is enabled
+    finally:
+        lifecycle.close()
+
+
 def test_lifecycle_retries_definite_capacity_rejection_outside_transfer_slot(monkeypatch) -> None:
     import clawbox.cube.lifecycle as lifecycle_module
 

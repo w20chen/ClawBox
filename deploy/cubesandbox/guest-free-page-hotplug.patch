@@ -1,0 +1,228 @@
+--- a/Cubelet/services/cubebox/cube_container_create.go
++++ b/Cubelet/services/cubebox/cube_container_create.go
+@@ -524,6 +524,11 @@
+ 	}
+ 
+ 	additionalSandboxOpt = append(additionalSandboxOpt, prepareVolumePmems(flowOpts))
++	if option, err := guestFreePageReportingSpecOpt(realReq); err != nil {
++		return nil, err
++	} else if option != nil {
++		additionalSandboxOpt = append(additionalSandboxOpt, option)
++	}
+ 
+ 	sOpts, err := l.genStorageMediumDefaultAnnotationOpt(ctx, flowOpts, sandBox)
+ 	if err != nil {
+@@ -548,6 +553,22 @@
+ 		return nil, fmt.Errorf("failed to generate image reference for cubebox: %w", err)
+ 	}
+ 	return additionalSandboxOpt, nil
++}
++
++func guestFreePageReportingSpecOpt(req *cubebox.RunCubeSandboxRequest) (oci.SpecOpts, error) {
++	raw := req.GetAnnotations()[constants.MasterAnnotationCreateTimeEnvVars]
++	if raw == "" {
++		return nil, nil
++	}
++	var environment map[string]string
++	if err := jsoniter.Unmarshal([]byte(raw), &environment); err != nil {
++		return nil, fmt.Errorf("invalid create-time environment: %w", err)
++	}
++	value, requested := environment["CLAWBOX_GUEST_FREE_PAGE_REPORTING"]
++	if !requested {
++		return nil, nil
++	}
++	return oci.WithAnnotations(map[string]string{"cube.vm.free-page-reporting": value}), nil
+ }
+ 
+ func sandboxDNSLinesFromContainers(realReq *cubebox.RunCubeSandboxRequest) ([]string, error) {
+--- /dev/null
++++ b/Cubelet/services/cubebox/guest_free_reporting_test.go
+@@ -0,0 +1,44 @@
++package cubebox
++
++import (
++	"context"
++	"testing"
++
++	"github.com/opencontainers/runtime-spec/specs-go"
++	"github.com/tencentcloud/CubeSandbox/Cubelet/api/services/cubebox/v1"
++	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
++)
++
++func TestGuestFreeReportingCreateTimeEnvironment(t *testing.T) {
++	req := &cubebox.RunCubeSandboxRequest{Annotations: map[string]string{
++		constants.MasterAnnotationCreateTimeEnvVars: `{"SESSION_ID":"unchanged","CLAWBOX_GUEST_FREE_PAGE_REPORTING":"true"}`,
++	}}
++	option, err := guestFreePageReportingSpecOpt(req)
++	if err != nil || option == nil {
++		t.Fatalf("missing reporting option: %v", err)
++	}
++	spec := &specs.Spec{Annotations: map[string]string{"existing": "retained"}}
++	if err := option(context.Background(), nil, nil, spec); err != nil {
++		t.Fatal(err)
++	}
++	if spec.Annotations["cube.vm.free-page-reporting"] != "true" || spec.Annotations["existing"] != "retained" {
++		t.Fatalf("unexpected annotations: %v", spec.Annotations)
++	}
++	if len(spec.Annotations) != 2 {
++		t.Fatal("ordinary guest environment must not become VM annotations")
++	}
++}
++
++func TestGuestFreeReportingAbsentOrMalformedEnvironment(t *testing.T) {
++	for _, raw := range []string{"", `{"SESSION_ID":"ordinary"}`} {
++		req := &cubebox.RunCubeSandboxRequest{Annotations: map[string]string{constants.MasterAnnotationCreateTimeEnvVars: raw}}
++		option, err := guestFreePageReportingSpecOpt(req)
++		if option != nil || err != nil {
++			t.Fatalf("ordinary VM changed: %v", err)
++		}
++	}
++	req := &cubebox.RunCubeSandboxRequest{Annotations: map[string]string{constants.MasterAnnotationCreateTimeEnvVars: "{"}}
++	if option, err := guestFreePageReportingSpecOpt(req); option != nil || err == nil {
++		t.Fatal("malformed environment must fail")
++	}
++}
+--- a/CubeShim/shim/src/hypervisor/cube_hypervisor.rs
++++ b/CubeShim/shim/src/hypervisor/cube_hypervisor.rs
+@@ -191,6 +191,14 @@
+             .map_err(|e| self.status_err(format!("Resume vm failed:{}", e)))?
+             .map_err(|e| self.status_err(format!("Resume vm failed:{}", e)))?;
+ 
++        Ok(())
++    }
++
++    pub async fn enable_free_page_reporting(&self) -> CResult<()> {
++        let ch = self.ch.as_ref().unwrap().lock().await;
++        ch.send_request(ApiRequest::VmEnableFreePageReporting)
++            .map_err(|e| self.status_err(format!("Enable free-page reporting: {}", e)))?
++            .map_err(|e| self.status_err(format!("Enable free-page reporting: {}", e)))?;
+         Ok(())
+     }
+ 
+--- a/CubeShim/shim/src/sandbox/sb.rs
++++ b/CubeShim/shim/src/sandbox/sb.rs
+@@ -1158,6 +1158,9 @@
+         };
+ 
+         ch.restore_vm(config).await?;
++        if self.conf.free_page_reporting {
++            ch.enable_free_page_reporting().await?;
++        }
+         /*
+         let ev = ch
+             .wait_notify(Duration::from_nanos(self.ctx.timeout_nano as u64))
+--- a/hypervisor/vmm/src/api/mod.rs
++++ b/hypervisor/vmm/src/api/mod.rs
+@@ -148,6 +148,9 @@
+ 
+     /// The vsock device could not be added to the VM.
+     VmAddVsock(VmError),
++
++    /// Free-page reporting could not be enabled on the VM.
++    VmEnableFreePageReporting(VmError),
+ 
+     /// Error starting migration receiever
+     VmReceiveMigration(MigratableError),
+@@ -195,6 +198,7 @@
+             VmAddNet(vm_error) => write!(f, "{}", vm_error),
+             VmAddVdpa(vm_error) => write!(f, "{}", vm_error),
+             VmAddVsock(vm_error) => write!(f, "{}", vm_error),
++            VmEnableFreePageReporting(vm_error) => write!(f, "{}", vm_error),
+             VmReceiveMigration(migratable_error) => write!(f, "{}", migratable_error),
+             VmSendMigration(migratable_error) => write!(f, "{}", migratable_error),
+             VmPowerButton(vm_error) => write!(f, "{}", vm_error),
+@@ -380,6 +384,9 @@
+ 
+     /// Add a vsock device to the VM.
+     VmAddVsock(Arc<VsockConfig>),
++
++    /// Enable a zero-target balloon on this VM, including restored templates.
++    VmEnableFreePageReporting,
+ 
+     /// Take a VM snapshot
+     VmSnapshot(Arc<SnapshotConfig>),
+--- a/hypervisor/vmm/src/device_manager.rs
++++ b/hypervisor/vmm/src/device_manager.rs
+@@ -413,6 +413,9 @@
+     /// Missing virtio-balloon, can't proceed as expected.
+     MissingVirtioBalloon,
+ 
++    /// Existing balloon is incompatible with zero-target free-page reporting.
++    IncompatibleVirtioBalloon,
++
+     /// Missing virtual IOMMU device
+     MissingVirtualIommu,
+ 
+@@ -4358,6 +4361,27 @@
+             .unwrap_or_default()
+     }
+ 
++    pub fn enable_free_page_reporting(&mut self) -> DeviceManagerResult<bool> {
++        if self.balloon.is_some() {
++            let config = self.config.lock().unwrap();
++            return match config.balloon.as_ref() {
++                Some(balloon) if balloon.size == 0 && balloon.free_page_reporting => Ok(false),
++                _ => Err(DeviceManagerError::IncompatibleVirtioBalloon),
++            };
++        }
++        // Only this restored VM changes. Its template snapshot remains immutable.
++        self.config.lock().unwrap().balloon = Some(crate::vm_config::BalloonConfig {
++            size: 0,
++            deflate_on_oom: true,
++            free_page_reporting: true,
++        });
++        let device = self.make_virtio_balloon_devices()?.pop()
++            .ok_or(DeviceManagerError::MissingVirtioBalloon)?;
++        let info = self.hotplug_virtio_pci_device(device)?;
++        info!("Enabled guest free-page reporting at PCI {}", info.bdf);
++        Ok(true)
++    }
++
+     pub fn add_disk(&mut self, disk_cfg: &mut DiskConfig) -> DeviceManagerResult<PciDeviceInfo> {
+         self.validate_identifier(&disk_cfg.id)?;
+ 
+--- a/hypervisor/vmm/src/lib.rs
++++ b/hypervisor/vmm/src/lib.rs
+@@ -1257,6 +1257,11 @@
+         }
+     }
+ 
++    fn vm_enable_free_page_reporting(&mut self) -> result::Result<Option<Vec<u8>>, VmError> {
++        self.vm.as_mut().ok_or(VmError::VmNotCreated)?.enable_free_page_reporting()?;
++        Ok(None)
++    }
++
+     fn vm_add_vsock(&mut self, vsock_cfg: VsockConfig) -> result::Result<Option<Vec<u8>>, VmError> {
+         self.vm_config.as_ref().ok_or(VmError::VmNotCreated)?;
+ 
+@@ -2236,6 +2241,12 @@
+                                     let response = self
+                                         .vm_add_vdpa(add_vdpa_data.as_ref().clone())
+                                         .map_err(ApiError::VmAddVdpa)
++                                        .map(ApiResponsePayload::VmAction);
++                                    res_sender.send(response).map_err(Error::ApiResponseSend)?;
++                                }
++                                ApiRequest::VmEnableFreePageReporting => {
++                                    let response = self.vm_enable_free_page_reporting()
++                                        .map_err(ApiError::VmEnableFreePageReporting)
+                                         .map(ApiResponsePayload::VmAction);
+                                     res_sender.send(response).map_err(Error::ApiResponseSend)?;
+                                 }
+--- a/hypervisor/vmm/src/vm.rs
++++ b/hypervisor/vmm/src/vm.rs
+@@ -1728,6 +1728,15 @@
+         Ok(pci_device_info)
+     }
+ 
++    pub fn enable_free_page_reporting(&mut self) -> Result<()> {
++        let mut devices = self.device_manager.lock().unwrap();
++        if devices.enable_free_page_reporting().map_err(Error::DeviceManager)? {
++            devices.notify_hotplug(AcpiNotificationFlags::PCI_DEVICES_CHANGED)
++                .map_err(Error::DeviceManager)?;
++        }
++        Ok(())
++    }
++
+     pub fn add_vsock(&mut self, mut vsock_cfg: VsockConfig) -> Result<PciDeviceInfo> {
+         let pci_device_info = self
+             .device_manager
